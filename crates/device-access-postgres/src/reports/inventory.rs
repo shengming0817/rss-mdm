@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 pub const INSTALL_SQL: &str = include_str!("../../schema/report-inventory.sql");
 pub const MIN_PAGE_BYTES: u32 = Batch::MAX_ENCODED_BYTES;
-pub(super) const GENERATION: &str = "da-report-assets-v1";
+pub const GENERATION: &str = "da-report-assets-v1";
 // Small pages still drain multiple transactions per pass. Larger pages must fit a full pass.
 const MIN_REPORTS_PER_PASS: u32 = 64;
 const PASS: Duration = Duration::from_secs(10);
@@ -156,7 +156,7 @@ impl Admission {
             &stop,
         );
         let observation = Arc::new(
-            PgStore::new(pool.clone(), clock.clone(), deadline)
+            PgStore::new_with_retirement(pool.clone(), clock.clone(), deadline)
                 .await
                 .map_err(|_| Error::Storage)?,
         );

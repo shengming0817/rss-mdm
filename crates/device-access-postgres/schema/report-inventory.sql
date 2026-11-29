@@ -35,5 +35,3 @@ GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution(),
  rss_projection.lock_batch(uuid,text,text,text,bigint,uuid,bigint,bigint[],text[],bytea[],bytea),
  rss_projection.finish_batch(uuid,text,text,text,bigint,uuid,bigint,bigint[],text[],bytea[],bytea)
  TO da_report_projection;
-GRANT USAGE ON SCHEMA rss_observation TO da_observation_maintenance;
-GRANT EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) TO da_observation_maintenance;

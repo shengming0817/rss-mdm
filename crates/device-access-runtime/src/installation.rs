@@ -167,7 +167,7 @@ pub async fn verify_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
 }
 pub async fn verify_standalone_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
     let mut objects = manifests();
-    objects.push(r#"{"tables":["rss_da.inventory_assets"],"functions":[]}"#);
+    objects.push(r#"{"tables":["rss_da.inventory_assets","rss_da.report_retirements","rss_da.report_backups","rss_da.report_reclaims","rss_da.report_reclaim_pages"],"functions":["rss_da.close_report_streams","rss_da.confirm_report_delivery","rss_da.reclaim_report_page","rss_da.require_reclaim_audit"]}"#);
     verify_catalog_with(c, objects).await
 }
 async fn verify_catalog_with(c: &mut PgConnection, objects: Vec<&str>) -> Result<(), sqlx::Error> {
@@ -210,6 +210,10 @@ pub fn standalone_units(ledger: bool) -> Vec<Unit> {
     result.push((
         "report-inventory-v1",
         rss_mdm_device_access_postgres::reports::inventory::INSTALL_SQL,
+    ));
+    result.push((
+        "report-retention-v1",
+        include_str!("../schema/report-retention.sql"),
     ));
     result.push((
         "standalone-grants-v1",

@@ -7,6 +7,7 @@ use rss_mdm_authorization_service::Permission;
 use rss_mdm_certificate::ClientCertificateEvidence;
 
 pub struct Assembly {
+    pub report_history_seconds: Option<u32>,
     pub cursor: rss_mdm_query::cursor::CursorCodec,
     pub probe: rss_transactional_messaging::fence::ExecutionBinding,
     pub store: Arc<Store>,
@@ -16,6 +17,7 @@ pub struct Assembly {
     pub protection: Arc<rss_mdm_native_protection::Protector>,
 }
 pub struct RegistrationService {
+    report_history_seconds: Option<u32>,
     inner: Service,
 }
 
@@ -34,6 +36,7 @@ impl RegistrationService {
             return Err(Error::Configuration);
         }
         Ok(Self {
+            report_history_seconds: a.report_history_seconds,
             inner: Service {
                 cursor: a.cursor,
                 storage: a.probe.storage(),
@@ -414,108 +417,126 @@ impl RegistrationService {
             "da_registration_revoke",
             rss_mdm_audit_integration::AuditIntent::Management,
         );
-        s.write(a, (s, p, registration, operation, a), |ctx, c| {
-            Box::pin(async move {
-                let (s, p, registration, operation, a) = ctx;
-                let profile = s.profile();
-                let tenant = a.binding()?.tenant().to_string();
-                let row = sqlx::query(crate::storage_profile::sql(profile).da_registration)
-                    .bind(&tenant)
-                    .bind(registration.into_uuid())
-                    .fetch_optional(&mut *c)
-                    .await
-                    .map_err(db)?
-                    .ok_or(Error::Forbidden)?;
-                let device: rss_mdm_agent_wire::DeviceId = row
-                    .try_get::<uuid::Uuid, _>("device")
-                    .and_then(crate::database::device_id)
-                    .map_err(db)?;
-                rss_mdm_authorization_service::lock_on(
-                    p.authority_profile(),
-                    c,
-                    &tenant,
-                    p.instance_id(),
-                )
-                .await?;
-                rss_mdm_authorization_service::snapshot_on(
-                    p.authority_profile(),
-                    c,
-                    &tenant,
-                    p.instance_id(),
-                )
-                .await?
-                .require(p, Permission::Credentials, Some(&device))
-                .map_err(|_| Error::Forbidden)?;
-                let d = digest(&("da_revoke", &*registration))?;
-                let op = crate::operations::Operation {
-                    actor: crate::operations::Actor::from_authorized(p),
-                    key: *operation,
-                    digest: &d,
-                };
-                if let Some(old) = crate::operations::replay(profile, c, &op).await? {
-                    return Ok(Change {
-                        value: serde_json::from_str(&old).map_err(|_| Error::Corrupt)?,
-                        replay: true,
-                    });
-                }
-                crate::device::store::lock_registration(
-                    profile,
-                    c,
-                    &tenant,
-                    &device,
-                    RegistrationKind::DaDevice,
-                )
-                .await?;
-                // Freeze the actual credential before retirement changes its state.
-                let current =
-                    sqlx::query(crate::storage_profile::sql(profile).da_current_registration)
+        s.write(
+            a,
+            (
+                s,
+                p,
+                registration,
+                operation,
+                a,
+                self.report_history_seconds,
+            ),
+            |ctx, c| {
+                Box::pin(async move {
+                    let (s, p, registration, operation, a, history_seconds) = ctx;
+                    let profile = s.profile();
+                    let tenant = a.binding()?.tenant().to_string();
+                    let row = sqlx::query(crate::storage_profile::sql(profile).da_registration)
                         .bind(&tenant)
-                        .bind(device.into_uuid())
+                        .bind(registration.into_uuid())
                         .fetch_optional(&mut *c)
                         .await
                         .map_err(db)?
-                        .ok_or(Error::Conflict)?;
-                let credential: Uuid = current.try_get("credential").map_err(db)?;
-                a.target_device(&device);
-                rss_mdm_pki_service::certificates::revoke_registration_in(
-                    profile,
-                    c,
-                    &tenant,
-                    &*registration,
-                )
-                .await
-                .map_err(|_| Error::Storage)?;
-                crate::device::store::retire_state_in(
-                    profile,
-                    c,
-                    &tenant,
-                    &*registration,
-                    "revoked",
-                    s.store.retirement.events(),
-                )
-                .await?;
-                let value = da::RevocationReceipt {
-                    service_id: s.service_id()?,
-                    tenant: Uuid::parse_str(&tenant).map_err(|_| Error::Corrupt)?,
-                    credential,
-                    operation_id: *operation,
-                    device: *registration,
-                };
-                crate::operations::save(
-                    profile,
-                    c,
-                    &op,
-                    &serde_json::to_string(&value).map_err(|_| Error::Corrupt)?,
-                    a,
-                    false,
-                )
-                .await?;
-                Ok(Change {
-                    value,
-                    replay: false,
+                        .ok_or(Error::Forbidden)?;
+                    let device: rss_mdm_agent_wire::DeviceId = row
+                        .try_get::<uuid::Uuid, _>("device")
+                        .and_then(crate::database::device_id)
+                        .map_err(db)?;
+                    rss_mdm_authorization_service::lock_on(
+                        p.authority_profile(),
+                        c,
+                        &tenant,
+                        p.instance_id(),
+                    )
+                    .await?;
+                    rss_mdm_authorization_service::snapshot_on(
+                        p.authority_profile(),
+                        c,
+                        &tenant,
+                        p.instance_id(),
+                    )
+                    .await?
+                    .require(p, Permission::Credentials, Some(&device))
+                    .map_err(|_| Error::Forbidden)?;
+                    let d = digest(&("da_revoke", &*registration))?;
+                    let op = crate::operations::Operation {
+                        actor: crate::operations::Actor::from_authorized(p),
+                        key: *operation,
+                        digest: &d,
+                    };
+                    if let Some(old) = crate::operations::replay(profile, c, &op).await? {
+                        return Ok(Change {
+                            value: serde_json::from_str(&old).map_err(|_| Error::Corrupt)?,
+                            replay: true,
+                        });
+                    }
+                    crate::device::store::lock_registration(
+                        profile,
+                        c,
+                        &tenant,
+                        &device,
+                        RegistrationKind::DaDevice,
+                    )
+                    .await?;
+                    // Freeze the actual credential before retirement changes its state.
+                    let current =
+                        sqlx::query(crate::storage_profile::sql(profile).da_current_registration)
+                            .bind(&tenant)
+                            .bind(device.into_uuid())
+                            .fetch_optional(&mut *c)
+                            .await
+                            .map_err(db)?
+                            .ok_or(Error::Conflict)?;
+                    let credential: Uuid = current.try_get("credential").map_err(db)?;
+                    a.target_device(&device);
+                    rss_mdm_pki_service::certificates::revoke_registration_in(
+                        profile,
+                        c,
+                        &tenant,
+                        &*registration,
+                    )
+                    .await
+                    .map_err(|_| Error::Storage)?;
+                    if let Some(seconds) = history_seconds {
+                        sqlx::query("SELECT set_config('rss.da_report_history_seconds',$1,true)")
+                            .bind(seconds.to_string())
+                            .execute(&mut *c)
+                            .await
+                            .map_err(db)?;
+                    }
+                    crate::device::store::retire_state_in(
+                        profile,
+                        c,
+                        &tenant,
+                        &*registration,
+                        "revoked",
+                        s.store.retirement.events(),
+                    )
+                    .await?;
+                    let value = da::RevocationReceipt {
+                        service_id: s.service_id()?,
+                        tenant: Uuid::parse_str(&tenant).map_err(|_| Error::Corrupt)?,
+                        credential,
+                        operation_id: *operation,
+                        device: *registration,
+                    };
+                    crate::operations::save(
+                        profile,
+                        c,
+                        &op,
+                        &serde_json::to_string(&value).map_err(|_| Error::Corrupt)?,
+                        a,
+                        false,
+                    )
+                    .await?;
+                    Ok(Change {
+                        value,
+                        replay: false,
+                    })
                 })
-            })
-        })
+            },
+        )
         .await
         .map_err(Into::into)
     }

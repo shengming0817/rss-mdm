@@ -162,6 +162,11 @@ pub struct Bundle {
     pub operation: uuid::Uuid,
     files: Vec<FileRecord>,
 }
+impl Bundle {
+    pub fn contains(&self, path: &Path) -> bool {
+        self.files.iter().any(|f| f.relative == path)
+    }
+}
 /// 清单只包含停写快照及其原保管文件，不包含仍会推进的操作检查点。
 pub fn seal(journal: &Journal, operation: uuid::Uuid) -> Result<String> {
     let name = "backup-manifest.json";

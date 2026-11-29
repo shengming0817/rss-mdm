@@ -29,6 +29,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub mod backup;
+pub mod reclaim;
 
 pub fn http_contract() -> Result<serde_json::Value> {
     rss_mdm_device_access_http::contract().map_err(Error::Contract)
