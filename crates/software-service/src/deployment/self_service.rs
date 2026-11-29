@@ -88,7 +88,8 @@ struct Prepared {
     task: Option<wire::SelfServiceTask>,
     parameters: std::collections::BTreeMap<String, Value>,
     slot: InvocationSlot,
-    effect: Option<Value>,
+    effect: Option<crate::deployment::actions::effect::Effect>,
+    association: Option<crate::deployment::scope::EffectAssociation>,
     execution_target: Option<wire::SoftwareExecutionTarget>,
 }
 async fn prepare_in(
@@ -180,6 +181,13 @@ async fn prepare_in(
                         available,
                         deadline,
                     },
+                    association: crate::deployment::actions::effect::lock_scope_in(
+                        &service.transactions,
+                        tx,
+                        target.device,
+                    )
+                    .await?
+                    .association,
                     effect: None,
                     execution_target: None,
                 }));
@@ -220,6 +228,7 @@ async fn prepare_in(
                     available: slot.available,
                     deadline: slot.deadline,
                 },
+                association: slot.association,
                 effect: Some(slot.effect),
                 execution_target: Some(root.target.clone()),
             }))
@@ -445,6 +454,8 @@ impl SoftwareService {
             &service.transactions,
             tx,
             production::RunInput {
+                effect: prepared.effect,
+                association: prepared.association,
                 request: Some(audit),
                 origin: match input.source {
                     wire::SelfServiceCaller::Human => {
@@ -467,9 +478,6 @@ impl SoftwareService {
             },
         )
         .await?;
-        if let Some(effect) = prepared.effect {
-            crate::deployment::actions::software::persist_effect_in(tx, id, &effect).await?;
-        }
         let response = json(&wire::SelfServiceAccepted {
             request_id: input.operation_id,
             run_id: id,
@@ -747,21 +755,24 @@ pub(crate) async fn advance_waiting_in(
             else {
                 return Err(Error::Malformed.into());
             };
-            let crate::deployment::actions::software::Preparation::Ready(slot) =
-                crate::deployment::actions::software::slot_in(
-                    &service.transactions,
-                    tx,
-                    software,
-                    &run.target,
-                    Some(
-                        crate::deployment::actions::software::Invocation::SelfService(*request_id),
-                    ),
-                    created,
-                    Some(run.id),
-                )
-                .await?
-            else {
-                return Ok(false);
+            use crate::deployment::actions::software::Preparation;
+            let slot = match crate::deployment::actions::software::slot_in(
+                &service.transactions,
+                tx,
+                software,
+                &run.target,
+                Some(crate::deployment::actions::software::Invocation::SelfService(*request_id)),
+                created,
+                Some(run.id),
+            )
+            .await?
+            {
+                Preparation::Ready(slot) => slot,
+                Preparation::Satisfied => {
+                    run.state.cancel();
+                    return Ok(false);
+                }
+                Preparation::Waiting(_) | Preparation::NotEligible => return Ok(false),
             };
             let root = slot.steps.last().ok_or(Error::Malformed)?;
             run.invocation

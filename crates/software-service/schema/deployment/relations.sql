@@ -11,7 +11,6 @@ ALTER TABLE ONLY mdm_software_deployment.action_runs
 ALTER TABLE ONLY mdm_software_deployment.action_runs
     ADD CONSTRAINT action_runs_tenant_id_policy_version_fkey FOREIGN KEY (tenant_id, policy_version) REFERENCES mdm_policy.versions(tenant_id, id);
 
-ALTER TABLE ONLY mdm_software_deployment.action_runs ADD CONSTRAINT action_runs_tenant_id_registration_fkey FOREIGN KEY (tenant_id, device) REFERENCES mdm_access.devices (tenant_id, id);
 
 ALTER TABLE ONLY mdm_software_deployment.operations ADD CONSTRAINT operations_tenant_id_device_fkey FOREIGN KEY (tenant_id, device) REFERENCES mdm_access.command_authorities (tenant_id, device);
 

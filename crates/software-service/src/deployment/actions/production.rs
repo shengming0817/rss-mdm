@@ -62,6 +62,8 @@ impl AdmissionTrigger {}
 
 /// Only the authenticated device can cause its own recurring execution to be admitted.
 pub struct RunInput<'a> {
+    pub effect: Option<super::effect::Effect>,
+    pub association: Option<crate::deployment::scope::EffectAssociation>,
     pub request: Option<&'a rss_mdm_audit_integration::RequestAudit>,
     pub origin: rss_mdm_audit_integration::activity::ActivityOrigin,
     pub invocation: Option<crate::deployment::self_service::Invocation>,
@@ -80,6 +82,8 @@ pub(crate) async fn queue_run_in(
     input: RunInput<'_>,
 ) -> Result<()> {
     let RunInput {
+        effect,
+        association,
         request,
         origin,
         invocation,
@@ -156,8 +160,8 @@ pub(crate) async fn queue_run_in(
     let (kind, version) = source.columns();
     let state = checked_input(serde_json::to_value(RunState::new(deadline, now)?))?;
     tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("INSERT INTO mdm_software_deployment.action_runs (tenant_id, id, source_kind, policy_version, device, occurrence, available_at, deadline, state, dispatch_fingerprint, created_at, source_objects, origin, invocation, retirement,expected_epoch) VALUES (CAST($1 AS uuid), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,$16)")
-            .bind(tenant).bind(id).bind(kind).bind(version).bind(target.device.into_uuid()).bind(occurrence).bind(available).bind(deadline).bind(state).bind(digest).bind(now).bind(evidence).bind(origin).bind(invocation).bind(retirement).bind(execution.epoch().get()).execute(c).await?;Ok(())
+        sqlx::query("INSERT INTO mdm_software_deployment.action_runs (tenant_id, id, source_kind, policy_version, device, occurrence, available_at, deadline, state, dispatch_fingerprint, created_at, source_objects, origin, invocation, retirement,expected_epoch,effect_association,effect_association_version,software_effect) VALUES (CAST($1 AS uuid), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,$16,$17,$18,$19)")
+            .bind(tenant).bind(id).bind(kind).bind(version).bind(target.device.into_uuid()).bind(occurrence).bind(available).bind(deadline).bind(state).bind(digest).bind(now).bind(evidence).bind(origin).bind(invocation).bind(retirement).bind(execution.epoch().get()).bind(association.map(|a| a.id)).bind(association.map(|a| a.version)).bind(effect.map(sqlx::types::Json)).execute(c).await?;Ok(())
     })).await?;
     super::run_recovery::wake_run(&service.reconcile_messaging, tx, id).await?;
 

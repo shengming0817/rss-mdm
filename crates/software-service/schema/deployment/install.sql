@@ -130,8 +130,14 @@ CREATE TABLE mdm_software_deployment.action_runs (
                                                AND octet_length(occurrence) <= 256)
   , CONSTRAINT action_runs_result_check CHECK (octet_length(CAST(result AS text)) <= 1114112)
   , CONSTRAINT action_runs_state_check CHECK (octet_length(CAST(state AS text)) <= 4096)
+  , effect_association uuid
+  , effect_association_version bigint CHECK (effect_association_version > 0)
+  , CHECK ((effect_association IS NULL) = (effect_association_version IS NULL))
   , software_effect jsonb CHECK (software_effect IS NULL
                               OR (jsonb_typeof(software_effect) = 'object'
+                              AND software_effect ?& ARRAY['resource','version','digest','intent','target','plan','packageVersions','complete','channel']
+                              AND jsonb_typeof(software_effect->'packageVersions') = 'object'
+                              AND jsonb_typeof(software_effect->'complete') = 'boolean'
                               AND octet_length(CAST(software_effect AS text)) <= 4096))
   , invocation_archive jsonb CHECK (invocation_archive IS NULL
                                  OR octet_length(CAST(invocation_archive AS text)) <= 196608)

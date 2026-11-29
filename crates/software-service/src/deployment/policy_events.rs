@@ -143,6 +143,8 @@ impl crate::deployment::transactions::Transactions {
                     self,
                     tx,
                     production::RunInput {
+                        effect: Some(slot.effect),
+                        association: slot.association,
                         request: None,
                         origin,
                         invocation: None,
@@ -156,8 +158,6 @@ impl crate::deployment::transactions::Transactions {
                     },
                 )
                 .await?;
-                crate::deployment::actions::software::persist_effect_in(tx, request, &slot.effect)
-                    .await?;
                 Ok(Decision::Accepted {
                     operations: vec![Operation::Run { id: request }],
                 })
