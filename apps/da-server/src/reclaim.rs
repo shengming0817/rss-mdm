@@ -49,13 +49,12 @@ impl Request {
         issuer: &PgPool,
         xid: &str,
         witness: Option<(&[u8], i32)>,
-        deadline: tokio::time::Instant,
+        deadline: rss_request_context::Deadline,
     ) -> Result<()> {
         let mut tx = issuer.begin().await.map_err(database)?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(Error::Storage);
-        }
+        let remaining = deadline
+            .remaining(rss_request_context::Clock::now(&budget::RuntimeTimer))
+            .ok_or(Error::Storage)?;
         let millis = remaining.as_millis().clamp(1, i32::MAX as u128).to_string();
         sqlx::query(
             "SELECT set_config('statement_timeout',$1,true),set_config('lock_timeout',$2,true)",
@@ -145,8 +144,8 @@ pub async fn page(request: Request) -> Result<Value> {
         if !admitted {
             return Err(Error::Admission);
         }
-        let deadline = tokio::time::Instant::now()+timeout;
         let clock = budget::AuditBudget::new(timeout);
+        let deadline = clock.deadline();
         let store = AuditStore::new(reader.clone(), request.audit.integrity()?, runtime.clone(), binding, &clock.control()).await?;
         let context = RequestAudit::new(Origin::Background, StorageProfile::Da, binding, "report.history.reclaim", AuditIntent::Management);
         context.identify_service("da_observation_maintenance");

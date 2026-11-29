@@ -371,10 +371,12 @@ impl Worker {
                 // Retirement has a separate transaction and budget so one unavailable retired
                 // stream cannot hold up the intake queue.
                 let close = async {
-                    let close_deadline = tokio::time::Instant::now() + PASS;
+                    let close_deadline =
+                        Deadline::at(rss_observation::Clock::now(&self.clock) + PASS);
                     let mut tx = self.pool.begin().await?;
                     let millis = close_deadline
-                        .saturating_duration_since(tokio::time::Instant::now())
+                        .remaining(rss_observation::Clock::now(&self.clock))
+                        .ok_or(sqlx::Error::PoolTimedOut)?
                         .as_millis();
                     sqlx::query("SELECT set_config('statement_timeout',$1,true),set_config('lock_timeout',$2,true)")
                         .bind(millis.clamp(1,i32::MAX as u128).to_string()).bind(millis.clamp(1,2000).to_string())
