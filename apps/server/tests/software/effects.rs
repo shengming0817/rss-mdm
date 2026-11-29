@@ -155,8 +155,11 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
     ));
     project_pair(&c, &agent, &native, 2).await?;
     assert_verified(&c, &a, mp, &native).await?;
+    let replacement = Uuid::new_v4();
+    assert!(accepted(&accept(&c, &a, ap, &agent, replacement).await?));
+    settled_agent_effect(&c, &a, &alias, replacement, false).await?;
     assert!(accepted(
-        &decision(&c, &a, ap, &agent, Uuid::new_v4(), true, None).await?
+        &decision(&c, &a, mp, &native, Uuid::new_v4(), true, None).await?
     ));
     a.close().await?;
     c.close().await;
@@ -193,17 +196,10 @@ async fn later_confirmation_does_not_rebind_a_verified_run() -> Result<()> {
     assert_verified(&c, &a, ap, &agent).await?;
     let second = Uuid::new_v4();
     assert!(accepted(&accept(&c, &a, mp, &native, second).await?));
-    // Both a later unresolved delivery and its known failure invalidate the old success.
+    // The original success cannot override the competing unresolved delivery.
     assert!(!matches!(
         decision(&c, &a, ap, &agent, Uuid::new_v4(), true, None).await?,
         w::PolicyEventDecision::NoChange { .. }
-    ));
-    let mut tx = command::seed_transaction(&c).await?;
-    sqlx::query("UPDATE mdm_software_deployment.action_runs SET state=jsonb_set(state,'{execution}','\"failed\"'),result=jsonb_build_object('effect','failed','effectObservedAt',floor(extract(epoch from clock_timestamp())*1000000)::bigint) WHERE tenant_id=$1::uuid AND id=$2")
-        .bind(c.tenant.to_string()).bind(second).execute(&mut *tx).await?;
-    tx.commit().await?;
-    assert!(accepted(
-        &decision(&c, &a, ap, &agent, Uuid::new_v4(), true, None).await?
     ));
     a.close().await?;
     c.close().await;

@@ -138,7 +138,8 @@ CREATE TABLE mdm_software_deployment.action_runs (
                               AND software_effect ?& ARRAY['resource','version','digest','intent','target','plan','packageVersions','complete','channel']
                               AND jsonb_typeof(software_effect->'packageVersions') = 'object'
                               AND jsonb_typeof(software_effect->'complete') = 'boolean'
-                              AND octet_length(CAST(software_effect AS text)) <= 4096))
+                              -- Up to 32 signed steps with 255-byte receipts and 1024-byte versions, including JSON escaping.
+                              AND octet_length(CAST(software_effect AS text)) <= 98304))
   , invocation_archive jsonb CHECK (invocation_archive IS NULL
                                  OR octet_length(CAST(invocation_archive AS text)) <= 196608)
 );

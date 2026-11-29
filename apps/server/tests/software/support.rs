@@ -426,6 +426,15 @@ pub(super) async fn verified(
     resource: &r::Version,
     id: Uuid,
 ) -> Result<()> {
+    settled_agent_effect(c, a, resource, id, true).await
+}
+pub(super) async fn settled_agent_effect(
+    c: &Context,
+    a: &Fixture,
+    resource: &r::Version,
+    id: Uuid,
+    installed: bool,
+) -> Result<()> {
     use rss_mdm_software_service::preparation::{Delivery, Selection, Target, evidence};
     let prepare = a.software.materials.inputs.software.clone();
     let steps = owner::Transaction::inspect(
@@ -464,30 +473,43 @@ pub(super) async fn verified(
     .await?;
     let definition_digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&steps)?).into();
     let at = now();
-    let result = satisfied_result(&steps, definition_digest, at)?;
-    assert_eq!(
-        evidence::assess_execution(
-            &result,
-            w::SoftwareTaskIntent::Install,
-            definition_digest,
-            &steps
-        )?,
-        evidence::SoftwareEvidenceAssessment::Satisfied
-    );
+    let mut result = satisfied_result(&steps, definition_digest, at)?;
+    if !installed {
+        for step in &mut result.steps {
+            step.after = step.before.clone();
+        }
+    }
+    let assessment = evidence::assess_execution(
+        &result,
+        w::SoftwareTaskIntent::Install,
+        definition_digest,
+        &steps,
+    )?;
+    let effect = match assessment {
+        evidence::SoftwareEvidenceAssessment::Satisfied if installed => {
+            w::SelfServiceSoftwareEffect::Verified
+        }
+        evidence::SoftwareEvidenceAssessment::Unsatisfied if !installed => {
+            w::SelfServiceSoftwareEffect::Failed
+        }
+        other => anyhow::bail!("unexpected installation evidence: {other:?}"),
+    };
     let deadline:i64=sqlx::query_scalar("SELECT deadline FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
     let attempt = Uuid::new_v4();
     let mut state = rss_mdm_task_state::RunState::new(deadline, at)?;
     state.claim(attempt, at)?;
     state.received(attempt, at)?;
     state.start(attempt, at)?;
-    state.result(attempt, true)?;
+    state.result(attempt, installed)?;
     let result = owner::actions::result::RunResult::Software(owner::actions::result::Software {
         intent: result.intent,
         definition_digest,
         evidence: result,
-        effect: w::SelfServiceSoftwareEffect::Verified,
+        effect,
         effect_observed_at: Some(at * 1_000_000),
-        effect_received_at: at * 1_000_000,
+        effect_received_at: i64::try_from(
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000,
+        )?,
         received_at: at,
     });
     let mut tx = command::seed_transaction(c).await?;

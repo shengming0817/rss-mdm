@@ -61,7 +61,7 @@ pub enum AdmissionTrigger {
 impl AdmissionTrigger {}
 
 /// Only the authenticated device can cause its own recurring execution to be admitted.
-pub struct RunInput<'a> {
+pub(crate) struct RunInput<'a> {
     pub effect: Option<super::effect::Effect>,
     pub association: Option<crate::deployment::scope::EffectAssociation>,
     pub request: Option<&'a rss_mdm_audit_integration::RequestAudit>,
