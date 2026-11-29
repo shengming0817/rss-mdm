@@ -4,6 +4,8 @@ use rss_mdm_device_access_postgres::reports::inventory;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
+type CheckpointRow = (String, String, Vec<u8>, bool, Option<i64>, Option<i64>);
+type ReceiptRow = (i64, String, String, Vec<u8>, Option<Vec<u8>>);
 use uuid::Uuid;
 
 pub(super) const FILE: &str = "report-baselines.json";
@@ -17,6 +19,8 @@ pub(super) struct Baseline {
     storage_epoch: i64,
     definition: [u8; 32],
     through: i64,
+    floor: i64,
+    head: i64,
     receipts_sha256: [u8; 32],
     assets: u64,
     assets_sha256: [u8; 32],
@@ -30,7 +34,7 @@ pub(super) async fn snapshot(
     for (tenant, storage_epoch) in install.tenants()? {
         let tenant = Uuid::parse_str(&tenant.to_string()).map_err(|_| Error::Configuration)?;
         let definition: [u8; 32] = Sha256::digest(inventory::INSTALL_SQL).into();
-        let checkpoints: Vec<(String,String,Vec<u8>,bool,Option<i64>,Option<i64>)> = sqlx::query_as(
+        let checkpoints: Vec<CheckpointRow> = sqlx::query_as(
             "SELECT projection_id,generation,definition_identity,replay,start_position,position
              FROM rss_projection.checkpoints WHERE tenant_id=$1 AND source_id='da.observation.v1' LIMIT 2")
             .bind(tenant).fetch_all(&mut *c).await.map_err(|_|Error::Storage)?;
@@ -59,11 +63,17 @@ pub(super) async fn snapshot(
 
         // Each committed position needs its original dedup identity and fingerprint. Read only
         // headers; the membership proof continues to work after the provider expires raw bytes.
+        let source = rss_projection::SourceScope::new(
+            rss_request_context::TenantId::parse(&tenant.to_string())
+                .map_err(|_| Error::Admission)?,
+            "da.observation.v1",
+        )
+        .map_err(|_| Error::Admission)?;
         let mut receipts = Sha256::new();
         let mut after = 0;
         while after < through {
-            let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
-                "SELECT b.log_position,b.fingerprint,r.fingerprint FROM rss_observation.batches b
+            let rows: Vec<ReceiptRow> = sqlx::query_as(
+                "SELECT b.log_position,b.scope,b.batch_id,b.fingerprint,r.fingerprint FROM rss_observation.batches b
                  JOIN rss_observation.streams s ON (s.tenant_id,s.scope)=(b.tenant_id,b.scope)
                  LEFT JOIN rss_projection.receipts r ON r.tenant_id=b.tenant_id AND r.source_id='da.observation.v1'
                   AND r.projection_id='da-inventory' AND r.generation=$4 AND r.event_id=encode(b.fingerprint,'hex') AND NOT r.baseline
@@ -75,9 +85,23 @@ pub(super) async fn snapshot(
             if rows.is_empty() {
                 return Err(Error::Admission);
             }
-            for (position, identity, fingerprint) in rows {
+            for (position, stream, batch, identity, fingerprint) in rows {
                 let fingerprint = fingerprint.ok_or(Error::Admission)?;
                 if position != after + 1 || identity.len() != 32 || fingerprint.len() != 32 {
+                    return Err(Error::Admission);
+                }
+                let event = rss_observation_postgres::reference_event(
+                    &source,
+                    rss_projection::Position::new(position as u64).map_err(|_| Error::Admission)?,
+                    &serde_json::from_str(&stream).map_err(|_| Error::Admission)?,
+                    &rss_observation::Id::new(batch).map_err(|_| Error::Admission)?,
+                    identity
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Admission)?,
+                )
+                .map_err(|_| Error::Admission)?;
+                if fingerprint.as_slice() != event.fingerprint() {
                     return Err(Error::Admission);
                 }
                 receipts.update(position.to_be_bytes());
@@ -105,20 +129,65 @@ pub(super) async fn snapshot(
         }
         let mut assets = Sha256::new();
         let mut asset_count = 0;
-        after = 0;
-        loop {
-            let rows:Vec<(i64,Vec<u8>)>=sqlx::query_as(
-                "SELECT position,sha256(convert_to(to_jsonb(a)::text,'UTF8')) FROM rss_da.inventory_assets a
-                 WHERE tenant_id=$1 AND position>$2 ORDER BY position LIMIT 512")
-                .bind(tenant).bind(after).fetch_all(&mut *c).await.map_err(|_|Error::Storage)?;
-            if rows.is_empty() {
-                break;
+        use futures::TryStreamExt;
+        let mut rows = sqlx::query_as::<_,(Vec<u8>, String, i64, i64, serde_json::Value, String, Vec<u8>, Option<Vec<u8>>, Option<serde_json::Value>)>(
+            "SELECT sha256(convert_to(to_jsonb(a)::text,'UTF8')),a.kind,a.sequence,a.received_at,a.facts,b.scope,b.fingerprint,b.raw,h.document
+             FROM rss_da.inventory_assets a JOIN rss_observation.batches b ON b.tenant_id=a.tenant_id AND b.log_position=a.position
+             LEFT JOIN rss_da.report_heads h ON (h.tenant_id,h.device,h.registration_epoch,h.kind)=(a.tenant_id,a.device,a.registration_epoch,a.kind)
+                AND (h.receipt->>'sequence')::bigint=a.sequence
+             WHERE a.tenant_id=$1 ORDER BY a.installation,a.device,a.registration_epoch,a.kind,a.generation",
+        ).bind(tenant).fetch(&mut *c);
+        while let Some((hash, kind, sequence, received, facts, scope, header, raw, document)) =
+            rows.try_next().await.map_err(|_| Error::Storage)?
+        {
+            let scope = serde_json::from_str(&scope).map_err(|_| Error::Admission)?;
+            let batch = match raw {
+                Some(raw) => rss_observation::Batch::decode(&raw).map_err(|_| Error::Admission)?,
+                None => inventory::observation_batch(
+                    &kind,
+                    sequence,
+                    received,
+                    document.ok_or(Error::Admission)?,
+                )
+                .map_err(|_| Error::Admission)?,
+            };
+            let (_, _, expected, _) =
+                inventory::asset_facts(source.tenant(), install.instance, &scope, &batch)
+                    .map_err(|_| Error::Admission)?;
+            if batch.observed_at_seconds() != received
+                || header.as_slice() != batch.fingerprint(&scope).map_err(|_| Error::Admission)?
+                || serde_json::to_value(expected).map_err(|_| Error::Admission)? != facts
+            {
+                return Err(Error::Admission);
             }
-            for (position, hash) in rows {
-                after = position;
-                assets.update(hash);
-                asset_count += 1;
+            assets.update(hash);
+            asset_count += 1;
+        }
+        drop(rows);
+        let mut replay = sqlx::query_as::<_,(i64,String,String,String,Vec<u8>,Option<Vec<u8>>)>(
+            "SELECT log_position,scope,batch_id,sequence::text,fingerprint,raw FROM rss_observation.batches
+             WHERE tenant_id=$1 AND applicable AND log_position>$2 ORDER BY log_position"
+        ).bind(tenant).bind(through).fetch(&mut *c);
+        let mut last = through;
+        while let Some((pos, scope, batch_id, seq, header, raw)) =
+            replay.try_next().await.map_err(|_| Error::Storage)?
+        {
+            let batch = rss_observation::Batch::decode(&raw.ok_or(Error::Admission)?)
+                .map_err(|_| Error::Admission)?;
+            let scope = serde_json::from_str(&scope).map_err(|_| Error::Admission)?;
+            inventory::asset_facts(source.tenant(), install.instance, &scope, &batch)
+                .map_err(|_| Error::Admission)?;
+            if pos != last + 1
+                || batch.id().as_str() != batch_id
+                || batch.sequence().to_string() != seq
+                || header.as_slice() != batch.fingerprint(&scope).map_err(|_| Error::Admission)?
+            {
+                return Err(Error::Admission);
             }
+            last = pos;
+        }
+        if last != head {
+            return Err(Error::Admission);
         }
         baselines.push(Baseline {
             tenant,
@@ -128,6 +197,8 @@ pub(super) async fn snapshot(
             storage_epoch,
             definition,
             through,
+            floor,
+            head,
             receipts_sha256: receipts.finalize().into(),
             assets: asset_count,
             assets_sha256: assets.finalize().into(),

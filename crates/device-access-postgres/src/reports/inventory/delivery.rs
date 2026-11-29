@@ -34,7 +34,8 @@ impl Authority for Accepted<'_> {
         }
     }
 }
-fn report(
+/// Build the canonical Observation batch from a persisted product report.
+pub fn report(
     kind: &str,
     sequence: i64,
     received: i64,
@@ -58,10 +59,6 @@ impl Worker {
         fence(&mut tx, self.binding)
             .await
             .map_err(crate::database::db)?;
-        if self.retire_drained(&mut tx, deadline).await? {
-            tx.commit().await.map_err(|_| Error::CommitUnknown)?;
-            return Ok(true);
-        }
         // The oldest pending member of each stream must commit before its successor.
         let row=sqlx::query("SELECT device,registration_epoch,kind,sequence,stream_revision,received_at,document,storage_epoch FROM rss_da.report_history h WHERE tenant_id=$1::uuid AND delivery_pending AND NOT EXISTS (SELECT FROM rss_da.report_history p WHERE (p.tenant_id,p.device,p.kind)=(h.tenant_id,h.device,h.kind) AND p.delivery_pending AND (p.stream_revision,p.sequence)<(h.stream_revision,h.sequence)) ORDER BY received_at,device,kind LIMIT 1 FOR UPDATE OF h")
            .bind(self.binding.tenant().to_string()).fetch_optional(&mut *tx).await.map_err(crate::database::db)?;
@@ -122,58 +119,6 @@ impl Worker {
         sqlx::query("UPDATE rss_da.report_history SET delivery_pending=false WHERE tenant_id=$1::uuid AND device=$2 AND registration_epoch=$3 AND kind=$4 AND sequence=$5")
            .bind(self.binding.tenant().to_string()).bind(device).bind(registration).bind(&kind).bind(sequence).execute(&mut *tx).await.map_err(crate::database::db)?;
         tx.commit().await.map_err(|_| Error::CommitUnknown)?;
-        Ok(true)
-    }
-}
-
-struct Closed<'a>(&'a Scope, u64);
-impl Authority for Closed<'_> {
-    fn authorize(&self, access: Access<'_>) -> Result<(), rss_observation::Error> {
-        match access {
-            Access::Retire {
-                scope,
-                activation_revision,
-            } if scope == self.0 && activation_revision == self.1 => Ok(()),
-            _ => Err(rss_observation::ErrorKind::Unauthorized.into()),
-        }
-    }
-}
-impl Worker {
-    async fn retire_drained(
-        &self,
-        c: &mut PgConnection,
-        deadline: Deadline,
-    ) -> Result<bool, Error> {
-        let row: Option<(Uuid,Uuid,String,i64)> = sqlx::query_as(
-            "SELECT device,registration_epoch,kind,stream_revision FROM rss_da.report_retirements r
-             WHERE tenant_id=$1::uuid AND closed_at IS NOT NULL AND retired_at IS NULL AND delivered_sequence=final_sequence AND NOT EXISTS
-             (SELECT FROM rss_da.report_history h WHERE (h.tenant_id,h.device,h.registration_epoch,h.kind)=(r.tenant_id,r.device,r.registration_epoch,r.kind) AND h.delivery_pending)
-             ORDER BY closed_at,device,kind LIMIT 1 FOR UPDATE OF r SKIP LOCKED")
-            .bind(self.binding.tenant().to_string()).fetch_optional(&mut *c).await.map_err(crate::database::db)?;
-        let Some((device, epoch, kind, revision)) = row else {
-            return Ok(false);
-        };
-        let target = scope(
-            self.binding.tenant(),
-            self.installation,
-            device,
-            epoch,
-            &kind,
-        )
-        .map_err(|_| Error::Corrupt)?;
-        let revision = u64::try_from(revision).map_err(|_| Error::Corrupt)?;
-        let grant = rss_observation::RetirementGrant::verify(
-            &Closed(&target, revision),
-            target.clone(),
-            revision,
-        )
-        .map_err(|_| Error::Forbidden)?;
-        self.observation
-            .retire(&grant, deadline)
-            .await
-            .map_err(|_| Error::Storage)?;
-        sqlx::query("UPDATE rss_da.report_retirements SET retired_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE tenant_id=$1::uuid AND device=$2 AND registration_epoch=$3 AND kind=$4")
-            .bind(self.binding.tenant().to_string()).bind(device).bind(epoch).bind(kind).execute(c).await.map_err(crate::database::db)?;
         Ok(true)
     }
 }

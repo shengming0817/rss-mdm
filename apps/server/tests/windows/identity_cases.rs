@@ -99,7 +99,7 @@ pub(super) async fn seed_device_group(
         let sealed = key.seal_bytes(&serde_json::to_vec(&input)?, &aad)?;
         let digest = input.digest(key, c.tenant, &device)?.as_bytes().to_vec();
         let authority = json!({"kind":"policy","origin":"policy","source_objects":[{"object":{"kind":"endpoint","id":device},"associationVersion":null,"verified":true,"members":[{"device":device,"channel":"mdm"}]}],"unit":unit,"required":input.task.permissions()?,"tenant":c.tenant.to_string(),"policy":policy,"version":version,"device":device,"remove":false});
-        sqlx::query("INSERT INTO rss_device_command.commands(tenant_id,command_id,device_id,generation,authority_epoch,expected_digest,deadline,queued_at,outbox_domain,outbox_message_id,outbox_fingerprint,status,published_at,version) VALUES($1::uuid,$2,$3,1,1,$4,$5,$6,'mdm.commands.v1',$2,$4,'published',$6,2)").bind(c.tenant.to_string()).bind(id.to_string()).bind(command_device).bind(&digest).bind(input.deadline*1_000_000).bind(now*1_000_000).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO rss_device_command.commands(tenant_id,command_id,device_id,generation,authority_epoch,expected_digest,deadline,queued_at,outbox_domain,outbox_message_id,outbox_fingerprint,status,dispatched_at,version) VALUES($1::uuid,$2,$3,1,1,$4,$5,$6,'mdm.commands.v1',$2,$4,'published',$6,2)").bind(c.tenant.to_string()).bind(id.to_string()).bind(command_device).bind(&digest).bind(input.deadline*1_000_000).bind(now*1_000_000).execute(&mut *tx).await?;
         sqlx::query(
             "INSERT INTO mdm_windows.native_commands(tenant_id,id,device) VALUES($1::uuid,$2,$3)",
         )

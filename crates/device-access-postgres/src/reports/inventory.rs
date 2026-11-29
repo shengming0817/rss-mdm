@@ -2,6 +2,8 @@
 mod delivery;
 mod effect;
 use crate::Error;
+pub use delivery::report as observation_batch;
+pub use effect::asset_facts;
 use rss_observation::{Access, Authority, Batch, JournalReadGrant, ObservationStore as _};
 use rss_observation_postgres::{LocalPages, PgSource, PgStore};
 use rss_projection::{
@@ -156,7 +158,7 @@ impl Admission {
             &stop,
         );
         let observation = Arc::new(
-            PgStore::new_with_retirement(pool.clone(), clock.clone(), deadline)
+            PgStore::new(pool.clone(), clock.clone(), deadline)
                 .await
                 .map_err(|_| Error::Storage)?,
         );
@@ -364,6 +366,23 @@ impl Worker {
                             eprintln!("da_report_delivery_deferred");
                             break;
                         }
+                    }
+                }
+                // Retirement has a separate transaction and budget so one unavailable retired
+                // stream cannot hold up the intake queue.
+                let close = async {
+                    let mut tx = self.pool.begin().await?;
+                    fence(&mut tx, self.binding).await?;
+                    sqlx::query("SELECT rss_da.retire_drained_report()")
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await
+                };
+                tokio::select! {
+                    biased;
+                    ()=stop.cancelled()=>return Ok(()),
+                    result=tokio::time::timeout(PASS,close)=>{
+                        if !matches!(result,Ok(Ok(()))) { eprintln!("da_report_retirement_deferred tenant={}",self.binding.tenant()); }
                     }
                 }
             }

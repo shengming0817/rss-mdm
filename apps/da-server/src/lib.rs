@@ -23,6 +23,12 @@ pub enum Error {
     AdmissionAt(&'static str),
     #[error("DA lifecycle did not complete")]
     Lifecycle,
+    #[error("报告保留或安全窗口尚未结束")]
+    ReportWindow,
+    #[error("冷备或受保护 checkpoint 尚未覆盖报告流")]
+    ReportCoverage,
+    #[error("回收操作坐标或页序冲突")]
+    ReportConflict,
     #[error("DA operation result unknown")]
     Unknown,
 }

@@ -167,7 +167,7 @@ pub async fn verify_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
 }
 pub async fn verify_standalone_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
     let mut objects = manifests();
-    objects.push(r#"{"tables":["rss_da.inventory_assets","rss_da.report_retirements","rss_da.report_backups","rss_da.report_reclaims","rss_da.report_reclaim_pages"],"functions":["rss_da.close_report_streams","rss_da.confirm_report_delivery","rss_da.reclaim_report_page","rss_da.require_reclaim_audit"]}"#);
+    objects.push(r#"{"tables":["rss_da.inventory_assets","rss_da.report_retirements","rss_da.report_backups","rss_da.report_reclaims","rss_da.report_reclaim_pages","rss_da.report_reclaim_approvals"],"functions":["rss_da.approve_report_page","rss_da.close_report_streams","rss_da.confirm_report_delivery","rss_da.retire_drained_report","rss_da.reclaim_report_page","rss_da.require_reclaim_audit"]}"#);
     verify_catalog_with(c, objects).await
 }
 async fn verify_catalog_with(c: &mut PgConnection, objects: Vec<&str>) -> Result<(), sqlx::Error> {
@@ -344,7 +344,7 @@ pub async fn verify_standalone_access(
     rss_mdm_install_support::verify_manifest(c, DA, &standalone_units(ledger)).await?;
     verify_standalone_catalog(c).await?;
     let mut contracts = access_contracts();
-    contracts.push(r#"{"tables":[],"functions":[],"external_relations":["public.da_restore_operation"],"verified_schemas":[]}"#);
+    contracts.push(r#"{"tables":[],"functions":[{"name":"rss_da.reclaim_report_page","search_path":"search_path=pg_catalog, pg_temp","security_definer":true}],"external_relations":["public.da_restore_operation"],"verified_schemas":[]}"#);
     if ledger {
         contracts.push(rss_mdm_audit_integration::LEDGER_ACCESS_CONTRACT);
     }

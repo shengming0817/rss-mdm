@@ -20,7 +20,7 @@ pub(super) async fn verify(
          AND s.registration_id=r.registration_epoch::text WHERE r.tenant_id=$1 AND r.device=$2 AND r.kind='status' AND s.retired")
         .bind(tenant).bind(device).fetch_one(&mut c).await?;
     let operation = Uuid::new_v4();
-    let request = json!({"database":inputs.database("da_observation_maintenance"),"installation":runtime.installation,"audit":runtime.audit,
+    let request = json!({"database":inputs.database("da_observation_maintenance"),"audit_database":inputs.database("da_access"),"installation":runtime.installation,"audit":runtime.audit,
         "tenant":tenant,"device":device,"registration_epoch":epoch,"kind":"status","operation_id":operation,"backup_id":backup,
         "backup_manifest_sha256":manifest,"page":1,"page_size":1});
     async fn run(value: &Value) -> Result<Value> {
@@ -71,13 +71,82 @@ pub(super) async fn verify(
     .bind(through)
     .execute(&mut c)
     .await?;
-    sqlx::raw_sql("CREATE FUNCTION public.reject_reclaim_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit fixture'; END $$;
-        CREATE TRIGGER reject_reclaim BEFORE INSERT ON rss_audit.records FOR EACH ROW EXECUTE FUNCTION public.reject_reclaim_audit()").execute(&mut c).await?;
-    anyhow::ensure!(run(&request).await.is_err());
+    let writer_config: config::Database =
+        serde_json::from_value(request["audit_database"].clone())?;
+    let issuer_config: config::Database = serde_json::from_value(request["database"].clone())?;
+    let mut writer = sqlx::PgConnection::connect_with(&writer_config.options()?).await?;
+    let mut issuer = sqlx::PgConnection::connect_with(&issuer_config.options()?).await?;
+    let separated:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        WHERE n.nspname IN ('rss_audit','rss_ledger','rss_observation') AND has_function_privilege('da_observation_maintenance',p.oid,'EXECUTE'))
+        AND NOT has_function_privilege('da_access','rss_da.approve_report_page(uuid,uuid,text,jsonb,bytea)','EXECUTE')
+        AND NOT has_function_privilege('da_report_projection','rss_observation.retire(text,numeric)','EXECUTE')
+        AND NOT has_column_privilege('da_report_projection','rss_da.report_retirements','retired_at','UPDATE')
+        AND NOT has_function_privilege('da_access','rss_observation.reclaim(text,bigint,bigint,numeric,integer)','EXECUTE')").fetch_one(&mut c).await?;
+    anyhow::ensure!(separated);
+    for independent_approval in [false, true] {
+        let mut tx = writer.begin().await?;
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('rss.execution_epoch',$2,true),
+            set_config('rss.storage_target',encode($3,'hex'),true),set_config('rss.storage_lineage',encode($4,'hex'),true)")
+            .bind(tenant.to_string()).bind(runtime.installation.epoch.to_string()).bind(runtime.installation.target.as_slice()).bind(runtime.installation.lineage.as_slice()).execute(&mut *tx).await?;
+        let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+            .fetch_one(&mut *tx)
+            .await?;
+        if independent_approval {
+            sqlx::query("SELECT rss_da.approve_report_page($1,$2,$3,$4,NULL)")
+                .bind(tenant)
+                .bind(operation)
+                .bind(xid)
+                .bind(json!([
+                    tenant,
+                    runtime.installation.instance,
+                    operation,
+                    backup,
+                    manifest,
+                    device,
+                    epoch,
+                    "status",
+                    1,
+                    1
+                ]))
+                .execute(&mut issuer)
+                .await?;
+        }
+        let released = sqlx::query_scalar::<_, Value>(
+            "SELECT rss_da.reclaim_report_page($1,$2,$3,$4,$5,$6,$7,'status',1,1)",
+        )
+        .bind(tenant)
+        .bind(runtime.installation.instance)
+        .bind(operation)
+        .bind(backup)
+        .bind(manifest)
+        .bind(device)
+        .bind(epoch)
+        .fetch_one(&mut *tx)
+        .await;
+        let failure = if independent_approval {
+            anyhow::ensure!(released?["new"] == true);
+            tx.commit()
+                .await
+                .expect_err("no independently witnessed Audit fact")
+        } else {
+            let err = released.expect_err("no independent approval");
+            tx.rollback().await?;
+            err
+        };
+        anyhow::ensure!(
+            failure
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref()
+                == Some("DA001"),
+            "{failure}"
+        );
+    }
+    writer.close().await?;
+    issuer.close().await?;
     let rolled_back:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM rss_da.report_reclaims WHERE operation=$1) AND NOT EXISTS(SELECT FROM rss_observation.batches WHERE tenant_id=$2 AND scope=$3 AND raw IS NULL)")
         .bind(operation).bind(tenant).bind(&scope).fetch_one(&mut c).await?;
     anyhow::ensure!(rolled_back);
-    sqlx::raw_sql("DROP TRIGGER reject_reclaim ON rss_audit.records; DROP FUNCTION public.reject_reclaim_audit()").execute(&mut c).await?;
     let mut resumed = request;
     for page in 1..=1000 {
         resumed["page"] = json!(page);

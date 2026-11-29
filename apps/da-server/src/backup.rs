@@ -197,8 +197,11 @@ pub async fn capture(input: Request) -> Result<()> {
         return Err(Error::Admission);
     }
     if progress.stage == Stage::Complete {
-        archive::verify(&journal, progress.digest.as_deref().ok_or(Error::Storage)?)
+        let bundle = archive::verify(&journal, progress.digest.as_deref().ok_or(Error::Storage)?)
             .map_err(storage)?;
+        if !bundle.contains(std::path::Path::new(reports::FILE)) {
+            return Err(Error::Admission);
+        }
 
         root.save("backup-operation.json", &Option::<Uuid>::None)
             .map_err(storage)?;
@@ -440,6 +443,7 @@ authorities(&frozen,&config)?;
 
   let baselines:Vec<reports::Baseline>=journal.load(reports::FILE).map_err(storage)?.ok_or(Error::Storage)?;
   if reports::snapshot(&mut c,&config.installation).await?!=baselines {return Err(Error::Admission)}
+  reports::publish(&mut c,bundle.operation,&input.backup_manifest_sha256,&baselines).await?;
   let expected:serde_json::Value=journal.load("ledger-checkpoints.json").map_err(storage)?.ok_or(Error::Storage)?;
 
   if serde_json::to_value(heads(&config,&input.administrator).await?).map_err(|_|Error::Storage)?!=expected{return Err(Error::Admission)}

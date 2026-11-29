@@ -64,7 +64,7 @@ async fn prepare(
         .into_owned();
     forbidden(&fixture, id, &token).await?;
     let mut tx = command::seed_transaction(c).await?;
-    sqlx::query("UPDATE rss_device_command.commands SET status='published',published_at=queued_at,version=version+1 WHERE tenant_id=$1::uuid AND command_id=$2").bind(c.tenant.to_string()).bind(id.to_string()).execute(&mut *tx).await?;
+    sqlx::query("UPDATE rss_device_command.commands SET status='published',dispatched_at=queued_at,version=version+1 WHERE tenant_id=$1::uuid AND command_id=$2").bind(c.tenant.to_string()).bind(id.to_string()).execute(&mut *tx).await?;
     tx.commit().await?;
     forbidden(&fixture, id, &token).await?;
     dispatch(c, id, operation.device).await?;
