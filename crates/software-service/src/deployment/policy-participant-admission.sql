@@ -4,11 +4,11 @@ WITH reachable AS (
 ), required(relation,insertable,deletable) AS (VALUES
  ('mdm_apple.native_commands',true,false),('mdm_windows.native_commands',true,false),
  ('mdm_access.command_authorities',true,false),('mdm_software_deployment.operations',true,false),
- ('mdm_software_deployment.requests',true,false),('mdm_software_deployment.action_runs',true,false),
+ ('mdm_software_deployment.software_stage_evidence',true,true),('mdm_software_deployment.requests',true,false),('mdm_software_deployment.action_runs',true,false),
  ('mdm_software_deployment.action_receipts',true,false),('mdm_software_deployment.policy_recovery',true,false),('mdm_software_deployment.agent_install_inputs',true,false),
  ('mdm_flow.native_protection',true,false),
  ('mdm_agent.bindings',false,false)), updates(relation,col) AS (VALUES
- ('mdm_access.command_authorities','epoch'),
+ ('mdm_access.command_authorities','epoch'),('mdm_software_deployment.software_stage_evidence','evidence_run'),('mdm_software_deployment.software_stage_evidence','expected_epoch'),
  ('mdm_software_deployment.operations','authority'),('mdm_software_deployment.operations','revision'),('mdm_software_deployment.operations','request'),
  ('mdm_software_deployment.action_runs','state'),('mdm_software_deployment.action_runs','result'),('mdm_software_deployment.action_runs','invocation'),('mdm_software_deployment.action_runs','source_objects'),('mdm_software_deployment.action_runs','software_effect'),
  ('mdm_software_deployment.policy_recovery','input_revision'),('mdm_software_deployment.agent_install_inputs','input_revision'),

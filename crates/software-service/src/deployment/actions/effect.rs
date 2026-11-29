@@ -152,19 +152,9 @@ impl Effect {
             plan.update(Sha256::digest(crate::deployment::checked_input(
                 serde_json::to_vec(&step_target),
             )?));
-            if let Some((id, covers_step)) = package_identity(&step.action.behavior) {
-                let version = crate::preparation::evidence::detected_version(&step.action);
-                let package = PackageEffect {
-                    identity: id,
-                    version,
-                    msix: match &step.action.behavior {
-                        wire::SoftwareTaskBehavior::Msix(v) => Some(v.identity.clone()),
-                        _ => None,
-                    },
-                    proven: covers_step,
-                    target: step_target,
-                };
-                complete &= covers_step
+            let version = crate::preparation::evidence::detected_version(&step.action);
+            if let Some(package) = package_effect(&step.action.behavior, version, step_target) {
+                complete &= package.proven
                     && !packages.iter().any(|known| {
                         known.identity == package.identity
                             && known.target == package.target
@@ -196,31 +186,42 @@ impl Effect {
     }
 }
 
-fn package_identity(behavior: &wire::SoftwareTaskBehavior) -> Option<(String, bool)> {
+fn package_effect(
+    behavior: &wire::SoftwareTaskBehavior,
+    version: String,
+    target: Target,
+) -> Option<PackageEffect> {
     use wire::{SoftwareTaskBehavior as B, SoftwareTaskDetection as D};
-    match behavior {
+    let (identity, msix, proven) = match behavior {
         B::Msi(v) => match &v.detect {
             D::MsiProduct { product_code, .. } => {
-                Uuid::parse_str(product_code.trim_matches(['{', '}']))
-                    .ok()
-                    .map(|id| (format!("msi:{id}"), true))
+                let id = Uuid::parse_str(product_code.trim_matches(['{', '}'])).ok()?;
+                (format!("msi:{id}"), None, true)
             }
-            _ => None,
+            _ => return None,
         },
         B::Pkg(v) => match &v.detect {
-            D::PkgReceipt { receipt, .. } => Some((format!("pkg:{receipt}"), true)),
-            _ => None,
+            D::PkgReceipt { receipt, .. } => (format!("pkg:{receipt}"), None, true),
+            _ => return None,
         },
-        B::Msix(v) => Some((
+        B::Msix(v) => (
             format!(
                 "msix:{}",
                 crate::deployment::identity::family(&v.identity.name, &v.identity.publisher)
             ),
+            Some(v.identity.clone()),
             matches!(v.container, wire::SoftwareTaskMsixContainer::Package { .. })
                 && v.dependencies.is_empty(),
-        )),
-        _ => None,
-    }
+        ),
+        _ => return None,
+    };
+    Some(PackageEffect {
+        identity,
+        msix,
+        proven,
+        version,
+        target,
+    })
 }
 
 #[cfg(test)]
@@ -248,9 +249,25 @@ mod tests {
                 "requireSideload":true,"allowUnsigned":false,"uninstall":true,"upgrade":"in_place",
                 "invocation":{"runAs":"system","arguments":[],"environment":{},"timeoutSeconds":60,"outputBytes":4096,
                 "exitCodes":{"success":[0],"reboot":[]}}})).unwrap();
+            let package = package_effect(&behavior, "1.0.0.0".into(), Target::Device).unwrap();
             assert_eq!(
-                package_identity(&behavior),
-                Some((format!("msix:{family}"), complete))
+                (package.identity.as_str(), package.proven),
+                (format!("msix:{family}").as_str(), complete)
+            );
+            let wire::SoftwareTaskBehavior::Msix(mut other) = behavior else {
+                unreachable!()
+            };
+            other.identity.architecture = wire::SoftwareTaskMsixArchitecture::Neutral;
+            let neutral = package_effect(
+                &wire::SoftwareTaskBehavior::Msix(other),
+                "1.0.0.0".into(),
+                Target::Device,
+            )
+            .unwrap();
+            assert_eq!(package.identity, neutral.identity);
+            assert_ne!(
+                serde_json::to_value(package).unwrap(),
+                serde_json::to_value(neutral).unwrap()
             );
         }
     }
