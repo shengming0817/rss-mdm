@@ -43,7 +43,7 @@ def prepared(root, modules, binary, command, resources):
             resources.append(dict(kind='roles', identity=environment.project,
                                   action='reused' if had_roles else 'created'))
         if set(profiles(modules)) & {'agent_foundation','da_foundation'}:
-            environment.sql('GRANT rss_tmsg_relay,mdm_audit_owner TO da_owner WITH INHERIT TRUE, SET TRUE;')
+            environment.sql('GRANT rss_tmsg_relay,mdm_audit_owner,mdm_ledger_owner TO da_owner WITH INHERIT TRUE, SET TRUE;')
         system = environment.sql('SELECT system_identifier FROM pg_control_system()')
         installation = dict(audit_mode='plain', instance_id='33333333-3333-4333-8333-333333333333',
                             target=[1] * 16, lineage=[2] * 16)

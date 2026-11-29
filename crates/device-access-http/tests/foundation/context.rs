@@ -159,7 +159,8 @@ impl Context {
                     vec!["audit-ledger-v1", "audit-v1", "observation-v1"]
                 } else {
                     vec!["audit-v1", "observation-v1"]
-                }
+                },
+            "unexpected durable install prefix {prefix:?}, interrupted at {interrupted:?}"
         );
         sqlx::query("DROP SCHEMA rss_projection")
             .execute(&operator)
