@@ -49,6 +49,18 @@ Content 持有内容流及其锁、permit 与截止时间；Agent 通道持有 O
 
 Agent 的原始 Offer/permit 是唯一已交付材料，不另存 execution material；历史读取只解码并核对任务身份，当前下载、启动和事件仍重验当前授权。绑定的原始能力公告单源存储，缺失表示 Unknown。Windows 持有会话、attempt/item/frame、能力查询与逐字节重放；Apple 持有命令、DDM publication、资产交付、用户通道和 APNs。业务查询可读取通道事实，协议写入仅由所属通道完成。当前安装直接建立最终 owner 结构，不提供旧结构兼容层。
 
+## 设备领取与效果归属
+
+Script 的受理事务保存冻结输入、Run、原 Outbox 与审计。Relay 按原消息指纹提交网关接纳后，Agent 即可轮询该 Run。Agent Channel 在同一领取事务写入签名 Offer、原 Attempt 和领取请求回执。未接纳的 Offer 租约到期可换领；Received 保留原 Attempt，Start 重新核对授权并签发执行许可。已开始的脚本超时进入 Unknown，阻挡同设备、同逻辑资源的新执行。有效注册提交的原 Attempt 迟到结果可以结算这次执行，脚本退出码只描述该进程的结果。
+
+原生 Device Control 在创建事务内绑定操作、CommandSpec、原 Outbox 和审计。Windows 和 Apple 从网关已接纳、命令已 Published 或 Received 且仍获授权的候选中领取。Windows 用原会话、消息与命令坐标关联 Attempt，Apple 用注册、设备或用户通道及 CommandUUID。断线后以原协议材料、期限及当前资格决定能否重发。Restart 的 ACK 推进 Received，核实实际效果需要独立观察。超时、撤权与换代阻止新的派发，历史 Attempt 仍归原操作；不确定的写入不能自动换通道重做。
+
+两条路径共享持久回执、交付前资格复验和原 Attempt 归属。设备锁约束并发，候选顺序用于有界扫描。两类 Outbox 当前都没有设备分区键，因此没有同设备全局 FIFO 保证。普通失格候选可以跳过，损坏的候选可能使整次领取回滚；Relay 队首隔离只处理消息层的故障。
+
+Software 在原 Run 中冻结受理时已确认的设备关联坐标。另一通道只有在同一租户、关联及版本仍获确认、目标与请求所需的全部安装效果均有核实证据时，才能将请求判为已满足。重新注册和后补的关联不能追认原结果。未决效果按更宽的未释放关联端点阻挡冲突，原 Attempt 的迟到或等待重启结果仍只更新原 Run。
+
+RSS Direct 可省去选中原生命令的 Relay 步骤。它为一条命令固定一个领取身份，产品仍需绑定原协议 Attempt、在响应交接前复验、处理唤醒及重连。当前保留 Outbox 和 Agent 的 Offer 租约。以后接入 Direct 时，先固定包含直接领取的 RSS 版本，再以一个原生命令验收响应丢失、按原身份重连和换代后的迟到回执。
+
 ## 来源
 
 - jsonschema `c6ee21efc29083422e466aceb2a15bf1e50c83b3`，`crates/jsonschema/src/options.rs`。
