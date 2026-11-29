@@ -214,6 +214,23 @@ BEGIN
     WHERE tenant_id=t AND operation=op;
     RETURN jsonb_build_object('receipt',receipt,'new',true);
 END $$;
+-- Audit V1 length-prefixes each UTF-8 field. Only the fixed reclaim event shape
+-- is accepted here; the source contract digest comes from the installed product.
+CREATE FUNCTION rss_da.audit_v1_fields(VARIADIC fields text[]) RETURNS bytea
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path=pg_catalog AS $$
+    SELECT string_agg(int4send(octet_length(bytes))||bytes,''::bytea ORDER BY ord)
+    FROM (SELECT ord,convert_to(value,'UTF8') AS bytes FROM unnest(fields) WITH ORDINALITY AS f(value,ord)) parts
+$$;
+CREATE FUNCTION rss_da.reclaim_audit_header(t uuid, event text, recorded bigint, device uuid, op uuid) RETURNS bytea
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path=pg_catalog AS $$
+    SELECT convert_to('rss.audit.record','UTF8')||decode('00','hex')||int2send(1::smallint)||uuid_send(t)
+        ||rss_da.audit_v1_fields('da.business',event,'mdm.audit.fact')||int4send(1)
+        ||rss_da.audit_v1_fields('__PRODUCT_FACT_SCHEMA_DIGEST__','service','da_observation_maintenance',
+                                 'report.history.reclaim','device',device::text)
+        ||decode('01','hex')||int8send(recorded)||int8send(recorded)
+        ||decode('000001','hex')||rss_da.audit_v1_fields(op::text)
+$$;
+REVOKE ALL ON FUNCTION rss_da.audit_v1_fields(text[]),rss_da.reclaim_audit_header(uuid,text,bigint,uuid,uuid) FROM PUBLIC;
 -- Compare the actual canonical bytes with the independent witness in the original
 -- writer transaction. Ledger installations also require the linked entry in the audit chain.
 CREATE FUNCTION rss_da.require_reclaim_audit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
@@ -226,7 +243,12 @@ BEGIN
         WHERE r.xmin=pg_current_xact_id()::xid
           AND w.payload_bytes BETWEEN 1 AND octet_length(r.canonical)-4
           AND substring(r.canonical FROM octet_length(r.canonical)-w.payload_bytes-3 FOR 4)=int4send(w.payload_bytes)
-          AND (convert_from(substring(r.canonical FROM octet_length(r.canonical)-w.payload_bytes+1),'UTF8')::jsonb->'details')=NEW.receipt
+          AND substring(r.canonical FROM 1 FOR octet_length(r.canonical)-w.payload_bytes-4)
+              =rss_da.reclaim_audit_header(NEW.tenant_id,r.event_id,r.recorded_at,(NEW.receipt->>'device')::uuid,NEW.operation)
+          AND convert_from(substring(r.canonical FROM octet_length(r.canonical)-w.payload_bytes+1),'UTF8')::jsonb
+              =jsonb_build_object('origin','background','status',200,'result','success','device',NEW.receipt->>'device',
+                  'operation',NEW.operation,'details',NEW.receipt,'instance',NULL,'operationLocator',NULL,'registrationRequest',NULL,
+                  'software',NULL,'plan',NULL,'writeOutcome',NULL,'sensitiveAction',NULL)
           AND r.tenant_id=NEW.tenant_id AND r.source_id='da.business'
             AND r.event_id='e-'||encode(sha256(convert_to(NEW.audit_key,'UTF8')),'hex');
     IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='DA001',MESSAGE='missing approved page audit'; END IF;

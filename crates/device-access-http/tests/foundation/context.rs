@@ -1,51 +1,10 @@
 use super::*;
 use rss_transactional_messaging::fence::{Epoch, ExecutionBinding, StorageIdentity};
 use rss_transactional_messaging_postgres::{PgConfig, PgPassword, PgPrivateCa, PgRuntime};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use std::{collections::BTreeMap, path::PathBuf};
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct Database {
-    host: String,
-    port: u16,
-    name: String,
-    user: String,
-    ca_file: PathBuf,
-    password_file: PathBuf,
-}
-impl Database {
-    pub fn options(&self) -> Result<PgConnectOptions> {
-        Ok(PgConnectOptions::new()
-            .host(&self.host)
-            .port(self.port)
-            .database(&self.name)
-            .username(&self.user)
-            .password(std::fs::read_to_string(&self.password_file)?.trim())
-            .ssl_mode(PgSslMode::VerifyFull)
-            .ssl_root_cert(&self.ca_file))
-    }
-    pub async fn pool(&self) -> Result<sqlx::PgPool> {
-        Ok(PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(self.options()?)
-            .await?)
-    }
-}
-#[derive(serde::Deserialize)]
-pub struct Identity {
-    pub instance_id: String,
-    pub target: [u8; 16],
-    pub lineage: [u8; 16],
-}
-#[derive(serde::Deserialize)]
-pub struct Inputs {
-    pub installation: Identity,
-    pub databases: BTreeMap<String, BTreeMap<String, Database>>,
-    pub directory: PathBuf,
-}
+#[path = "inputs.rs"]
+mod inputs;
+pub use inputs::Inputs;
 impl Inputs {
-    pub fn database(&self, role: &str) -> &Database {
-        &self.databases["da_foundation"][role]
-    }
     pub async fn runtime(&self, role: &str) -> Result<Arc<PgRuntime>> {
         let db = self.database(role);
         let config = PgConfig::new(
@@ -116,21 +75,14 @@ impl Context {
     pub fn management_base(&self) -> String {
         format!("{}/api/v1/tenants/{}/da", self.browser_origin, self.tenant)
     }
-    pub async fn open(browser_origin: String, ledger: bool) -> Result<Self> {
+    pub async fn open(browser_origin: String) -> Result<Self> {
         let inputs: Inputs =
             serde_json::from_slice(&std::fs::read(std::env::var("RSS_MDM_T2_ENV")?)?)?;
         let operator = inputs.database("postgres").pool().await?;
         let tenant = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
         let management = Uuid::new_v4();
-        let audit_config = if ledger {
-            rss_da_app::config::Audit::Ledger {
-                key_id: "da-foundation".into(),
-                key_file: inputs.directory.join("da-audit-ledger.key"),
-            }
-        } else {
-            rss_da_app::config::Audit::Plain
-        };
-        let host = installation::host(&inputs, tenant, management, audit_config.ledger())?;
+        let audit_config = rss_da_app::config::Audit::Plain;
+        let host = installation::host(&inputs, tenant, management, false)?;
         let binding = host.binding()?;
         // Interrupt the real unit executor after Observation commits, before Projection can start.
         sqlx::query("CREATE SCHEMA rss_projection")
@@ -152,11 +104,7 @@ impl Context {
             sqlx::query_as(prefix_query).fetch_all(&operator).await?;
         anyhow::ensure!(
             prefix.iter().map(|r| r.0.as_str()).collect::<Vec<_>>()
-                == if host.ledger {
-                    vec!["audit-ledger-v1", "audit-v1", "observation-v1"]
-                } else {
-                    vec!["audit-v1", "observation-v1"]
-                },
+                == vec!["audit-v1", "observation-v1"],
             "unexpected durable install prefix {prefix:?}, interrupted at {interrupted:?}"
         );
         sqlx::query("DROP SCHEMA rss_projection")

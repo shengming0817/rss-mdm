@@ -173,7 +173,7 @@ pub async fn report_triggers_admitted(c: &mut PgConnection) -> Result<bool, sqlx
 }
 pub async fn verify_standalone_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
     let mut objects = manifests();
-    objects.push(r#"{"tables":["rss_da.inventory_assets","rss_da.report_retirements","rss_da.report_backups","rss_da.report_reclaims","rss_da.report_reclaim_pages","rss_da.report_reclaim_approvals"],"functions":["rss_da.approve_report_page","rss_da.close_report_streams","rss_da.confirm_report_delivery","rss_da.retire_drained_report","rss_da.reclaim_report_page","rss_da.require_reclaim_audit"]}"#);
+    objects.push(r#"{"tables":["rss_da.inventory_assets","rss_da.report_retirements","rss_da.report_backups","rss_da.report_reclaims","rss_da.report_reclaim_pages","rss_da.report_reclaim_approvals"],"functions":["rss_da.audit_v1_fields","rss_da.reclaim_audit_header","rss_da.approve_report_page","rss_da.close_report_streams","rss_da.confirm_report_delivery","rss_da.retire_drained_report","rss_da.reclaim_report_page","rss_da.require_reclaim_audit"]}"#);
     if !report_triggers_admitted(c).await? {
         return Err(sqlx::Error::Protocol(
             "DA report retention triggers rejected".into(),
@@ -202,6 +202,14 @@ pub fn access_contracts() -> Vec<&'static str> {
     ]
 }
 
+// Include the Audit producer's exact schema identity in the installed unit receipt.
+static REPORT_RETENTION_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let digest =
+        rss_mdm_audit_integration::Fact::schema_digest().expect("product fact schema digest");
+    include_str!("../schema/report-retention.sql")
+        .replace("__PRODUCT_FACT_SCHEMA_DIGEST__", digest.as_str())
+});
+
 /// Standalone components precede the exact same DA-owned units used by MDM.
 pub fn standalone_units(ledger: bool) -> Vec<Unit> {
     let mut result = vec![("audit-v1", rss_audit_postgres::MIGRATION_SQL)];
@@ -222,10 +230,7 @@ pub fn standalone_units(ledger: bool) -> Vec<Unit> {
         "report-inventory-v1",
         rss_mdm_device_access_postgres::reports::inventory::INSTALL_SQL,
     ));
-    result.push((
-        "report-retention-v1",
-        include_str!("../schema/report-retention.sql"),
-    ));
+    result.push(("report-retention-v1", REPORT_RETENTION_SQL.as_str()));
     result.push((
         "standalone-grants-v1",
         include_str!("../schema/standalone-grants.sql"),

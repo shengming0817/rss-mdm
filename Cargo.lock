@@ -3951,6 +3951,7 @@ dependencies = [
  "rss-identity-core",
  "rss-identity-postgres",
  "rss-identity-web-credentials",
+ "rss-ledger-postgres",
  "rss-mdm-agent-wire",
  "rss-mdm-apple-mdm",
  "rss-mdm-audit-integration",

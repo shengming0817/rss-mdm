@@ -107,12 +107,23 @@ pub(super) async fn verify(
     }
     let checkpoint:i64=sqlx::query_scalar("SELECT position FROM rss_projection.checkpoints WHERE tenant_id=$1 AND projection_id='da-inventory'").bind(tenant).fetch_one(&mut c).await?;
     let update_checkpoint = "UPDATE rss_projection.checkpoints SET position=$2 WHERE tenant_id=$1 AND projection_id='da-inventory'";
-    sqlx::query(update_checkpoint)
-        .bind(tenant)
-        .bind(Option::<i64>::None)
-        .execute(&mut c)
-        .await?;
-    anyhow::ensure!(matches!(run(&request).await, Err(Error::ReportCoverage)));
+    let final_position: i64 = sqlx::query_scalar("SELECT max(log_position) FROM rss_observation.batches WHERE tenant_id=$1 AND scope=$2 AND applicable")
+        .bind(tenant).bind(&scope).fetch_one(&mut c).await?;
+    anyhow::ensure!(final_position > 1 && checkpoint >= final_position);
+    for position in [None, Some(final_position - 1)] {
+        sqlx::query(update_checkpoint)
+            .bind(tenant)
+            .bind(position)
+            .execute(&mut c)
+            .await?;
+        anyhow::ensure!(matches!(run(&request).await, Err(Error::ReportCoverage)));
+    }
+    let untouched: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM rss_observation.batches WHERE tenant_id=$1 AND scope=$2 AND raw IS NULL)
+        AND NOT EXISTS(SELECT FROM rss_da.report_reclaim_pages WHERE tenant_id=$1 AND operation=$3)
+        AND NOT EXISTS(SELECT FROM rss_audit.records WHERE tenant_id=$1 AND source_id='da.business'
+        AND event_id='e-'||encode(sha256(convert_to('report-reclaim:'||$3::uuid||':1','UTF8')),'hex'))")
+        .bind(tenant).bind(&scope).bind(operation).fetch_one(&mut c).await?;
+    anyhow::ensure!(untouched);
     sqlx::query(update_checkpoint)
         .bind(tenant)
         .bind(checkpoint)
@@ -251,14 +262,6 @@ pub(super) async fn verify(
        AND a.event_id='e-'||encode(sha256(convert_to(p.audit_key,'UTF8')),'hex') WHERE p.operation=j.operation AND p.tenant_id=j.tenant_id)
       FROM rss_da.report_reclaims j WHERE j.tenant_id=$1 AND j.operation=$2").bind(tenant).bind(operation).fetch_one(&mut c).await?;
     anyhow::ensure!(done && pages > 1 && pages == audits);
-    if runtime.audit.ledger() {
-        let linked:i64=sqlx::query_scalar("SELECT count(*) FROM rss_da.report_reclaim_pages p
-            JOIN rss_audit.records a ON a.tenant_id=p.tenant_id AND a.source_id='da.business' AND a.event_id='e-'||encode(sha256(convert_to(p.audit_key,'UTF8')),'hex')
-            JOIN rss_ledger.entries e ON (e.tenant_id,e.chain_id,e.seq)=(a.tenant_id,'rss.audit.v1',a.ledger_sequence)
-            AND e.record_id='v1:'||a.source_id||':'||a.event_id AND e.payload=a.canonical WHERE p.tenant_id=$1 AND p.operation=$2")
-            .bind(tenant).bind(operation).fetch_one(&mut c).await?;
-        anyhow::ensure!(linked == pages);
-    }
     let safe: bool = sqlx::query_scalar(
         "SELECT bool_and((scope=$2)=(raw IS NULL)) FROM rss_observation.batches WHERE tenant_id=$1",
     )
