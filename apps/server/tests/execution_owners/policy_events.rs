@@ -142,13 +142,14 @@ async fn check_historical_credential(h: &Harness, events: &Events) -> Result<()>
     Ok(())
 }
 
-async fn contended_software_member(
+async fn software_event_batch(
     h: &Harness,
-    events: &Arc<Events>,
-    worker: &PolicyWork,
-) -> Result<()> {
+    events: &Events,
+    proof: &AuthorizedPrincipal,
+    device: rss_mdm_agent_wire::DeviceId,
+    scope: Uuid,
+) -> Result<Uuid> {
     use crate::assembly::software_t2::support;
-    let (agent, native, scope, _, _) = support::endpoints(&h.c).await?;
     let package = support::software(&h.c, "event-install").await?;
     let (policy, _) = support::policy(
         &h.c,
@@ -161,10 +162,6 @@ async fn contended_software_member(
     let mut tx = command::seed_transaction(&h.c).await?;
     sqlx::query("UPDATE mdm_policy.policies SET definition=jsonb_set(definition,'{customEvent}',to_jsonb('install-event'::text)) WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(policy).execute(&mut *tx).await?;
     tx.commit().await?;
-    let account =
-        h.c.account(&[P::PolicyRead, P::OperationRead, P::SoftwareDeploy])
-            .await?;
-    let proof = Arc::new(h.c.authenticate(&account).await?);
     let input = w::PolicyEventRequest {
         operation_id: Uuid::new_v4(),
         event: w::PolicyEventName::parse("install-event")?,
@@ -172,9 +169,24 @@ async fn contended_software_member(
         execution_context: None,
     };
     let batch = events
-        .invoke_management(&proof, &agent.device, &input, &h.c.request(&proof)?)
+        .invoke_management(proof, &device, &input, &h.c.request(proof)?)
         .await?;
     assert_eq!(batch.members, 1);
+    Ok(batch.batch_id)
+}
+
+async fn contended_software_member(
+    h: &Harness,
+    events: &Arc<Events>,
+    worker: &PolicyWork,
+) -> Result<()> {
+    use crate::assembly::software_t2::support;
+    let (agent, native, scope, _, _) = support::endpoints(&h.c).await?;
+    let account =
+        h.c.account(&[P::PolicyRead, P::OperationRead, P::SoftwareDeploy])
+            .await?;
+    let proof = Arc::new(h.c.authenticate(&account).await?);
+    let batch = software_event_batch(h, events, &proof, agent.device, scope).await?;
     let mut guard = command::seed_transaction(&h.c).await?;
     rss_mdm_registration_service::lifecycle::lock_device_in(
         rss_mdm_install_support::StorageProfile::Mdm,
@@ -183,18 +195,29 @@ async fn contended_software_member(
         &native.device,
     )
     .await?;
-    advance_expect(h, worker, batch.batch_id, true).await?;
-    let (_, page) = members(h, events, &proof, agent.device, batch.batch_id).await?;
+    advance_expect(h, worker, batch, true).await?;
+    let (_, page) = members(h, events, &proof, agent.device, batch).await?;
     let original = &page["items"][0];
     assert_eq!(original["decision"]["state"], "pending", "{page}");
     guard.rollback().await?;
-    advance(h, worker, batch.batch_id).await?;
-    let (_, settled) = members(h, events, &proof, agent.device, batch.batch_id).await?;
+    advance(h, worker, batch).await?;
+    assert_dispatched_once(h, events, &proof, agent.device, batch, &original["id"]).await
+}
+
+async fn assert_dispatched_once(
+    h: &Harness,
+    events: &Arc<Events>,
+    proof: &Arc<AuthorizedPrincipal>,
+    device: rss_mdm_agent_wire::DeviceId,
+    batch: Uuid,
+    original: &Value,
+) -> Result<()> {
+    let (_, settled) = members(h, events, proof, device, batch).await?;
     let accepted = &settled["items"][0];
-    assert_eq!(accepted["id"], original["id"]);
+    assert_eq!(&accepted["id"], original);
     assert_eq!(accepted["decision"]["state"], "accepted", "{settled}");
     assert_eq!(accepted["operations"].as_array().map(Vec::len), Some(1));
-    let id: Uuid = serde_json::from_value(original["id"].clone())?;
+    let id: Uuid = serde_json::from_value(original.clone())?;
     let (runs,outbox):(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2),(SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$3)").bind(h.c.tenant.to_string()).bind(id).bind(format!("action.{id}")).fetch_one(&h.c.operator).await?;
     assert_eq!((runs, outbox), (1, 1));
     Ok(())
