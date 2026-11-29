@@ -217,6 +217,7 @@ class DaDelivery(unittest.TestCase):
     def test_da_has_a_closed_product_delivery_surface(self):
         files = release.deployment_files('da')
         self.assertIn('deployment/da.compose.yaml', files)
+        self.assertIn('deployment/da-browser-upstream.conf', files)
         self.assertNotIn('deployment/production.compose.yaml', files)
         for name in files:
             original = release.ROOT / ('crates/device-access-runtime/schema/roles.sql' if name.endswith('device-access-roles.sql') else name)
