@@ -7,7 +7,15 @@ use rss_mdm_agent_wire::{
     runtime::{AccessLocalSession, Secret},
 };
 use rss_mdm_native_protection::ProtectionContext;
-use std::{future::Future, pin::Pin};
+use std::{future::Future, num::NonZeroU32, pin::Pin};
+
+const PREPARATION_SECONDS: i64 = 120;
+
+pub enum Preparation {
+    Start,
+    Replay(wire::Challenge),
+    Limited(NonZeroU32),
+}
 use zeroize::Zeroizing;
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
@@ -42,6 +50,7 @@ pub struct Context {
     pub subject: Subject,
     pub phase: wire::Phase,
     pub expires_at: i64,
+    retry_at: Option<i64>,
     pub challenge: Option<wire::Challenge>,
     pub attempt: Option<Uuid>,
     pub reference: Option<SessionReference>,
@@ -205,7 +214,7 @@ impl Service {
         client: &dyn Client,
         admission: &dyn Admission,
         audit: &RequestAudit,
-    ) -> Result<(Context, bool), Error> {
+    ) -> Result<Preparation, Error> {
         if input.operation_id.is_nil()
             || input.binding_id.is_nil()
             || input.relying_party != client.target().id
@@ -217,15 +226,44 @@ impl Service {
             "enterprise_broker_prepare",
             rss_mdm_audit_integration::AuditIntent::Management,
         );
-        self.write(audit,(self,input,browser,client,admission, audit),|ctx,c|Box::pin(async move{
-            let (_,input,browser,client,admission, audit)=ctx;let tenant=tenant(audit.binding()?)?;
-            let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_da.brokers WHERE tenant_id=$1 AND id=$2)").bind(tenant).bind(input.operation_id).fetch_one(&mut *c).await.map_err(db)?;
-            if exists {
-                let (old,_)=load(c,tenant,input.operation_id,true).await?;browser_matches(&old,browser)?;
-                if old.binding.id!=input.binding_id||old.relying_party.id!=input.relying_party||old.relying_party.target_fingerprint!=client.fingerprint(){return Err(Error::Conflict);}
-                return Ok(AuditedChange{value:(old,false), replay:true});
+        self.write(audit, (input, browser, client, admission, audit), |ctx, c| Box::pin(async move {
+            let (input, browser, client, admission, audit) = ctx;
+            let tenant = tenant(audit.binding()?)?;
+            // Serialize first creation as well as reclaims, including the tenant capacity check.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,3092))")
+                .bind(format!("da.broker.prepare:{tenant}"))
+                .execute(&mut *c).await.map_err(db)?;
+            let now = rss_mdm_webhook_service::events::now_on(c).await.map_err(|_| Error::Storage)?;
+            match load(c, tenant, input.operation_id, true).await {
+                Ok((mut old, _)) => {
+                    browser_matches(&old, browser)?;
+                    if old.binding.id != input.binding_id || old.relying_party.id != input.relying_party
+                        || old.relying_party.target_fingerprint != client.fingerprint() {
+                        return Err(Error::Conflict);
+                    }
+                    let result = match terminal_phase(&old, now) {
+                        wire::Phase::AwaitingProof => Preparation::Replay(old.challenge.ok_or(Error::Corrupt)?),
+                        wire::Phase::Retryable => {
+                            let retry_at = old.retry_at.ok_or(Error::Corrupt)?;
+                            if now >= retry_at {
+                                qualify(c, &old, *admission).await?;
+                                old.phase = wire::Phase::Preparing;
+                                old.retry_at = None;
+                                old.expires_at = now + PREPARATION_SECONDS;
+                                save(c, &old, None).await?;
+                                return Ok(AuditedChange { value: Preparation::Start, replay: false });
+                            }
+                            let remaining = u32::try_from(retry_at - now).ok()
+                                .and_then(NonZeroU32::new).ok_or(Error::Corrupt)?;
+                            Preparation::Limited(remaining)
+                        }
+                        _ => return Err(Error::Conflict),
+                    };
+                    return Ok(AuditedChange { value: result, replay: true });
+                }
+                Err(Error::NotFound) => {}
+                Err(error) => return Err(error),
             }
-            let now=rss_mdm_webhook_service::events::now_on(c).await.map_err(|_|Error::Storage)?;
             // Preserve operation receipts; expired backend tokens are the only material discarded here.
             sqlx::query("UPDATE rss_da.brokers SET sealed=NULL WHERE tenant_id=$1 AND id IN(SELECT id FROM rss_da.brokers WHERE tenant_id=$1 AND expires_at<=$2 AND sealed IS NOT NULL LIMIT 128)").bind(tenant).bind(now).execute(&mut *c).await.map_err(db)?;
             let count:i64=sqlx::query_scalar("SELECT count(*) FROM rss_da.brokers WHERE tenant_id=$1 AND expires_at>$2 AND phase NOT IN('consumed','cancelled','failed','expired')").bind(tenant).bind(now).fetch_one(&mut *c).await.map_err(db)?;
@@ -237,12 +275,50 @@ impl Service {
             if !rp.enabled||rp.target_fingerprint!=client.fingerprint(){return Err(Error::Forbidden);}
             let local_session=admission.binding_session(c,tenant,&binding).await?;
             let subject=subject_on(c,tenant,client.provider(),&binding.person).await?;
-            let value=Context{id:input.operation_id,digest:binding.definition_digest()?,binding,local_session,relying_party:rp,subject,phase:wire::Phase::Preparing,expires_at:now+120,challenge:None,attempt:None,reference:None,identity_session:None,consume_operation:None,browser_digest:hash(browser.expose()),continuation_digest:None};
+            let value=Context{id:input.operation_id,digest:binding.definition_digest()?,binding,local_session,relying_party:rp,subject,phase:wire::Phase::Preparing,expires_at:now+PREPARATION_SECONDS,retry_at:None,challenge:None,attempt:None,reference:None,identity_session:None,consume_operation:None,browser_digest:hash(browser.expose()),continuation_digest:None};
             qualify(c,&value,*admission).await?;
             sqlx::query("INSERT INTO rss_da.brokers(tenant_id,id,document,expires_at,phase) VALUES($1,$2,$3,$4,'preparing')")
                 .bind(tenant).bind(value.id).bind(serde_json::to_value(&value).map_err(|_|Error::Malformed)?).bind(value.expires_at).execute(c).await.map_err(db)?;
-            Ok(AuditedChange{value:(value,true), replay:false})
+            Ok(AuditedChange{value:Preparation::Start, replay:false})
         })).await
+    }
+    /// The current preparing caller is the only owner of a challenge attempt. A definite
+    /// rate-limit result precedes challenge creation. An unknown outcome must never release it.
+    pub async fn broker_rate_limited(
+        &self,
+        id: Uuid,
+        browser: &Secret,
+        delay: NonZeroU32,
+        audit: &RequestAudit,
+    ) -> Result<(), Error> {
+        audit.operation(
+            id,
+            "enterprise_broker_rate_limited",
+            rss_mdm_audit_integration::AuditIntent::Management,
+        );
+        self.write(audit, (id, browser, delay, audit), |ctx, c| {
+            Box::pin(async move {
+                let (id, browser, delay, audit) = ctx;
+                let (mut operation, _) = load(c, tenant(audit.binding()?)?, *id, true).await?;
+                browser_matches(&operation, browser)?;
+                let now = rss_mdm_webhook_service::events::now_on(c)
+                    .await
+                    .map_err(|_| Error::Storage)?;
+                if terminal_phase(&operation, now) != wire::Phase::Preparing {
+                    return Err(Error::Conflict);
+                }
+                let retry_at = now + i64::from(delay.get());
+                operation.phase = wire::Phase::Retryable;
+                operation.retry_at = Some(retry_at);
+                operation.expires_at = retry_at + PREPARATION_SECONDS;
+                save(c, &operation, None).await?;
+                Ok(AuditedChange {
+                    value: (),
+                    replay: false,
+                })
+            })
+        })
+        .await
     }
     pub async fn broker_attach_challenge(
         &self,

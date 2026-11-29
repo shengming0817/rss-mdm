@@ -89,6 +89,31 @@ pub fn with_identity<M: rss_mdm_http_contract::module::Declaration>(
         identity,
     }
     .assemble()
+    .rejections(scope_rejections)
+}
+fn scope_rejections(_: &str, path: &str) -> Vec<rss_mdm_http_contract::signature::Response> {
+    use rss_mdm_http_contract::signature::{Output, Response};
+    if path == rss_mdm_identity_http::CALLBACK_PATH {
+        return Vec::new();
+    }
+    let mut responses = vec![Response::empty(400), Response::empty(403)];
+    responses.extend(
+        Error::responses()
+            .into_iter()
+            .filter(|r| matches!(r.status, 400 | 403 | 413 | 503)),
+    );
+    let mut secured: Vec<_> = responses
+        .into_iter()
+        .map(|r| {
+            let close = r.status == 413;
+            rejection_headers(r, close)
+        })
+        .collect();
+    // Reading the body can also time out with a closed connection before a transaction starts.
+    if let Some(deadline) = Error::responses().into_iter().find(|r| r.status == 503) {
+        secured.push(rejection_headers(deadline, true));
+    }
+    secured
 }
 fn bearer_allowed(path: &str) -> bool {
     path.starts_with("/api/v1/tenants/{tenant}/da/")

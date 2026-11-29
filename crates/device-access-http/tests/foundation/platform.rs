@@ -355,7 +355,7 @@ pub async fn verify(
     peer: &reqwest::Client,
     client: &reqwest::Client,
     base: &str,
-) -> Result<SessionSecret> {
+) -> Result<(SessionSecret, pg::device_access::Binding)> {
     let management = c.management_base();
     let b = business::assemble(c, m)?;
     let rt = b.platform.context.runtime()?;
@@ -851,7 +851,7 @@ pub async fn verify(
         base,
     ))
     .await?;
-    Ok(session)
+    Ok((session, binding))
 }
 
 async fn repair_binding(

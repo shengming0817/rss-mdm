@@ -380,7 +380,7 @@ async fn begin(
     Path(t): Path<Uuid>,
     BeginHeaders(headers): BeginHeaders,
     body: Result<Json<BrowserBegin>, axum::extract::rejection::JsonRejection>,
-) -> Result<BrowserBeginResponse, Error> {
+) -> Result<BrowserBeginResponse, crate::identity::ChallengeError> {
     let execution = tenant(&app, t)?;
     origin(&app, &headers)?;
     let input = body.map_err(|_| Error::Malformed)?.0;
@@ -396,8 +396,7 @@ async fn begin(
                 .map_err(|_| Error::Malformed)?,
             deadline,
         )
-        .await
-        .map_err(identity_error)?;
+        .await?;
     let cookie = format!(
         "{COOKIE}={}.{}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=120",
         challenge.id, browser

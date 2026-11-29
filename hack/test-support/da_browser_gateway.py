@@ -8,7 +8,9 @@ import ssl
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from uuid import uuid4
 
 MATERIAL = Path('da-upstream')
 SERVER_CA = MATERIAL / 'server-ca.pem'
@@ -22,7 +24,7 @@ def openssl(*args):
 
 
 def prepare(front, backend):
-    MATERIAL.mkdir(mode=0o700)
+    MATERIAL.mkdir(mode=0o700, exist_ok=True)
     shutil.copyfile('task-trust-ca/ca.pem', SERVER_CA)
     ca, ca_key = MATERIAL / 'client-ca.pem', MATERIAL / 'ca.key'
     openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
@@ -40,6 +42,11 @@ error_log stderr crit;
 events {{ worker_connections 64; }}
 http {{
     access_log off;
+    client_body_temp_path client-body;
+    proxy_temp_path proxy-temp;
+    fastcgi_temp_path fastcgi-temp;
+    uwsgi_temp_path uwsgi-temp;
+    scgi_temp_path scgi-temp;
     upstream da {{ server 127.0.0.1:{backend}; keepalive 1; }}
     server {{
         listen 127.0.0.1:{front} ssl;
@@ -90,7 +97,8 @@ class Journey:
         conn.endheaders(body)
         response = conn.getresponse()
         data = response.read()
-        if response.status != status:
+        allowed = status if isinstance(status, tuple) else (status,)
+        if response.status not in allowed:
             raise AssertionError(f'{path}: expected {status}, received {response.status}')
         if status == 403:
             assert json.loads(data)['code'] == 'permission_denied'
@@ -138,6 +146,7 @@ def verify(front, backend, tenant, login, second, management):
     supplied = [('X-Forwarded-For', '::1')]
     with closing(connection(backend, '127.0.0.1', tls)) as direct:
         program_login = f'/api/v1/identity/tenants/{management}/bearer/login'
+        post(direct, f'/api/v1/apple/platform-sso/{tenant}/token', {}, 403, supplied)
         post(direct, program_login, account_a, 403, supplied)
         assert json.loads(post(direct, program_login, account_a, 200)[1])['accessToken']
 
@@ -176,10 +185,59 @@ def verify(front, backend, tenant, login, second, management):
         assert upstream.sock is sock
 
 
+def broker_retry(front, backend, tenant, binding, app):
+    tls = ssl.create_default_context(cafile=SERVER_CA)
+    journey = Journey(front, tenant)
+    broker = f'/api/v1/tenants/{tenant}/device-access/broker'
+    platform = f'/api/v1/apple/platform-sso/{tenant}/browser/begin'
+    begin = {'operationId': str(uuid4()), 'bindingId': binding, 'relyingParty': app}
+    deadline = time.monotonic() + 55
+    while True:
+        try:
+            with closing(connection(backend, '127.0.0.1', tls)) as direct:
+                journey.post(direct, platform, {'bindingId': binding}, 403)
+            break
+        except ConnectionRefusedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+    def start_cookie(conn):
+        response, _ = journey.post(conn, broker + '/browser', {}, 200)
+        return [('Cookie', response.getheader('Set-Cookie').split(';', 1)[0])]
+
+    with closing(connection(front, '127.0.0.1', tls)) as a:
+        cookie = start_cookie(a)
+        journey.post(a, platform, {'bindingId': binding}, 200)
+        limited, _ = journey.post(a, broker, begin, 429, cookie)
+        delay = int(limited.getheader('Retry-After'))
+        journey.post(a, broker, begin, 429, cookie)
+        a.request('GET', broker + '/' + begin['operationId'], headers=dict(cookie))
+        status = a.getresponse()
+        assert status.status == 200 and json.loads(status.read())['phase'] == 'retryable'
+    with closing(connection(front, '::1', tls)) as b:
+        other = start_cookie(b)
+        journey.post(b, broker, begin, 401, other)
+        journey.post(b, broker, dict(begin, operationId=str(uuid4())), 200, other)
+        journey.post(b, platform, {'bindingId': binding}, 429)
+
+    time.sleep(delay + 0.2)
+    def retry():
+        with closing(connection(front, '127.0.0.1', tls)) as a:
+            response, body = journey.post(a, broker, begin, (200, 409), cookie)
+            return json.loads(body)['challengeId'] if response.status == 200 else None
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        attempts = [workers.submit(retry) for _ in range(2)]
+        challenges = {attempt.result() for attempt in attempts} - {None}
+    assert len(challenges) == 1 and retry() in challenges
+
+
 if __name__ == '__main__':
     phase, front, backend, *args = sys.argv[1:]
     if phase == 'prepare':
         prepare(int(front), int(backend))
+    elif phase == 'broker':
+        broker_retry(int(front), int(backend), *args)
     elif phase == 'verify':
         verify(int(front), int(backend), *args)
     else:

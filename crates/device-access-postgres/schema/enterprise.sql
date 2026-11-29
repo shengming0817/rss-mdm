@@ -54,7 +54,7 @@ CREATE TABLE rss_da.brokers (
  expected_epoch bigint NOT NULL DEFAULT current_setting('rss.execution_epoch')::bigint CHECK(expected_epoch>0),
  tenant_id uuid NOT NULL,id uuid NOT NULL,document jsonb NOT NULL CHECK(octet_length(document::text)<=65536),
  sealed bytea CHECK(octet_length(sealed)<=65536),expires_at bigint NOT NULL,
- phase text NOT NULL CHECK(phase IN('preparing','awaiting_proof','completing','unknown','ready','consumed','cancelled','expired','failed')),
+ phase text NOT NULL CHECK(phase IN('preparing','retryable','awaiting_proof','completing','unknown','ready','consumed','cancelled','expired','failed')),
  PRIMARY KEY(tenant_id,id)
 );
 CREATE INDEX enterprise_brokers_active ON rss_da.brokers(tenant_id,expires_at,phase);

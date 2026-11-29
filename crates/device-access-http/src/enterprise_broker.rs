@@ -174,43 +174,65 @@ async fn begin(
     Extension(a): Extension<RequestAudit>,
     BrowserWriteHeaders(h): BrowserWriteHeaders,
     Json(input): Json<wire::Begin>,
-) -> Result<BrowserResponse<wire::Challenge>, Error> {
+) -> Result<BrowserResponse<wire::Challenge>, crate::identity::ChallengeError> {
+    use rss_identity_postgres::AuthorityError;
+    use rss_mdm_device_access_postgres::enterprise::broker::Preparation;
     let browser = browser(&s, &h, false, true)?;
     let client = client(&s, execution, &input.relying_party)?;
-    let (context, created) = s
+    let preparation = s
         .registration
         .broker_prepare(&input, &browser, client, s.admission.as_ref(), &a)
         .await?;
-    let challenge = if created {
-        let challenge = s
-            .identity
-            .authority
-            .begin_platform_login(
-                execution,
-                input.binding_id,
-                rss_identity_postgres::platform::PlatformPurpose::EnterpriseRp(input.relying_party),
-                browser.expose().to_owned(),
-                rss_identity_postgres::AttemptSource::parse(&address.0.to_string())
-                    .map_err(failure)?,
-                control.deadline(),
-            )
-            .await
-            .map_err(failure)?;
-        s.registration
-            .broker_attach_challenge(
-                input.operation_id,
-                &browser,
-                challenge,
-                s.admission.as_ref(),
-                &a,
-            )
-            .await?
-    } else if context.phase == wire::Phase::AwaitingProof {
-        context.challenge.ok_or(Error::Conflict)?
-    } else {
-        return Err(Error::Conflict);
+    let challenge = match preparation {
+        Preparation::Replay(challenge) => challenge,
+        Preparation::Limited(retry_after_seconds) => {
+            return Err(AuthorityError::RateLimited {
+                retry_after_seconds,
+            }
+            .into());
+        }
+        Preparation::Start => {
+            let challenge = match s
+                .identity
+                .authority
+                .begin_platform_login(
+                    execution,
+                    input.binding_id,
+                    rss_identity_postgres::platform::PlatformPurpose::EnterpriseRp(
+                        input.relying_party,
+                    ),
+                    browser.expose().to_owned(),
+                    rss_identity_postgres::AttemptSource::parse(&address.0.to_string())
+                        .map_err(failure)?,
+                    control.deadline(),
+                )
+                .await
+            {
+                Ok(challenge) => challenge,
+                Err(
+                    error @ AuthorityError::RateLimited {
+                        retry_after_seconds,
+                    },
+                ) => {
+                    s.registration
+                        .broker_rate_limited(input.operation_id, &browser, retry_after_seconds, &a)
+                        .await?;
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            s.registration
+                .broker_attach_challenge(
+                    input.operation_id,
+                    &browser,
+                    challenge,
+                    s.admission.as_ref(),
+                    &a,
+                )
+                .await?
+        }
     };
-    BrowserResponse::new(challenge, &browser)
+    Ok(BrowserResponse::new(challenge, &browser)?)
 }
 
 async fn complete(

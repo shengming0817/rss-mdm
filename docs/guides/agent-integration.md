@@ -313,6 +313,7 @@ POST `/broker/complete` 使用 `{operationId,challengeId,nonce,proof:{signature,
 signature 为无填充 base64url 的 64 字节 ES256 签名，Windows 的 accessToken 为 null。
 服务端只在后台交换 Identity assertion；浏览器 Ready 响应只含固定 callback 和 continuation。
 GET `/broker/{operationId}` 与 POST `/broker/{operationId}/cancel` 都要求原浏览器绑定和精确 Origin。
+开始请求返回 429 时，读取 `Retry-After` 指示的秒数。服务端保存 `retryable` 状态，原浏览器在等待期结束后有 120 秒可用同一操作 ID 和原参数重试；服务端重新检查绑定和 RP，并只允许一个请求申请挑战。已签发的挑战可用同一操作取回。
 Preparing/Completing 中断须查询原 operation；120 秒准备窗口或原始挑战截止后状态过期/未知，
 不得重放可能已完成的 IdP 交换。取消后旧 continuation 和 RP 会话查询均拒绝。
 

@@ -25,15 +25,12 @@ async fn fixture(directory: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn verify(
-    c: &Context,
-    material: &material::Material,
+async fn with_gateway(
+    directory: &Path,
     mut runtime: serde_json::Value,
     front: u16,
-    login: &str,
-    management: Uuid,
+    test: impl AsyncFnOnce(String) -> Result<()>,
 ) -> Result<()> {
-    let directory = &material.directory;
     let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let upstream = backend.local_addr()?;
     let front_port = front.to_string();
@@ -42,8 +39,6 @@ pub(super) async fn verify(
     runtime["browser_ingress"] = serde_json::json!({"mode":"gateway_mtls",
         "client_ca_file":directory.join("da-upstream/client-ca.pem")});
     runtime["browser"]["listen"] = serde_json::json!(upstream);
-    runtime["identity_policy"]["source_attempts"] = 2.into();
-    let second = material::seed_administrator(c, None).await?;
     let config = serde_json::from_value(runtime)?;
     let mut nginx = Command::new("nginx")
         .arg("-p")
@@ -58,7 +53,27 @@ pub(super) async fn verify(
     let running = tokio::spawn(rss_da_app::host::serve(config, async move {
         stopped.await.map_err(std::io::Error::other)
     }));
-    let result = async {
+    let result = test(backend_port).await;
+    let _ = stop.send(());
+    let exited = running.await?;
+    nginx.kill().await?;
+    exited?;
+    result
+}
+
+pub(super) async fn verify(
+    c: &Context,
+    material: &material::Material,
+    mut runtime: serde_json::Value,
+    front: u16,
+    login: &str,
+    management: Uuid,
+) -> Result<()> {
+    let directory = &material.directory;
+    runtime["identity_policy"]["source_attempts"] = 2.into();
+    let second = material::seed_administrator(c, None).await?;
+    with_gateway(directory, runtime, front, async |backend_port| {
+        let front_port = front.to_string();
         fixture(
             directory,
             &[
@@ -109,11 +124,65 @@ pub(super) async fn verify(
             false,
         )
         .await
-    }
-    .await;
-    let _ = stop.send(());
-    let exited = running.await?;
-    nginx.kill().await?;
-    exited?;
-    result
+    })
+    .await
+}
+
+pub(super) async fn broker(
+    c: &Context,
+    material: &material::Material,
+    runtime_file: &Path,
+    binding: &rss_mdm_device_access_postgres::device_access::Binding,
+) -> Result<()> {
+    let mut runtime: serde_json::Value = rss_da_app::config::load(runtime_file)?;
+    let rp = &runtime["enterprise"]["clients"][0];
+    let provider: Uuid = serde_json::from_value(rp["provider"].clone())?;
+    let app = rp["target"]["id"].as_str().unwrap().to_owned();
+    // Reuse the real RP installed by the enterprise configuration journey and the
+    // native binding already qualified by the Platform SSO journey.
+    sqlx::query(
+        "UPDATE rss_da.relying_parties SET document = document || $3 WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(binding.tenant)
+    .bind(&app)
+    .bind(serde_json::json!({"enabled":true,"capabilities":["native_key","password"]}))
+    .execute(&c.operator)
+    .await?;
+    sqlx::query("INSERT INTO rss_da.subjects(tenant_id,provider,principal,revision,document) VALUES($1,$2,$3,1,$4)")
+        .bind(binding.tenant).bind(provider).bind(binding.person.principal)
+        .bind(serde_json::json!({"provider":provider,"person":binding.person,"revision":1,"enabled":true,
+            "subject":"broker-fixture","username":"broker-fixture"})).execute(&c.operator).await?;
+    sqlx::query("DELETE FROM identity_authority.attempts WHERE tenant_id=$1 AND key IN ('s:127.0.0.1','s:::1')")
+        .bind(binding.tenant).execute(&c.operator).await?;
+    runtime["identity_policy"]["source_attempts"] = 1.into();
+    runtime["identity_policy"]["scope_attempts"] = 64.into();
+    runtime["identity_policy"]["source_window_seconds"] = 6.into();
+    let front = c.browser_origin.rsplit_once(':').unwrap().1.parse()?;
+    let directory = &material.directory;
+    let challenges = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM identity_authority.platform_challenges WHERE tenant_id=$1",
+        )
+        .bind(binding.tenant)
+        .fetch_one(&c.operator)
+    };
+    let before = challenges().await?;
+    with_gateway(directory, runtime, front, async |backend_port| {
+        fixture(
+            directory,
+            &[
+                "broker",
+                &front.to_string(),
+                &backend_port,
+                &binding.tenant.to_string(),
+                &binding.id.to_string(),
+                &app,
+            ],
+        )
+        .await
+    })
+    .await?;
+    // One Platform SSO start, one independent Broker start, and one challenge for both retries.
+    assert_eq!(challenges().await? - before, 3);
+    Ok(())
 }
