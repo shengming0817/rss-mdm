@@ -98,10 +98,9 @@ pub(super) async fn verify(
             .expect_err("invalid coordinates accepted");
         let correct = match key {
             "page" => matches!(error, Error::ReportConflict),
-            "tenant" | "backup_id" | "backup_manifest_sha256" => {
+            "backup_id" | "backup_manifest_sha256" => {
                 matches!(error, Error::ReportCoverage)
             }
-            "device" => matches!(error, Error::Configuration | Error::ReportWindow),
             _ => matches!(error, Error::Configuration),
         };
         anyhow::ensure!(correct, "unexpected error for {key}: {error:?}");
