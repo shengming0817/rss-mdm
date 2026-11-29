@@ -73,9 +73,9 @@ pub async fn capture(journal: &Journal, database: &Database<'_>) -> Result<Datab
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3600),
         tokio::process::Command::new(client(database, false).await?)
+            .args(database.dump_exclusions())
             .args([
                 "--format=custom",
-                database.exclude_marker(),
                 "--no-password",
                 "--host",
                 database.host,
@@ -356,10 +356,13 @@ pub struct Database<'a> {
     pub profile: crate::StorageProfile,
 }
 impl Database<'_> {
-    fn exclude_marker(&self) -> &'static str {
+    fn dump_exclusions(&self) -> &'static [&'static str] {
         match self.profile {
-            crate::StorageProfile::Mdm => "--exclude-table=public.mdm_restore_operation",
-            crate::StorageProfile::Da => "--exclude-table=public.da_restore_operation",
+            crate::StorageProfile::Mdm => &["--exclude-table=public.mdm_restore_operation"],
+            crate::StorageProfile::Da => &[
+                "--exclude-table=public.da_restore_operation",
+                "--exclude-table-data=rss_da.report_reclaim_approvals",
+            ],
         }
     }
 }

@@ -137,7 +137,7 @@ pub async fn verify(
         .unwrap();
     let manifest = progress["digest"].as_str().unwrap().to_owned();
 
-    Box::pin(super::retention::verify(
+    let resume_page = Box::pin(super::retention::verify(
         inputs,
         &administrator,
         &runtime,
@@ -218,8 +218,15 @@ pub async fn verify(
         (true, false),
         "failure occurs after the restored baseline was verified"
     );
+    let carried: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_da.report_reclaim_approvals")
+        .fetch_one(&mut connection)
+        .await?;
+    assert_eq!(
+        carried, 0,
+        "writer approvals belong only to the source installation's live transactions"
+    );
     let grant: String = sqlx::query_scalar(
-        "SELECT format('GRANT CONNECT ON DATABASE %I TO da_access',current_database())",
+        "SELECT format('GRANT CONNECT ON DATABASE %I TO da_access,da_observation_maintenance',current_database())",
     )
     .fetch_one(&mut connection)
     .await?;
@@ -234,6 +241,10 @@ pub async fn verify(
         ),
         "even an open CONNECT cannot admit an incomplete restore"
     );
+    anyhow::ensure!(matches!(
+        rss_da_app::reclaim::page(serde_json::from_value(resume_page.clone())?).await,
+        Err(rss_da_app::Error::Admission)
+    ));
     let mut other = restore.clone();
     other["operation_id"] = serde_json::json!(Uuid::new_v4());
     assert!(
@@ -281,6 +292,12 @@ pub async fn verify(
             .fetch_one(&mut connection)
             .await?,
         journal
+    );
+    let resumed = rss_da_app::reclaim::page(serde_json::from_value(resume_page.clone())?).await?;
+    assert_eq!(resumed["page"], 2);
+    assert_eq!(
+        rss_da_app::reclaim::page(serde_json::from_value(resume_page)?).await?,
+        resumed
     );
     let new_epoch: Uuid =
         sqlx::query_scalar("SELECT incarnation FROM rss_da.vault_epochs WHERE tenant_id=$1")

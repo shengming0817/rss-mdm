@@ -165,9 +165,20 @@ impl Host for Composition {
 pub async fn verify_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
     verify_catalog_with(c, manifests()).await
 }
+/// Verify the database triggers that bind closure, delivery and release to their transactions.
+pub async fn report_triggers_admitted(c: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(include_str!("report-retention-triggers.sql"))
+        .fetch_one(c)
+        .await
+}
 pub async fn verify_standalone_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
     let mut objects = manifests();
     objects.push(r#"{"tables":["rss_da.inventory_assets","rss_da.report_retirements","rss_da.report_backups","rss_da.report_reclaims","rss_da.report_reclaim_pages","rss_da.report_reclaim_approvals"],"functions":["rss_da.approve_report_page","rss_da.close_report_streams","rss_da.confirm_report_delivery","rss_da.retire_drained_report","rss_da.reclaim_report_page","rss_da.require_reclaim_audit"]}"#);
+    if !report_triggers_admitted(c).await? {
+        return Err(sqlx::Error::Protocol(
+            "DA report retention triggers rejected".into(),
+        ));
+    }
     verify_catalog_with(c, objects).await
 }
 async fn verify_catalog_with(c: &mut PgConnection, objects: Vec<&str>) -> Result<(), sqlx::Error> {

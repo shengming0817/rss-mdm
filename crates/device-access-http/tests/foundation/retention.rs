@@ -4,6 +4,29 @@ use rss_da_app::{config, reclaim};
 use serde_json::{Value, json};
 use sqlx::Connection;
 
+/// Hold a fixture-only catalog lock and observe the actual worker release its database wait.
+pub(super) async fn bounded_retirement(c: &Context) -> Result<()> {
+    let mut held = c.operator.begin().await?;
+    sqlx::query("LOCK TABLE rss_da.report_retirements IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await?;
+    let (pid,start):(i32,String)=tokio::time::timeout(Duration::from_secs(20),async {
+        loop {
+            if let Some(row)=sqlx::query_as("SELECT pid,query_start::text FROM pg_stat_activity WHERE usename='da_report_projection' AND wait_event_type='Lock' AND query LIKE '%retire_drained_report()%' LIMIT 1")
+                .fetch_optional(&c.operator).await? {return Ok::<_,sqlx::Error>(row)}
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await??;
+    tokio::time::timeout(Duration::from_secs(5),async {
+        loop {
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid=$1 AND query_start::text=$2 AND wait_event_type='Lock')").bind(pid).bind(&start).fetch_one(&c.operator).await?;
+            if !waiting{return Ok::<_,sqlx::Error>(())}
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await??;
+    held.rollback().await?;
+    Ok(())
+}
 pub(super) async fn verify(
     inputs: &Inputs,
     administrator: &config::Database,
@@ -11,7 +34,7 @@ pub(super) async fn verify(
     expected: &recovery::Expected,
     backup: Uuid,
     manifest: &str,
-) -> Result<()> {
+) -> Result<Value> {
     let mut c = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
     let tenant = runtime.installation.tenant;
     let device = expected.revoked.device.into_uuid();
@@ -23,18 +46,42 @@ pub(super) async fn verify(
     let request = json!({"database":inputs.database("da_observation_maintenance"),"audit_database":inputs.database("da_access"),"installation":runtime.installation,"audit":runtime.audit,
         "tenant":tenant,"device":device,"registration_epoch":epoch,"kind":"status","operation_id":operation,"backup_id":backup,
         "backup_manifest_sha256":manifest,"page":1,"page_size":1});
-    async fn run(value: &Value) -> Result<Value> {
-        Ok(reclaim::page(serde_json::from_value(value.clone())?).await?)
+    async fn run(value: &Value) -> rss_da_app::Result<Value> {
+        reclaim::page(serde_json::from_value(value.clone()).expect("valid fixture request")).await
     }
-    anyhow::ensure!(
-        run(&request).await.is_err(),
-        "product retention window still open"
-    );
-    // Advance both product clocks and the provider retry/safety age only in this disposable fixture.
-    sqlx::query("UPDATE rss_da.report_retirements SET closed_at=closed_at-history_seconds-1, delivered_at=delivered_at-history_seconds-1 WHERE tenant_id=$1 AND device=$2 AND kind='status'")
-        .bind(tenant).bind(device).execute(&mut c).await?;
+    use rss_da_app::Error;
+    // Keep the provider window open while the two product clocks have both expired.
+    let clocks:(i64,i64,i64)=sqlx::query_as("SELECT closed_at,delivered_at,history_seconds FROM rss_da.report_retirements WHERE tenant_id=$1 AND device=$2 AND kind='status'")
+        .bind(tenant).bind(device).fetch_one(&mut c).await?;
+    let update_clocks = "UPDATE rss_da.report_retirements SET closed_at=$3,delivered_at=$4 WHERE tenant_id=$1 AND device=$2 AND kind='status'";
+    let expired = clocks.0.min(clocks.1) - clocks.2 - 1;
+    sqlx::query(update_clocks)
+        .bind(tenant)
+        .bind(device)
+        .bind(expired)
+        .bind(expired)
+        .execute(&mut c)
+        .await?;
+    anyhow::ensure!(matches!(run(&request).await, Err(Error::ReportWindow)));
     sqlx::query("UPDATE rss_observation.batches SET received_at=received_at-90001 WHERE tenant_id=$1 AND scope=$2")
         .bind(tenant).bind(&scope).execute(&mut c).await?;
+    for (closed, delivered) in [(clocks.0, expired), (expired, clocks.1)] {
+        sqlx::query(update_clocks)
+            .bind(tenant)
+            .bind(device)
+            .bind(closed)
+            .bind(delivered)
+            .execute(&mut c)
+            .await?;
+        anyhow::ensure!(matches!(run(&request).await, Err(Error::ReportWindow)));
+    }
+    sqlx::query(update_clocks)
+        .bind(tenant)
+        .bind(device)
+        .bind(expired)
+        .bind(expired)
+        .execute(&mut c)
+        .await?;
     for (key, value) in [
         ("tenant", json!(runtime.installation.management_tenant)),
         ("device", json!(expected.active.device)),
@@ -46,8 +93,32 @@ pub(super) async fn verify(
     ] {
         let mut denied = request.clone();
         denied[key] = value;
-        anyhow::ensure!(run(&denied).await.is_err(), "unexpected release for {key}");
+        let error = run(&denied)
+            .await
+            .expect_err("invalid coordinates accepted");
+        let correct = match key {
+            "page" => matches!(error, Error::ReportConflict),
+            "tenant" | "backup_id" | "backup_manifest_sha256" => {
+                matches!(error, Error::ReportCoverage)
+            }
+            "device" => matches!(error, Error::Configuration | Error::ReportWindow),
+            _ => matches!(error, Error::Configuration),
+        };
+        anyhow::ensure!(correct, "unexpected error for {key}: {error:?}");
     }
+    let checkpoint:i64=sqlx::query_scalar("SELECT position FROM rss_projection.checkpoints WHERE tenant_id=$1 AND projection_id='da-inventory'").bind(tenant).fetch_one(&mut c).await?;
+    let update_checkpoint = "UPDATE rss_projection.checkpoints SET position=$2 WHERE tenant_id=$1 AND projection_id='da-inventory'";
+    sqlx::query(update_checkpoint)
+        .bind(tenant)
+        .bind(Option::<i64>::None)
+        .execute(&mut c)
+        .await?;
+    anyhow::ensure!(matches!(run(&request).await, Err(Error::ReportCoverage)));
+    sqlx::query(update_checkpoint)
+        .bind(tenant)
+        .bind(checkpoint)
+        .execute(&mut c)
+        .await?;
     let through: i64 = sqlx::query_scalar(
         "SELECT through_position FROM rss_da.report_backups WHERE tenant_id=$1 AND backup=$2",
     )
@@ -78,7 +149,7 @@ pub(super) async fn verify(
     let mut issuer = sqlx::PgConnection::connect_with(&issuer_config.options()?).await?;
     let separated:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
         WHERE n.nspname IN ('rss_audit','rss_ledger','rss_observation') AND has_function_privilege('da_observation_maintenance',p.oid,'EXECUTE'))
-        AND NOT has_function_privilege('da_access','rss_da.approve_report_page(uuid,uuid,text,jsonb,bytea)','EXECUTE')
+        AND NOT has_function_privilege('da_access','rss_da.approve_report_page(uuid,uuid,text,jsonb,bytea,integer)','EXECUTE')
         AND NOT has_function_privilege('da_report_projection','rss_observation.retire(text,numeric)','EXECUTE')
         AND NOT has_column_privilege('da_report_projection','rss_da.report_retirements','retired_at','UPDATE')
         AND NOT has_function_privilege('da_access','rss_observation.reclaim(text,bigint,bigint,numeric,integer)','EXECUTE')").fetch_one(&mut c).await?;
@@ -92,7 +163,7 @@ pub(super) async fn verify(
             .fetch_one(&mut *tx)
             .await?;
         if independent_approval {
-            sqlx::query("SELECT rss_da.approve_report_page($1,$2,$3,$4,NULL)")
+            sqlx::query("SELECT rss_da.approve_report_page($1,$2,$3,$4,NULL,NULL)")
                 .bind(tenant)
                 .bind(operation)
                 .bind(xid)
@@ -144,6 +215,18 @@ pub(super) async fn verify(
     }
     writer.close().await?;
     issuer.close().await?;
+    // Perturb only the stored page in this fixture. Its canonical Audit fact still describes the original page.
+    sqlx::raw_sql("CREATE FUNCTION public.change_fixture_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.receipt=NEW.receipt||jsonb_build_object('reclaimed',-1); RETURN NEW; END $$;
+        CREATE TRIGGER change_fixture_receipt BEFORE INSERT ON rss_da.report_reclaim_pages FOR EACH ROW EXECUTE FUNCTION public.change_fixture_receipt()").execute(&mut c).await?;
+    anyhow::ensure!(run(&request).await.is_err());
+    sqlx::raw_sql("DROP TRIGGER change_fixture_receipt ON rss_da.report_reclaim_pages; DROP FUNCTION public.change_fixture_receipt()").execute(&mut c).await?;
+    let mut lock = c.begin().await?;
+    sqlx::query("LOCK TABLE rss_da.report_reclaim_approvals IN SHARE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let bounded = tokio::time::timeout(Duration::from_secs(8), run(&request)).await?;
+    anyhow::ensure!(matches!(bounded, Err(Error::Storage)));
+    lock.rollback().await?;
     let rolled_back:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM rss_da.report_reclaims WHERE operation=$1) AND NOT EXISTS(SELECT FROM rss_observation.batches WHERE tenant_id=$2 AND scope=$3 AND raw IS NULL)")
         .bind(operation).bind(tenant).bind(&scope).fetch_one(&mut c).await?;
     anyhow::ensure!(rolled_back);
@@ -185,6 +268,12 @@ pub(super) async fn verify(
     .fetch_one(&mut c)
     .await?;
     anyhow::ensure!(safe);
+    // Keep an unfinished operation in the next cold backup. Its original writer approvals are disposable.
+    resumed["operation_id"] = json!(Uuid::new_v4());
+    resumed["page"] = json!(1);
+    let first = run(&resumed).await?;
+    anyhow::ensure!(first["complete"] == false);
+    resumed["page"] = json!(2);
     c.close().await?;
-    Ok(())
+    Ok(resumed)
 }

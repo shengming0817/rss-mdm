@@ -116,22 +116,19 @@ impl Context {
     pub fn management_base(&self) -> String {
         format!("{}/api/v1/tenants/{}/da", self.browser_origin, self.tenant)
     }
-    pub async fn open(browser_origin: String) -> Result<Self> {
+    pub async fn open(browser_origin: String, ledger: bool) -> Result<Self> {
         let inputs: Inputs =
             serde_json::from_slice(&std::fs::read(std::env::var("RSS_MDM_T2_ENV")?)?)?;
         let operator = inputs.database("postgres").pool().await?;
         let tenant = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
         let management = Uuid::new_v4();
-        let audit_config = match std::env::var("RSS_MDM_T2_DA_AUDIT").as_deref() {
-            Ok("ledger") => {
-                let key_file = inputs.directory.join("da-audit-ledger.key");
-                rss_da_app::config::Audit::Ledger {
-                    key_id: "da-foundation".into(),
-                    key_file,
-                }
+        let audit_config = if ledger {
+            rss_da_app::config::Audit::Ledger {
+                key_id: "da-foundation".into(),
+                key_file: inputs.directory.join("da-audit-ledger.key"),
             }
-            Ok("plain") | Err(std::env::VarError::NotPresent) => rss_da_app::config::Audit::Plain,
-            _ => anyhow::bail!("unsupported DA test audit mode"),
+        } else {
+            rss_da_app::config::Audit::Plain
         };
         let host = installation::host(&inputs, tenant, management, audit_config.ledger())?;
         let binding = host.binding()?;

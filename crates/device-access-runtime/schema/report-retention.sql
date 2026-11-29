@@ -104,7 +104,8 @@ GRANT EXECUTE ON FUNCTION rss_da.retire_drained_report() TO da_report_projection
 -- by PostgreSQL; an abandoned grant cannot be redeemed by a later backend or transaction.
 CREATE TABLE rss_da.report_reclaim_approvals (
     tenant_id uuid NOT NULL, operation uuid NOT NULL, writer_xid xid8 NOT NULL,
-    request jsonb NOT NULL, audit_digest bytea CHECK(octet_length(audit_digest)=32),
+    request jsonb NOT NULL, audit_digest bytea CHECK(octet_length(audit_digest)=32), payload_bytes integer CHECK(payload_bytes>0),
+    CHECK ((audit_digest IS NULL)=(payload_bytes IS NULL)),
     PRIMARY KEY(tenant_id,operation)
 );
 ALTER TABLE rss_da.report_reclaim_approvals ENABLE ROW LEVEL SECURITY;
@@ -114,26 +115,27 @@ CREATE POLICY tenant ON rss_da.report_reclaim_approvals
     WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 REVOKE ALL ON rss_da.report_reclaim_approvals FROM PUBLIC;
 
-CREATE FUNCTION rss_da.approve_report_page(t uuid, op uuid, writer text, coordinates jsonb, witness bytea) RETURNS void
+CREATE FUNCTION rss_da.approve_report_page(t uuid, op uuid, writer text, coordinates jsonb, witness bytea, payload_size integer) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
     IF session_user<>'da_observation_maintenance' OR pg_xact_status(writer::xid8) IS DISTINCT FROM 'in progress'
        OR jsonb_typeof(coordinates)<>'array' OR jsonb_array_length(coordinates)<>10 OR coordinates->>0<>t::text
        OR coordinates->>2<>op::text THEN RAISE EXCEPTION USING ERRCODE='DA001',MESSAGE='invalid page approval'; END IF;
     PERFORM set_config('rss.tenant_id',t::text,true);
+    IF (witness IS NULL)<>(payload_size IS NULL) THEN RAISE EXCEPTION USING ERRCODE='DA001',MESSAGE='incomplete page witness'; END IF;
     IF witness IS NULL THEN
-        INSERT INTO rss_da.report_reclaim_approvals AS a VALUES(t,op,writer::xid8,coordinates,NULL)
-        ON CONFLICT(tenant_id,operation) DO UPDATE SET writer_xid=excluded.writer_xid,request=excluded.request,audit_digest=NULL
+        INSERT INTO rss_da.report_reclaim_approvals AS a VALUES(t,op,writer::xid8,coordinates,NULL,NULL)
+        ON CONFLICT(tenant_id,operation) DO UPDATE SET writer_xid=excluded.writer_xid,request=excluded.request,audit_digest=NULL,payload_bytes=NULL
         WHERE pg_xact_status(a.writer_xid) IS DISTINCT FROM 'in progress';
     ELSE
-        UPDATE rss_da.report_reclaim_approvals SET audit_digest=witness WHERE tenant_id=t AND operation=op
+        UPDATE rss_da.report_reclaim_approvals SET audit_digest=witness,payload_bytes=payload_size WHERE tenant_id=t AND operation=op
         AND writer_xid=writer::xid8 AND request=coordinates AND audit_digest IS NULL;
     END IF;
     IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='DA003',MESSAGE='page approval in conflict'; END IF;
 END $$;
-REVOKE ALL ON FUNCTION rss_da.approve_report_page(uuid,uuid,text,jsonb,bytea) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rss_da.approve_report_page(uuid,uuid,text,jsonb,bytea,integer) FROM PUBLIC;
 GRANT USAGE ON SCHEMA rss_da TO da_observation_maintenance;
-GRANT EXECUTE ON FUNCTION rss_da.approve_report_page(uuid,uuid,text,jsonb,bytea) TO da_observation_maintenance;
+GRANT EXECUTE ON FUNCTION rss_da.approve_report_page(uuid,uuid,text,jsonb,bytea,integer) TO da_observation_maintenance;
 
 -- One call settles one page. A retry must name the same operation, immutable inputs and page.
 CREATE FUNCTION rss_da.reclaim_report_page(t uuid, inst uuid, op uuid, proof uuid, digest text,
@@ -146,34 +148,43 @@ BEGIN
     IF t IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid
         OR page_size IS NULL OR page_size NOT BETWEEN 1 AND 1024 OR page_no IS NULL OR page_no<1
         OR op IS NULL OR op='00000000-0000-0000-0000-000000000000'::uuid THEN
-        RAISE EXCEPTION 'invalid report reclaim request';
+        RAISE EXCEPTION USING ERRCODE='DA005',MESSAGE='invalid report reclaim request';
     END IF;
     PERFORM rss_transactional_messaging.check_execution();
+    IF to_regclass('public.da_restore_operation') IS NOT NULL THEN
+        IF NOT (SELECT count(complete)=1 AND coalesce(bool_and(complete),false) FROM public.da_restore_operation) THEN
+            RAISE EXCEPTION USING ERRCODE='DA001',MESSAGE='cold restore incomplete';
+        END IF;
+    END IF;
     IF NOT EXISTS(SELECT FROM rss_da.report_reclaim_approvals WHERE tenant_id=t AND operation=op
         AND writer_xid=pg_current_xact_id() AND request=jsonb_build_array(t,inst,op,proof,digest,dev,reg,dataset,page_no,page_size)) THEN
         RAISE EXCEPTION USING ERRCODE='DA001',MESSAGE='independent page approval required';
     END IF;
-    SELECT * INTO STRICT b FROM rss_da.report_backups WHERE tenant_id=t AND backup=proof AND manifest=digest
+    SELECT * INTO b FROM rss_da.report_backups WHERE tenant_id=t AND backup=proof AND manifest=digest
         AND installation=inst AND target=decode(current_setting('rss.storage_target'),'hex')
         AND lineage=decode(current_setting('rss.storage_lineage'),'hex') AND storage_epoch=current_setting('rss.execution_epoch')::bigint;
-    SELECT * INTO STRICT r FROM rss_da.report_retirements WHERE tenant_id=t AND device=dev AND registration_epoch=reg
+    IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='DA004',MESSAGE='backup does not cover this installation'; END IF;
+    SELECT * INTO r FROM rss_da.report_retirements WHERE tenant_id=t AND device=dev AND registration_epoch=reg
         AND kind=dataset FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='DA005',MESSAGE='unknown report stream coordinates'; END IF;
     IF r.retired_at IS NULL OR r.delivered_sequence IS DISTINCT FROM r.final_sequence
         OR greatest(r.closed_at,r.delivered_at)+r.history_seconds>current_time_seconds THEN
         RAISE EXCEPTION USING ERRCODE='DA002',MESSAGE='report retention window open';
     END IF;
-    SELECT * INTO STRICT s FROM rss_observation.streams WHERE tenant_id=t AND object_id=dev::text||':'||dataset
+    SELECT * INTO s FROM rss_observation.streams WHERE tenant_id=t AND object_id=dev::text||':'||dataset
         AND registration_id=reg::text AND source_id=inst::text AND dataset_id=dataset AND epoch_id=reg::text
         AND retired AND activation_revision=r.stream_revision;
-    SELECT log_position,received_at INTO STRICT actual,received FROM rss_observation.batches WHERE tenant_id=t AND scope=s.scope
+    IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='DA005',MESSAGE='unknown retired observation stream'; END IF;
+    SELECT log_position,received_at INTO actual,received FROM rss_observation.batches WHERE tenant_id=t AND scope=s.scope
         AND batch_id=r.final_sequence::text AND applicable;
+    IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='DA004',MESSAGE='final report missing'; END IF;
     IF received+(s.policy::jsonb->>'retrySeconds')::numeric+(s.policy::jsonb->>'safetySeconds')::numeric>current_time_seconds THEN
         RAISE EXCEPTION USING ERRCODE='DA002',MESSAGE='report safety window open';
     END IF;
-    SELECT position INTO STRICT checkpoint FROM rss_projection.checkpoints WHERE tenant_id=t
+    SELECT position INTO checkpoint FROM rss_projection.checkpoints WHERE tenant_id=t
         AND source_id='da.observation.v1' AND projection_id='da-inventory' AND generation='da-report-assets-v1'
         AND NOT replay AND definition_identity=b.definition FOR SHARE;
-    IF actual>b.through_position OR checkpoint IS NULL OR actual>checkpoint OR EXISTS (
+    IF NOT FOUND OR actual>b.through_position OR checkpoint IS NULL OR actual>checkpoint OR EXISTS (
         SELECT FROM rss_projection.checkpoints WHERE tenant_id=t AND source_id='da.observation.v1'
         AND (projection_id,generation)<>('da-inventory','da-report-assets-v1')) THEN
         RAISE EXCEPTION USING ERRCODE='DA004',MESSAGE='protected projection coverage incomplete';
@@ -182,7 +193,8 @@ BEGIN
         INSERT INTO rss_da.report_reclaims(tenant_id,operation,backup,device,registration_epoch,kind,page_limit,cutoff,through_position)
         VALUES(t,op,proof,dev,reg,dataset,page_size,current_time_seconds,actual) ON CONFLICT DO NOTHING;
     END IF;
-    SELECT * INTO STRICT job FROM rss_da.report_reclaims WHERE tenant_id=t AND operation=op FOR UPDATE;
+    SELECT * INTO job FROM rss_da.report_reclaims WHERE tenant_id=t AND operation=op FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='DA003',MESSAGE='unknown operation for this page'; END IF;
     IF (job.backup,job.device,job.registration_epoch,job.kind,job.page_limit,job.through_position)
         IS DISTINCT FROM (proof,dev,reg,dataset,page_size,actual) THEN RAISE EXCEPTION USING ERRCODE='DA003',MESSAGE='report operation conflict'; END IF;
     IF page_no<=job.pages THEN
@@ -211,11 +223,15 @@ BEGIN
     SELECT r.* INTO a FROM rss_audit.records r JOIN rss_da.report_reclaim_approvals w
         ON w.tenant_id=r.tenant_id AND w.operation=NEW.operation AND w.writer_xid=pg_current_xact_id()
             AND w.audit_digest=sha256(r.canonical)
-        WHERE r.tenant_id=NEW.tenant_id AND r.source_id='da.business'
+        WHERE r.xmin=pg_current_xact_id()::xid
+          AND w.payload_bytes BETWEEN 1 AND octet_length(r.canonical)-4
+          AND substring(r.canonical FROM octet_length(r.canonical)-w.payload_bytes-3 FOR 4)=int4send(w.payload_bytes)
+          AND (convert_from(substring(r.canonical FROM octet_length(r.canonical)-w.payload_bytes+1),'UTF8')::jsonb->'details')=NEW.receipt
+          AND r.tenant_id=NEW.tenant_id AND r.source_id='da.business'
             AND r.event_id='e-'||encode(sha256(convert_to(NEW.audit_key,'UTF8')),'hex');
     IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='DA001',MESSAGE='missing approved page audit'; END IF;
     IF to_regnamespace('rss_ledger') IS NOT NULL THEN
-        SELECT EXISTS(SELECT FROM rss_ledger.entries WHERE tenant_id=a.tenant_id AND chain_id='rss.audit.v1'
+        SELECT EXISTS(SELECT FROM rss_ledger.entries WHERE xmin=pg_current_xact_id()::xid AND tenant_id=a.tenant_id AND chain_id='rss.audit.v1'
             AND seq=a.ledger_sequence AND record_id='v1:'||a.source_id||':'||a.event_id AND payload=a.canonical) INTO linked;
         IF NOT linked THEN RAISE EXCEPTION USING ERRCODE='DA001',MESSAGE='missing page audit ledger entry'; END IF;
     END IF;

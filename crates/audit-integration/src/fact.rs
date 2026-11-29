@@ -190,6 +190,10 @@ impl Fact {
         self.payload = serde_json::to_vec(&payload).map_err(|_| InvalidFact::Payload)?;
         Ok(self)
     }
+    /// Byte length of the product JSON payload included in the canonical Audit V1 event.
+    pub fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
     pub fn identity(&self) -> &RecordIdentity {
         &self.identity
     }

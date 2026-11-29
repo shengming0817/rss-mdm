@@ -328,6 +328,13 @@ MODULES = {
 SUPPORT = ('apps/server/tests/support/authority.rs',)
 
 
+# A separate binary gives Ledger its own installation, discovery and result receipt.
+MODULES['device_access.report_retention_ledger'] = {
+    **MODULES['device_access.foundation'],
+    'target': 'report_retention_ledger',
+}
+
+
 def affected(paths):
     return sorted(name for name, module in MODULES.items()
                   if any(any(fnmatchcase(path, pattern) for pattern in module['inputs'] + SUPPORT)

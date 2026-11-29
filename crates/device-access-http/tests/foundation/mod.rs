@@ -35,7 +35,7 @@ async fn independent_registration_and_rolling_configuration_trust() -> Result<()
     let protocol = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let browser_origin = format!("https://localhost:{}", browser.local_addr()?.port());
     let device_origin = format!("https://localhost:{}", protocol.local_addr()?.port());
-    let mut c = Context::open(browser_origin).await?;
+    let mut c = Context::open(browser_origin, crate::LEDGER).await?;
     let result = Box::pin(installed_journey(&c, browser, protocol, device_origin)).await;
     match c.oidc.take() {
         Some(provider) => provider.finish(result).await,
@@ -720,6 +720,7 @@ async fn installed_journey(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await??;
+    retention::bounded_retirement(c).await?;
     let (fresh, fresh_peer) = activate_grant(
         &material,
         &client,
