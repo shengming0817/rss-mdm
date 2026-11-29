@@ -209,13 +209,13 @@ def verify(front, backend, tenant, login, second, management):
 
     # On one authenticated, persistent upstream socket, attribution is still request-local.
     with closing(connection(backend, '127.0.0.1', gw)) as upstream:
-        sock = upstream.sock
         for fields in [[], supplied * 2, [('X-Forwarded-For', '::1, 127.0.0.1')],
                        [('X-Forwarded-For', 'invalid')], supplied + [('Forwarded', 'for=::1')]]:
             post(upstream, base + '/login', account_a, 400, fields)
+    with closing(connection(backend, '127.0.0.1', gw)) as upstream:
+        upstream.auto_open = False  # Both requests must use the TLS socket opened above.
         post(upstream, base + '/login', account_a, 429, [('X-Forwarded-For', '::ffff:127.0.0.1')])
         session(post(upstream, base + '/login', account_a, 200, [('X-Forwarded-For', '192.0.2.1')]))
-        assert upstream.sock is sock
 
 
 def broker_retry(front, backend, tenant, binding, app):

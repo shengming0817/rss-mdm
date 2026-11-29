@@ -41,12 +41,14 @@ pub(crate) fn network_routes()
     .assemble()
 }
 async fn read_networks(
+    axum::extract::Path(_tenant): axum::extract::Path<uuid::Uuid>,
     State(s): State<Arc<crate::browser::Services>>,
     Extension(auth): Extension<RequestAuth>,
 ) -> Result<Json<NetworkPolicy>, Error> {
     Ok(Json(s.authorization.network_policy(&auth.proof).await?))
 }
 async fn update_networks(
+    axum::extract::Path(_tenant): axum::extract::Path<uuid::Uuid>,
     State(s): State<Arc<crate::browser::Services>>,
     Extension(auth): Extension<RequestAuth>,
     Extension(audit): Extension<RequestAudit>,
