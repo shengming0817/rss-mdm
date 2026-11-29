@@ -159,11 +159,15 @@ pub(super) async fn broker(
     runtime["identity_policy"]["source_window_seconds"] = 6.into();
     let front = c.browser_origin.rsplit_once(':').unwrap().1.parse()?;
     let directory = &material.directory;
+    let purpose = serde_json::to_value(
+        rss_identity_postgres::platform::PlatformPurpose::EnterpriseRp(app.clone()),
+    )?;
     let challenges = || {
         sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM identity_authority.platform_challenges WHERE tenant_id=$1",
+            "SELECT count(*) FROM identity_authority.platform_challenges WHERE tenant_id=$1 AND purpose=$2",
         )
         .bind(binding.tenant)
+        .bind(&purpose)
         .fetch_one(&c.operator)
     };
     let before = challenges().await?;
@@ -182,7 +186,7 @@ pub(super) async fn broker(
         .await
     })
     .await?;
-    // One Platform SSO start, one independent Broker start, and one challenge for both retries.
-    assert_eq!(challenges().await? - before, 3);
+    // One independent Broker start, and exactly one challenge for both retries.
+    assert_eq!(challenges().await? - before, 2);
     Ok(())
 }

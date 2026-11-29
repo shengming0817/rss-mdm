@@ -226,13 +226,16 @@ impl Service {
             "enterprise_broker_prepare",
             rss_mdm_audit_integration::AuditIntent::Management,
         );
-        self.write(audit, (input, browser, client, admission, audit), |ctx, c| Box::pin(async move {
+        let key = format!(
+            "device-access:broker-prepare:{}:{}",
+            input.operation_id,
+            audit.request_id()
+        );
+        self.write_keyed(&self.audit, audit, Some(key), (input, browser, client, admission, audit),
+            |_, _| Box::pin(async { Ok(()) }), |ctx, c| Box::pin(async move {
             let (input, browser, client, admission, audit) = ctx;
             let tenant = tenant(audit.binding()?)?;
-            // Serialize first creation as well as reclaims, including the tenant capacity check.
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,3092))")
-                .bind(format!("da.broker.prepare:{tenant}"))
-                .execute(&mut *c).await.map_err(db)?;
+            // write_keyed already holds the registration admission lock for this tenant.
             let now = rss_mdm_webhook_service::events::now_on(c).await.map_err(|_| Error::Storage)?;
             match load(c, tenant, input.operation_id, true).await {
                 Ok((mut old, _)) => {
@@ -296,28 +299,39 @@ impl Service {
             "enterprise_broker_rate_limited",
             rss_mdm_audit_integration::AuditIntent::Management,
         );
-        self.write(audit, (id, browser, delay, audit), |ctx, c| {
-            Box::pin(async move {
-                let (id, browser, delay, audit) = ctx;
-                let (mut operation, _) = load(c, tenant(audit.binding()?)?, *id, true).await?;
-                browser_matches(&operation, browser)?;
-                let now = rss_mdm_webhook_service::events::now_on(c)
-                    .await
-                    .map_err(|_| Error::Storage)?;
-                if terminal_phase(&operation, now) != wire::Phase::Preparing {
-                    return Err(Error::Conflict);
-                }
-                let retry_at = now + i64::from(delay.get());
-                operation.phase = wire::Phase::Retryable;
-                operation.retry_at = Some(retry_at);
-                operation.expires_at = retry_at + PREPARATION_SECONDS;
-                save(c, &operation, None).await?;
-                Ok(AuditedChange {
-                    value: (),
-                    replay: false,
+        let key = format!(
+            "device-access:broker-rate-limited:{id}:{}",
+            audit.request_id()
+        );
+        self.write_keyed(
+            &self.audit,
+            audit,
+            Some(key),
+            (id, browser, delay, audit),
+            |_, _| Box::pin(async { Ok(()) }),
+            |ctx, c| {
+                Box::pin(async move {
+                    let (id, browser, delay, audit) = ctx;
+                    let (mut operation, _) = load(c, tenant(audit.binding()?)?, *id, true).await?;
+                    browser_matches(&operation, browser)?;
+                    let now = rss_mdm_webhook_service::events::now_on(c)
+                        .await
+                        .map_err(|_| Error::Storage)?;
+                    if terminal_phase(&operation, now) != wire::Phase::Preparing {
+                        return Err(Error::Conflict);
+                    }
+                    let retry_at = now + i64::from(delay.get());
+                    operation.phase = wire::Phase::Retryable;
+                    operation.retry_at = Some(retry_at);
+                    operation.expires_at = retry_at + PREPARATION_SECONDS;
+                    save(c, &operation, None).await?;
+                    Ok(AuditedChange {
+                        value: (),
+                        replay: false,
+                    })
                 })
-            })
-        })
+            },
+        )
         .await
     }
     pub async fn broker_attach_challenge(
