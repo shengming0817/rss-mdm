@@ -122,10 +122,9 @@ impl Context {
         let operator = inputs.database("postgres").pool().await?;
         let tenant = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
         let management = Uuid::new_v4();
-        let audit = match std::env::var("RSS_MDM_T2_DA_AUDIT").as_deref() {
+        let audit_config = match std::env::var("RSS_MDM_T2_DA_AUDIT").as_deref() {
             Ok("ledger") => {
                 let key_file = inputs.directory.join("da-audit-ledger.key");
-                super::host::private(&key_file, &[29; 32])?;
                 rss_da_app::config::Audit::Ledger {
                     key_id: "da-foundation".into(),
                     key_file,
@@ -134,7 +133,7 @@ impl Context {
             Ok("plain") | Err(std::env::VarError::NotPresent) => rss_da_app::config::Audit::Plain,
             _ => anyhow::bail!("unsupported DA test audit mode"),
         };
-        let host = installation::host(&inputs, tenant, management, audit.ledger())?;
+        let host = installation::host(&inputs, tenant, management, audit_config.ledger())?;
         let binding = host.binding()?;
         // Interrupt the real unit executor after Observation commits, before Projection can start.
         sqlx::query("CREATE SCHEMA rss_projection")
@@ -234,7 +233,7 @@ impl Context {
         let audit = Arc::new(
             rss_mdm_audit_integration::AuditStore::new(
                 audit_pool.clone(),
-                audit.integrity()?,
+                audit_config.integrity()?,
                 runtime.clone(),
                 binding,
                 &budget.control(),
@@ -265,7 +264,7 @@ impl Context {
             rss_identity_postgres::AuthorityConfig::new(
                 rss_identity_core::InstanceId::parse(&inputs.installation.instance_id)?,
                 rss_identity_core::session::SessionPolicy::new(900, 14400)?,
-                audit.integrity()?,
+                audit_config.integrity()?,
                 rss_mdm_audit_integration::budget::write_budget(4)?,
             )?
             .with_platform(platform.clone()),
@@ -296,7 +295,7 @@ impl Context {
             oidc: Default::default(),
             platform,
             business: std::sync::OnceLock::new(),
-            audit,
+            audit: audit_config,
             proof_audit,
             authority,
             authorization,

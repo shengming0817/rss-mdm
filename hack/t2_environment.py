@@ -62,7 +62,7 @@ def prepared(root, modules, binary, command, resources):
         for role, password in role_passwords.items():
             private(directory / (role + '-password'), password)
         private(directory / 'runtime-password', 'runtime-fixture')
-        for name, value in [('native.key', 17), ('fingerprint.key', 19)]:
+        for name, value in [('native.key', 17), ('fingerprint.key', 19), ('da-audit-ledger.key', 29)]:
             path = directory / name
             if not path.exists():
                 path.write_bytes(bytes([value]) * 32)
