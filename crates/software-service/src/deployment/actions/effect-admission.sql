@@ -10,7 +10,7 @@ WITH wanted AS (
 ), observations AS (
     SELECT r.*, r.software_effect=$2 AS same_plan,
            r.software_effect->'intent'=$2::jsonb->'intent' AS same_intent,
-           EXISTS (SELECT FROM wanted WHERE r.software_effect->'packages' @> jsonb_build_array(family)) AS overlaps,
+           EXISTS (SELECT FROM wanted WHERE r.software_effect->'packages' @> jsonb_build_array(family)) AS shares_family,
            EXISTS (SELECT FROM wanted, jsonb_array_elements(r.software_effect->'packages') seen
                    WHERE seen @> family AND seen<>package) AS changed_package
     FROM effects r
@@ -25,7 +25,7 @@ WITH wanted AS (
                             AND software_effect->'packages' @> ($2::jsonb->'packages')) AS covers,
            result->>'effect'='verified' AS verified,
            bool_or(result->>'effect'<>'verified' OR NOT same_intent OR
-                   (NOT same_plan AND (NOT overlaps OR changed_package))) OVER
+                   (NOT same_plan AND (NOT shares_family OR changed_package))) OVER
              (ORDER BY (result->>'effectObservedAt')::bigint DESC,(result->>'effectReceivedAt')::bigint DESC NULLS LAST,
                        created_at DESC,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS superseded,
            (result->>'effectObservedAt')::bigint AS observed, (result->>'effectReceivedAt')::bigint AS received, created_at
