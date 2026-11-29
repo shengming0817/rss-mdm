@@ -161,6 +161,10 @@ fn backend<'a>(
     }
     Ok(c)
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the typed broker signature includes the verified client address, tenant, execution context and browser credentials"
+)]
 async fn begin(
     Extension(address): Extension<rss_mdm_identity_http::ClientAddress>,
     Path(_tenant): Path<Uuid>,
