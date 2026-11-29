@@ -143,7 +143,7 @@ impl Effect {
             plan.update(Sha256::digest(crate::deployment::checked_input(
                 serde_json::to_vec(&step_target),
             )?));
-            if let Some(id) = package_identity(&step.action) {
+            if let Some((id, covers_step)) = package_identity(&step.action.behavior) {
                 let version = crate::preparation::evidence::detected_version(&step.action);
                 complete &= step_target == target
                     && !packages.iter().any(|known| {
@@ -151,12 +151,7 @@ impl Effect {
                             && known.target == step_target
                             && known.version != version
                     });
-                if let wire::SoftwareTaskBehavior::Msix(msix) = &step.action.behavior {
-                    complete &= matches!(
-                        msix.container,
-                        wire::SoftwareTaskMsixContainer::Package { .. }
-                    ) && msix.dependencies.is_empty();
-                }
+                complete &= covers_step;
                 packages.push(PackageEffect {
                     identity: id,
                     version,
@@ -187,25 +182,62 @@ impl Effect {
     }
 }
 
-fn package_identity(action: &wire::SoftwareTaskAction) -> Option<String> {
+fn package_identity(behavior: &wire::SoftwareTaskBehavior) -> Option<(String, bool)> {
     use wire::{SoftwareTaskBehavior as B, SoftwareTaskDetection as D};
-    match &action.behavior {
+    match behavior {
         B::Msi(v) => match &v.detect {
             D::MsiProduct { product_code, .. } => {
                 Uuid::parse_str(product_code.trim_matches(['{', '}']))
                     .ok()
-                    .map(|id| format!("msi:{id}"))
+                    .map(|id| (format!("msi:{id}"), true))
             }
             _ => None,
         },
         B::Pkg(v) => match &v.detect {
-            D::PkgReceipt { receipt, .. } => Some(format!("pkg:{receipt}")),
+            D::PkgReceipt { receipt, .. } => Some((format!("pkg:{receipt}"), true)),
             _ => None,
         },
-        B::Msix(v) => Some(format!(
-            "msix:{}",
-            crate::deployment::identity::family(&v.identity.name, &v.identity.publisher)
+        B::Msix(v) => Some((
+            format!(
+                "msix:{}",
+                crate::deployment::identity::family(&v.identity.name, &v.identity.publisher)
+            ),
+            matches!(v.container, wire::SoftwareTaskMsixContainer::Package { .. })
+                && v.dependencies.is_empty(),
         )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn msix_family_matches_conflicts_but_only_a_single_package_proves_the_whole_step() {
+        let identity = json!({"name":"Acme.Editor","publisher":"CN=Acme","version":[1,0,0,0],"architecture":"x86_64","resourceId":""});
+        let package = json!({"kind":"package","installer":"installer"});
+        let mut resource = identity.clone();
+        resource["resourceId"] = json!("en");
+        let bundle = json!({"kind":"bundle","installer":"installer","members":[
+            {"path":"app.msix","identity":identity,"length":3,"sha256":vec![1;32]},
+            {"path":"resources.msix","identity":resource,"length":3,"sha256":vec![2;32]}]});
+        let family = crate::deployment::identity::family("Acme.Editor", "CN=Acme");
+        for (container, dependencies, complete) in [
+            (package.clone(), json!([]), true),
+            (bundle, json!([]), false),
+            (package, json!([identity]), false),
+        ] {
+            let behavior=serde_json::from_value(json!({"kind":"msix","container":container,"identity":identity,
+                "dependencies":dependencies,"deployment":{"kind":"device_provisioning"},"minimumOs":[10,0,19041,0],
+                "requireSideload":true,"allowUnsigned":false,"uninstall":true,"upgrade":"in_place",
+                "invocation":{"runAs":"system","arguments":[],"environment":{},"timeoutSeconds":60,"outputBytes":4096,
+                "exitCodes":{"success":[0],"reboot":[]}}})).unwrap();
+            assert_eq!(
+                package_identity(&behavior),
+                Some((format!("msix:{family}"), complete))
+            );
+        }
     }
 }

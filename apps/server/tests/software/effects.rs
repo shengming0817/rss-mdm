@@ -1,5 +1,6 @@
 //! Software admission consumes authenticated endpoint and Device-owned association evidence.
 use super::*;
+use anyhow::Context as _;
 
 pub(super) async fn project_pair(
     c: &Context,
@@ -57,7 +58,9 @@ pub(super) async fn assert_verified(
     policy: Uuid,
     target: &owner::Target,
 ) -> Result<()> {
-    let result = accept(c, a, policy, target, Uuid::new_v4()).await?;
+    let result = accept(c, a, policy, target, Uuid::new_v4())
+        .await
+        .context("evaluate recorded software effect")?;
     anyhow::ensure!(
         matches!(&result,w::PolicyEventDecision::NoChange{reason} if reason=="software_verified"),
         "expected verified effect, got {result:?}"
@@ -113,10 +116,12 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
         .service
         .accept_action_dispatch(c.execution(), id, fingerprint)
         .await?;
-    recover_run(&c, &a, id).await?;
+    recover_run(&c, &a, id)
+        .await
+        .context("create Windows software operation")?;
     let mut tx = command::seed_transaction(&c).await?;
     // Start at the Windows channel's authenticated receipt boundary and exercise the real effect reader.
-    sqlx::query("UPDATE rss_device_command.commands SET status='received',published_at=queued_at,received_at=queued_at,version=version+1 WHERE tenant_id=$1::uuid AND command_id=$2")
+    sqlx::query("UPDATE rss_device_command.commands SET status='received',published_at=queued_at,received_at=queued_at,version=3 WHERE tenant_id=$1::uuid AND command_id=$2 AND status='queued'")
         .bind(c.tenant.to_string()).bind(id.to_string()).execute(&mut *tx).await?;
     let device = native.device;
     let credential: Uuid = sqlx::query_scalar(
@@ -146,7 +151,9 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
             .bind(c.tenant.to_string()).bind(attempt).bind(cmd).bind(uri).bind(a.resources.protection.seal_bytes(value.as_bytes(),&key)?).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    recover_run(&c, &a, id).await?;
+    recover_run(&c, &a, id)
+        .await
+        .context("read back authenticated Windows MSI status and version")?;
     assert_verified(&c, &a, ap, &agent).await?;
     assert_verified(&c, &a, mp, &native).await?;
     assert_eq!(count(&c).await?, 1);

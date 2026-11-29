@@ -57,7 +57,7 @@ pub enum Invocation {
 }
 
 pub enum Preparation {
-    Ready(Slot),
+    Ready(Box<Slot>),
     Satisfied(Uuid),
     Waiting(std::time::Duration),
     NotEligible,
@@ -71,10 +71,6 @@ pub struct Slot {
     pub association: Option<crate::deployment::scope::EffectAssociation>,
     pub steps: Vec<rss_mdm_agent_wire::runtime::SoftwareTaskStep>,
 }
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "one effect-fence decision covers associated endpoints and both software channels"
-)]
 pub(crate) async fn slot_in(
     service: &crate::deployment::transactions::Transactions,
     tx: &mut PgTransaction<'_>,
@@ -289,14 +285,14 @@ pub(crate) async fn slot_in(
     if exists {
         return Ok(Preparation::NotEligible);
     }
-    Ok(Preparation::Ready(Slot {
+    Ok(Preparation::Ready(Box::new(Slot {
         occurrence,
         available,
         deadline,
         effect,
         association,
         steps: prepared,
-    }))
+    })))
 }
 pub async fn persist_effect_in(
     tx: &mut PgTransaction<'_>,

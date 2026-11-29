@@ -695,43 +695,32 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
         confirmed: true,
         parameters: Default::default(),
     };
-    let request = audit(&c);
-    let accepted = owner::Transaction::run(
-        &a.resources.storage.audit,
-        &a.resources.storage.runtime,
-        c.execution(),
-        &request,
-        (&a.software.service, &principal, &input, &request),
-        |(service, p, input, audit), tx| {
-            Box::pin(async move {
-                service
-                    .invoke_self_service_in(tx, p, None, input, audit)
-                    .await
-            })
-        },
-    )
-    .await?;
-    request.finalize(None);
-    let accepted: w::SelfServiceAccepted = serde_json::from_value(accepted)?;
-    assert_eq!(count(&c).await?, 1);
-    let invocation: Value = sqlx::query_scalar("SELECT invocation FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(accepted.run_id).fetch_one(&c.operator).await?;
-    assert_eq!(invocation["pending_scope"], json!(scope));
-    for ready in [false, true] {
-        if ready {
-            sqlx::query(
-                "UPDATE mdm_scope.scopes SET resolution=$3 WHERE tenant_id=$1::uuid AND id=$2",
-            )
-            .bind(c.tenant.to_string())
-            .bind(scope)
-            .bind(resolution)
-            .execute(&c.operator)
-            .await?;
-        }
+    let invoke = async |input: &w::SelfServiceInvoke| -> Result<w::SelfServiceAccepted> {
+        let request = audit(&c);
+        let accepted = owner::Transaction::run(
+            &a.resources.storage.audit,
+            &a.resources.storage.runtime,
+            c.execution(),
+            &request,
+            (&a.software.service, &principal, input, &request),
+            |(service, p, input, audit), tx| {
+                Box::pin(async move {
+                    service
+                        .invoke_self_service_in(tx, p, None, input, audit)
+                        .await
+                })
+            },
+        )
+        .await?;
+        request.finalize(None);
+        Ok(serde_json::from_value(accepted)?)
+    };
+    let offer = async |run_id: Uuid| -> Result<bool> {
         let claim = w::TaskClaimRequest::new(Uuid::new_v4(), vec![], context())?;
         let request = audit(&c);
         request.owned_operation(
             rss_mdm_audit_integration::operation::OperationOwner::SoftwareAction,
-            accepted.run_id,
+            run_id,
             "agent_claim",
             AuditIntent::Management,
         );
@@ -750,7 +739,7 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
             |(service, store, p, claim, audit), tx| {
                 Box::pin(async move {
                     if let Some((_, fact, _)) = service
-                        .agent_offer_one_in(tx, p, claim, accepted.run_id, Uuid::new_v4(), audit)
+                        .agent_offer_one_in(tx, p, claim, run_id, Uuid::new_v4(), audit)
                         .await?
                     {
                         store.append_in(tx, &fact).await?;
@@ -763,11 +752,94 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
         )
         .await?;
         request.finalize(None);
+
+        Ok(offered)
+    };
+    let accepted = invoke(&input).await?;
+    assert_eq!(count(&c).await?, 1);
+    let invocation: Value = sqlx::query_scalar("SELECT invocation FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(accepted.run_id).fetch_one(&c.operator).await?;
+    assert_eq!(invocation["pending_scope"], json!(scope));
+    for ready in [false, true] {
+        if ready {
+            sqlx::query(
+                "UPDATE mdm_scope.scopes SET resolution=$3 WHERE tenant_id=$1::uuid AND id=$2",
+            )
+            .bind(c.tenant.to_string())
+            .bind(scope)
+            .bind(resolution)
+            .execute(&c.operator)
+            .await?;
+        }
+        let offered = offer(accepted.run_id).await?;
         assert_eq!(
             offered, ready,
             "only the current published main Scope may admit the offer"
         );
     }
+    // The initial request verifies installation. A second request admitted without software capability
+    // must settle from that evidence when capability returns, before issuing its own attempt.
+    verified(&c, &a, &resource, accepted.run_id).await?;
+    let capabilities: String = sqlx::query_scalar(
+        "SELECT capabilities FROM mdm_agent.bindings WHERE tenant_id=$1::uuid AND device=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(principal.device().into_uuid())
+    .fetch_one(&c.operator)
+    .await?;
+    let set_capabilities = async |caps: &str| -> Result<()> {
+        let mut tx = command::seed_transaction(&c).await?;
+        sqlx::query(
+            "UPDATE mdm_agent.bindings SET capabilities=$3 WHERE tenant_id=$1::uuid AND device=$2",
+        )
+        .bind(c.tenant.to_string())
+        .bind(principal.device().into_uuid())
+        .bind(caps)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    };
+    set_capabilities(&serde_json::to_string(&[
+        w::Capability::InventoryCollectionV1,
+        w::Capability::TaskExecuteV1,
+        w::Capability::SoftwareMsiUserV1,
+    ])?)
+    .await?;
+    let next = invoke(&w::SelfServiceInvoke {
+        operation_id: Uuid::new_v4(),
+        ..input
+    })
+    .await?;
+    set_capabilities(&capabilities).await?;
+    assert!(!offer(next.run_id).await?);
+    let (attempts,source):(i64,Option<Uuid>)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm_agent.task_attempts WHERE tenant_id=r.tenant_id AND run=r.id),(invocation->>'satisfied_by')::uuid FROM mdm_software_deployment.action_runs r WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(next.run_id).fetch_one(&c.operator).await?;
+    assert_eq!((attempts, source), (0, Some(accepted.run_id)));
+    let request = audit(&c);
+    let status = owner::Transaction::run(
+        &a.resources.storage.audit,
+        &a.resources.storage.runtime,
+        c.execution(),
+        &request,
+        (&a.software.service, &principal, &request),
+        |(service, p, audit), tx| {
+            Box::pin(async move {
+                let actor = format!("self-service:device:{}", p.device());
+                service
+                    .self_service_status_in(tx, p, None, &actor, next.request_id, audit)
+                    .await
+            })
+        },
+    )
+    .await?
+    .expect("accepted self-service request");
+    request.finalize(None);
+    assert!(matches!(
+        status.result,
+        Some(w::SelfServiceResult::Software {
+            effect: w::SelfServiceSoftwareEffect::Verified
+        })
+    ));
     Fixture::close(a).await?;
     c.close().await;
     Ok(())

@@ -200,7 +200,16 @@ async fn command_receipt_matches_device_and_user_without_inventing_os_effect() -
         ("UDID", native_udid.into()),
         ("Status", "Idle".into()),
     ]))?;
-    assert!(manage(&d, &apple, &p, &c, idle).await?.is_empty());
+    // Idle may return an independent inventory query. Only this operation is fenced by its relay.
+    manage(&d, &apple, &p, &c, idle).await?;
+    let premature: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(operation)
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(premature, 0);
     let claims = a
         .service
         .claim_relay(c.execution(), std::num::NonZeroUsize::MIN)
