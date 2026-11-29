@@ -747,7 +747,7 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
     .await?;
     let next = invoke(&w::SelfServiceInvoke {
         operation_id: Uuid::new_v4(),
-        ..input
+        ..input.clone()
     })
     .await?;
     // A previously accepted request with withdrawn source evidence cannot borrow another Run.
