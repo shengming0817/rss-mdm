@@ -13,6 +13,57 @@ use rss_mdm_http_contract::{
 };
 use std::sync::Arc;
 type Body<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
+use rss_mdm_authorization_service::network_policy::{NetworkChange, NetworkPolicy};
+
+pub(crate) const NETWORK_POLICY_PATH: &str = "/api-access/network-policy";
+
+pub(crate) fn network_routes()
+-> Router<Arc<crate::browser::Services>, impl rss_mdm_http_contract::module::Declaration + use<>> {
+    rss_mdm_http_contract::route_module! {struct Networks for [Browser]{read,update}}
+    Networks {
+        read: Route::new(
+            NETWORK_POLICY_PATH,
+            rss_mdm_http_contract::routing::get(
+                read_networks,
+                &catalog::API_NETWORK_POLICY,
+                &[Operation::Get],
+            ),
+        ),
+        update: Route::new(
+            NETWORK_POLICY_PATH,
+            put(
+                update_networks,
+                &catalog::API_NETWORK_POLICY,
+                &[Operation::Update],
+            ),
+        ),
+    }
+    .assemble()
+}
+async fn read_networks(
+    State(s): State<Arc<crate::browser::Services>>,
+    Extension(auth): Extension<RequestAuth>,
+) -> Result<Json<NetworkPolicy>, Error> {
+    Ok(Json(s.authorization.network_policy(&auth.proof).await?))
+}
+async fn update_networks(
+    State(s): State<Arc<crate::browser::Services>>,
+    Extension(auth): Extension<RequestAuth>,
+    Extension(audit): Extension<RequestAudit>,
+    body: Body<NetworkChange>,
+) -> Result<Json<NetworkPolicy>, Error> {
+    let change = body.map_err(Error::from)?.0;
+    Ok(Json(
+        rss_mdm_authorization_service::network_policy::change_network_policy(
+            &s.audit,
+            &auth.proof,
+            change,
+            &audit,
+        )
+        .await?,
+    ))
+}
+
 pub fn routes() -> Router<Arc<Services>, impl rss_mdm_http_contract::module::Declaration + use<>> {
     rss_mdm_http_contract::route_module! {struct Administration for [Browser]{configuration,configuration_step_up,delivery,step_up}}
     Administration {

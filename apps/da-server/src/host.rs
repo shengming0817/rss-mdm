@@ -647,15 +647,14 @@ pub async fn assemble(
         requests: Arc::new(tokio::sync::Semaphore::new(32)),
     });
 
-    let identity_routes =
-        http::identity::routes(Some(&state.identity), state.identity.federation.is_some())
-            .route_layer(axum::middleware::from_fn_with_state(
-                IdentityExecution {
-                    installation: config.installation.clone(),
-                    rp: compiled.identity.rp,
-                },
-                identity_execution,
-            ));
+    let identity_routes = http::identity::routes(Some(&state), state.identity.federation.is_some())
+        .route_layer(axum::middleware::from_fn_with_state(
+            IdentityExecution {
+                installation: config.installation.clone(),
+                rp: compiled.identity.rp,
+            },
+            identity_execution,
+        ));
     let browser = http::browser::with_identity(Some(&state), identity_routes);
 
     let browser_requests = state.requests.clone();

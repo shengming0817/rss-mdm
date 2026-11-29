@@ -31,8 +31,9 @@ pub struct Services {
 pub fn router(state: Option<&Arc<Services>>) -> Router<(), impl Declaration + use<>> {
     let business = state.map(|s| s.business.clone());
     let platform = state.map(|s| s.platform.clone());
-    rss_mdm_http_contract::route_module! {struct Management for [Browser]{access [optional],administration,pki}}
+    rss_mdm_http_contract::route_module! {struct Management for [Browser]{access [optional],administration,pki,networks}}
     let management = Management {
+        networks: crate::administration::network_routes().bind_with(state, Arc::clone),
         access: crate::device_access::mount(business.clone(), true),
         administration: crate::administration::routes().bind_with(business.as_ref(), Arc::clone),
         pki: crate::pki::routes().bind_with(state.map(|s| &s.pki), Arc::clone),
@@ -234,6 +235,13 @@ async fn authenticate_request(
         .await
         .map(|(session, _)| session)
     };
+    let management_tenant = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|p| {
+            p.as_str().strip_prefix("/api/v1/tenants/{tenant}")
+                == Some(crate::administration::NETWORK_POLICY_PATH)
+        });
     let session = match authenticated {
         Ok(s) => s,
         Err(error) => return rss_mdm_identity_http::HttpError::from(error).into_response(),
@@ -248,7 +256,7 @@ async fn authenticate_request(
             .ok_or(rss_mdm_authorization_service::Error::Storage)?;
         proof.bind_audit(audit)?;
         s.authorization
-            .require_tenant_purpose(&proof, false)
+            .require_tenant_purpose(&proof, management_tenant)
             .await?;
         proof.load_authorization(&s.authorization).await
     })

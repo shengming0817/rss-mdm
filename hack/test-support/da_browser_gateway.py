@@ -88,8 +88,11 @@ class Journey:
         self.base = f'/api/v1/identity/tenants/{tenant}'
 
     def post(self, conn, path, payload, status, fields=()):
-        body = json.dumps(payload).encode()
-        conn.putrequest('POST', path, skip_host=True)
+        return self.request(conn, 'POST', path, payload, status, fields)
+
+    def request(self, conn, method, path, payload, status, fields=()):
+        body = json.dumps(payload).encode() if payload is not None else b''
+        conn.putrequest(method, path, skip_host=True)
         for name, value in [('Host', self.authority), ('Origin', 'https://' + self.authority),
                             ('Content-Type', 'application/json'), ('Content-Length', str(len(body))),
                             ('X-Identity-Request', '1'), *fields]:
@@ -113,6 +116,37 @@ def session(reply):
     cookie = response.getheader('Set-Cookie').split(';', 1)[0]
     assert cookie.startswith('__Host-identity-session=')
     return [('Cookie', cookie), ('X-CSRF-Token', json.loads(data)['csrfToken'])]
+
+
+def programmatic_policy(journey, front, backend, tls, tenant, management, account):
+    policy = f'/api/v1/tenants/{management}/api-access/network-policy'
+    login = journey.base + '/bearer/login'
+    logout = journey.base + '/bearer/logout'
+    trust = f'/api/v1/tenants/{tenant}/da/pki/da_device/trust'
+    allowed = ['127.0.0.1/32', '::1/128']
+    with closing(connection(backend, '127.0.0.1', tls)) as direct, closing(connection(front, '::1', tls)) as gateway:
+        journey.post(direct, login, account, 403)
+        admin = session(journey.post(gateway, f'/api/v1/identity/tenants/{management}/login', account, 200))
+        _, data = journey.request(gateway, 'GET', policy, None, 200, admin)
+        assert json.loads(data) == {'revision': 0, 'networks': []}
+        def change(revision, networks):
+            payload = dict(operationId=str(uuid4()), expectedRevision=revision, networks=networks)
+            _, data = journey.request(gateway, 'PUT', policy, payload, 200, admin)
+            assert json.loads(data) == {'revision': revision + 1, 'networks': networks}
+        change(0, allowed)
+        journey.post(direct, login, account, 403, [('X-Forwarded-For', '::1')])
+        token = json.loads(journey.post(direct, login, account, 200)[1])['accessToken']
+        auth = [('Authorization', 'Bearer ' + token)]
+        journey.request(direct, 'GET', trust, None, 200, auth)
+        journey.request(direct, 'GET', policy, None, 403, auth)
+        change(1, [])
+        journey.post(direct, login, account, 403)
+        journey.post(direct, logout, None, 403, auth)
+        journey.request(direct, 'GET', trust, None, 403, auth)
+        change(2, allowed)
+        journey.request(direct, 'GET', trust, None, 200, auth)
+        journey.post(direct, logout, None, 204, auth)
+        journey.request(direct, 'GET', trust, None, 401, auth)
 
 
 def verify(front, backend, tenant, login, second, management):
@@ -145,10 +179,8 @@ def verify(front, backend, tenant, login, second, management):
 
     supplied = [('X-Forwarded-For', '::1')]
     with closing(connection(backend, '127.0.0.1', tls)) as direct:
-        program_login = f'/api/v1/identity/tenants/{management}/bearer/login'
         post(direct, f'/api/v1/apple/platform-sso/{tenant}/token', {}, 403, supplied)
-        post(direct, program_login, account_a, 403, supplied)
-        assert json.loads(post(direct, program_login, account_a, 200)[1])['accessToken']
+    programmatic_policy(authority, front, backend, tls, tenant, management, account_a)
 
     wrong = ssl.create_default_context(cafile=SERVER_CA)
     wrong.load_cert_chain('other-client.pem', GATEWAY_KEY)
@@ -166,6 +198,7 @@ def verify(front, backend, tenant, login, second, management):
             post(a, base + '/login', account_a, 403, [field])
         post(a, base + '/bearer/login', account_a, 403)
         a_session = session(post(a, base + '/login', account_a, 200, supplied))
+        authority.request(a, 'GET', f'/api/v1/tenants/{tenant}/api-access/network-policy', None, 403, a_session)
         post(a, base + '/login', account_a, 200)
     with closing(connection(front, '127.0.0.1', tls)) as a:
         post(a, base + '/login', account_a, 429)

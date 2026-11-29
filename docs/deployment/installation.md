@@ -614,6 +614,8 @@ journal 必须保留：新布局使用新建实例，不能修改旧安装账本
 
 独立 DA 的运行配置必须声明 `browser_ingress`。浏览器直接连接 DA 时使用 `{"mode":"direct"}`，来源为实际 TCP 对端。浏览器经单跳 HTTPS 网关时使用 `{"mode":"gateway_mtls","client_ca_file":"/srv/rss-da/runtime/browser-gateway-ca.pem"}`。为本部署的网关单独建立客户端 CA，只向受控网关签发带 clientAuth 用途的证书；该 CA 下的每个有效客户端凭据都有声明来源的权限。客户端证书续签后在网关重载，替换信任 CA 后在 DA 重新运行 `diagnose` 并重启。
 
+全新安装的程序化来源列表为空。先以管理租户管理员通过 Cookie 登录，在 `/api/v1/tenants/{managementTenant}/api-access/network-policy` 用 GET 读取当前 revision，用 PUT 提交唯一的 `operationId`、读取的 `expectedRevision` 和 `networks`（例如 `["192.0.2.0/24"]`）。写入沿用 Cookie 的同源与 CSRF 检查，并记录审计。独立 DA 在每次直连 Bearer 签发、注销及访问受保护资源时读取同一份策略，以实际 TCP 对端匹配 CIDR。撤空列表后仍可用管理 Cookie 更新策略。
+
 将候选中的 [da-browser-upstream.conf](../../deployment/da-browser-upstream.conf) 放在 Nginx 主配置旁，在已有 Cookie API 的 `location` 内引用。相对于主配置，在 `da-upstream/` 放入上游服务端 CA `server-ca.pem`、网关客户端证书链 `gateway.pem` 及只供网关读取的 `gateway.key`。该 location 保留 Cookie 路由限制，使用实际部署坐标替换以下示例，并把来源头与上游 TLS 指令统一交给片段：
 
 ```nginx
