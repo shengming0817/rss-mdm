@@ -94,19 +94,56 @@ pub async fn verify(
     ));
     let old_vault_epoch = Uuid::new_v4();
     sqlx::query("INSERT INTO rss_da.vault_epochs(tenant_id,incarnation) VALUES($1,$2) ON CONFLICT(tenant_id) DO UPDATE SET incarnation=excluded.incarnation").bind(runtime.installation.tenant).bind(old_vault_epoch).execute(&mut connection).await?;
+    // A missing member anywhere in the tenant prefix invalidates the entire capture.
+    let missing:serde_json::Value=sqlx::query_scalar(
+        "DELETE FROM rss_projection.receipts AS r WHERE (tenant_id,source_id,projection_id,generation,event_id)=
+          (SELECT tenant_id,source_id,projection_id,generation,event_id FROM rss_projection.receipts
+           WHERE tenant_id=$1 AND projection_id='da-inventory' ORDER BY event_id LIMIT 1) RETURNING to_jsonb(r)")
+        .bind(runtime.installation.tenant).fetch_one(&mut connection).await?;
+    connection.close().await?;
+    anyhow::ensure!(matches!(
+        Box::pin(backup::capture(serde_json::from_value(request.clone())?)).await,
+        Err(rss_da_app::Error::Admission)
+    ));
+    let mut connection = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    sqlx::query("INSERT INTO rss_projection.receipts SELECT * FROM jsonb_populate_record(null::rss_projection.receipts,$1)")
+        .bind(missing).execute(&mut connection).await?;
     connection.close().await?;
     Box::pin(backup::capture(serde_json::from_value(request.clone())?))
         .await
         .context("capture cold baseline")?;
     // Reconstruct a crash after Complete, before the final local cleanup.
     Journal::open(&material.directory)?.save("backup-operation.json", &Some(operation))?;
-    Box::pin(backup::capture(serde_json::from_value(request)?))
+    Box::pin(backup::capture(serde_json::from_value(request.clone())?))
         .await
         .context("reenter completed capture")?;
     assert_eq!(
         Journal::open(&material.directory)?.load::<Option<Uuid>>("backup-operation.json")?,
         Some(None)
     );
+    let progress: serde_json::Value = Journal::open(&directory)?
+        .load("backup-progress.json")?
+        .unwrap();
+    let manifest = progress["digest"].as_str().unwrap().to_owned();
+
+    Box::pin(super::retention::verify(
+        inputs,
+        &administrator,
+        &runtime,
+        &expected,
+        operation,
+        &manifest,
+    ))
+    .await?;
+    // Restore the post-release archive, including the journal floor and the full dedup set.
+    let operation = Uuid::new_v4();
+    let directory = inputs.directory.join(format!("da-backup-{operation}"));
+    let mut post_release = request;
+    post_release["operation_id"] = serde_json::json!(operation);
+    post_release["directory"] = serde_json::json!(&directory);
+    Box::pin(backup::capture(serde_json::from_value(post_release)?))
+        .await
+        .context("capture post-release baseline")?;
     let progress: serde_json::Value = Journal::open(&directory)?
         .load("backup-progress.json")?
         .unwrap();

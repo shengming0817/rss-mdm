@@ -26,7 +26,12 @@ pub async fn verify(
 )> {
     // Verify worker and ingress credentials through
     // pg_catalog OIDs so resolving a qualified function name needs no schema grant.
-    for role in ["da_access", "da_identity_runtime", "da_report_projection"] {
+    for role in [
+        "da_access",
+        "da_identity_runtime",
+        "da_report_projection",
+        "da_observation_maintenance",
+    ] {
         let login = c.inputs.database(role).pool().await?;
         let permitted: bool = sqlx::query_scalar(
             "SELECT has_function_privilege(current_user,p.oid,'EXECUTE') FROM pg_proc p

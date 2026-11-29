@@ -614,6 +614,12 @@ journal 必须保留：新布局使用新建实例，不能修改旧安装账本
 
 独立冷备入口为 `backup-installation --config`，包含操作 ID、独立归档目录、安装目录、runtime 文件、管理员数据库连接和完整在线/离线 CA 材料。先停止应用、CA 和所有写入进程。备份保留原数据库、Identity、签名回执、Audit/可选 Ledger、保护钥、配置和 CA 身份；失败后保持数据库 CONNECT fencing，使用同一操作查询/重入。`restore-installation` 必须提供独立保存的 manifest SHA-256、原数据库坐标、操作 ID，以及每个原租户管理员的 `tenant/principal/login/password_file`；仅接受空目标或同一恢复操作的中断状态。恢复核验原 owner、原 Audit 链和原账户，不能用于迁移历史结构或覆盖已推进的数据。
 
+独立 DA 撤销登记或替换登记代际时关闭旧流的上报入口。已接受的状态和应用报告仍按序交付，最后一次确认后由后台持久退休对应流；设备可以一直离线。仅轮换同一登记的证书时沿用原流。每条流在关闭时固定当时的 `reports.historySeconds`（默认 30 天），从关闭和最后交付确认的较晚时间计算。Observation 另行检查重试和安全窗口。
+
+维护员用独立保管的 `da_observation_maintenance` 登录执行 `rss-da reclaim-report-history --config <文件>`。输入含 `database`、`installation`、与安装一致的 `audit`、`tenant`、`device`、`registration_epoch`、`kind`（`status` 或 `application`）、稳定的 `operation_id`、已封存冷备的 `backup_id` 和独立保存的 `backup_manifest_sha256`。从 `page: 1` 开始，`page_size` 取 1 至 1024。回执包含扫描数、释放数、字节数、最后序号和 `complete`。相同输入和页码可在断线后重试；收到回执再推进下一页。整次操作固定截止时间。每页与审计事实及可选 Ledger 共同提交。
+
+冷备在停写后按租户核对完整日志前缀的投影回执、各流最新资产与 checkpoint，把坐标及摘要纳入清单，封存验证成功后才发布维护依据。旧备份未覆盖某条流最后位置时，先取得覆盖该位置的新备份。释放后保留已投影的资产、完整去重回执和维护审计，原始 Observation 查询返回 `Expired`。恢复以所选冷备的停写时点为界；两次备份之间新增的原始报告可能永久丢失。归档与清单摘要由备份操作方独立保管。
+
 独立 DA 报告出现 `HistoryExpired` 或启动拒绝 `DA Inventory checkpoint requires a verified recovery baseline` 时，停止该实例的进程和写流量，保留原库。在隔离恢复环境选择受信冷备，核对安装实例、target、lineage、租户、投影代际和报告覆盖范围。该备份须同时覆盖缺失前缀的资产、完整投影回执、对应 checkpoint，以及继续投影所需的报告后缀和待交付记录。用独立保存的 manifest SHA-256 按上面的 `restore-installation` 恢复到空库；该入口在开放运行前用实际 Inventory 凭据检查角色、执行围栏、数据源边界与 checkpoint。随后运行 `diagnose`，启动隔离实例，对照备份的资产、回执和重放后的 checkpoint，再恢复对外流量。覆盖不全时保持原库封存和入口关闭。维护时由数据库管理员为指定的 Observation 维护角色单独启用 LOGIN、分发仅限维护作业的凭据，操作结束后撤销登录资格。
 
 DA 管理 API `GET /api/v1/tenants/{tenant}/da/configuration-operations/{operation}/templates` 从原签名回执派生原生材料。macOS 需提供 `macosVersion`；可选 `profileUrl` 必须是部署方实际 MDM 内容传输地址，否则 DDM Legacy 明确返回 `mdm_profile_transport_required`。Classic Profile 和 DDM 使用同一 Profile 身份、载荷顺序和内层包。仅允许部署方调整 `PayloadDisplayName`、`PayloadDescription`、`PayloadOrganization` 后重签外层 CMS；内层 payload、绑定身份和原生业务字段必须保留。Windows 材料使用应用自有 ADMX/ADML 和单个 `SignedConfiguration` Registry 字符串；删除 delivery 不等于解除 managed lock。`status-mapping` 输出 RSS/Jamf/Intune 字段声明；未提供 vendor connector 时仍标记 unavailable，reported/ready/applied 均不推导为 verified 或 compliant。

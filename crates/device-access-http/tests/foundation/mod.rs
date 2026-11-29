@@ -15,6 +15,7 @@ mod material;
 mod platform;
 mod recovery;
 mod reports;
+mod retention;
 mod transport;
 use anyhow::{Context as _, Result};
 use context::{Context, Inputs};
@@ -652,6 +653,28 @@ async fn installed_journey(
         )
         .await
         .context("platform session is active before registration revocation")?;
+    // Keep the last accepted report pending through revocation. The worker must finish
+    // delivery and close this stream even when the device never reconnects.
+    let mut delivery_gate = c.operator.begin().await?;
+    sqlx::query("LOCK TABLE rss_observation.batches IN SHARE MODE")
+        .execute(&mut *delivery_gate)
+        .await?;
+    let mut final_report:da::StatusReport=serde_json::from_value(sqlx::query_scalar::<_,serde_json::Value>(
+        "SELECT document FROM rss_da.report_heads WHERE tenant_id=$1 AND device=$2 AND kind='status'")
+        .bind(receipt.tenant).bind(receipt.device.into_uuid()).fetch_one(&c.operator).await?)?;
+    final_report.sequence += 1;
+    sqlx::query("DELETE FROM rss_da.report_budget WHERE tenant_id=$1")
+        .bind(receipt.tenant)
+        .execute(&c.operator)
+        .await?;
+    let _: serde_json::Value = material::success(
+        renewed_peer
+            .post(format!("{base}/status-reports"))
+            .json(&final_report)
+            .send()
+            .await?,
+    )
+    .await?;
     let revoke_id = Uuid::new_v4();
     let revoke = || {
         client
@@ -676,6 +699,27 @@ async fn installed_journey(
     );
     let replay: da::RevocationReceipt = material::success(revoke().await?).await?;
     assert_eq!(revocation, replay);
+    let awaiting:bool=sqlx::query_scalar("SELECT closed_at IS NOT NULL AND retired_at IS NULL AND delivered_sequence<final_sequence FROM rss_da.report_retirements WHERE tenant_id=$1 AND device=$2 AND kind='status'")
+        .bind(receipt.tenant).bind(receipt.device.into_uuid()).fetch_one(&c.operator).await?;
+    assert!(awaiting);
+    assert_eq!(
+        renewed_peer
+            .post(format!("{base}/status-reports"))
+            .json(&final_report)
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    delivery_gate.rollback().await?;
+    tokio::time::timeout(Duration::from_secs(25),async {
+        loop {
+            let drained:bool=sqlx::query_scalar("SELECT bool_and(retired_at IS NOT NULL AND delivered_sequence=final_sequence) FROM rss_da.report_retirements WHERE tenant_id=$1 AND device=$2")
+                .bind(receipt.tenant).bind(receipt.device.into_uuid()).fetch_one(&c.operator).await?;
+            if drained {return Ok::<_,sqlx::Error>(())}
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await??;
     let recovery_url = format!("{base}/registrations/revocation");
     for other in [&client, &peer, &current_peer] {
         assert_eq!(other.get(&recovery_url).send().await?.status(), 401);

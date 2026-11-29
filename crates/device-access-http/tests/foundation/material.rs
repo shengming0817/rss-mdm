@@ -87,6 +87,9 @@ impl Material {
         )?);
         Ok(Arc::new(registration::agent::da::RegistrationService::new(
             registration::agent::da::Assembly {
+                report_history_seconds: Some(
+                    rss_mdm_device_access_postgres::reports::Limits::default().history_seconds,
+                ),
                 cursor: rss_mdm_query::cursor::CursorCodec::from_key(ring::hmac::Key::new(
                     ring::hmac::HMAC_SHA256,
                     &[5; 32],
