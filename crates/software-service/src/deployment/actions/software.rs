@@ -71,28 +71,17 @@ pub struct Slot {
     pub association: Option<crate::deployment::scope::EffectAssociation>,
     pub steps: Vec<rss_mdm_agent_wire::runtime::SoftwareTaskStep>,
 }
-pub(crate) async fn slot_in(
+async fn prepare_effect_in(
     service: &crate::deployment::transactions::Transactions,
     tx: &mut PgTransaction<'_>,
     policy: &crate::deployment::sources::software::SoftwareExecutionPolicy,
     target: &Target,
     request: Option<Invocation>,
-    now: i64,
-    existing: Option<Uuid>,
-) -> Result<Preparation> {
-    let stage = match policy
-        .assignment
-        .entry_in(&service.source, tx, &target.device, now)
-        .await?
-    {
-        Some((stage, _)) => stage,
-        None if matches!(request, Some(Invocation::SelfService(_))) => 0,
-        None => return Ok(Preparation::NotEligible),
-    };
+) -> Result<Option<(Effect, Vec<rss_mdm_agent_wire::runtime::SoftwareTaskStep>)>> {
     let mut prepared = Vec::new();
     let effect = if policy.assignment.channel() == rss_mdm_inventory::Channel::Mdm {
         if !service.inputs.materials.software_distribution.mdm_enabled {
-            return Ok(Preparation::NotEligible);
+            return Ok(None);
         }
         let crate::deployment::native_software::TargetAdmission::Eligible(
             crate::deployment::native_software::NativeTarget {
@@ -107,7 +96,7 @@ pub(crate) async fn slot_in(
         )
         .await?
         else {
-            return Ok(Preparation::NotEligible);
+            return Ok(None);
         };
         if current.device != target.device
             || policy
@@ -116,7 +105,7 @@ pub(crate) async fn slot_in(
                 .await?
                 .is_none()
         {
-            return Ok(Preparation::NotEligible);
+            return Ok(None);
         }
         let package = policy
             .assignment
@@ -136,7 +125,7 @@ pub(crate) async fn slot_in(
         )
         .await?
         else {
-            return Ok(Preparation::NotEligible);
+            return Ok(None);
         };
         if !matches!(request, Some(Invocation::SelfService(_)))
             && !policy
@@ -144,12 +133,12 @@ pub(crate) async fn slot_in(
                 .supported_in(&service.admission(), tx, &binding)
                 .await?
         {
-            return Ok(Preparation::NotEligible);
+            return Ok(None);
         }
         let Some((platform, architecture)) =
             db::agent_profile_in(service, tx, target.device).await?
         else {
-            return Ok(Preparation::NotEligible);
+            return Ok(None);
         };
         if policy
             .assignment
@@ -157,7 +146,7 @@ pub(crate) async fn slot_in(
             .await?
             .is_none()
         {
-            return Ok(Preparation::NotEligible);
+            return Ok(None);
         }
         let steps = policy
             .assignment
@@ -173,6 +162,31 @@ pub(crate) async fn slot_in(
         let effect = Effect::agent(policy, &steps)?;
         prepared = steps;
         effect
+    };
+    Ok(Some((effect, prepared)))
+}
+
+pub(crate) async fn slot_in(
+    service: &crate::deployment::transactions::Transactions,
+    tx: &mut PgTransaction<'_>,
+    policy: &crate::deployment::sources::software::SoftwareExecutionPolicy,
+    target: &Target,
+    request: Option<Invocation>,
+    now: i64,
+    existing: Option<Uuid>,
+) -> Result<Preparation> {
+    let stage = match policy
+        .assignment
+        .entry_in(&service.source, tx, &target.device, now)
+        .await?
+    {
+        Some((stage, _)) => stage,
+        None if matches!(request, Some(Invocation::SelfService(_))) => 0,
+        None => return Ok(Preparation::NotEligible),
+    };
+    let Some((effect, prepared)) = prepare_effect_in(service, tx, policy, target, request).await?
+    else {
+        return Ok(Preparation::NotEligible);
     };
     let Some(scope) = lock_scope_in(service, tx, target.device).await? else {
         return Ok(Preparation::Waiting(std::time::Duration::from_secs(5)));
