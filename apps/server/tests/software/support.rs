@@ -77,6 +77,15 @@ pub(super) async fn software_package(
     export: r::SoftwareExport,
     package: &str,
 ) -> Result<r::Version> {
+    software_definition(c, name, export, package, |_| {}).await
+}
+pub(super) async fn software_definition(
+    c: &Context,
+    name: &str,
+    export: r::SoftwareExport,
+    package: &str,
+    set: impl FnOnce(&mut Value),
+) -> Result<r::Version> {
     let source: rss_mdm_software_service::catalog::SourceDefinition = serde_json::from_value(
         json!({"id":"private","revision":"1","protocol":{"kind":"private"}}),
     )?;
@@ -98,6 +107,7 @@ pub(super) async fn software_package(
     } else {
         (r::Platform::Windows, "msi")
     };
+    set(&mut spec);
     let definition: r::SoftwareDefinition = serde_json::from_value(spec)?;
     let version = r::Version::new(
         c.tenant,

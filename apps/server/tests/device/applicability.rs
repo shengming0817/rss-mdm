@@ -240,8 +240,6 @@ async fn apple_facts(
     use rss_mdm_device_service::control::{
         Create, NativeTarget, authority::Authority, device_control::Kind,
     };
-    use rss_mdm_native_protection::ProtectionContext;
-    use sha2::{Digest, Sha256};
     let operation = Uuid::new_v4();
     let input = Create {
         operation_id: operation,
@@ -268,36 +266,16 @@ async fn apple_facts(
     .bind(n.device.into_uuid())
     .execute(&mut *tx)
     .await?;
-    let mut facts = plist::Dictionary::new();
-    if let Some(v) = version {
-        facts.insert("OSVersion".into(), plist::Value::String(v.into()));
-    }
-    if let Some(v) = silicon {
-        facts.insert("IsAppleSilicon".into(), plist::Value::Boolean(v));
-    }
-    for (phase, key, facts) in [
-        ("resolve_device", "QueryResponses", facts),
-        ("resolve_security", "SecurityInfo", plist::Dictionary::new()),
-    ] {
-        let id = Uuid::new_v4();
-        let body = plist::Value::Dictionary(plist::Dictionary::from_iter([(
-            key.to_owned(),
-            plist::Value::Dictionary(facts),
-        )]));
-        let mut bytes = Vec::new();
-        body.to_writer_xml(&mut bytes)?;
-        let owner = serde_json::to_string(&(n.device, id))?;
-        let response = a.resources.protection.seal_bytes(
-            &bytes,
-            &ProtectionContext::new(c.tenant, &owner, "apple.attempt.response", 1)?.derive(),
-        )?;
-        let request = a.resources.protection.seal_bytes(
-            &bytes,
-            &ProtectionContext::new(c.tenant, &owner, "apple.attempt.request", 1)?.derive(),
-        )?;
-        sqlx::query("INSERT INTO mdm_apple.attempts (tenant_id, id, device, operation, phase, request, state, response, response_digest, received_at, accepted, deadline) VALUES (CAST($1 AS uuid), $2, $3, $4, $5, $6, 'acknowledged', $7, $8, CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS bigint), TRUE, clock_timestamp() + CAST('5 minutes' AS interval))")
-            .bind(c.tenant.to_string()).bind(id).bind(n.device.into_uuid()).bind(operation).bind(phase).bind(request).bind(response).bind(Sha256::digest(&bytes).to_vec()).execute(&mut *tx).await?;
-    }
+    crate::apple_t2::support::applicability_evidence(
+        &mut tx,
+        c,
+        n,
+        &a.resources.protection,
+        operation,
+        silicon,
+        version,
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }

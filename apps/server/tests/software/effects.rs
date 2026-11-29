@@ -1,0 +1,211 @@
+//! Software admission consumes authenticated endpoint and Device-owned association evidence.
+use super::*;
+
+pub(super) async fn project_pair(
+    c: &Context,
+    agent: &owner::Target,
+    native: &owner::Target,
+    version: i64,
+) -> Result<()> {
+    use rss_mdm_inventory::Channel;
+    use rss_mdm_registration_service::device::endpoints::PrimaryRegistration;
+    let budget =
+        rss_mdm_audit_integration::budget::AuditBudget::new(std::time::Duration::from_secs(6));
+    let cut = rss_mdm_inventory_service::assets::cut::capture(&c.audit, c.tenant, &budget).await?;
+    let mut tx = command::seed_transaction(c).await?;
+    let id:Uuid=sqlx::query_scalar("SELECT association_id FROM mdm_devices.members WHERE tenant_id=$1::uuid AND device=$2 AND NOT released")
+        .bind(c.tenant.to_string()).bind(agent.device.into_uuid()).fetch_one(&mut *tx).await?;
+    let object = rss_mdm_inventory_service::objects::DeviceObject {
+        object: rss_mdm_agent_wire::ObjectRef::Association(id),
+        association_version: Some(version),
+        verified: true,
+        members: vec![
+            PrimaryRegistration {
+                device: agent.device,
+                channel: Channel::Agent,
+            },
+            PrimaryRegistration {
+                device: native.device,
+                channel: Channel::Mdm,
+            },
+        ],
+    };
+    let snapshot = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE mdm_devices.associations SET version=$3 WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(id)
+    .bind(version)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO mdm_devices.object_cuts(expected_epoch,tenant_id,id,asset_cut,through) VALUES(current_setting('rss.execution_epoch')::bigint,$1::uuid,$2,$3,$4)")
+        .bind(c.tenant.to_string()).bind(snapshot).bind(cut.to_json()).bind(version).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_devices.object_versions(tenant_id,object_kind,object_id,revision,input,devices) VALUES($1::uuid,1,$2,$3,$4,$5)")
+        .bind(c.tenant.to_string()).bind(id).bind(version).bind(serde_json::to_value(object)?).bind([agent.device.into_uuid(),native.device.into_uuid()].as_slice()).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_devices.object_heads(tenant_id,object_kind,object_id,revision) VALUES($1::uuid,1,$2,$3) ON CONFLICT(tenant_id,object_kind,object_id) DO UPDATE SET revision=excluded.revision")
+        .bind(c.tenant.to_string()).bind(id).bind(version).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_devices.checkpoints(expected_epoch,tenant_id,from_cut,rebuilding,object_revision,current_cut) VALUES(current_setting('rss.execution_epoch')::bigint,$1::uuid,$2,false,$3,$4) ON CONFLICT(tenant_id) DO UPDATE SET from_cut=excluded.from_cut,rebuilding=false,object_revision=excluded.object_revision,current_cut=excluded.current_cut")
+        .bind(c.tenant.to_string()).bind(cut.to_json()).bind(version).bind(snapshot).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn assert_verified(
+    c: &Context,
+    a: &Fixture,
+    policy: Uuid,
+    target: &owner::Target,
+) -> Result<()> {
+    let result = accept(c, a, policy, target, Uuid::new_v4()).await?;
+    anyhow::ensure!(
+        matches!(&result,w::PolicyEventDecision::NoChange{reason} if reason=="software_verified"),
+        "expected verified effect, got {result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: verified Windows MSI readback satisfies the paired Agent and stale bindings never gain authority"]
+async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let (agent, native, asc, msc, _) = endpoints(&c).await?;
+    let resource = software(&c, "mdm-effect").await?;
+    let alias = software(&c, "agent-effect").await?;
+    let (ap, _) = policy(
+        &c,
+        &alias,
+        asc,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![stage(asc)],
+    )
+    .await?;
+    let (mp, _) = policy(
+        &c,
+        &resource,
+        msc,
+        rss_mdm_policy::SoftwareChannel::Mdm,
+        vec![stage(msc)],
+    )
+    .await?;
+    use rss_mdm_resource::SoftwareExport;
+    let dependency=software_definition(&c,"dependency",SoftwareExport::Disabled,"Acme.Dependency",|spec|{
+        spec["behavior"]["detect"]=json!({"kind":"registry","scope":"system","key":"Software\\Acme","value":"Version","version":"1.2"});
+    }).await?;
+    let bundle=software_definition(&c,"bundle",SoftwareExport::Disabled,"Acme.Bundle",|spec|{
+        spec["dependencies"]=json!([{"resource":dependency.resource().as_str(),"version":dependency.label().as_str(),"sha256":dependency.digest().bytes()}]);
+    }).await?;
+    let (bundled, _) = policy(
+        &c,
+        &bundle,
+        asc,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![stage(asc)],
+    )
+    .await?;
+    project_pair(&c, &agent, &native, 1).await?;
+    let a = open(&c).await?;
+    let id = Uuid::new_v4();
+    assert!(accepted(&accept(&c, &a, mp, &native, id).await?));
+    let fingerprint:Vec<u8>=sqlx::query_scalar("SELECT dispatch_fingerprint FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+    a.software
+        .service
+        .accept_action_dispatch(c.execution(), id, fingerprint)
+        .await?;
+    recover_run(&c, &a, id).await?;
+    let mut tx = command::seed_transaction(&c).await?;
+    // Start at the Windows channel's authenticated receipt boundary and exercise the real effect reader.
+    sqlx::query("UPDATE rss_device_command.commands SET status='received',published_at=queued_at,received_at=queued_at,version=version+1 WHERE tenant_id=$1::uuid AND command_id=$2")
+        .bind(c.tenant.to_string()).bind(id.to_string()).execute(&mut *tx).await?;
+    let device = native.device;
+    let credential: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mdm_access.credentials WHERE tenant_id=$1::uuid AND device=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(device.into_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    let epoch:Uuid=sqlx::query_scalar("SELECT epoch FROM mdm_access.report_sources WHERE tenant_id=$1::uuid AND device=$2 AND source='mdm.windows'")
+        .bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&mut *tx).await?;
+    let attempt = Uuid::new_v4();
+    sqlx::query("INSERT INTO mdm_windows.attempts(tenant_id,id,operation,device,ordinal,credential,session,message,phase,request,protocol_epoch) VALUES($1::uuid,$2,$3,$4,1,$5,1,1,'observe',$6,$7)")
+        .bind(c.tenant.to_string()).bind(attempt).bind(id).bind(device.into_uuid()).bind(credential).bind(vec![0u8;68]).bind(epoch).execute(&mut *tx).await?;
+    for (cmd, field, value) in [(2048i64, "Status", "70"), (2049, "Version", "1.2")] {
+        let key = rss_mdm_native_protection::ProtectionContext::new(
+            c.tenant,
+            &serde_json::to_string(&(device, epoch, attempt, cmd, 0))?,
+            "windows.attempt.result",
+            1,
+        )?
+        .derive();
+        let uri = format!(
+            "./Device/Vendor/MSFT/EnterpriseDesktopAppManagement/MSI/{{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}}/{field}"
+        );
+        sqlx::query("INSERT INTO mdm_windows.attempt_items(tenant_id,attempt,command,item_ordinal,kind,uri,status,value,receipt_accepted,result_accepted) VALUES($1::uuid,$2,$3,0,'get',$4,200,$5,true,true)")
+            .bind(c.tenant.to_string()).bind(attempt).bind(cmd).bind(uri).bind(a.resources.protection.seal_bytes(value.as_bytes(),&key)?).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    recover_run(&c, &a, id).await?;
+    assert_verified(&c, &a, ap, &agent).await?;
+    assert_verified(&c, &a, mp, &native).await?;
+    assert_eq!(count(&c).await?, 1);
+    assert!(accepted(
+        &decision(&c, &a, bundled, &agent, Uuid::new_v4(), true, None).await?
+    ));
+    project_pair(&c, &agent, &native, 2).await?;
+    assert_verified(&c, &a, mp, &native).await?;
+    assert!(accepted(
+        &decision(&c, &a, ap, &agent, Uuid::new_v4(), true, None).await?
+    ));
+    a.close().await?;
+    c.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: confirming a pair after admission never retroactively authenticates another registration's success"]
+async fn later_confirmation_does_not_rebind_a_verified_run() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let (agent, native, asc, msc, _) = endpoints(&c).await?;
+    let original = software(&c, "original").await?;
+    let (ap, _) = policy(
+        &c,
+        &original,
+        asc,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![stage(asc)],
+    )
+    .await?;
+    let (mp, _) = policy(
+        &c,
+        &original,
+        msc,
+        rss_mdm_policy::SoftwareChannel::Mdm,
+        vec![stage(msc)],
+    )
+    .await?;
+    let a = open(&c).await?;
+    let first = Uuid::new_v4();
+    assert!(accepted(&accept(&c, &a, ap, &agent, first).await?));
+    project_pair(&c, &agent, &native, 1).await?;
+    verified(&c, &a, &original, first).await?;
+    assert_verified(&c, &a, ap, &agent).await?;
+    let second = Uuid::new_v4();
+    assert!(accepted(&accept(&c, &a, mp, &native, second).await?));
+    // Both a later unresolved delivery and its known failure invalidate the old success.
+    assert!(!matches!(
+        decision(&c, &a, ap, &agent, Uuid::new_v4(), true, None).await?,
+        w::PolicyEventDecision::NoChange { .. }
+    ));
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query("UPDATE mdm_software_deployment.action_runs SET state=jsonb_set(state,'{execution}','\"failed\"'),result=jsonb_build_object('effect','failed','effectObservedAt',floor(extract(epoch from clock_timestamp())*1000000)::bigint) WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(second).execute(&mut *tx).await?;
+    tx.commit().await?;
+    assert!(accepted(
+        &decision(&c, &a, ap, &agent, Uuid::new_v4(), true, None).await?
+    ));
+    a.close().await?;
+    c.close().await;
+    Ok(())
+}

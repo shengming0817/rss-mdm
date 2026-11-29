@@ -269,28 +269,47 @@ async fn seed_operation(
     tx.commit().await?;
     Ok(())
 }
-pub async fn dispatched(c: &Context, n: &Native, key: &Protector, operation: Uuid) -> Result<Uuid> {
-    let id = Uuid::new_v4();
-    let request = rss_mdm_apple_mdm::native::Command::new(
-        "RestartDevice",
-        plist::Dictionary::new(),
-        &rss_mdm_apple_mdm::native::Target {
-            context: &context(false),
-            access_rights: &["AllowPasscodeRemovalAndLock"],
-        },
-    )?
-    .encode(id)?;
-    let aad = ProtectionContext::new(
-        c.tenant,
-        &serde_json::to_string(&(n.device, id))?,
-        "apple.attempt.request",
-        1,
-    )?
-    .derive();
-    let mut tx = crate::command_runtime_t2_support::seed_transaction(c).await?;
-    sqlx::query("INSERT INTO mdm_apple.attempts (tenant_id, id, device, operation, phase, ordinal, request, state, deadline, context, user_key) VALUES (CAST($1 AS uuid), $2, $3, $4, 'execute', 0, $5, 'sent', clock_timestamp() + CAST('5 minutes' AS interval), $6, '')").bind(c.tenant.to_string()).bind(id).bind(n.device.into_uuid()).bind(operation).bind(key.seal_bytes(&request,&aad)?).bind(serde_json::to_value(context(false))?).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(id)
+/// Existing authenticated platform reports used by management admission.
+pub(crate) async fn applicability_evidence(
+    tx: &mut sqlx::PgConnection,
+    c: &Context,
+    n: &Native,
+    protection: &Protector,
+    operation: Uuid,
+    silicon: Option<bool>,
+    version: Option<&str>,
+) -> Result<()> {
+    let mut facts = plist::Dictionary::new();
+    if let Some(v) = version {
+        facts.insert("OSVersion".into(), plist::Value::String(v.into()));
+    }
+    if let Some(v) = silicon {
+        facts.insert("IsAppleSilicon".into(), plist::Value::Boolean(v));
+    }
+    for (phase, key, facts) in [
+        ("resolve_device", "QueryResponses", facts),
+        ("resolve_security", "SecurityInfo", plist::Dictionary::new()),
+    ] {
+        let id = Uuid::new_v4();
+        let body = plist::Value::Dictionary(plist::Dictionary::from_iter([(
+            key.to_owned(),
+            plist::Value::Dictionary(facts),
+        )]));
+        let mut bytes = Vec::new();
+        body.to_writer_xml(&mut bytes)?;
+        let owner = serde_json::to_string(&(n.device, id))?;
+        let response = protection.seal_bytes(
+            &bytes,
+            &ProtectionContext::new(c.tenant, &owner, "apple.attempt.response", 1)?.derive(),
+        )?;
+        let request = protection.seal_bytes(
+            &bytes,
+            &ProtectionContext::new(c.tenant, &owner, "apple.attempt.request", 1)?.derive(),
+        )?;
+        sqlx::query("INSERT INTO mdm_apple.attempts (tenant_id, id, device, operation, phase, request, state, response, response_digest, received_at, accepted, deadline) VALUES (CAST($1 AS uuid), $2, $3, $4, $5, $6, 'acknowledged', $7, $8, CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS bigint), TRUE, clock_timestamp() + CAST('5 minutes' AS interval))")
+            .bind(c.tenant.to_string()).bind(id).bind(n.device.into_uuid()).bind(operation).bind(phase).bind(request).bind(response).bind(Sha256::digest(&bytes).to_vec()).execute(&mut *tx).await?;
+    }
+    Ok(())
 }
 pub async fn publication(
     c: &Context,

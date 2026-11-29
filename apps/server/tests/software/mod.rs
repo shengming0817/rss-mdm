@@ -1,4 +1,5 @@
 //! Software's surviving transaction risks: alias/channel exclusion, durable Unknown, rollout snapshot.
+mod effects;
 mod fixture;
 mod publication;
 mod settlement;
@@ -202,6 +203,7 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
     let c = Context::open("software_command_settlement", &[]).await?;
     let execution_binding = c.execution();
     let (agent, native, agent_scope, native_scope, principal) = endpoints(&c).await?;
+    effects::project_pair(&c, &agent, &native, 1).await?;
     let original = software(&c, "editor").await?;
     let alias = software(&c, "editor-alias").await?;
     let (ap, _) = policy(
@@ -431,6 +433,19 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
         assert_eq!(stored_effect.as_deref(), effect);
         assert_eq!(facts().await?, before + added);
     }
+    effects::assert_verified(&c, &a, mp, &native).await?;
+    assert_eq!(count(&c).await?, 1);
+    let native_operations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mdm_software_deployment.operations WHERE tenant_id=$1::uuid",
+    )
+    .bind(c.tenant.to_string())
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(native_operations, 0);
+    effects::project_pair(&c, &agent, &native, 2).await?;
+    assert!(accepted(
+        &decision(&c, &a, mp, &native, Uuid::new_v4(), true, None).await?
+    ));
     Fixture::close(a).await?;
     c.close().await;
     Ok(())

@@ -3,10 +3,45 @@ use super::*;
 #[ignore = "T2: current Script executor qualification is checked between Offer and Start"]
 async fn start_rechecks_current_profile_without_creating_another_attempt() -> Result<()> {
     let h = Harness::open().await?;
+    let announcement = w::TaskClaimRequest::new(
+        Uuid::new_v4(),
+        vec![w::ExecutorProfile::PowerShell7],
+        context(),
+    )?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &announcement, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
     let (_, version) = h.policy("script-start").await?;
-    let id = h.run(version, "script-start", now() + 300).await?;
-    let offer = h.claim().await?;
+    let id = Uuid::new_v4();
+    assert!(matches!(
+        h.admit(version, id).await?,
+        w::PolicyEventDecision::Accepted { .. }
+    ));
+    let claims =
+        h.a.script_work
+            .claim_relay(h.c.execution(), std::num::NonZeroUsize::MIN)
+            .await?;
+    assert_eq!(claims.len(), 1);
+    for (_, publish) in claims {
+        publish.await?;
+    }
+    let claim = w::TaskClaimRequest::new(
+        Uuid::new_v4(),
+        vec![w::ExecutorProfile::PowerShell7],
+        context(),
+    )?;
+    let offered = h.delivery.claim(&h.p, &claim, &request(&h.c)).await?;
+    let offer = offered.task().expect("signed offer").clone();
     assert_eq!(offer.payload.task_id(), id);
+    let replay = h.delivery.claim(&h.p, &claim, &request(&h.c)).await?;
+    assert_eq!(
+        serde_json::to_value(replay.task())?,
+        serde_json::to_value(Some(&offer))?
+    );
     h.event(&offer, w::TaskEvent::Received).await?;
     let input = w::TaskClaimRequest::new(Uuid::new_v4(), vec![], context())?;
     let mut tx = command::seed_transaction(&h.c).await?;
@@ -29,6 +64,27 @@ async fn start_rechecks_current_profile_without_creating_another_attempt() -> Re
             .is_some()
     );
     assert_eq!(h.state(id).await?["execution"], "running");
+    let at = now();
+    h.event(
+        &offer,
+        w::TaskEvent::Result(w::TaskResult::new(
+            Some(0),
+            w::OutputQuality::Complete,
+            json!({"ok":true}),
+            w::TaskDiagnostics::new(String::new(), String::new(), 1, at, None)?,
+            at,
+        )?),
+    )
+    .await?;
+    assert_eq!(h.state(id).await?["execution"], "succeeded");
+    let attempts: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM mdm_agent.task_attempts WHERE tenant_id=$1::uuid AND run=$2",
+    )
+    .bind(h.c.tenant.to_string())
+    .bind(id)
+    .fetch_all(&h.c.operator)
+    .await?;
+    assert_eq!(attempts, [offer.payload.attempt_id()]);
     h.close().await
 }
 #[tokio::test]
