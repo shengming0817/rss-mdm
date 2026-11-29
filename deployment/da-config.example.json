@@ -70,6 +70,7 @@
   "audit": {
     "mode": "plain"
   },
+  "browser_ingress": { "mode": "direct" },
   "browser": {
     "listen": "0.0.0.0:8443",
     "origin": "https://da.example.com",

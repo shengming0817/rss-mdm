@@ -195,6 +195,13 @@ impl Listener {
     }
 }
 #[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BrowserIngress {
+    Direct {},
+    GatewayMtls { client_ca_file: PathBuf },
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registration {
     pub listener: Listener,
@@ -217,6 +224,7 @@ pub struct Config {
     pub projection_batch: u32,
     pub audit: Audit,
     pub browser: Listener,
+    pub browser_ingress: BrowserIngress,
     pub registration: Registration,
     pub protection: Protection,
     pub cursor_key_file: PathBuf,

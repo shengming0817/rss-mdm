@@ -3,6 +3,7 @@
 mod agent_transport;
 mod boundary;
 pub mod browser;
+mod browser_ingress;
 mod configurations;
 mod error;
 pub mod tls;

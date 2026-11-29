@@ -192,6 +192,12 @@ async fn authenticate_request(
         .await
         .map(|(session, _)| session)
     } else {
+        if matches!(
+            request.extensions().get::<crate::browser_ingress::Peer>(),
+            Some(crate::browser_ingress::Peer::Programmatic(_))
+        ) {
+            return Error::Forbidden.into_response();
+        }
         rss_identity_web_credentials::authenticate_request(
             &s.identity.authority,
             &s.identity.http,
@@ -342,10 +348,15 @@ async fn admit(State(s): State<Arc<Services>>, mut request: Request, next: Next)
         Duration::from_secs(5),
     );
     request.extensions_mut().insert(audit.clone());
+    let admission = if invalid {
+        Err(Error::Malformed)
+    } else {
+        crate::browser_ingress::bind(&mut request)
+    };
     let response = tokio::spawn(async move {
         let _permit = permit;
-        let mut response = if invalid {
-            Error::Malformed.into_response()
+        let mut response = if let Err(error) = admission {
+            error.into_response()
         } else {
             let (parts, body) = request.into_parts();
             match tokio::time::timeout_at(

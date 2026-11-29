@@ -137,12 +137,20 @@ pub fn routes(
         .and_then(|s| s.federation.as_ref())
         .zip(local.as_ref());
     rss_mdm_http_contract::route_module! {struct DaIdentity for [Browser]{local,bearer,profile,tenants [optional],callback [optional]}}
+    let cookie = axum::middleware::from_fn(crate::browser_ingress::cookie_route);
     DaIdentity {
-        local: shared::local_routes(local.as_ref().zip(state.map(|s| &s.webauthn))),
-        bearer: shared::bearer_routes(local.as_ref()),
-        profile,
-        tenants: shared::federation_routes(federation).when("oidc", oidc),
-        callback: shared::callback_route(federation).when("oidc", oidc),
+        local: shared::local_routes(local.as_ref().zip(state.map(|s| &s.webauthn)))
+            .layer(cookie.clone()),
+        bearer: shared::bearer_routes(local.as_ref()).layer(axum::middleware::from_fn(
+            crate::browser_ingress::bearer_route,
+        )),
+        profile: profile.layer(cookie.clone()),
+        tenants: shared::federation_routes(federation)
+            .layer(cookie.clone())
+            .when("oidc", oidc),
+        callback: shared::callback_route(federation)
+            .layer(cookie)
+            .when("oidc", oidc),
     }
     .assemble()
     .rejections(scope_rejections)
