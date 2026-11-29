@@ -127,6 +127,7 @@ pub(crate) async fn verify_publication(
             |(store, message), tx| {
                 Box::pin(async move {
                     store
+                        .writer()
                         .is_published(tx, &message.domain, &message.id, message.fingerprint)
                         .await
                 })

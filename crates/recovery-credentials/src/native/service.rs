@@ -81,16 +81,7 @@ fn dispatch(
     )))
 }
 pub fn status(status: dc::Status) -> &'static str {
-    match status {
-        dc::Status::Queued => "queued",
-        dc::Status::Published => "published",
-        dc::Status::Received => "received",
-        dc::Status::Applied => "applied",
-        dc::Status::Rejected => "rejected",
-        dc::Status::TimedOut => "timed_out",
-        dc::Status::Superseded => "superseded",
-        dc::Status::Cancelled => "cancelled",
-    }
+    status.as_str()
 }
 
 async fn created(
@@ -197,7 +188,9 @@ impl Transactions {
         );
         let message = dispatch(tx.tenant_id(), device, input, coordinate, now)?;
         let dispatch_fingerprint = message.fingerprint().as_bytes().to_vec();
-        self.store.queue(tx, spec, message).await?;
+        self.store
+            .queue(tx, spec, dc::Delivery::Outbox(message))
+            .await?;
         let binding = rss_mdm_registration_service::command_authority::CommandBinding {
             operation: input.operation_id,
             device: registration,

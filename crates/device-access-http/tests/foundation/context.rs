@@ -167,8 +167,8 @@ impl Context {
         assert_eq!(
             revisions,
             (
-                "rss-observation-postgres:5".into(),
-                "rss-projection-postgres:5".into()
+                "rss-observation-postgres:1".into(),
+                "rss-projection-postgres:1".into()
             )
         );
         let mut check = operator.acquire().await?;

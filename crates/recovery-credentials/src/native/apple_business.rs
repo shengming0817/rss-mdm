@@ -110,6 +110,7 @@ impl Service {
             Settlement::Profile => return Err(Error::Malformed.into()),
         };
         let report = dc::DeviceReport {
+            source: dc::ReportSource::Outbox,
             scope: op.scope,
             command_id: op.command_id()?,
             coordinate: op.coordinate,

@@ -251,13 +251,7 @@ pub async fn bind_command_in(
     clock: rss_device_command_postgres::CommandClock,
     supersede_batch: rss_device_command::BatchLimit,
     domain: rss_transactional_messaging::message::MessagingDomain,
-) -> std::result::Result<
-    (
-        Arc<PgOutboxStore<()>>,
-        rss_device_command_postgres::PgStore<()>,
-    ),
-    PgError,
-> {
+) -> std::result::Result<(Arc<PgOutboxStore<()>>, rss_device_command_postgres::PgStore), PgError> {
     runtime.validate_transaction(tx)?;
     let budget = rss_transactional_messaging::policy::DeliveryBudget::new(
         Duration::from_secs(60),
@@ -274,7 +268,7 @@ pub async fn bind_command_in(
     .map_err(|_| PgError::from(sqlx::Error::Protocol("command caller declaration".into())))?;
     let store = rss_device_command_postgres::PgStore::new(
         tx,
-        outbox.clone(),
+        outbox.writer().clone(),
         clock,
         &callers,
         supersede_batch,

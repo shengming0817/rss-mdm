@@ -106,7 +106,9 @@ impl Transactions {
         );
         let message = dispatch(tenant, device, input, bound.coordinate, now)?;
         let dispatch_fingerprint = message.fingerprint().as_bytes().to_vec();
-        self.store.queue(tx, spec, message).await?;
+        self.store
+            .queue(tx, spec, dc::Delivery::Outbox(message))
+            .await?;
         let binding = rss_mdm_registration_service::command_authority::CommandBinding {
             operation: id,
             device: registration,

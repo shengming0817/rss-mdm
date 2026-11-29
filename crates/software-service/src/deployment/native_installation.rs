@@ -816,6 +816,7 @@ impl crate::deployment::transactions::Transactions {
                 _ => continue,
             };
             let report = dc::DeviceReport {
+                source: dc::ReportSource::Outbox,
                 scope: op.scope,
                 command_id: op.command_id()?,
                 coordinate: op.coordinate,
@@ -828,6 +829,7 @@ impl crate::deployment::transactions::Transactions {
                     .report(
                         tx,
                         &dc::DeviceReport {
+                            source: dc::ReportSource::Outbox,
                             scope: op.scope,
                             command_id: op.command_id()?,
                             coordinate: op.coordinate,

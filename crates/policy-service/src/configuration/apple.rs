@@ -109,6 +109,7 @@ impl Transactions {
             Settlement::Profile => return Err(Error::Malformed.into()),
         };
         let report = dc::DeviceReport {
+            source: dc::ReportSource::Outbox,
             scope: op.scope,
             command_id: op.command_id()?,
             coordinate: op.coordinate,
@@ -265,6 +266,7 @@ async fn complete_ddm(
             .report(
                 tx,
                 &dc::DeviceReport {
+                    source: dc::ReportSource::Outbox,
                     scope: op.scope,
                     command_id: op.command_id()?,
                     coordinate: op.coordinate,
@@ -281,6 +283,7 @@ async fn complete_ddm(
         .report(
             tx,
             &dc::DeviceReport {
+                source: dc::ReportSource::Outbox,
                 scope: op.scope,
                 command_id: op.command_id()?,
                 coordinate: op.coordinate,

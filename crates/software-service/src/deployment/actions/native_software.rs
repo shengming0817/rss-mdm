@@ -138,6 +138,7 @@ pub async fn advance_run(
                 if verified {
                     if !command.status().is_terminal() {
                         let report = crate::deployment::dc::DeviceReport {
+                            source: crate::deployment::dc::ReportSource::Outbox,
                             scope: op.scope,
                             command_id: op.command_id()?,
                             coordinate: op.coordinate,

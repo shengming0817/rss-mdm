@@ -29,7 +29,7 @@ pub struct Transactions {
     pub(crate) protection: Arc<rss_mdm_native_protection::Protector>,
     pub(crate) policy_reader: rss_mdm_policy_postgres::PolicyReader,
     pub(crate) source: Arc<rss_mdm_scope_service::channels::ChannelTargets>,
-    pub(crate) store: rss_device_command_postgres::PgStore<()>,
+    pub(crate) store: rss_device_command_postgres::PgStore,
     pub(crate) reconcile_messaging: rss_reconcile_postgres::PgMessagingStore,
     pub(crate) audit_store: Arc<rss_mdm_audit_integration::AuditStore>,
     pub(crate) channels: Arc<dyn channels::Channels>,

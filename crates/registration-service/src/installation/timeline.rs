@@ -73,6 +73,7 @@ pub(crate) fn native_activity(
     activity.origin = op.authority.installation().origin;
     activity.execution = Some(match status {
         crate::installation::dc::Status::Queued => ActivityExecution::Queued,
+        crate::installation::dc::Status::Claimed => ActivityExecution::Unknown,
         crate::installation::dc::Status::Published => ActivityExecution::Published,
         crate::installation::dc::Status::Received => ActivityExecution::Received,
         crate::installation::dc::Status::Applied => ActivityExecution::Applied,

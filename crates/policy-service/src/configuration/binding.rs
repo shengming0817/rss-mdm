@@ -95,7 +95,7 @@ impl Transactions {
                     .map_err(|_| sqlx::Error::Protocol("configuration caller profile".into()))?;
                     let store = rss_device_command_postgres::PgStore::new(
                         tx,
-                        outbox.clone(),
+                        outbox.writer().clone(),
                         rss_device_command_postgres::CommandClock::Postgres,
                         &roles,
                         supersede_batch,

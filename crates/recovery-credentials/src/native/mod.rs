@@ -48,7 +48,7 @@ pub struct Transactions {
     pub(crate) runtime: Arc<PgRuntime>,
 
     pub(crate) audit_store: Arc<rss_mdm_audit_integration::AuditStore>,
-    pub(crate) store: rss_device_command_postgres::PgStore<()>,
+    pub(crate) store: rss_device_command_postgres::PgStore,
     pub(crate) reconcile_messaging: rss_reconcile_postgres::PgMessagingStore,
     pub(crate) materials: Arc<Materials>,
     pub(crate) protection: Arc<rss_mdm_native_protection::Protector>,
