@@ -106,7 +106,7 @@ pub async fn audit_recovery(
     run: &db::Run,
     previous: &rss_mdm_task_state::RunState,
 ) -> Result<()> {
-    if *previous != run.state {
+    if *previous != run.state || run.evidence_run().is_some() {
         let audit = rss_mdm_audit_integration::RequestAudit::new(
             rss_mdm_audit_integration::Origin::Background,
             rss_mdm_audit_integration::StorageProfile::Mdm,
@@ -126,7 +126,7 @@ pub async fn audit_recovery(
         let bytes = crate::deployment::checked_input(serde_json::to_vec(&(&previous, &run.state)))?;
         use sha2::Digest;
         let mut details = serde_json::json!({"before":previous,"after":run.state});
-        if let Some(original) = run.invocation.as_ref().and_then(|i| i.satisfied_by) {
+        if let Some(original) = run.evidence_run() {
             details["reason"] = serde_json::json!("software_verified");
             details["evidenceRun"] = serde_json::json!(original);
         }
@@ -229,6 +229,9 @@ pub async fn recover_one(
 ) -> Result<()> {
     let now = storage::now(tx).await?;
     let mut run = db::load_run(tx, id).await?;
+    if run.evidence_run().is_some() {
+        return Ok(());
+    }
     let plan = db::load_source(&service.transactions, tx, run.source).await?;
     let previous = run.state.clone();
     let stale = stale_registration(tx, &run.target).await?;

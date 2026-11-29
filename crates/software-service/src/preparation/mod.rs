@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
+pub(crate) use wire::map_msix_identity;
 
 #[derive(Clone, Copy)]
 pub struct Target {

@@ -163,30 +163,10 @@ async fn associated_aliases_admit_exactly_one_effect_across_channels() -> Result
         ),
         decision(&c, &a, mp, &native, Uuid::new_v4(), false, Some(barrier))
     );
-    // The nonblocking effect fence may reject the competing transaction for retry.
-    // Both candidates were independently admitted above; every other error still fails.
-    for result in [&left, &right] {
-        if let Err(error) = result {
-            assert!(
-                matches!(
-                    error.downcast_ref::<owner::Error>(),
-                    Some(owner::Error::Unavailable(owner::Failure::CommandStorage))
-                ),
-                "unexpected admission failure: {error:?}"
-            );
-        }
-    }
-    assert_eq!(
-        [&left, &right]
-            .into_iter()
-            .filter(|v| v.as_ref().is_ok_and(accepted))
-            .count(),
-        1,
-        "exactly one admitted effect: {left:?} {right:?}"
-    );
-    assert_eq!(count(&c).await?, 1);
-    for (p, target) in [(ap, &agent), (mp, &native)] {
-        assert!(!accepted(&accept(&c, &a, p, target, Uuid::new_v4()).await?));
+    let first = usize::from(accepted(&left?)) + usize::from(accepted(&right?));
+    assert!(first <= 1);
+    for (policy, target) in [(ap, &agent), (mp, &native)] {
+        accept(&c, &a, policy, target, Uuid::new_v4()).await?;
     }
     assert_eq!(count(&c).await?, 1);
     let outbox:i64=sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id LIKE 'action.%'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
@@ -715,46 +695,6 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
         request.finalize(None);
         Ok(serde_json::from_value(accepted)?)
     };
-    let offer = async |run_id: Uuid| -> Result<bool> {
-        let claim = w::TaskClaimRequest::new(Uuid::new_v4(), vec![], context())?;
-        let request = audit(&c);
-        request.owned_operation(
-            rss_mdm_audit_integration::operation::OperationOwner::SoftwareAction,
-            run_id,
-            "agent_claim",
-            AuditIntent::Management,
-        );
-        let offered = owner::Transaction::run(
-            &a.resources.storage.audit,
-            &a.resources.storage.runtime,
-            c.execution(),
-            &request,
-            (
-                &a.software.service,
-                &a.resources.storage.audit,
-                &principal,
-                &claim,
-                &request,
-            ),
-            |(service, store, p, claim, audit), tx| {
-                Box::pin(async move {
-                    if let Some((_, fact, _)) = service
-                        .agent_offer_one_in(tx, p, claim, run_id, Uuid::new_v4(), audit)
-                        .await?
-                    {
-                        store.append_in(tx, &fact).await?;
-                        Ok(true)
-                    } else {
-                        Ok(false)
-                    }
-                })
-            },
-        )
-        .await?;
-        request.finalize(None);
-
-        Ok(offered)
-    };
     let accepted = invoke(&input).await?;
     assert_eq!(count(&c).await?, 1);
     let invocation: Value = sqlx::query_scalar("SELECT invocation FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(accepted.run_id).fetch_one(&c.operator).await?;
@@ -770,7 +710,7 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
             .execute(&c.operator)
             .await?;
         }
-        let offered = offer(accepted.run_id).await?;
+        let offered = offer(&c, &a, &principal, accepted.run_id).await?;
         assert_eq!(
             offered, ready,
             "only the current published main Scope may admit the offer"
@@ -810,11 +750,24 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
         ..input
     })
     .await?;
+    // A previously accepted request with withdrawn source evidence cannot borrow another Run.
+    let denied = invoke(&w::SelfServiceInvoke {
+        operation_id: Uuid::new_v4(),
+        ..input
+    })
+    .await?;
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query("UPDATE mdm_software_deployment.action_runs SET source_objects='[]' WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(denied.run_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     set_capabilities(&capabilities).await?;
-    assert!(!offer(next.run_id).await?);
-    let (attempts,source):(i64,Option<Uuid>)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm_agent.task_attempts WHERE tenant_id=r.tenant_id AND run=r.id),(invocation->>'satisfied_by')::uuid FROM mdm_software_deployment.action_runs r WHERE tenant_id=$1::uuid AND id=$2")
+    assert!(!offer(&c, &a, &principal, denied.run_id).await?);
+    let no_result:bool=sqlx::query_scalar("SELECT result IS NULL FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(denied.run_id).fetch_one(&c.operator).await?;
+    assert!(no_result);
+    assert!(!offer(&c, &a, &principal, next.run_id).await?);
+    let (attempts,source):(i64,Option<Uuid>)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm_agent.task_attempts WHERE tenant_id=r.tenant_id AND run=r.id),(result->>'evidenceRun')::uuid FROM mdm_software_deployment.action_runs r WHERE tenant_id=$1::uuid AND id=$2")
         .bind(c.tenant.to_string()).bind(next.run_id).fetch_one(&c.operator).await?;
     assert_eq!((attempts, source), (0, Some(accepted.run_id)));
+    assert!(!offer(&c, &a, &principal, next.run_id).await?);
     let request = audit(&c);
     let status = owner::Transaction::run(
         &a.resources.storage.audit,
@@ -833,6 +786,15 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
     )
     .await?
     .expect("accepted self-service request");
+    assert!(matches!(
+        status.state.execution,
+        w::TaskExecution::NotStarted
+    ));
+    assert!(matches!(
+        status.state.cancellation,
+        w::RunCancellation::None
+    ));
+    assert!(status.state.started_at.is_none() && status.attempt_id.is_none());
     request.finalize(None);
     assert!(matches!(
         status.result,

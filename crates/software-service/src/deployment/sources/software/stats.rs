@@ -272,7 +272,18 @@ impl SoftwareAssignment {
         let tenant = tx.tenant_id().to_string();
         let device = target.device;
         let prefix = format!("software:stage:{}:%", self.stages()[index].scope);
-        let result=tx.with_connection(move|c|Box::pin(async move {sqlx::query_as::<_,(serde_json::Value,Option<serde_json::Value>)>("SELECT state, result FROM mdm_software_deployment.action_runs WHERE tenant_id = CAST($1 AS uuid) AND policy_version = $2 AND device = $3 AND occurrence LIKE $4 ORDER BY created_at DESC, id DESC LIMIT 1").bind(tenant).bind(version).bind(device.into_uuid()).bind(prefix).fetch_optional(c).await})).await?;
+        let stage = self.stages()[index].scope;
+        let result = tx.with_connection(move |c| Box::pin(async move {
+            sqlx::query_as::<_,(serde_json::Value,Option<serde_json::Value>)>("SELECT state,result FROM (
+                SELECT r.state,r.result,0 AS priority,r.created_at,r.id FROM mdm_software_deployment.action_runs r
+                WHERE r.tenant_id=$1::uuid AND r.policy_version=$2 AND r.device=$3 AND r.occurrence LIKE $4
+                UNION ALL
+                SELECT r.state,r.result,1,r.created_at,r.id FROM mdm_software_deployment.software_stage_evidence e
+                JOIN mdm_software_deployment.action_runs r ON (r.tenant_id,r.id)=(e.tenant_id,e.evidence_run)
+                WHERE e.tenant_id=$1::uuid AND e.policy_version=$2 AND e.device=$3 AND e.stage=$5
+            ) observations ORDER BY priority DESC,created_at DESC,id DESC LIMIT 1")
+                .bind(tenant).bind(version).bind(device.into_uuid()).bind(prefix).bind(stage).fetch_optional(c).await
+        })).await?;
         let mut waiting_until = None;
         if let Some((state, result)) = result {
             count.reported = u64::from(result.is_some());

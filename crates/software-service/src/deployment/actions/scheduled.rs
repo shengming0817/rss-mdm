@@ -281,7 +281,7 @@ pub(crate) async fn delay_in(
             }
             let tenant = tx.tenant_id().to_string();
             let work = work.clone();
-            let pending:bool=tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar("SELECT EXISTS (SELECT FROM mdm_software_deployment.action_runs WHERE tenant_id = CAST($1 AS uuid) AND policy_version = $2 AND device = $3 AND state ->> 'execution' IN ('not_started', 'running', 'waiting_reboot', 'unknown') AND state ->> 'cancellation' <> 'confirmed')").bind(tenant).bind(work.version).bind(work.device.into_uuid()).fetch_one(c).await})).await?;
+            let pending:bool=tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar("SELECT EXISTS (SELECT FROM mdm_software_deployment.action_runs WHERE tenant_id = CAST($1 AS uuid) AND policy_version = $2 AND device = $3 AND (result->'evidenceRun') IS NULL AND state ->> 'execution' IN ('not_started', 'running', 'waiting_reboot', 'unknown') AND state ->> 'cancellation' <> 'confirmed')").bind(tenant).bind(work.version).bind(work.device.into_uuid()).fetch_one(c).await})).await?;
             if pending {
                 return Ok(None);
             }

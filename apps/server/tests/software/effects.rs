@@ -72,15 +72,23 @@ pub(super) async fn assert_verified(
 #[ignore = "T2: verified Windows MSI readback satisfies the paired Agent and stale bindings never gain authority"]
 async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<()> {
     let c = Context::open("shared", &[]).await?;
-    let (agent, native, asc, msc, _) = endpoints(&c).await?;
+    let (agent, native, asc, msc, principal) = endpoints(&c).await?;
     let resource = software(&c, "mdm-effect").await?;
     let alias = software(&c, "agent-effect").await?;
-    let (ap, _) = policy(
+    let (ap, version) = policy(
         &c,
         &alias,
         asc,
         rss_mdm_policy::SoftwareChannel::Agent,
-        vec![stage(asc)],
+        vec![
+            stage(asc),
+            rss_mdm_policy::SoftwareRolloutStage {
+                id: Uuid::new_v4(),
+                scope: msc,
+                opens_at: 1,
+                minimum_verified_percent: Some(100),
+            },
+        ],
     )
     .await?;
     let (mp, _) = policy(
@@ -156,6 +164,22 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
         .context("read back authenticated Windows MSI status and version")?;
     assert_verified(&c, &a, ap, &agent).await?;
     assert_verified(&c, &a, mp, &native).await?;
+    reduce(&c, &a, ap, version).await?;
+    let account = c
+        .account(&[
+            rss_mdm_authorization_service::Permission::PolicyRead,
+            rss_mdm_authorization_service::Permission::OperationRead,
+        ])
+        .await?;
+    let proof = c.authenticate(&account).await?;
+    let progress = serde_json::to_value(
+        a.software
+            .queries
+            .software_rollout(&proof, ap, &c.request(&proof)?)
+            .await?,
+    )?;
+    assert_eq!(progress["stages"][0]["verifiedSuccess"], 1);
+    assert_eq!(progress["stages"][1]["open"], true);
     assert_eq!(count(&c).await?, 1);
     assert!(accepted(
         &decision(&c, &a, bundled, &agent, Uuid::new_v4(), true, None).await?
@@ -177,7 +201,7 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
         spec["behavior"]["detect"]["productCode"]=json!("{BBBBBBBB-BBBB-CCCC-DDDD-EEEEEEEEEEEE}");
         spec["dependencies"]=json!([{"resource":resource.resource().as_str(),"version":resource.label().as_str(),"sha256":resource.digest().bytes()}]);
     }).await?;
-    let (mixed, _) = policy(
+    let (mixed_policy, _) = policy(
         &c,
         &mixed,
         asc,
@@ -202,15 +226,42 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
         w::Capability::SoftwareMsiUserV1,
     ];
     sqlx::query("UPDATE mdm_agent.bindings SET capabilities=$3,execution_context=$4 WHERE tenant_id=$1::uuid AND device=$2")
-        .bind(c.tenant.to_string()).bind(agent.device.into_uuid()).bind(serde_json::to_string(&caps)?).bind(serde_json::to_value(context)?).execute(&mut *tx).await?;
+        .bind(c.tenant.to_string()).bind(agent.device.into_uuid()).bind(serde_json::to_string(&caps)?).bind(serde_json::to_value(&context)?).execute(&mut *tx).await?;
     tx.commit().await?;
+    let stale = Uuid::new_v4();
     assert!(accepted(
-        &accept(&c, &a, mixed, &agent, Uuid::new_v4()).await?
+        &accept(&c, &a, mixed_policy, &agent, stale).await?
+    ));
+    context.interactive_user.as_mut().unwrap().identity = "S-1-5-21-100-200-300-1002".into();
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query(
+        "UPDATE mdm_agent.bindings SET execution_context=$3 WHERE tenant_id=$1::uuid AND device=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(agent.device.into_uuid())
+    .bind(serde_json::to_value(&context)?)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert!(!offer(&c, &a, &principal, stale).await?);
+    let cancelled:String=sqlx::query_scalar("SELECT state->>'cancellation' FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(stale).fetch_one(&c.operator).await?;
+    assert_eq!(cancelled, "confirmed");
+    let mixed_run = Uuid::new_v4();
+    assert!(accepted(
+        &accept(&c, &a, mixed_policy, &agent, mixed_run).await?
     ));
     let blocked = accept(&c, &a, mp, &native, Uuid::new_v4()).await?;
     assert!(
         matches!(blocked,w::PolicyEventDecision::Rejected{reason} if reason=="software_not_eligible")
     );
+    verified(&c, &a, &mixed, mixed_run).await?;
+    assert_verified(&c, &a, mixed_policy, &agent).await?;
+    assert_verified(&c, &a, mp, &native).await?;
+    let original:Uuid=sqlx::query_scalar("SELECT evidence_run FROM mdm_software_deployment.software_stage_evidence WHERE tenant_id=$1::uuid AND device=$2 AND stage=$3").bind(c.tenant.to_string()).bind(native.device.into_uuid()).bind(msc).fetch_one(&c.operator).await?;
+    assert_eq!(original, mixed_run);
+    // A later compatible observation of just the device dependency preserves the complete plan.
+    settled_agent_effect(&c, &a, &alias, replacement, true).await?;
+    assert_verified(&c, &a, mixed_policy, &agent).await?;
     a.close().await?;
     c.close().await;
     Ok(())

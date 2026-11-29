@@ -54,11 +54,7 @@ pub(crate) fn run(run: &Run, phase: ActivityPhase) -> Activity {
         Some("waiting_reboot") => Some(ActivityEffect::WaitingReboot),
         _ => None,
     };
-    if run
-        .invocation
-        .as_ref()
-        .is_some_and(|i| i.satisfied_by.is_some())
-    {
+    if run.evidence_run().is_some() {
         fact.decision = Some(ActivityDecision::NoChange);
         fact.effect = Some(ActivityEffect::Verified);
     }

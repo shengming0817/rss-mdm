@@ -157,7 +157,7 @@ impl Event {
                     && device_id == &self.device_id
                     && matches!(
                         status.as_str(),
-                        "succeeded" | "failed" | "cancelled" | "expired"
+                        "succeeded" | "failed" | "cancelled" | "expired" | "satisfied"
                     )
             }
             (

@@ -155,7 +155,7 @@ fn map_dmg_software(input: &r::DmgSoftware) -> w::SoftwareTaskDmg {
         payload: map_dmg_payload(&input.payload),
     }
 }
-fn map_msix_identity(input: &r::MsixIdentity) -> w::SoftwareTaskMsixIdentity {
+pub(crate) fn map_msix_identity(input: &r::MsixIdentity) -> w::SoftwareTaskMsixIdentity {
     w::SoftwareTaskMsixIdentity {
         name: input.name.clone(),
         publisher: input.publisher.clone(),

@@ -1,7 +1,7 @@
 //! Software execution evidence and the endpoint fence used for both delivery channels.
 use crate::deployment::sources::software::SoftwareExecutionPolicy;
 use crate::deployment::transactions::Transactions;
-use crate::deployment::{Error, Failure, Result, scope::EffectAssociation};
+use crate::deployment::{Error, Result, scope::EffectAssociation};
 use rss_mdm_agent_wire::{DeviceId, runtime as wire};
 use rss_transactional_messaging_postgres::PgTransaction;
 use serde::{Deserialize, Serialize};
@@ -19,12 +19,12 @@ pub(crate) async fn lock_scope_in(
     service: &Transactions,
     tx: &mut PgTransaction<'_>,
     device: DeviceId,
-) -> Result<EffectScope> {
+) -> Result<Option<EffectScope>> {
     let source = service.source.clone();
     let tenant = tx.tenant_id();
     tx.with_connection(move |c| {
         Box::pin(async move {
-            let scope: Result<EffectScope> = async {
+            let scope: Result<Option<EffectScope>> = async {
                 let devices = source.effect_devices(c, tenant, &device).await?;
                 let acquired = rss_mdm_registration_service::lifecycle::try_lock_devices_in(
                     rss_mdm_install_support::StorageProfile::Mdm,
@@ -34,7 +34,7 @@ pub(crate) async fn lock_scope_in(
                 )
                 .await?;
                 if !acquired || devices != source.effect_devices(c, tenant, &device).await? {
-                    return Err(Error::Unavailable(Failure::CommandStorage).into());
+                    return Ok(None);
                 }
                 let association = if devices.len() == 2 {
                     source
@@ -43,10 +43,10 @@ pub(crate) async fn lock_scope_in(
                 } else {
                     None
                 };
-                Ok(EffectScope {
+                Ok(Some(EffectScope {
                     devices,
                     association,
-                })
+                }))
             }
             .await;
             Ok(scope)
@@ -78,10 +78,12 @@ enum Intent {
     Uninstall,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PackageEffect {
     identity: String,
+    msix: Option<wire::SoftwareTaskMsixIdentity>,
+    proven: bool,
     version: String,
     target: Target,
 }
@@ -95,7 +97,7 @@ pub(crate) struct Effect {
     digest: [u8; 32],
     intent: Intent,
     target: Target,
-    plan: [u8; 32],
+    pub(super) plan: [u8; 32],
     packages: Vec<PackageEffect>,
     complete: bool,
 }
@@ -120,6 +122,13 @@ impl Effect {
             plan: package.artifact.sha256,
             packages: vec![PackageEffect {
                 identity: package.effect_identity(),
+                msix: match &package.identity {
+                    crate::deployment::native::Identity::Msix { identity, .. } => {
+                        Some(crate::preparation::map_msix_identity(identity))
+                    }
+                    _ => None,
+                },
+                proven: true,
                 version: package.effect_version(),
                 target: Target::Device,
             }],
@@ -145,18 +154,23 @@ impl Effect {
             )?));
             if let Some((id, covers_step)) = package_identity(&step.action.behavior) {
                 let version = crate::preparation::evidence::detected_version(&step.action);
-                complete &= step_target == target
-                    && !packages.iter().any(|known| {
-                        known.identity == id
-                            && known.target == step_target
-                            && known.version != version
-                    });
-                complete &= covers_step;
-                packages.push(PackageEffect {
+                let package = PackageEffect {
                     identity: id,
                     version,
+                    msix: match &step.action.behavior {
+                        wire::SoftwareTaskBehavior::Msix(v) => Some(v.identity.clone()),
+                        _ => None,
+                    },
+                    proven: covers_step,
                     target: step_target,
-                });
+                };
+                complete &= covers_step
+                    && !packages.iter().any(|known| {
+                        known.identity == package.identity
+                            && known.target == package.target
+                            && known != &package
+                    });
+                packages.push(package);
             } else {
                 complete = false;
             }

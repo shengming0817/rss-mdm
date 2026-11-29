@@ -14,7 +14,7 @@ pub async fn offer_candidates(
     let tenant = tx.tenant_id().to_string();
     Ok(tx.with_connection(move |c| Box::pin(async move {
         let after_at = after.map(|v|v.0); let after_id = after.map(|v|v.1);
-        let rows=sqlx::query("SELECT id, available_at FROM mdm_software_deployment.action_runs WHERE tenant_id = CAST($1 AS uuid) AND device = $2 AND state ->> 'execution' = 'not_started' AND state ->> 'cancellation' = 'none' AND gateway_accepted AND available_at <= $3 AND deadline > $3 AND (state -> 'delivery' ->> 'kind' = 'queued' OR CAST(state -> 'delivery' ->> 'leaseUntil' AS bigint) <= $3) AND (CAST($4 AS bigint) IS NULL OR (available_at, id) > ($4, CAST($5 AS uuid))) ORDER BY available_at, id LIMIT 128")
+        let rows=sqlx::query("SELECT id, available_at FROM mdm_software_deployment.action_runs WHERE tenant_id = CAST($1 AS uuid) AND device = $2 AND (result->'evidenceRun') IS NULL AND state ->> 'execution' = 'not_started' AND state ->> 'cancellation' = 'none' AND gateway_accepted AND available_at <= $3 AND deadline > $3 AND (state -> 'delivery' ->> 'kind' = 'queued' OR CAST(state -> 'delivery' ->> 'leaseUntil' AS bigint) <= $3) AND (CAST($4 AS bigint) IS NULL OR (available_at, id) > ($4, CAST($5 AS uuid))) ORDER BY available_at, id LIMIT 128")
             .bind(&tenant).bind(device.into_uuid()).bind(now).bind(after_at).bind(after_id).fetch_all(&mut *c).await?;
         rows.into_iter().map(|r| Ok((r.try_get("available_at")?,r.try_get("id")?))).collect()
     })).await?)

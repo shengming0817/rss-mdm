@@ -352,6 +352,16 @@ CREATE TABLE mdm_software_deployment.software_stats_members (
  PRIMARY KEY(tenant_id,version,stage,device)
 );
 CREATE INDEX software_stats_expirations ON mdm_software_deployment.software_stats_members(tenant_id,version,stage,generation,waiting_until,device) WHERE waiting_until IS NOT NULL;
+-- One present convergence decision per staged target. The original Run owns the observation.
+CREATE TABLE mdm_software_deployment.software_stage_evidence (
+ tenant_id uuid NOT NULL, policy_version uuid NOT NULL, stage uuid NOT NULL, device uuid NOT NULL,
+ evidence_run uuid NOT NULL, expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
+ PRIMARY KEY(tenant_id,policy_version,stage,device),
+ FOREIGN KEY(tenant_id,evidence_run) REFERENCES mdm_software_deployment.action_runs(tenant_id,id)
+);
+ALTER TABLE mdm_software_deployment.software_stage_evidence ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mdm_software_deployment.software_stage_evidence FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON mdm_software_deployment.software_stage_evidence USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 CREATE TABLE mdm_software_deployment.software_result_changes (
  tenant_id uuid NOT NULL,policy uuid NOT NULL,device uuid NOT NULL,revision bigint NOT NULL CHECK(revision>0),
  PRIMARY KEY(tenant_id,policy,device)
@@ -372,13 +382,13 @@ CREATE POLICY tenant ON mdm_software_deployment.software_stats_members USING(ten
 CREATE POLICY tenant ON mdm_software_deployment.software_result_changes USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 CREATE POLICY tenant ON mdm_software_deployment.software_binding_changes USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 CREATE FUNCTION mdm_software_deployment.advance_software_results() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE p uuid; v bigint;
+DECLARE p uuid; v bigint; member record;
 BEGIN
- IF TG_OP='UPDATE' AND NEW.state IS NOT DISTINCT FROM OLD.state AND NEW.result IS NOT DISTINCT FROM OLD.result THEN RETURN NEW; END IF;
- INSERT INTO mdm_software_deployment.policy_recovery(tenant_id,policy,stats_revision,expected_epoch) SELECT NEW.tenant_id,policy,1,NEW.expected_epoch FROM mdm_policy.versions WHERE tenant_id=NEW.tenant_id AND id=NEW.policy_version AND frozen->>'kind'='software'
+ member=coalesce(NEW,OLD);
+ INSERT INTO mdm_software_deployment.policy_recovery(tenant_id,policy,stats_revision,expected_epoch) SELECT member.tenant_id,policy,1,member.expected_epoch FROM mdm_policy.versions WHERE tenant_id=member.tenant_id AND id=member.policy_version AND frozen->>'kind'='software'
  ON CONFLICT(tenant_id,policy) DO UPDATE SET stats_revision=mdm_software_deployment.policy_recovery.stats_revision+1 RETURNING policy,stats_revision INTO p,v;
- IF FOUND THEN INSERT INTO mdm_software_deployment.software_result_changes VALUES(NEW.tenant_id,p,NEW.device,v) ON CONFLICT(tenant_id,policy,device) DO UPDATE SET revision=EXCLUDED.revision; END IF;
- RETURN NEW;
+ IF FOUND THEN INSERT INTO mdm_software_deployment.software_result_changes VALUES(member.tenant_id,p,member.device,v) ON CONFLICT(tenant_id,policy,device) DO UPDATE SET revision=EXCLUDED.revision; END IF;
+ RETURN member;
 END;$$;
 CREATE FUNCTION mdm_software_deployment.advance_software_bindings() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE t uuid; d uuid; v bigint;
@@ -391,7 +401,9 @@ BEGIN
  RETURN coalesce(NEW,OLD);
 END;$$;
 REVOKE ALL ON FUNCTION mdm_software_deployment.advance_software_results(),mdm_software_deployment.advance_software_bindings() FROM PUBLIC;
-CREATE TRIGGER software_results AFTER INSERT OR UPDATE OF state,result ON mdm_software_deployment.action_runs FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
+CREATE TRIGGER software_results AFTER INSERT ON mdm_software_deployment.action_runs FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
+CREATE TRIGGER software_result_updates AFTER UPDATE OF state,result ON mdm_software_deployment.action_runs FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state OR NEW.result IS DISTINCT FROM OLD.result) EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
+CREATE TRIGGER stage_evidence_changes AFTER INSERT OR UPDATE OR DELETE ON mdm_software_deployment.software_stage_evidence FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
 
 GRANT UPDATE(request) ON mdm_software_deployment.operations TO mdm_command_runtime;
 

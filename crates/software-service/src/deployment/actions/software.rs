@@ -174,7 +174,9 @@ pub(crate) async fn slot_in(
         prepared = steps;
         effect
     };
-    let scope = lock_scope_in(service, tx, target.device).await?;
+    let Some(scope) = lock_scope_in(service, tx, target.device).await? else {
+        return Ok(Preparation::Waiting(std::time::Duration::from_secs(5)));
+    };
     let tenant = tx.tenant_id().to_string();
     let device = target.device.into_uuid();
     let devices = scope.devices;
@@ -212,6 +214,23 @@ pub(crate) async fn slot_in(
             })
         })
         .await?;
+    if !policy.assignment.stages().is_empty()
+        && !matches!(request, Some(Invocation::SelfService(_)))
+    {
+        let proof = satisfied.filter(|_| !pending);
+        let tenant = tx.tenant_id().to_string();
+        let epoch = tx.expected_epoch().get();
+        tx.with_connection(move |c| Box::pin(async move {
+            if let Some(original) = proof {
+                sqlx::query("INSERT INTO mdm_software_deployment.software_stage_evidence AS e (tenant_id,policy_version,stage,device,evidence_run,expected_epoch) VALUES ($1::uuid,$2,$3,$4,$5,$6) ON CONFLICT (tenant_id,policy_version,stage,device) DO UPDATE SET evidence_run=excluded.evidence_run,expected_epoch=excluded.expected_epoch WHERE (e.evidence_run,e.expected_epoch) IS DISTINCT FROM (excluded.evidence_run,excluded.expected_epoch)")
+                    .bind(tenant).bind(version).bind(stage_scope).bind(device).bind(original).bind(epoch).execute(c).await?;
+            } else {
+                sqlx::query("DELETE FROM mdm_software_deployment.software_stage_evidence WHERE tenant_id=$1::uuid AND policy_version=$2 AND stage=$3 AND device=$4")
+                    .bind(tenant).bind(version).bind(stage_scope).bind(device).execute(c).await?;
+            }
+            Ok(())
+        })).await?;
+    }
     if pending {
         return Ok(Preparation::Waiting(std::time::Duration::from_secs(5)));
     }
@@ -276,7 +295,7 @@ pub(crate) async fn slot_in(
     let device = target.device;
     let key = occurrence.clone();
     let (exists, active): (bool, i64) = tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND policy_version=$2::uuid AND device=$3 AND occurrence=$4 AND ($6::uuid IS NULL OR id<>$6)), (SELECT count(*) FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND device=$3 AND state->>'execution' IN ('not_started','running') AND state->>'cancellation'<>'confirmed' AND deadline>$5 AND ($6::uuid IS NULL OR id<>$6))")
+        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND policy_version=$2::uuid AND device=$3 AND occurrence=$4 AND ($6::uuid IS NULL OR id<>$6)), (SELECT count(*) FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND device=$3 AND (result->'evidenceRun') IS NULL AND state->>'execution' IN ('not_started','running') AND state->>'cancellation'<>'confirmed' AND deadline>$5 AND ($6::uuid IS NULL OR id<>$6))")
             .bind(tenant).bind(version).bind(device.into_uuid()).bind(key).bind(now).bind(existing).fetch_one(c).await
     })).await?;
     if active >= 128 {

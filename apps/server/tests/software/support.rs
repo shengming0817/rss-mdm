@@ -437,6 +437,9 @@ pub(super) async fn settled_agent_effect(
 ) -> Result<()> {
     use rss_mdm_software_service::preparation::{Delivery, Selection, Target, evidence};
     let prepare = a.software.materials.inputs.software.clone();
+    let current: sqlx::types::Json<w::SoftwareExecutionContext> = sqlx::query_scalar(
+        "SELECT b.execution_context FROM mdm_agent.bindings b JOIN mdm_software_deployment.action_runs r USING(tenant_id,device) WHERE r.tenant_id=$1::uuid AND r.id=$2")
+        .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
     let steps = owner::Transaction::inspect(
         &a.resources.storage.runtime,
         c.execution(),
@@ -445,6 +448,7 @@ pub(super) async fn settled_agent_effect(
             resource.resource().as_str(),
             resource.label().as_str(),
             resource.digest().bytes(),
+            current.0,
         ),
         |ctx, tx| {
             Box::pin(async move {
@@ -463,7 +467,7 @@ pub(super) async fn settled_agent_effect(
                             architecture: r::Architecture::X86_64,
                         },
                         &Delivery::Direct,
-                        &context(),
+                        &ctx.4,
                     )
                     .await?
                     .ok_or(owner::Error::Forbidden.into())
@@ -608,4 +612,50 @@ pub(in crate::assembly) async fn native_observation(
     sqlx::query("INSERT INTO mdm.inventory(tenant_id,journal,generation,scope,coverage,field,value,batch_id,observed_at,received_at,state,registration,source,epoch,collection_sequence,field_scope) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$9,'known',$10,'mdm.windows',$11,$12,$13)").bind(tenant.to_string()).bind(projection.source().source()).bind(projection.generation()).bind(scope.encode()?).bind(serde_json::to_string(&definition.coverage()?)?).bind(key.as_str()).bind(serde_json::to_string(&value)?).bind(report.to_string()).bind(at).bind(registration.into_uuid()).bind(epoch.to_string()).bind(sequence).bind(CollectionScope::Device.canonical()?).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn offer(
+    c: &Context,
+    a: &Fixture,
+    principal: &rss_mdm_registration_service::DevicePrincipal,
+    run_id: Uuid,
+) -> Result<bool> {
+    let claim = w::TaskClaimRequest::new(Uuid::new_v4(), vec![], context())?;
+    let request = audit(c);
+    request.owned_operation(
+        rss_mdm_audit_integration::operation::OperationOwner::SoftwareAction,
+        run_id,
+        "agent_claim",
+        AuditIntent::Management,
+    );
+    let offered = owner::Transaction::run(
+        &a.resources.storage.audit,
+        &a.resources.storage.runtime,
+        c.execution(),
+        &request,
+        (
+            &a.software.service,
+            &a.resources.storage.audit,
+            principal,
+            &claim,
+            &request,
+        ),
+        |(service, store, p, claim, audit), tx| {
+            Box::pin(async move {
+                if let Some((_, fact, _)) = service
+                    .agent_offer_one_in(tx, p, claim, run_id, Uuid::new_v4(), audit)
+                    .await?
+                {
+                    store.append_in(tx, &fact).await?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            })
+        },
+    )
+    .await?;
+    request.finalize(None);
+
+    Ok(offered)
 }
