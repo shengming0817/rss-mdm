@@ -92,6 +92,7 @@ pub struct Context {
     pub access: sqlx::PgPool,
     pub runtime: Arc<PgRuntime>,
     pub(super) identity_runtime: Arc<PgRuntime>,
+    pub audit: rss_da_app::config::Audit,
     pub proof_audit: Arc<rss_mdm_audit_integration::AuditStore>,
     access_runtime: Arc<PgRuntime>,
     pub access_audit: Arc<rss_mdm_audit_integration::AuditStore>,
@@ -121,7 +122,19 @@ impl Context {
         let operator = inputs.database("postgres").pool().await?;
         let tenant = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
         let management = Uuid::new_v4();
-        let host = installation::host(&inputs, tenant, management)?;
+        let audit = match std::env::var("RSS_MDM_T2_DA_AUDIT").as_deref() {
+            Ok("ledger") => {
+                let key_file = inputs.directory.join("da-audit-ledger.key");
+                super::host::private(&key_file, &[29; 32])?;
+                rss_da_app::config::Audit::Ledger {
+                    key_id: "da-foundation".into(),
+                    key_file,
+                }
+            }
+            Ok("plain") | Err(std::env::VarError::NotPresent) => rss_da_app::config::Audit::Plain,
+            _ => anyhow::bail!("unsupported DA test audit mode"),
+        };
+        let host = installation::host(&inputs, tenant, management, audit.ledger())?;
         let binding = host.binding()?;
         // Interrupt the real unit executor after Observation commits, before Projection can start.
         sqlx::query("CREATE SCHEMA rss_projection")
@@ -130,7 +143,7 @@ impl Context {
         let interrupted = rss_mdm_install_support::install(
             &inputs.database("da_owner").options()?,
             &binding,
-            &installation::units(),
+            &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
             &host,
         )
         .await;
@@ -143,7 +156,11 @@ impl Context {
             sqlx::query_as(prefix_query).fetch_all(&operator).await?;
         anyhow::ensure!(
             prefix.iter().map(|r| r.0.as_str()).collect::<Vec<_>>()
-                == ["audit-v1", "observation-v1"]
+                == if host.ledger {
+                    vec!["audit-ledger-v1", "audit-v1", "observation-v1"]
+                } else {
+                    vec!["audit-v1", "observation-v1"]
+                }
         );
         sqlx::query("DROP SCHEMA rss_projection")
             .execute(&operator)
@@ -151,7 +168,7 @@ impl Context {
         rss_mdm_install_support::install(
             &inputs.database("da_owner").options()?,
             &binding,
-            &installation::units(),
+            &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
             &host,
         )
         .await?;
@@ -173,13 +190,16 @@ impl Context {
         );
         let mut check = operator.acquire().await?;
         let after = rss_mdm_install_support::read_receipts(&mut check, DA).await?;
-        assert_eq!(after.len(), installation::units().len());
+        assert_eq!(
+            after.len(),
+            rss_mdm_device_access_runtime::installation::standalone_units(host.ledger).len()
+        );
         drop(check);
         // Reentry validates all receipts and never reruns a completed owner unit.
         rss_mdm_install_support::install(
             &inputs.database("da_owner").options()?,
             &binding,
-            &installation::units(),
+            &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
             &host,
         )
         .await?;
@@ -194,7 +214,7 @@ impl Context {
             rss_mdm_install_support::install(
                 &inputs.database("da_owner").options()?,
                 &wrong,
-                &installation::units(),
+                &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
                 &host
             )
             .await
@@ -214,7 +234,7 @@ impl Context {
         let audit = Arc::new(
             rss_mdm_audit_integration::AuditStore::new(
                 audit_pool.clone(),
-                rss_audit_postgres::Integrity::Plain,
+                audit.integrity()?,
                 runtime.clone(),
                 binding,
                 &budget.control(),
@@ -245,7 +265,7 @@ impl Context {
             rss_identity_postgres::AuthorityConfig::new(
                 rss_identity_core::InstanceId::parse(&inputs.installation.instance_id)?,
                 rss_identity_core::session::SessionPolicy::new(900, 14400)?,
-                rss_audit_postgres::Integrity::Plain,
+                audit.integrity()?,
                 rss_mdm_audit_integration::budget::write_budget(4)?,
             )?
             .with_platform(platform.clone()),
@@ -276,6 +296,7 @@ impl Context {
             oidc: Default::default(),
             platform,
             business: std::sync::OnceLock::new(),
+            audit,
             proof_audit,
             authority,
             authorization,

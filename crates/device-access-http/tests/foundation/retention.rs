@@ -169,6 +169,14 @@ pub(super) async fn verify(
        AND a.event_id='e-'||encode(sha256(convert_to(p.audit_key,'UTF8')),'hex') WHERE p.operation=j.operation AND p.tenant_id=j.tenant_id)
       FROM rss_da.report_reclaims j WHERE j.tenant_id=$1 AND j.operation=$2").bind(tenant).bind(operation).fetch_one(&mut c).await?;
     anyhow::ensure!(done && pages > 1 && pages == audits);
+    if runtime.audit.ledger() {
+        let linked:i64=sqlx::query_scalar("SELECT count(*) FROM rss_da.report_reclaim_pages p
+            JOIN rss_audit.records a ON a.tenant_id=p.tenant_id AND a.source_id='da.business' AND a.event_id='e-'||encode(sha256(convert_to(p.audit_key,'UTF8')),'hex')
+            JOIN rss_ledger.entries e ON (e.tenant_id,e.chain_id,e.seq)=(a.tenant_id,'rss.audit.v1',a.ledger_sequence)
+            AND e.record_id='v1:'||a.source_id||':'||a.event_id AND e.payload=a.canonical WHERE p.tenant_id=$1 AND p.operation=$2")
+            .bind(tenant).bind(operation).fetch_one(&mut c).await?;
+        anyhow::ensure!(linked == pages);
+    }
     let safe: bool = sqlx::query_scalar(
         "SELECT bool_and((scope=$2)=(raw IS NULL)) FROM rss_observation.batches WHERE tenant_id=$1",
     )
