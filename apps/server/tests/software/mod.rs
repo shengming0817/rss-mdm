@@ -150,24 +150,48 @@ async fn associated_aliases_admit_exactly_one_effect_across_channels() -> Result
         ));
     }
     assert_eq!(count(&c).await?, 0);
+    let agent_id = Uuid::new_v4();
+    let native_id = Uuid::new_v4();
+    let mut holder = command::seed_transaction(&c).await?;
+    rss_mdm_registration_service::lifecycle::lock_device_in(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        &mut holder,
+        &c.tenant.to_string(),
+        &native.device,
+    )
+    .await?;
+    let busy = decision(&c, &a, ap, &agent, agent_id, false, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        busy.downcast_ref::<owner::Error>(),
+        Some(owner::Error::Conflict)
+    ));
+    holder.rollback().await?;
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let (left, right) = tokio::join!(
-        decision(
-            &c,
-            &a,
-            ap,
-            &agent,
-            Uuid::new_v4(),
-            false,
-            Some(barrier.clone())
-        ),
-        decision(&c, &a, mp, &native, Uuid::new_v4(), false, Some(barrier))
+        decision(&c, &a, ap, &agent, agent_id, false, Some(barrier.clone())),
+        decision(&c, &a, mp, &native, native_id, false, Some(barrier))
     );
-    let first = usize::from(accepted(&left?)) + usize::from(accepted(&right?));
-    assert!(first <= 1);
-    for (policy, target) in [(ap, &agent), (mp, &native)] {
-        accept(&c, &a, policy, target, Uuid::new_v4()).await?;
+    let mut first = 0;
+    for (result, policy, target, id) in [
+        (left, ap, &agent, agent_id),
+        (right, mp, &native, native_id),
+    ] {
+        match result {
+            Ok(value) => first += usize::from(accepted(&value)),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<owner::Error>(),
+                    Some(owner::Error::Conflict)
+                ) =>
+            {
+                accept(&c, &a, policy, target, id).await?;
+            }
+            Err(err) => return Err(err),
+        }
     }
+    assert!(first <= 1);
     assert_eq!(count(&c).await?, 1);
     let outbox:i64=sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id LIKE 'action.%'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
     assert_eq!(outbox, 1);
@@ -315,7 +339,7 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
     })?;
     sqlx::query("UPDATE mdm_policy.policies SET current_version=$3,version_number=2,revision=revision+1,definition=jsonb_set(definition,'{action}',$4) WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(ap).bind(next).bind(action).execute(&mut *changed).await?;
     changed.commit().await?;
-    recover_run(&c, &a, id).await?;
+    recover_run(&c, &a, id, agent.device).await?;
     let recovered:rss_mdm_task_state::RunState=serde_json::from_value(sqlx::query_scalar("SELECT state FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?)?;
     assert_eq!(recovered.execution, rss_mdm_task_state::Execution::Unknown);
     assert_eq!(
@@ -382,7 +406,7 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
             assert!(matches!(outcome, Err(owner::Error::Conflict)));
         }
         if reboot {
-            recover_run(&c, &a, id).await?;
+            recover_run(&c, &a, id, agent.device).await?;
             let competing = Uuid::new_v4();
             let decision = accept(&c, &a, mp, &native, competing).await?;
             assert!(
@@ -486,6 +510,7 @@ async fn rollout_snapshot_invalidates_counts_before_opening_next_stage() -> Resu
     // The actual reducer consumes one legal completed original effect.
     verified(&c, &a, &resource, id).await?;
     reduce(&c, &a, p, v).await?;
+    let proof = c.authenticate(&account).await?;
     let verified = serde_json::to_value(
         a.software
             .queries
@@ -578,7 +603,7 @@ async fn reduce(c: &Context, a: &Fixture, policy_id: Uuid, version: Uuid) -> Res
     let (report, observed) = tokio::join!(
         a.software.service.run_worker(policy, &stop, &signals),
         async {
-            let result=tokio::time::timeout(Duration::from_secs(15),async{loop{let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_policy.policies WHERE tenant_id=$1::uuid AND id=$3 AND current_version=$2) AND NOT EXISTS(SELECT FROM mdm_policy.policies p CROSS JOIN LATERAL generate_series(0,jsonb_array_length(p.definition#>'{action,rollout,stages}')-1) stage(index) LEFT JOIN mdm_software_deployment.software_stage_stats s ON(s.tenant_id,s.version,s.stage)=(p.tenant_id,p.current_version,stage.index) WHERE p.tenant_id=$1::uuid AND p.id=$3 AND (s.version IS NULL OR NOT s.ready OR NOT s.membership_complete OR (s.input->>'results')::bigint<>(SELECT stats_revision FROM mdm_software_deployment.policy_recovery r WHERE r.tenant_id=$1::uuid AND r.policy=$3)))").bind(c.tenant.to_string()).bind(version).bind(policy_id).fetch_one(&c.operator).await?;if ready{break;}tokio::time::sleep(Duration::from_millis(20)).await;}Ok::<_,anyhow::Error>(())}).await;
+            let result=tokio::time::timeout(Duration::from_secs(15),async{loop{let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_policy.policies WHERE tenant_id=$1::uuid AND id=$3 AND current_version=$2) AND NOT EXISTS(SELECT FROM mdm_policy.policies p CROSS JOIN LATERAL generate_series(0,jsonb_array_length(p.definition#>'{action,rollout,stages}')-1) stage(index) LEFT JOIN mdm_software_deployment.software_stage_stats s ON(s.tenant_id,s.version,s.stage)=(p.tenant_id,p.current_version,stage.index) WHERE p.tenant_id=$1::uuid AND p.id=$3 AND (s.version IS NULL OR NOT s.ready OR NOT s.membership_complete OR (s.input->>'objects')::bigint IS DISTINCT FROM coalesce((SELECT cut.through FROM mdm_devices.checkpoints cp JOIN mdm_devices.object_cuts cut ON (cut.tenant_id,cut.id)=(cp.tenant_id,cp.current_cut) WHERE cp.tenant_id=p.tenant_id),0) OR (s.input->>'results')::bigint<>(SELECT stats_revision FROM mdm_software_deployment.policy_recovery r WHERE r.tenant_id=$1::uuid AND r.policy=$3)))").bind(c.tenant.to_string()).bind(version).bind(policy_id).fetch_one(&c.operator).await?;if ready{break;}tokio::time::sleep(Duration::from_millis(20)).await;}Ok::<_,anyhow::Error>(())}).await;
             stop.cancel();
             result
         }

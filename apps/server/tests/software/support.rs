@@ -34,7 +34,12 @@ pub(super) fn finish<T>(
     );
     result
 }
-pub(super) async fn recover_run(c: &Context, a: &Fixture, id: Uuid) -> Result<()> {
+pub(super) async fn recover_run(
+    c: &Context,
+    a: &Fixture,
+    id: Uuid,
+    device: rss_mdm_agent_wire::DeviceId,
+) -> Result<()> {
     let binding = c.execution();
     let audit = background(binding);
     let result = owner::Transaction::run(
@@ -45,6 +50,20 @@ pub(super) async fn recover_run(c: &Context, a: &Fixture, id: Uuid) -> Result<()
         a.software.service.as_ref(),
         move |service, tx| {
             Box::pin(async move {
+                // The worker acquires the endpoint fence before locking its Run.
+                let tenant = tx.tenant_id().to_string();
+                tx.with_connection(move |connection| {
+                    Box::pin(async move {
+                        Ok(rss_mdm_registration_service::lifecycle::lock_device_in(
+                            rss_mdm_install_support::StorageProfile::Mdm,
+                            connection,
+                            &tenant,
+                            &device,
+                        )
+                        .await)
+                    })
+                })
+                .await??;
                 owner::actions::recovery::recover_one(binding, service, tx, id).await
             })
         },
@@ -234,6 +253,26 @@ pub(super) async fn policy_with_schedule(
     stages: Vec<rss_mdm_policy::SoftwareRolloutStage>,
     schedule: rss_mdm_policy::schedule::Schedule,
 ) -> Result<(Uuid, Uuid)> {
+    policy_with_intent(
+        c,
+        resource,
+        scope,
+        channel,
+        stages,
+        schedule,
+        rss_mdm_policy::SoftwareIntent::RequiredInstall,
+    )
+    .await
+}
+pub(super) async fn policy_with_intent(
+    c: &Context,
+    resource: &r::Version,
+    scope: Uuid,
+    channel: rss_mdm_policy::SoftwareChannel,
+    stages: Vec<rss_mdm_policy::SoftwareRolloutStage>,
+    schedule: rss_mdm_policy::schedule::Schedule,
+    intent: rss_mdm_policy::SoftwareIntent,
+) -> Result<(Uuid, Uuid)> {
     let id = Uuid::new_v4();
     let version = Uuid::new_v4();
     let variants = BTreeMap::from([(
@@ -264,12 +303,12 @@ pub(super) async fn policy_with_schedule(
         version: resource.label().as_str().into(),
         variants: variants.clone(),
         resource_digest: resource.digest().bytes(),
-        intent: rss_mdm_policy::SoftwareIntent::RequiredInstall,
+        intent,
         schedule: schedule.clone(),
         run_lifetime_seconds: 300,
     };
     let definition: rss_mdm_policy::Definition = serde_json::from_value(
-        json!({"scope":scope,"action":{"kind":"software","resource":{"kind":"software","id":resource.resource().as_str(),"version":resource.label().as_str(),"variants":variants},"channel":channel,"delivery":{"kind":"direct"},"intent":"required_install","schedule":schedule,"runLifetimeSeconds":300,"rollout":{"stages":stages}}}),
+        json!({"scope":scope,"action":{"kind":"software","resource":{"kind":"software","id":resource.resource().as_str(),"version":resource.label().as_str(),"variants":variants},"channel":channel,"delivery":{"kind":"direct"},"intent":intent,"schedule":schedule,"runLifetimeSeconds":300,"rollout":{"stages":stages}}}),
     )?;
     definition.validate()?;
     let frozen = serde_json::to_value(owner::frozen::Published::Software {
@@ -437,8 +476,8 @@ pub(super) async fn settled_agent_effect(
 ) -> Result<()> {
     use rss_mdm_software_service::preparation::{Delivery, Selection, Target, evidence};
     let prepare = a.software.materials.inputs.software.clone();
-    let current: sqlx::types::Json<w::SoftwareExecutionContext> = sqlx::query_scalar(
-        "SELECT b.execution_context FROM mdm_agent.bindings b JOIN mdm_software_deployment.action_runs r USING(tenant_id,device) WHERE r.tenant_id=$1::uuid AND r.id=$2")
+    let (current,removal): (sqlx::types::Json<w::SoftwareExecutionContext>, bool) = sqlx::query_as(
+        "SELECT b.execution_context,r.software_effect->>'intent'='uninstall' FROM mdm_agent.bindings b JOIN mdm_software_deployment.action_runs r USING(tenant_id,device) WHERE r.tenant_id=$1::uuid AND r.id=$2")
         .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
     let steps = owner::Transaction::inspect(
         &a.resources.storage.runtime,
@@ -449,6 +488,7 @@ pub(super) async fn settled_agent_effect(
             resource.label().as_str(),
             resource.digest().bytes(),
             current.0,
+            removal,
         ),
         |ctx, tx| {
             Box::pin(async move {
@@ -460,7 +500,7 @@ pub(super) async fn settled_agent_effect(
                             version: ctx.2,
                             digest: ctx.3,
                             variant: "msi",
-                            uninstall: false,
+                            uninstall: ctx.5,
                         },
                         Target {
                             platform: r::Platform::Windows,
@@ -478,17 +518,18 @@ pub(super) async fn settled_agent_effect(
     let definition_digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&steps)?).into();
     let at = now();
     let mut result = satisfied_result(&steps, definition_digest, at)?;
+    if removal {
+        result.intent = w::SoftwareTaskIntent::Uninstall;
+        for step in &mut result.steps {
+            std::mem::swap(&mut step.before, &mut step.after);
+        }
+    }
     if !installed {
         for step in &mut result.steps {
             step.after = step.before.clone();
         }
     }
-    let assessment = evidence::assess_execution(
-        &result,
-        w::SoftwareTaskIntent::Install,
-        definition_digest,
-        &steps,
-    )?;
+    let assessment = evidence::assess_execution(&result, result.intent, definition_digest, &steps)?;
     let effect = match assessment {
         evidence::SoftwareEvidenceAssessment::Satisfied if installed => {
             w::SelfServiceSoftwareEffect::Verified

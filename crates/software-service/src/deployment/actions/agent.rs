@@ -293,6 +293,7 @@ impl SoftwareService {
         p: &DevicePrincipal,
         id: Uuid,
         input: &wire::TaskEventRequest,
+        receipt: &wire::TaskEventAck,
         audit: &RequestAudit,
     ) -> Result<()> {
         let run = db::load_run(tx, id).await?;
@@ -306,10 +307,15 @@ impl SoftwareService {
             .await?;
 
         if matches!(input.event(), wire::TaskEvent::Start) {
+            if run.state.attempt() != Some(input.attempt_id()) {
+                return Err(Error::Conflict.into());
+            }
+            if receipt.cancel_requested() && receipt.permit().is_none() {
+                return Ok(());
+            }
             let now = storage::now(tx).await?;
             if now >= run.deadline
                 || run.state.cancellation != Cancellation::None
-                || run.state.attempt() != Some(input.attempt_id())
                 || run.state.execution != Execution::Running
             {
                 return Err(Error::Conflict.into());

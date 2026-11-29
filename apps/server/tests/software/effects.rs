@@ -91,12 +91,20 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
         ],
     )
     .await?;
-    let (mp, _) = policy(
+    let (mp, mv) = policy(
         &c,
         &resource,
         msc,
         rss_mdm_policy::SoftwareChannel::Mdm,
-        vec![stage(msc)],
+        vec![
+            stage(msc),
+            rss_mdm_policy::SoftwareRolloutStage {
+                id: Uuid::new_v4(),
+                scope: asc,
+                opens_at: 1,
+                minimum_verified_percent: Some(100),
+            },
+        ],
     )
     .await?;
     use rss_mdm_resource::SoftwareExport;
@@ -124,7 +132,7 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
         .service
         .accept_action_dispatch(c.execution(), id, fingerprint)
         .await?;
-    recover_run(&c, &a, id)
+    recover_run(&c, &a, id, native.device)
         .await
         .context("create Windows software operation")?;
     let mut tx = command::seed_transaction(&c).await?;
@@ -159,7 +167,7 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
             .bind(c.tenant.to_string()).bind(attempt).bind(cmd).bind(uri).bind(a.resources.protection.seal_bytes(value.as_bytes(),&key)?).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    recover_run(&c, &a, id)
+    recover_run(&c, &a, id, native.device)
         .await
         .context("read back authenticated Windows MSI status and version")?;
     assert_verified(&c, &a, ap, &agent).await?;
@@ -185,6 +193,23 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
         &decision(&c, &a, bundled, &agent, Uuid::new_v4(), true, None).await?
     ));
     project_pair(&c, &agent, &native, 2).await?;
+    let proof = c.authenticate(&account).await?;
+    let progress = serde_json::to_value(
+        a.software
+            .queries
+            .software_rollout(&proof, ap, &c.request(&proof)?)
+            .await?,
+    )?;
+    assert_eq!(progress["stages"][1]["open"], false);
+    reduce(&c, &a, ap, version).await?;
+    let proof = c.authenticate(&account).await?;
+    let progress = serde_json::to_value(
+        a.software
+            .queries
+            .software_rollout(&proof, ap, &c.request(&proof)?)
+            .await?,
+    )?;
+    assert_eq!(progress["stages"][0]["verifiedSuccess"], 0);
     assert_verified(&c, &a, mp, &native).await?;
     let replacement = Uuid::new_v4();
     assert!(accepted(&accept(&c, &a, ap, &agent, replacement).await?));
@@ -254,6 +279,86 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
     assert!(
         matches!(blocked,w::PolicyEventDecision::Rejected{reason} if reason=="software_not_eligible")
     );
+    assert!(offer(&c, &a, &principal, mixed_run).await?);
+    let attempt:Uuid=sqlx::query_scalar("SELECT (state#>>'{delivery,attempt}')::uuid FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(mixed_run).fetch_one(&c.operator).await?;
+    let send = async |input: &w::TaskEventRequest,
+                      replay: Option<w::TaskEventAck>|
+           -> Result<w::TaskEventAck> {
+        let log = audit(&c);
+        log.owned_operation(
+            rss_mdm_audit_integration::operation::OperationOwner::SoftwareAction,
+            mixed_run,
+            "agent_event",
+            AuditIntent::Management,
+        );
+        let ack = owner::Transaction::run(
+            &a.resources.storage.audit,
+            &a.resources.storage.runtime,
+            c.execution(),
+            &log,
+            (
+                &a.software.service,
+                &a.resources.storage.audit,
+                &principal,
+                input,
+                &log,
+                replay,
+            ),
+            |(service, store, p, input, log, replay), tx| {
+                Box::pin(async move {
+                    service.agent_prepare_in(tx, p).await?;
+                    if let Some(receipt) = replay {
+                        service
+                            .agent_replay_event_in(tx, p, mixed_run, input, receipt, log)
+                            .await?;
+                        return Ok(receipt.clone());
+                    }
+                    let event = service.agent_event_in(tx, p, mixed_run, input, log).await?;
+                    store.append_in(tx, &event.fact).await?;
+                    assert!(event.start.is_none());
+                    Ok(w::TaskEventAck::new(None, event.cancelled))
+                })
+            },
+        )
+        .await?;
+        log.finalize(None);
+        Ok(ack)
+    };
+    let received = w::TaskEventRequest::new(
+        Uuid::new_v4(),
+        attempt,
+        w::TaskEvent::Received,
+        context.clone(),
+    )?;
+    send(&received, None).await?;
+    context.interactive_user.as_mut().unwrap().identity = "S-1-5-21-100-200-300-1003".into();
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query(
+        "UPDATE mdm_agent.bindings SET execution_context=$3 WHERE tenant_id=$1::uuid AND device=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(agent.device.into_uuid())
+    .bind(serde_json::to_value(&context)?)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let start = w::TaskEventRequest::new(
+        Uuid::new_v4(),
+        attempt,
+        w::TaskEvent::Start,
+        context.clone(),
+    )?;
+    let original = send(&start, None).await?;
+    assert!(original.cancel_requested() && original.permit().is_none());
+    let returned = send(&start, Some(original.clone())).await?;
+    assert_eq!(
+        serde_json::to_value(returned)?,
+        serde_json::to_value(original)?
+    );
+    let mixed_run = Uuid::new_v4();
+    assert!(accepted(
+        &accept(&c, &a, mixed_policy, &agent, mixed_run).await?
+    ));
     verified(&c, &a, &mixed, mixed_run).await?;
     assert_verified(&c, &a, mixed_policy, &agent).await?;
     assert_verified(&c, &a, mp, &native).await?;
@@ -262,6 +367,36 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
     // A later compatible observation of just the device dependency preserves the complete plan.
     settled_agent_effect(&c, &a, &alias, replacement, true).await?;
     assert_verified(&c, &a, mixed_policy, &agent).await?;
+    reduce(&c, &a, mp, mv).await?;
+    let rollout = async || -> Result<Value> {
+        let proof = c.authenticate(&account).await?;
+        Ok(serde_json::to_value(
+            a.software
+                .queries
+                .software_rollout(&proof, mp, &c.request(&proof)?)
+                .await?,
+        )?)
+    };
+    assert_eq!(rollout().await?["stages"][1]["open"], true);
+    let (uninstall, _) = policy_with_intent(
+        &c,
+        &alias,
+        asc,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![],
+        schedule(),
+        rss_mdm_policy::SoftwareIntent::ExplicitUninstall,
+    )
+    .await?;
+    let remove = Uuid::new_v4();
+    assert!(accepted(&accept(&c, &a, uninstall, &agent, remove).await?));
+    verified(&c, &a, &alias, remove).await?;
+    // The original policy has had no further admission. Its cached gate must close immediately.
+    assert_eq!(rollout().await?["stages"][1]["open"], false);
+    reduce(&c, &a, mp, mv).await?;
+    let changed = rollout().await?;
+    assert_eq!(changed["stages"][0]["verifiedSuccess"], 0);
+    assert_eq!(changed["stages"][1]["open"], false);
     a.close().await?;
     c.close().await;
     Ok(())

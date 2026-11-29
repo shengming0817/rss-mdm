@@ -245,7 +245,8 @@ impl Transactions {
             .await??;
             let now = crate::deployment::storage::now(tx).await?;
             let Some(scope) =
-                crate::deployment::actions::effect::lock_scope_in(self, tx, registration).await?
+                crate::deployment::actions::effect::lock_scope_in(&self.source, tx, registration)
+                    .await?
             else {
                 return Ok(false);
             };

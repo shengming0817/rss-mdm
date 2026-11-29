@@ -174,7 +174,7 @@ async fn prepare_in(
                     return Ok(None);
                 }
                 let Some(scope) = crate::deployment::actions::effect::lock_scope_in(
-                    &service.transactions,
+                    &service.transactions.source,
                     tx,
                     target.device,
                 )

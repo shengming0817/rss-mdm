@@ -34,10 +34,10 @@ WITH wanted AS (
 SELECT coalesce(bool_or(state->>'execution' IN ('unknown','waiting_reboot')
            OR ((state->>'execution'='running'
                 OR (state->>'execution'='not_started' AND (result->'evidenceRun') IS NULL AND deadline>$5))
-               AND state->>'cancellation'<>'confirmed')),false),
-       max(created_at) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND occurrence LIKE $6),
+               AND state->>'cancellation'<>'confirmed')),false) AS pending,
+       max(created_at) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND occurrence LIKE $6) AS last,
        (SELECT id FROM evidence WHERE verified AND covers AND NOT coalesce(superseded,false)
-        ORDER BY observed DESC,received DESC NULLS LAST,created_at DESC,id DESC LIMIT 1),
-       count(*) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND result->>'effect'='failed'),
-       count(*) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND occurrence LIKE $6)
+        ORDER BY observed DESC,received DESC NULLS LAST,created_at DESC,id DESC LIMIT 1) AS satisfied,
+       count(*) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND result->>'effect'='failed') AS failures,
+       count(*) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND occurrence LIKE $6) AS attempts
 FROM effects

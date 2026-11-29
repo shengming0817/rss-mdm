@@ -31,7 +31,7 @@ async fn queued(
         .accept_action_dispatch(c.execution(), id, fingerprint)
         .await?;
     limit_run(c, id, lifetime).await?;
-    recover_run(c, &fixture, id).await?;
+    recover_run(c, &fixture, id, target.device).await?;
     let mut tx = command::seed_transaction(c).await?;
     let operation =
         owner::storage::load_on(&mut tx, c.tenant, &fixture.resources.protection, id).await?;

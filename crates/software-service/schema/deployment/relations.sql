@@ -82,8 +82,8 @@ COMMIT;
 ALTER TABLE mdm_software_deployment.software_stage_stats ADD FOREIGN KEY(tenant_id,version) REFERENCES mdm_policy.versions(tenant_id,id);
 
 ALTER TABLE mdm_software_deployment.software_stage_evidence ADD FOREIGN KEY(tenant_id,policy_version) REFERENCES mdm_policy.versions(tenant_id,id);
-GRANT SELECT,INSERT,DELETE ON mdm_software_deployment.software_stage_evidence TO mdm_command_runtime,mdm_policy_runtime;
-GRANT UPDATE(evidence_run,expected_epoch) ON mdm_software_deployment.software_stage_evidence TO mdm_command_runtime,mdm_policy_runtime;
+GRANT SELECT,INSERT ON mdm_software_deployment.software_stage_evidence TO mdm_command_runtime,mdm_policy_runtime;
+GRANT UPDATE(evidence_run,expected_epoch,wanted,peer) ON mdm_software_deployment.software_stage_evidence TO mdm_command_runtime,mdm_policy_runtime;
 
 GRANT SELECT,INSERT ON mdm_software_deployment.software_stage_stats TO mdm_command_runtime;
 

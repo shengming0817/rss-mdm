@@ -1,11 +1,12 @@
 //! Software execution evidence and the endpoint fence used for both delivery channels.
+use crate::deployment::scope::Sources;
 use crate::deployment::sources::software::SoftwareExecutionPolicy;
-use crate::deployment::transactions::Transactions;
 use crate::deployment::{Error, Result, scope::EffectAssociation};
 use rss_mdm_agent_wire::{DeviceId, runtime as wire};
 use rss_transactional_messaging_postgres::PgTransaction;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) struct EffectScope {
@@ -16,11 +17,11 @@ pub(crate) struct EffectScope {
 // Registration and Device association writers use the same endpoint fences.
 // A participant can already hold its own endpoint lock, so never wait for its peer.
 pub(crate) async fn lock_scope_in(
-    service: &Transactions,
+    source: &Arc<dyn Sources>,
     tx: &mut PgTransaction<'_>,
     device: DeviceId,
 ) -> Result<Option<EffectScope>> {
-    let source = service.source.clone();
+    let source = source.clone();
     let tenant = tx.tenant_id();
     tx.with_connection(move |c| {
         Box::pin(async move {
@@ -53,6 +54,63 @@ pub(crate) async fn lock_scope_in(
         })
     })
     .await?
+}
+
+/// Both rollout and dispatch use the same reduction and registration coordinates.
+pub(crate) struct EffectQuery {
+    pub version: Uuid,
+    pub stage: Uuid,
+    pub device: DeviceId,
+    pub now: i64,
+    pub existing: Option<Uuid>,
+}
+#[derive(sqlx::FromRow)]
+pub(crate) struct Assessment {
+    pub pending: bool,
+    pub last: Option<i64>,
+    pub satisfied: Option<Uuid>,
+    pub failures: i64,
+    pub attempts: i64,
+}
+impl Assessment {
+    pub fn proof(&self) -> Option<Uuid> {
+        self.satisfied.filter(|_| !self.pending)
+    }
+}
+impl EffectQuery {
+    pub async fn assess(
+        self,
+        tx: &mut PgTransaction<'_>,
+        scope: &EffectScope,
+        effect: Effect,
+    ) -> Result<Assessment> {
+        let tenant = tx.tenant_id().to_string();
+        let devices = scope
+            .devices
+            .iter()
+            .map(|id| id.into_uuid())
+            .collect::<Vec<_>>();
+        let association = scope.association;
+        Ok(tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_as(include_str!("effect-admission.sql"))
+                        .bind(tenant)
+                        .bind(sqlx::types::Json(effect))
+                        .bind(devices)
+                        .bind(self.version)
+                        .bind(self.now)
+                        .bind(format!("software:stage:{}:%", self.stage))
+                        .bind(self.existing)
+                        .bind(self.device.into_uuid())
+                        .bind(association.map(|a| a.id))
+                        .bind(association.map(|a| a.version))
+                        .fetch_one(c)
+                        .await
+                })
+            })
+            .await?)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

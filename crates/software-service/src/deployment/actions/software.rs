@@ -1,5 +1,5 @@
 //! Software-specific admission and task material; shared Run owns delivery and recovery.
-use super::effect::{Effect, lock_scope_in};
+use super::effect::{Assessment, Effect, EffectQuery, lock_scope_in};
 use super::{
     production::{RunInput, queue_run_in},
     storage as db,
@@ -188,63 +188,54 @@ pub(crate) async fn slot_in(
     else {
         return Ok(Preparation::NotEligible);
     };
-    let Some(scope) = lock_scope_in(service, tx, target.device).await? else {
+    let Some(scope) = lock_scope_in(&service.source, tx, target.device).await? else {
+        if matches!(request, Some(Invocation::Event(_))) {
+            // Aborting leaves this exact Policy member pending for its existing retry worker.
+            return Err(Error::Conflict.into());
+        }
         return Ok(Preparation::Waiting(std::time::Duration::from_secs(5)));
     };
-    let tenant = tx.tenant_id().to_string();
     let device = target.device.into_uuid();
-    let devices = scope.devices;
+    let peer = scope
+        .devices
+        .iter()
+        .find(|id| **id != target.device)
+        .map(|id| id.into_uuid());
     let association = scope.association;
-
     let version = policy.id;
     let stage_scope = policy
         .assignment
         .stage_scope(stage)
         .ok_or(Error::Malformed)?;
-    let prefix = format!("software:stage:{stage_scope}:%");
-    let key = sqlx::types::Json(effect.clone());
-    let (pending, last, satisfied, failures, attempts): (
-        bool,
-        Option<i64>,
-        Option<Uuid>,
-        i64,
-        i64,
-    ) = tx
-        .with_connection(move |c| {
-            Box::pin(async move {
-                sqlx::query_as(include_str!("effect-admission.sql"))
-                    .bind(tenant)
-                    .bind(key)
-                    .bind(devices.iter().map(|id| id.into_uuid()).collect::<Vec<_>>())
-                    .bind(version)
-                    .bind(now)
-                    .bind(prefix)
-                    .bind(existing)
-                    .bind(device)
-                    .bind(association.map(|a| a.id))
-                    .bind(association.map(|a| a.version))
-                    .fetch_one(c)
-                    .await
-            })
-        })
-        .await?;
+    let assessment = EffectQuery {
+        version,
+        stage: stage_scope,
+        device: target.device,
+        now,
+        existing,
+    }
+    .assess(tx, &scope, effect.clone())
+    .await?;
     if !policy.assignment.stages().is_empty()
         && !matches!(request, Some(Invocation::SelfService(_)))
     {
-        let proof = satisfied.filter(|_| !pending);
+        let proof = assessment.proof();
+        let wanted = sqlx::types::Json(effect.clone());
         let tenant = tx.tenant_id().to_string();
         let epoch = tx.expected_epoch().get();
         tx.with_connection(move |c| Box::pin(async move {
-            if let Some(original) = proof {
-                sqlx::query("INSERT INTO mdm_software_deployment.software_stage_evidence AS e (tenant_id,policy_version,stage,device,evidence_run,expected_epoch) VALUES ($1::uuid,$2,$3,$4,$5,$6) ON CONFLICT (tenant_id,policy_version,stage,device) DO UPDATE SET evidence_run=excluded.evidence_run,expected_epoch=excluded.expected_epoch WHERE (e.evidence_run,e.expected_epoch) IS DISTINCT FROM (excluded.evidence_run,excluded.expected_epoch)")
-                    .bind(tenant).bind(version).bind(stage_scope).bind(device).bind(original).bind(epoch).execute(c).await?;
-            } else {
-                sqlx::query("DELETE FROM mdm_software_deployment.software_stage_evidence WHERE tenant_id=$1::uuid AND policy_version=$2 AND stage=$3 AND device=$4")
-                    .bind(tenant).bind(version).bind(stage_scope).bind(device).execute(c).await?;
-            }
+                sqlx::query("INSERT INTO mdm_software_deployment.software_stage_evidence AS e (tenant_id,policy_version,stage,device,evidence_run,expected_epoch,wanted,peer) VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (tenant_id,policy_version,stage,device) DO UPDATE SET evidence_run=excluded.evidence_run,expected_epoch=excluded.expected_epoch,wanted=excluded.wanted,peer=excluded.peer WHERE (e.evidence_run,e.expected_epoch,e.wanted,e.peer) IS DISTINCT FROM (excluded.evidence_run,excluded.expected_epoch,excluded.wanted,excluded.peer)")
+                    .bind(tenant).bind(version).bind(stage_scope).bind(device).bind(proof).bind(epoch).bind(wanted).bind(peer).execute(c).await?;
             Ok(())
         })).await?;
     }
+    let Assessment {
+        pending,
+        last,
+        satisfied,
+        failures,
+        attempts,
+    } = assessment;
     if pending {
         return Ok(Preparation::Waiting(std::time::Duration::from_secs(5)));
     }
