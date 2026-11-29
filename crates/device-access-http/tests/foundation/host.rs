@@ -145,30 +145,15 @@ pub async fn verify(
     );
     drop((browser, protocol));
     let oidc = super::device_oidc::Keycloak::start(&c.inputs.directory, &origin).await?;
-    let (end, end_requested) = tokio::sync::oneshot::channel();
-    let federated_host = tokio::spawn(rss_da_app::host::serve(
-        serde_json::from_value(value.clone())?,
-        async move { end_requested.await.map_err(std::io::Error::other) },
-    ));
-    let client = m.client(None)?;
-    let probe = async {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while client
-                .head(format!("{origin}/api/v1/identity/oidc/callback"))
-                .send()
-                .await
-                .is_err()
-            {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await?;
-        identity_http::federation_surface(&client, &origin, &c.tenant.to_string(), false).await
-    }
-    .await;
-    let _ = end.send(());
-    federated_host.await??;
-    probe?;
+    super::gateway::verify(
+        c,
+        m,
+        value.clone(),
+        browser_address.port(),
+        &login,
+        management,
+    )
+    .await?;
     let mut value = value;
     value["oidc"] = identity_http::federation_config(&m.directory, &origin, false)?;
     oidc.configure(&mut value["oidc"], &c.tenant.to_string());
@@ -428,4 +413,4 @@ async fn vault_user_http(c: &Context, client: &reqwest::Client, origin: &str) ->
 }
 
 #[path = "../../../../hack/test-support/identity_http.rs"]
-mod identity_http;
+pub(super) mod identity_http;

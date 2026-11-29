@@ -8,6 +8,7 @@ mod credentials;
 use context::device_oidc;
 mod enterprise;
 mod exports;
+mod gateway;
 mod host;
 mod installation;
 mod inventory;
