@@ -2,7 +2,7 @@ use super::*;
 
 async fn accepted(c: &Context) -> Result<bool> {
     let mut tx = c.access.begin().await?;
-    let contracts = rss_mdm_device_access_runtime::installation::access_contracts();
+    let contracts = rss_mdm_device_access_runtime::installation::standalone_access_contracts(false);
     let result =
         rss_mdm_install_support::access_admission::verify(&mut tx, "da_access", &contracts).await?;
     rss_identity_postgres::verify_platform_subject_admission(

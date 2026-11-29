@@ -343,17 +343,23 @@ pub async fn verify_standalone_access(
 ) -> Result<(), sqlx::Error> {
     rss_mdm_install_support::verify_manifest(c, DA, &standalone_units(ledger)).await?;
     verify_standalone_catalog(c).await?;
-    let mut contracts = access_contracts();
-    contracts.push(r#"{"tables":[],"functions":[{"name":"rss_da.reclaim_report_page","search_path":"search_path=pg_catalog, pg_temp","security_definer":true}],"external_relations":["public.da_restore_operation"],"verified_schemas":[]}"#);
-    if ledger {
-        contracts.push(rss_mdm_audit_integration::LEDGER_ACCESS_CONTRACT);
-    }
+    let contracts = standalone_access_contracts(ledger);
     if !rss_mdm_install_support::access_admission::verify(c, "da_access", &contracts).await? {
         return Err(sqlx::Error::Protocol(
             "DA standalone access rejected".into(),
         ));
     }
     Ok(())
+}
+
+/// Effective contracts for a standalone DA business login.
+pub fn standalone_access_contracts(ledger: bool) -> Vec<&'static str> {
+    let mut contracts = access_contracts();
+    contracts.push(r#"{"tables":[],"functions":[{"name":"rss_da.reclaim_report_page","search_path":"search_path=pg_catalog, pg_temp","security_definer":true}],"external_relations":["public.da_restore_operation"],"verified_schemas":[]}"#);
+    if ledger {
+        contracts.push(rss_mdm_audit_integration::LEDGER_ACCESS_CONTRACT);
+    }
+    contracts
 }
 
 pub const ROLES_SQL: &str = include_str!("../schema/roles.sql");
