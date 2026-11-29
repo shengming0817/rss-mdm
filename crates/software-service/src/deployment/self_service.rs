@@ -800,7 +800,9 @@ pub(crate) async fn advance_waiting_in(
                         evidence_run: original,
                     }));
                 }
-                Preparation::Waiting(_) | Preparation::NotEligible => return Ok(false),
+                Preparation::Contended | Preparation::Waiting(_) | Preparation::NotEligible => {
+                    return Ok(false);
+                }
             }
         }
     }

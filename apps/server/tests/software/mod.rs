@@ -160,12 +160,9 @@ async fn associated_aliases_admit_exactly_one_effect_across_channels() -> Result
         &native.device,
     )
     .await?;
-    let busy = decision(&c, &a, ap, &agent, agent_id, false, None)
-        .await
-        .unwrap_err();
     assert!(matches!(
-        busy.downcast_ref::<owner::Error>(),
-        Some(owner::Error::Conflict)
+        decision(&c, &a, ap, &agent, agent_id, false, None).await?,
+        w::PolicyEventDecision::Pending
     ));
     holder.rollback().await?;
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -178,17 +175,11 @@ async fn associated_aliases_admit_exactly_one_effect_across_channels() -> Result
         (left, ap, &agent, agent_id),
         (right, mp, &native, native_id),
     ] {
-        match result {
-            Ok(value) => first += usize::from(accepted(&value)),
-            Err(err)
-                if matches!(
-                    err.downcast_ref::<owner::Error>(),
-                    Some(owner::Error::Conflict)
-                ) =>
-            {
-                accept(&c, &a, policy, target, id).await?;
-            }
-            Err(err) => return Err(err),
+        let value = result?;
+        if matches!(value, w::PolicyEventDecision::Pending) {
+            accept(&c, &a, policy, target, id).await?;
+        } else {
+            first += usize::from(accepted(&value));
         }
     }
     assert!(first <= 1);
@@ -603,7 +594,7 @@ async fn reduce(c: &Context, a: &Fixture, policy_id: Uuid, version: Uuid) -> Res
     let (report, observed) = tokio::join!(
         a.software.service.run_worker(policy, &stop, &signals),
         async {
-            let result=tokio::time::timeout(Duration::from_secs(15),async{loop{let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_policy.policies WHERE tenant_id=$1::uuid AND id=$3 AND current_version=$2) AND NOT EXISTS(SELECT FROM mdm_policy.policies p CROSS JOIN LATERAL generate_series(0,jsonb_array_length(p.definition#>'{action,rollout,stages}')-1) stage(index) LEFT JOIN mdm_software_deployment.software_stage_stats s ON(s.tenant_id,s.version,s.stage)=(p.tenant_id,p.current_version,stage.index) WHERE p.tenant_id=$1::uuid AND p.id=$3 AND (s.version IS NULL OR NOT s.ready OR NOT s.membership_complete OR (s.input->>'objects')::bigint IS DISTINCT FROM coalesce((SELECT cut.through FROM mdm_devices.checkpoints cp JOIN mdm_devices.object_cuts cut ON (cut.tenant_id,cut.id)=(cp.tenant_id,cp.current_cut) WHERE cp.tenant_id=p.tenant_id),0) OR (s.input->>'results')::bigint<>(SELECT stats_revision FROM mdm_software_deployment.policy_recovery r WHERE r.tenant_id=$1::uuid AND r.policy=$3)))").bind(c.tenant.to_string()).bind(version).bind(policy_id).fetch_one(&c.operator).await?;if ready{break;}tokio::time::sleep(Duration::from_millis(20)).await;}Ok::<_,anyhow::Error>(())}).await;
+            let result=tokio::time::timeout(Duration::from_secs(15),async{loop{let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_policy.policies WHERE tenant_id=$1::uuid AND id=$3 AND current_version=$2) AND NOT EXISTS(SELECT FROM mdm_policy.policies p CROSS JOIN LATERAL generate_series(0,jsonb_array_length(p.definition#>'{action,rollout,stages}')-1) stage(index) LEFT JOIN mdm_software_deployment.software_stage_stats s ON(s.tenant_id,s.version,s.stage)=(p.tenant_id,p.current_version,stage.index) WHERE p.tenant_id=$1::uuid AND p.id=$3 AND (s.version IS NULL OR NOT s.ready OR NOT s.membership_complete OR (s.input->>'results')::bigint<>(SELECT stats_revision FROM mdm_software_deployment.policy_recovery r WHERE r.tenant_id=$1::uuid AND r.policy=$3)))").bind(c.tenant.to_string()).bind(version).bind(policy_id).fetch_one(&c.operator).await?;if ready{break;}tokio::time::sleep(Duration::from_millis(20)).await;}Ok::<_,anyhow::Error>(())}).await;
             stop.cancel();
             result
         }

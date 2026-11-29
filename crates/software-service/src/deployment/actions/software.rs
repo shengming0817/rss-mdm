@@ -60,6 +60,7 @@ pub enum Preparation {
     Ready(Box<Slot>),
     Satisfied(Uuid),
     Waiting(std::time::Duration),
+    Contended,
     NotEligible,
 }
 
@@ -189,11 +190,7 @@ pub(crate) async fn slot_in(
         return Ok(Preparation::NotEligible);
     };
     let Some(scope) = lock_scope_in(&service.source, tx, target.device).await? else {
-        if matches!(request, Some(Invocation::Event(_))) {
-            // Aborting leaves this exact Policy member pending for its existing retry worker.
-            return Err(Error::Conflict.into());
-        }
-        return Ok(Preparation::Waiting(std::time::Duration::from_secs(5)));
+        return Ok(Preparation::Contended);
     };
     let device = target.device.into_uuid();
     let peer = scope

@@ -312,6 +312,9 @@ pub(crate) async fn delay_in(
             .await?
             {
                 super::software::Preparation::Satisfied(_) => return Ok(None),
+                super::software::Preparation::Contended => {
+                    return Ok(Some(std::time::Duration::from_secs(5)));
+                }
                 super::software::Preparation::Waiting(delay) => {
                     return Ok(Some(bounded_delay(delay)));
                 }

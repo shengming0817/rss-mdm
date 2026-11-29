@@ -44,6 +44,8 @@ pub(super) async fn project_pair(
         .bind(c.tenant.to_string()).bind(snapshot).bind(cut.to_json()).bind(version).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO mdm_devices.object_versions(tenant_id,object_kind,object_id,revision,input,devices) VALUES($1::uuid,1,$2,$3,$4,$5)")
         .bind(c.tenant.to_string()).bind(id).bind(version).bind(serde_json::to_value(object)?).bind([agent.device.into_uuid(),native.device.into_uuid()].as_slice()).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_devices.object_changes(tenant_id,revision,object_kind,object_id,old_devices,new_devices,kind) VALUES($1::uuid,$2,1,$3,$4,$4,'identity_changed')")
+        .bind(c.tenant.to_string()).bind(version).bind(id).bind([agent.device.into_uuid(),native.device.into_uuid()].as_slice()).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO mdm_devices.object_heads(tenant_id,object_kind,object_id,revision) VALUES($1::uuid,1,$2,$3) ON CONFLICT(tenant_id,object_kind,object_id) DO UPDATE SET revision=excluded.revision")
         .bind(c.tenant.to_string()).bind(id).bind(version).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO mdm_devices.checkpoints(expected_epoch,tenant_id,from_cut,rebuilding,object_revision,current_cut) VALUES(current_setting('rss.execution_epoch')::bigint,$1::uuid,$2,false,$3,$4) ON CONFLICT(tenant_id) DO UPDATE SET from_cut=excluded.from_cut,rebuilding=false,object_revision=excluded.object_revision,current_cut=excluded.current_cut")
@@ -192,7 +194,40 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
     assert!(accepted(
         &decision(&c, &a, bundled, &agent, Uuid::new_v4(), true, None).await?
     ));
-    project_pair(&c, &agent, &native, 2).await?;
+    // A published asset change outside this rollout leaves the original generation ready.
+    let other = Uuid::new_v4();
+    let mut tx = command::seed_transaction(&c).await?;
+    let tenant = c.tenant.to_string();
+    sqlx::query("INSERT INTO mdm_devices.object_versions(tenant_id,object_kind,object_id,revision,input,devices) VALUES($1::uuid,0,$2,2,NULL,$3)")
+        .bind(&tenant).bind(other).bind([other].as_slice()).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_devices.object_changes(tenant_id,revision,object_kind,object_id,old_devices,new_devices,kind) VALUES($1::uuid,2,0,$2,$3,$3,'asset_invalidated')")
+        .bind(&tenant).bind(other).bind([other].as_slice()).execute(&mut *tx).await?;
+    let cut = Uuid::new_v4();
+    sqlx::query("INSERT INTO mdm_devices.object_cuts(tenant_id,id,asset_cut,through,expected_epoch) SELECT tenant_id,$2,from_cut,2,expected_epoch FROM mdm_devices.checkpoints WHERE tenant_id=$1::uuid")
+        .bind(&tenant).bind(cut).execute(&mut *tx).await?;
+    sqlx::query("UPDATE mdm_devices.checkpoints SET object_revision=2,current_cut=$2 WHERE tenant_id=$1::uuid").bind(&tenant).bind(cut).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let proof = c.authenticate(&account).await?;
+    let unchanged = serde_json::to_value(
+        a.software
+            .queries
+            .software_rollout(&proof, ap, &c.request(&proof)?)
+            .await?,
+    )?;
+    assert_eq!(unchanged["stages"][0]["verifiedSuccess"], 1);
+    assert_eq!(unchanged["stages"][1]["open"], true);
+    let mut change = command::seed_transaction(&c).await?;
+    sqlx::query("UPDATE mdm_devices.associations a SET version=3 FROM mdm_devices.members m WHERE a.tenant_id=$1::uuid AND (a.tenant_id,a.id)=(m.tenant_id,m.association_id) AND m.device=$2")
+        .bind(c.tenant.to_string()).bind(agent.device.into_uuid()).execute(&mut *change).await?;
+    change.commit().await?;
+    let revoked = serde_json::to_value(
+        a.software
+            .queries
+            .software_rollout(&proof, ap, &c.request(&proof)?)
+            .await?,
+    )?;
+    assert_eq!(revoked["stages"][1]["open"], false);
+    project_pair(&c, &agent, &native, 3).await?;
     let proof = c.authenticate(&account).await?;
     let progress = serde_json::to_value(
         a.software
@@ -217,7 +252,7 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
     assert!(accepted(
         &decision(&c, &a, mp, &native, Uuid::new_v4(), true, None).await?
     ));
-    project_pair(&c, &agent, &native, 3).await?;
+    project_pair(&c, &agent, &native, 4).await?;
     assert_verified(&c, &a, mp, &native).await?;
     // A user installation can carry a device-level dependency already managed by MDM.
     let mixed=software_definition(&c,"mixed",SoftwareExport::Disabled,"Acme.User",|spec|{

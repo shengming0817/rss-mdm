@@ -9,7 +9,6 @@ pub(super) struct Input {
     scopes: Vec<Uuid>,
     runs: Vec<Uuid>,
     revisions: Vec<i64>,
-    objects: i64,
     results: i64,
     bindings: i64,
 }
@@ -70,11 +69,9 @@ impl SoftwareAssignment {
         else {
             return Ok(None);
         };
-        let objects = source.change_head(c, tenant).await?;
         let (results,bindings)=sqlx::query_as::<_,(i64,i64)>("SELECT coalesce((SELECT stats_revision FROM mdm_software_deployment.policy_recovery r JOIN mdm_policy.versions v ON(v.tenant_id,v.policy)=(r.tenant_id,r.policy) WHERE r.tenant_id=$1::uuid AND v.id=$2),0),coalesce((SELECT revision FROM mdm_software_deployment.software_binding_revisions WHERE tenant_id=$1::uuid),0)").bind(tenant.to_string()).bind(self.version).fetch_one(c).await.map_err(crate::deployment::database::db)?;
         Ok(Some(Input {
             scopes,
-            objects,
             runs: resolved.iter().map(|r| r.run).collect(),
             revisions: resolved.iter().map(|r| r.revision).collect(),
             results,
@@ -104,10 +101,7 @@ impl SoftwareAssignment {
             let old = if let Some(row) = row {
                 let input: Input =
                     crate::deployment::stored(serde_json::from_value(row.try_get("input")?))?;
-                if input.scopes == current.scopes
-                    && input.revisions == current.revisions
-                    && input.objects == current.objects
-                {
+                if input.scopes == current.scopes && input.revisions == current.revisions {
                     Some(Build {
                         input,
                         generation: row.try_get("generation")?,
@@ -129,7 +123,6 @@ impl SoftwareAssignment {
             let mut build = old.unwrap_or_else(|| Build {
                 input: Input {
                     scopes: current.scopes.clone(),
-                    objects: current.objects,
                     runs: current.runs.clone(),
                     revisions: current.revisions.clone(),
                     results: current.results,

@@ -33,6 +33,14 @@ async fn members(
 }
 
 async fn advance(h: &Harness, worker: &PolicyWork, batch: Uuid) -> Result<()> {
+    advance_expect(h, worker, batch, false).await
+}
+async fn advance_expect(
+    h: &Harness,
+    worker: &PolicyWork,
+    batch: Uuid,
+    deferred: bool,
+) -> Result<()> {
     let timer = rss_mdm_policy_service::clock::Timer::new();
     let cancel = tokio_util::sync::CancellationToken::new();
     let control = rss_reconcile::Control::new(&timer, Duration::from_secs(10), &cancel);
@@ -50,7 +58,14 @@ async fn advance(h: &Harness, worker: &PolicyWork, batch: Uuid) -> Result<()> {
             };
             let step = worker.apply(&claim, diff, &control).await;
             worker.release(&claim, &control).await?;
-            assert!(matches!(step?, ReconcileStep::Ready(())));
+            let step = step?;
+            assert!(
+                matches!(
+                    (&step, deferred),
+                    (ReconcileStep::Deferred(_), true) | (ReconcileStep::Ready(()), false)
+                ),
+                "unexpected event step {step:?}"
+            );
             applied = true;
         } else {
             worker.release(&claim, &control).await?;
@@ -124,6 +139,64 @@ async fn check_historical_credential(h: &Harness, events: &Events) -> Result<()>
         read(&h.a.resources.storage.runtime).await,
         Err(Error::Unavailable(Failure::PolicyStorage))
     ));
+    Ok(())
+}
+
+async fn contended_software_member(
+    h: &Harness,
+    events: &Arc<Events>,
+    worker: &PolicyWork,
+) -> Result<()> {
+    use crate::assembly::software_t2::support;
+    let (agent, native, scope, _, _) = support::endpoints(&h.c).await?;
+    let package = support::software(&h.c, "event-install").await?;
+    let (policy, _) = support::policy(
+        &h.c,
+        &package,
+        scope,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![],
+    )
+    .await?;
+    let mut tx = command::seed_transaction(&h.c).await?;
+    sqlx::query("UPDATE mdm_policy.policies SET definition=jsonb_set(definition,'{customEvent}',to_jsonb('install-event'::text)) WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(policy).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let account =
+        h.c.account(&[P::PolicyRead, P::OperationRead, P::SoftwareDeploy])
+            .await?;
+    let proof = Arc::new(h.c.authenticate(&account).await?);
+    let input = w::PolicyEventRequest {
+        operation_id: Uuid::new_v4(),
+        event: w::PolicyEventName::parse("install-event")?,
+        source: w::PolicyEventSource::Human,
+        execution_context: None,
+    };
+    let batch = events
+        .invoke_management(&proof, &agent.device, &input, &h.c.request(&proof)?)
+        .await?;
+    assert_eq!(batch.members, 1);
+    let mut guard = command::seed_transaction(&h.c).await?;
+    rss_mdm_registration_service::lifecycle::lock_device_in(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        &mut guard,
+        &h.c.tenant.to_string(),
+        &native.device,
+    )
+    .await?;
+    advance_expect(h, worker, batch.batch_id, true).await?;
+    let (_, page) = members(h, events, &proof, agent.device, batch.batch_id).await?;
+    let original = &page["items"][0];
+    assert_eq!(original["decision"]["state"], "pending", "{page}");
+    guard.rollback().await?;
+    advance(h, worker, batch.batch_id).await?;
+    let (_, settled) = members(h, events, &proof, agent.device, batch.batch_id).await?;
+    let accepted = &settled["items"][0];
+    assert_eq!(accepted["id"], original["id"]);
+    assert_eq!(accepted["decision"]["state"], "accepted", "{settled}");
+    assert_eq!(accepted["operations"].as_array().map(Vec::len), Some(1));
+    let id: Uuid = serde_json::from_value(original["id"].clone())?;
+    let (runs,outbox):(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2),(SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$3)").bind(h.c.tenant.to_string()).bind(id).bind(format!("action.{id}")).fetch_one(&h.c.operator).await?;
+    assert_eq!((runs, outbox), (1, 1));
     Ok(())
 }
 
@@ -284,6 +357,7 @@ async fn original_parent_receipt_and_member_progress() -> Result<()> {
             .0,
         404
     );
+    contended_software_member(&h, &events, &worker).await?;
     let mut invalid = command::seed_transaction(&h.c).await?;
     sqlx::query("UPDATE mdm_access.devices SET epoch=$3 WHERE tenant_id=$1::uuid AND id=$2")
         .bind(h.c.tenant.to_string())

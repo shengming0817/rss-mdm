@@ -384,8 +384,15 @@ ALTER TABLE mdm_software_deployment.software_binding_changes FORCE ROW LEVEL SEC
 CREATE POLICY tenant ON mdm_software_deployment.software_stats_members USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 CREATE POLICY tenant ON mdm_software_deployment.software_result_changes USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 CREATE POLICY tenant ON mdm_software_deployment.software_binding_changes USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+CREATE FUNCTION mdm_software_deployment.invalidate_stage_member(t uuid,version_id uuid,device_id uuid,epoch bigint) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE p uuid; v bigint;
+BEGIN
+ INSERT INTO mdm_software_deployment.policy_recovery(tenant_id,policy,stats_revision,expected_epoch) SELECT t,policy,1,epoch FROM mdm_policy.versions WHERE tenant_id=t AND id=version_id AND frozen->>'kind'='software'
+ ON CONFLICT(tenant_id,policy) DO UPDATE SET stats_revision=mdm_software_deployment.policy_recovery.stats_revision+1 RETURNING policy,stats_revision INTO p,v;
+ IF FOUND THEN INSERT INTO mdm_software_deployment.software_result_changes VALUES(t,p,device_id,v) ON CONFLICT(tenant_id,policy,device) DO UPDATE SET revision=EXCLUDED.revision; END IF;
+END;$$;
 CREATE FUNCTION mdm_software_deployment.advance_software_results() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE p uuid; v bigint; member record; target record;
+DECLARE member record; target record;
 BEGIN
  member=coalesce(NEW,OLD);
  -- Each changed endpoint also fences stages observing effects from that endpoint.
@@ -394,11 +401,26 @@ BEGIN
      WHERE TG_TABLE_NAME='action_runs' AND e.tenant_id=member.tenant_id AND member.device IN (e.device,e.peer)
    ORDER BY 1,2
  LOOP
- INSERT INTO mdm_software_deployment.policy_recovery(tenant_id,policy,stats_revision,expected_epoch) SELECT member.tenant_id,policy,1,target.epoch FROM mdm_policy.versions WHERE tenant_id=member.tenant_id AND id=target.version AND frozen->>'kind'='software'
- ON CONFLICT(tenant_id,policy) DO UPDATE SET stats_revision=mdm_software_deployment.policy_recovery.stats_revision+1 RETURNING policy,stats_revision INTO p,v;
- IF FOUND THEN INSERT INTO mdm_software_deployment.software_result_changes VALUES(member.tenant_id,p,target.device,v) ON CONFLICT(tenant_id,policy,device) DO UPDATE SET revision=EXCLUDED.revision; END IF;
+ PERFORM mdm_software_deployment.invalidate_stage_member(member.tenant_id,target.version,target.device,target.epoch);
  END LOOP;
  RETURN member;
+END;$$;
+CREATE FUNCTION mdm_software_deployment.advance_stage_identity() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE target record; affected uuid[]; association_key uuid;
+BEGIN
+ IF TG_TABLE_NAME='object_changes' THEN
+   affected=NEW.old_devices || NEW.new_devices;
+ ELSE
+   IF TG_TABLE_NAME='members' THEN association_key=NEW.association_id; ELSE association_key=NEW.id; END IF;
+   SELECT array_agg(m.device) INTO affected FROM mdm_devices.members m WHERE m.tenant_id=NEW.tenant_id AND m.association_id=association_key;
+ END IF;
+ FOR target IN SELECT DISTINCT e.policy_version,e.device,e.expected_epoch FROM mdm_software_deployment.software_stage_evidence e
+   WHERE e.tenant_id=NEW.tenant_id AND (e.device=ANY(affected) OR e.peer=ANY(affected))
+   ORDER BY 1,2
+ LOOP
+   PERFORM mdm_software_deployment.invalidate_stage_member(NEW.tenant_id,target.policy_version,target.device,target.expected_epoch);
+ END LOOP;
+ RETURN NEW;
 END;$$;
 CREATE FUNCTION mdm_software_deployment.advance_software_bindings() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE t uuid; d uuid; v bigint;
@@ -410,7 +432,7 @@ BEGIN
  IF d IS NOT NULL THEN INSERT INTO mdm_software_deployment.software_binding_changes VALUES(t,d,v) ON CONFLICT(tenant_id,device) DO UPDATE SET revision=EXCLUDED.revision; END IF;
  RETURN coalesce(NEW,OLD);
 END;$$;
-REVOKE ALL ON FUNCTION mdm_software_deployment.advance_software_results(),mdm_software_deployment.advance_software_bindings() FROM PUBLIC;
+REVOKE ALL ON FUNCTION mdm_software_deployment.invalidate_stage_member(uuid,uuid,uuid,bigint),mdm_software_deployment.advance_stage_identity(),mdm_software_deployment.advance_software_results(),mdm_software_deployment.advance_software_bindings() FROM PUBLIC;
 CREATE TRIGGER software_results AFTER INSERT ON mdm_software_deployment.action_runs FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
 CREATE TRIGGER software_result_updates AFTER UPDATE OF state,result ON mdm_software_deployment.action_runs FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state OR NEW.result IS DISTINCT FROM OLD.result) EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
 CREATE TRIGGER stage_evidence_changes AFTER INSERT OR UPDATE OR DELETE ON mdm_software_deployment.software_stage_evidence FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_results();

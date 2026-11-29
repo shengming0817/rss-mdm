@@ -129,6 +129,9 @@ impl crate::deployment::transactions::Transactions {
                             reason: "software_verified".into(),
                         });
                     }
+                    crate::deployment::actions::software::Preparation::Contended => {
+                        return Ok(Decision::Pending);
+                    }
                     crate::deployment::actions::software::Preparation::NotEligible
                     | crate::deployment::actions::software::Preparation::Waiting(_) => {
                         return Ok(rejected("software_not_eligible"));
