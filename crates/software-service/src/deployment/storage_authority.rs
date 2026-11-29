@@ -32,6 +32,7 @@ pub async fn verify_effect_storage(c: &mut sqlx::PgConnection) -> Result<(), sql
            (('effect_association','uuid'::regtype),('effect_association_version','bigint'::regtype))"
     ).fetch_one(c).await?;
     if !valid {
+        tracing::error!("Software effect association storage rejected");
         return Err(sqlx::Error::Protocol(
             "Software effect association storage rejected".into(),
         ));

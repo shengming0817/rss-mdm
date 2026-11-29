@@ -124,7 +124,7 @@ impl crate::deployment::transactions::Transactions {
                 .await?;
                 let slot = match preparation {
                     crate::deployment::actions::software::Preparation::Ready(slot) => slot,
-                    crate::deployment::actions::software::Preparation::Satisfied => {
+                    crate::deployment::actions::software::Preparation::Satisfied(_) => {
                         return Ok(Decision::NoChange {
                             reason: "software_verified".into(),
                         });

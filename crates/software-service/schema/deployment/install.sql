@@ -135,11 +135,11 @@ CREATE TABLE mdm_software_deployment.action_runs (
   , CHECK ((effect_association IS NULL) = (effect_association_version IS NULL))
   , software_effect jsonb CHECK (software_effect IS NULL
                               OR (jsonb_typeof(software_effect) = 'object'
-                              AND software_effect ?& ARRAY['resource','version','digest','intent','target','plan','packageVersions','complete','channel']
-                              AND jsonb_typeof(software_effect->'packageVersions') = 'object'
+                              AND software_effect ?& ARRAY['resource','version','digest','intent','target','plan','packages','complete','channel']
+                              AND jsonb_typeof(software_effect->'packages') = 'array'
                               AND jsonb_typeof(software_effect->'complete') = 'boolean'
-                              -- Up to 32 signed steps with 255-byte receipts and 1024-byte versions, including JSON escaping.
-                              AND octet_length(CAST(software_effect AS text)) <= 98304))
+                              -- Up to 32 signed steps carry a scoped package identity, version and installation target.
+                              AND octet_length(CAST(software_effect AS text)) <= 131072))
   , invocation_archive jsonb CHECK (invocation_archive IS NULL
                                  OR octet_length(CAST(invocation_archive AS text)) <= 196608)
 );

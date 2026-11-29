@@ -6,7 +6,6 @@ use rss_mdm_agent_wire::{DeviceId, runtime as wire};
 use rss_transactional_messaging_postgres::PgTransaction;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) struct EffectScope {
@@ -80,6 +79,14 @@ enum Intent {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageEffect {
+    identity: String,
+    version: String,
+    target: Target,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Effect {
     channel: rss_mdm_policy::SoftwareChannel,
@@ -89,7 +96,7 @@ pub(crate) struct Effect {
     intent: Intent,
     target: Target,
     plan: [u8; 32],
-    package_versions: BTreeMap<String, String>,
+    packages: Vec<PackageEffect>,
     complete: bool,
 }
 
@@ -111,10 +118,11 @@ impl Effect {
             intent: Intent::Install,
             target: Target::Device,
             plan: package.artifact.sha256,
-            package_versions: BTreeMap::from([(
-                package.effect_identity(),
-                package.effect_version(),
-            )]),
+            packages: vec![PackageEffect {
+                identity: package.effect_identity(),
+                version: package.effect_version(),
+                target: Target::Device,
+            }],
             complete: true,
         }
     }
@@ -125,7 +133,7 @@ impl Effect {
     ) -> Result<Self> {
         let root = steps.last().ok_or(Error::Malformed)?;
         let target = Target::from(&root.target);
-        let mut versions = BTreeMap::new();
+        let mut packages = Vec::<PackageEffect>::new();
         let mut plan = Sha256::new();
         let mut complete = true;
         for step in steps {
@@ -137,8 +145,23 @@ impl Effect {
             )?));
             if let Some(id) = package_identity(&step.action) {
                 let version = crate::preparation::evidence::detected_version(&step.action);
-                let previous = versions.insert(id, version.clone());
-                complete &= previous.is_none_or(|v| v == version) && step_target == target;
+                complete &= step_target == target
+                    && !packages.iter().any(|known| {
+                        known.identity == id
+                            && known.target == step_target
+                            && known.version != version
+                    });
+                if let wire::SoftwareTaskBehavior::Msix(msix) = &step.action.behavior {
+                    complete &= matches!(
+                        msix.container,
+                        wire::SoftwareTaskMsixContainer::Package { .. }
+                    ) && msix.dependencies.is_empty();
+                }
+                packages.push(PackageEffect {
+                    identity: id,
+                    version,
+                    target: step_target,
+                });
             } else {
                 complete = false;
             }
@@ -158,7 +181,7 @@ impl Effect {
             },
             target,
             plan: plan.finalize().into(),
-            package_versions: versions,
+            packages,
             complete,
         })
     }

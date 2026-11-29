@@ -161,6 +161,49 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
     assert!(accepted(
         &decision(&c, &a, mp, &native, Uuid::new_v4(), true, None).await?
     ));
+    project_pair(&c, &agent, &native, 3).await?;
+    assert_verified(&c, &a, mp, &native).await?;
+    // A user installation can carry a device-level dependency already managed by MDM.
+    let mixed=software_definition(&c,"mixed",SoftwareExport::Disabled,"Acme.User",|spec|{
+        spec["behavior"]["scope"]=json!("user");
+        for field in ["install","upgradeInvocation"] {spec["behavior"][field]["runAs"]=json!("logged_in_user");}
+        spec["behavior"]["detect"]["productCode"]=json!("{BBBBBBBB-BBBB-CCCC-DDDD-EEEEEEEEEEEE}");
+        spec["dependencies"]=json!([{"resource":resource.resource().as_str(),"version":resource.label().as_str(),"sha256":resource.digest().bytes()}]);
+    }).await?;
+    let (mixed, _) = policy(
+        &c,
+        &mixed,
+        asc,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![stage(asc)],
+    )
+    .await?;
+    let mut context = context();
+    context.user_helper = true;
+    context.interactive_user = Some(w::SoftwareInteractiveUser {
+        administrator: false,
+        windows_authority: None,
+        generated_uid: None,
+        identity: "S-1-5-21-100-200-300-1001".into(),
+        session_id: Uuid::new_v4(),
+    });
+    let mut tx = command::seed_transaction(&c).await?;
+    let caps = [
+        w::Capability::InventoryCollectionV1,
+        w::Capability::TaskExecuteV1,
+        w::Capability::SoftwareMsiSystemV1,
+        w::Capability::SoftwareMsiUserV1,
+    ];
+    sqlx::query("UPDATE mdm_agent.bindings SET capabilities=$3,execution_context=$4 WHERE tenant_id=$1::uuid AND device=$2")
+        .bind(c.tenant.to_string()).bind(agent.device.into_uuid()).bind(serde_json::to_string(&caps)?).bind(serde_json::to_value(context)?).execute(&mut *tx).await?;
+    tx.commit().await?;
+    assert!(accepted(
+        &accept(&c, &a, mixed, &agent, Uuid::new_v4()).await?
+    ));
+    let blocked = accept(&c, &a, mp, &native, Uuid::new_v4()).await?;
+    assert!(
+        matches!(blocked,w::PolicyEventDecision::Rejected{reason} if reason=="software_not_eligible")
+    );
     a.close().await?;
     c.close().await;
     Ok(())
@@ -197,10 +240,11 @@ async fn later_confirmation_does_not_rebind_a_verified_run() -> Result<()> {
     let second = Uuid::new_v4();
     assert!(accepted(&accept(&c, &a, mp, &native, second).await?));
     // The original success cannot override the competing unresolved delivery.
-    assert!(!matches!(
-        decision(&c, &a, ap, &agent, Uuid::new_v4(), true, None).await?,
-        w::PolicyEventDecision::NoChange { .. }
-    ));
+    let competing = accept(&c, &a, ap, &agent, Uuid::new_v4()).await?;
+    assert!(
+        matches!(competing,w::PolicyEventDecision::Rejected{reason} if reason=="software_not_eligible")
+    );
+    assert_eq!(count(&c).await?, 2);
     a.close().await?;
     c.close().await;
     Ok(())

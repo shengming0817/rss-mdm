@@ -58,7 +58,7 @@ pub enum Invocation {
 
 pub enum Preparation {
     Ready(Slot),
-    Satisfied,
+    Satisfied(Uuid),
     Waiting(std::time::Duration),
     NotEligible,
 }
@@ -191,7 +191,13 @@ pub(crate) async fn slot_in(
         .ok_or(Error::Malformed)?;
     let prefix = format!("software:stage:{stage_scope}:%");
     let key = sqlx::types::Json(effect.clone());
-    let (pending, last, satisfied, failures, attempts): (bool, Option<i64>, bool, i64, i64) = tx
+    let (pending, last, satisfied, failures, attempts): (
+        bool,
+        Option<i64>,
+        Option<Uuid>,
+        i64,
+        i64,
+    ) = tx
         .with_connection(move |c| {
             Box::pin(async move {
                 sqlx::query_as(include_str!("effect-admission.sql"))
@@ -210,11 +216,11 @@ pub(crate) async fn slot_in(
             })
         })
         .await?;
-    if satisfied && !pending {
-        return Ok(Preparation::Satisfied);
-    }
     if pending {
         return Ok(Preparation::Waiting(std::time::Duration::from_secs(5)));
+    }
+    if let Some(run) = satisfied {
+        return Ok(Preparation::Satisfied(run));
     }
     if failures >= 3 {
         return Ok(Preparation::NotEligible);

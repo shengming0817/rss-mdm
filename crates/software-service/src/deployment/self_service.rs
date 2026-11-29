@@ -34,6 +34,7 @@ use uuid::Uuid;
 pub struct Invocation {
     #[serde(deserialize_with = "required_activity_user")]
     pub activity_user: Option<rss_mdm_audit_integration::activity::ActivityUser>,
+    pub(crate) satisfied_by: Option<Uuid>,
     pub authorization: wire::TaskAuthorization,
     pub parameters: std::collections::BTreeMap<String, Value>,
     pub execution_target: Option<wire::SoftwareExecutionTarget>,
@@ -442,6 +443,7 @@ impl SoftwareService {
             _ => None,
         };
         let invocation = Invocation {
+            satisfied_by: None,
             activity_user,
             authorization: decision,
             parameters: prepared.parameters,
@@ -592,6 +594,11 @@ impl SoftwareService {
                     }
                 };
                 Some(wire::SelfServiceResult::Software { effect })
+            }
+            (_, None) if invocation.satisfied_by.is_some() => {
+                Some(wire::SelfServiceResult::Software {
+                    effect: wire::SelfServiceSoftwareEffect::Verified,
+                })
             }
             _ => None,
         };
@@ -756,7 +763,7 @@ pub(crate) async fn advance_waiting_in(
                 return Err(Error::Malformed.into());
             };
             use crate::deployment::actions::software::Preparation;
-            let slot = match crate::deployment::actions::software::slot_in(
+            match crate::deployment::actions::software::slot_in(
                 &service.transactions,
                 tx,
                 software,
@@ -767,20 +774,28 @@ pub(crate) async fn advance_waiting_in(
             )
             .await?
             {
-                Preparation::Ready(slot) => slot,
-                Preparation::Satisfied => {
+                Preparation::Ready(slot) => {
+                    let root = slot.steps.last().ok_or(Error::Malformed)?;
+                    run.invocation
+                        .as_mut()
+                        .ok_or(Error::Malformed)?
+                        .execution_target = Some(root.target.clone());
+                    crate::deployment::actions::software::persist_effect_in(
+                        tx,
+                        run.id,
+                        &slot.effect,
+                    )
+                    .await?;
+                }
+                Preparation::Satisfied(original) => {
                     run.state.cancel();
-                    return Ok(false);
+                    run.invocation
+                        .as_mut()
+                        .ok_or(Error::Malformed)?
+                        .satisfied_by = Some(original);
                 }
                 Preparation::Waiting(_) | Preparation::NotEligible => return Ok(false),
-            };
-            let root = slot.steps.last().ok_or(Error::Malformed)?;
-            run.invocation
-                .as_mut()
-                .ok_or(Error::Malformed)?
-                .execution_target = Some(root.target.clone());
-            crate::deployment::actions::software::persist_effect_in(tx, run.id, &slot.effect)
-                .await?;
+            }
         }
     }
     let invocation = run.invocation.as_ref().ok_or(Error::Malformed)?;
@@ -789,7 +804,7 @@ pub(crate) async fn advance_waiting_in(
     let id = run.id;
     let tenant = tx.tenant_id().to_string();
     tx.with_connection(move|c|Box::pin(async move {sqlx::query("UPDATE mdm_software_deployment.action_runs SET invocation=$3,source_objects=$4 WHERE tenant_id=$1::uuid AND id=$2").bind(tenant).bind(id).bind(document).bind(evidence).execute(c).await?;Ok(())})).await?;
-    Ok(true)
+    Ok(invocation.satisfied_by.is_none())
 }
 
 fn required_activity_user<'de, D: serde::Deserializer<'de>>(

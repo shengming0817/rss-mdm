@@ -125,6 +125,11 @@ pub async fn audit_recovery(
         audit.target_device(&run.target.device);
         let bytes = crate::deployment::checked_input(serde_json::to_vec(&(&previous, &run.state)))?;
         use sha2::Digest;
+        let mut details = serde_json::json!({"before":previous,"after":run.state});
+        if let Some(original) = run.invocation.as_ref().and_then(|i| i.satisfied_by) {
+            details["reason"] = serde_json::json!("software_verified");
+            details["evidenceRun"] = serde_json::json!(original);
+        }
         let fact = Fact::business(
             &audit,
             rss_mdm_audit_integration::operation::OperationOwner::SoftwareAction,
@@ -137,7 +142,7 @@ pub async fn audit_recovery(
             "success",
             None,
         )?
-        .with_details(serde_json::json!({"before":previous,"after":run.state}))?
+        .with_details(details)?
         .with_activity(&super::activity::run(
             run,
             rss_mdm_audit_integration::activity::ActivityPhase::Reconciled,

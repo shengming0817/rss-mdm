@@ -311,7 +311,7 @@ pub(crate) async fn delay_in(
             )
             .await?
             {
-                super::software::Preparation::Satisfied => return Ok(None),
+                super::software::Preparation::Satisfied(_) => return Ok(None),
                 super::software::Preparation::Waiting(delay) => {
                     return Ok(Some(bounded_delay(delay)));
                 }
