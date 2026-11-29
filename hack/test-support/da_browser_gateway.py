@@ -46,6 +46,11 @@ http {{
         listen [::1]:{front} ssl;
         ssl_certificate server.pem;
         ssl_certificate_key server.key;
+        location = /wrong-upstream-name {{
+            proxy_pass https://127.0.0.1:{backend};
+            proxy_ssl_name unexpected.example.test;
+            include "{SNIPPET}";
+        }}
         location / {{
             proxy_pass https://da;
             proxy_http_version 1.1;
@@ -87,6 +92,8 @@ class Journey:
         data = response.read()
         if response.status != status:
             raise AssertionError(f'{path}: expected {status}, received {response.status}')
+        if status == 403:
+            assert json.loads(data)['code'] == 'permission_denied'
         if status == 429:
             assert int(response.getheader('Retry-After')) > 0
             assert json.loads(data)['code'] == 'rate_limited'
@@ -115,17 +122,24 @@ def verify(front, backend, tenant, login, second, management):
         try:
             with closing(connection(backend, '127.0.0.1', tls)) as direct:
                 post(direct, base + '/login', account_a, 403)
+                for action in ('begin', 'complete'):
+                    post(direct, f'/api/v1/apple/platform-sso/{tenant}/browser/{action}', {}, 403)
+                post(direct, f'/api/v1/tenants/{tenant}/device-access/broker/browser', {}, 403)
             break
         except ConnectionRefusedError:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.1)
 
+    with closing(connection(front, '127.0.0.1', tls)) as client:
+        client.request('GET', '/wrong-upstream-name')
+        assert client.getresponse().status == 502
+
     supplied = [('X-Forwarded-For', '::1')]
     with closing(connection(backend, '127.0.0.1', tls)) as direct:
         program_login = f'/api/v1/identity/tenants/{management}/bearer/login'
         post(direct, program_login, account_a, 403, supplied)
-        assert json.loads(post(direct, program_login, account_a, 200)[1])['access_token']
+        assert json.loads(post(direct, program_login, account_a, 200)[1])['accessToken']
 
     wrong = ssl.create_default_context(cafile=SERVER_CA)
     wrong.load_cert_chain('other-client.pem', GATEWAY_KEY)

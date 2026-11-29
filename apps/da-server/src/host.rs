@@ -647,14 +647,15 @@ pub async fn assemble(
         requests: Arc::new(tokio::sync::Semaphore::new(32)),
     });
 
-    let identity_routes = http::identity::routes(Some(&state), state.identity.federation.is_some())
-        .route_layer(axum::middleware::from_fn_with_state(
-            IdentityExecution {
-                installation: config.installation.clone(),
-                rp: compiled.identity.rp,
-            },
-            identity_execution,
-        ));
+    let identity_routes =
+        http::identity::routes(Some(&state.identity), state.identity.federation.is_some())
+            .route_layer(axum::middleware::from_fn_with_state(
+                IdentityExecution {
+                    installation: config.installation.clone(),
+                    rp: compiled.identity.rp,
+                },
+                identity_execution,
+            ));
     let browser = http::browser::with_identity(Some(&state), identity_routes);
 
     let browser_requests = state.requests.clone();
@@ -783,20 +784,25 @@ fn browser_tls(config: &Config) -> Result<http::tls::BrowserTls> {
         BrowserIngress::Direct {} => None,
         BrowserIngress::GatewayMtls { client_ca_file } => {
             if !client_ca_file.is_absolute() {
-                return Err(Error::Configuration);
+                return Err(Error::AdmissionAt("browser gateway CA path"));
             }
-            let pem = read(client_ca_file, 131072, false).map_err(|_| Error::Configuration)?;
+            let pem = read(client_ca_file, 131072, false)
+                .map_err(|_| Error::AdmissionAt("browser gateway CA read"))?;
             let mut roots = RootCertStore::empty();
             for certificate in CertificateDer::pem_slice_iter(&pem) {
                 roots
-                    .add(certificate.map_err(|_| Error::Configuration)?)
-                    .map_err(|_| Error::Configuration)?;
+                    .add(certificate.map_err(|_| Error::AdmissionAt("browser gateway CA PEM"))?)
+                    .map_err(|_| Error::AdmissionAt("browser gateway CA trust anchor"))?;
+            }
+            if roots.is_empty() {
+                return Err(Error::AdmissionAt("empty browser gateway CA"));
             }
             Some(roots)
         }
     };
     let (chain, key) = certificates(&config.browser)?;
-    http::tls::BrowserTls::new(chain, key, roots).map_err(|_| Error::Configuration)
+    http::tls::BrowserTls::new(chain, key, roots)
+        .map_err(|_| Error::AdmissionAt("browser TLS configuration"))
 }
 
 pub(crate) fn validate_tls(config: &Config) -> Result<()> {

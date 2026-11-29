@@ -98,7 +98,7 @@ fn scope_rejections(_: &str, path: &str) -> Vec<rss_mdm_http_contract::signature
     responses.extend(
         Error::responses()
             .into_iter()
-            .filter(|r| matches!(r.status, 400 | 413 | 503)),
+            .filter(|r| matches!(r.status, 400 | 403 | 413 | 503)),
     );
     let mut secured: Vec<_> = responses
         .into_iter()
@@ -114,11 +114,10 @@ fn scope_rejections(_: &str, path: &str) -> Vec<rss_mdm_http_contract::signature
     secured
 }
 pub fn routes(
-    services: Option<&crate::browser::Services>,
+    state: Option<&Identity>,
     oidc: bool,
 ) -> rss_mdm_http_contract::Router<(), impl rss_mdm_http_contract::module::Declaration + use<>> {
     use rss_mdm_identity_http as shared;
-    let state = services.map(|s| s.identity.as_ref());
     let local = state.map(|s| shared::AppState {
         wall_time: rss_mdm_audit_integration::budget::RuntimeTimer::wall_time,
         authority: s.authority.clone(),
@@ -139,17 +138,12 @@ pub fn routes(
         .zip(local.as_ref());
     rss_mdm_http_contract::route_module! {struct DaIdentity for [Browser]{local,bearer,profile,tenants [optional],callback [optional]}}
     let cookie = axum::middleware::from_fn(crate::browser_ingress::cookie_route);
-    let mut bearer = shared::bearer_routes(local.as_ref());
-    if let Some(services) = services {
-        bearer = bearer.route_layer(axum::middleware::from_fn_with_state(
-            services.authorization.clone(),
-            crate::browser_ingress::bearer_route,
-        ));
-    }
     DaIdentity {
         local: shared::local_routes(local.as_ref().zip(state.map(|s| &s.webauthn)))
             .layer(cookie.clone()),
-        bearer,
+        bearer: shared::bearer_routes(local.as_ref()).layer(axum::middleware::from_fn(
+            crate::browser_ingress::bearer_route,
+        )),
         profile: profile.layer(cookie.clone()),
         tenants: shared::federation_routes(federation)
             .layer(cookie.clone())

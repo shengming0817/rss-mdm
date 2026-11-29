@@ -72,24 +72,22 @@ pub(crate) fn bind(request: &mut Request) -> Result<(), Error> {
 }
 
 pub(crate) async fn cookie_route(request: Request, next: Next) -> Response {
-    match request.extensions().get::<Peer>() {
-        Some(Peer::Direct(_) | Peer::Gateway) => next.run(request).await,
-        _ => Error::Forbidden.into_response(),
-    }
-}
-
-pub(crate) async fn bearer_route(
-    axum::extract::State(authorization): axum::extract::State<
-        std::sync::Arc<rss_mdm_authorization_service::Store>,
-    >,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Some(Peer::Direct(ip) | Peer::Programmatic(ip)) = request.extensions().get::<Peer>() else {
+    // Embedded MDM binds ClientAddress in its own authenticated gateway. Only the
+    // standalone gateway topology distinguishes direct programmatic connections.
+    if request.extensions().get::<ClientAddress>().is_none()
+        || matches!(
+            request.extensions().get::<Peer>(),
+            Some(Peer::Programmatic(_))
+        )
+    {
         return Error::Forbidden.into_response();
-    };
-    if let Err(error) = authorization.require_api_source(*ip).await {
-        return Error::from(error).into_response();
     }
     next.run(request).await
+}
+
+pub(crate) async fn bearer_route(request: Request, next: Next) -> Response {
+    match request.extensions().get::<Peer>() {
+        Some(Peer::Direct(_) | Peer::Programmatic(_)) => next.run(request).await,
+        _ => Error::Forbidden.into_response(),
+    }
 }

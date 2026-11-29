@@ -623,7 +623,7 @@ proxy_ssl_name da.internal.example.com;
 include da-browser-upstream.conf;
 ```
 
-网关必须直接观察客户端 TCP 地址，且 `$remote_addr` 必须来自该连接。网关逐请求覆盖来源，处于同一 NAT 出口的客户端共享租户内来源额度。在网关模式下，Cookie 登录与近期认证要求网关客户端证书和单值 IP；程序化客户端直连 DA，按真实 TCP 对端执行原有来源与凭据规则。沿用 DA 的 Cookie Origin、CSRF 及设备注册证书配置。
+网关必须直接观察客户端 TCP 地址，且 `$remote_addr` 必须来自该连接。网关逐请求覆盖来源，处于同一 NAT 出口的客户端共享租户内来源额度。在网关模式下，Cookie 登录与近期认证要求网关客户端证书和单值 IP；程序化客户端直连 DA，按真实 TCP 对端执行原有来源与凭据规则。直连也须使用 `browser.origin` 的 Host（含非默认端口）。例如使用分流 DNS 让程序化客户端以公开域名直达 DA，并让 DA 证书覆盖该名称；网关仍可使用证书覆盖的内部 DNS 名校验上游。沿用 DA 的 Cookie Origin、CSRF 及设备注册证书配置。
 
 独立冷备入口为 `backup-installation --config`，包含操作 ID、独立归档目录、安装目录、runtime 文件、管理员数据库连接和完整在线/离线 CA 材料。先停止应用、CA 和所有写入进程。备份保留原数据库、Identity、签名回执、Audit/可选 Ledger、保护钥、配置和 CA 身份；失败后保持数据库 CONNECT fencing，使用同一操作查询/重入。`restore-installation` 必须提供独立保存的 manifest SHA-256、原数据库坐标、操作 ID，以及每个原租户管理员的 `tenant/principal/login/password_file`；仅接受空目标或同一恢复操作的中断状态。恢复核验原 owner、原 Audit 链和原账户，不能用于迁移历史结构或覆盖已推进的数据。
 

@@ -176,6 +176,15 @@ pub async fn verify(
         })
         .await?;
         assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let spoofed = client
+            .post(format!("{base}/login"))
+            .header("origin", &origin)
+            .header("x-identity-request", "1")
+            .header("x-forwarded-for", "192.0.2.1")
+            .json(&serde_json::json!({"login":login,"password":password}))
+            .send()
+            .await?;
+        assert_eq!(spoofed.status(), 403);
         let too_large = client
             .post(format!("{base}/login"))
             .body(vec![0_u8; 131_073])

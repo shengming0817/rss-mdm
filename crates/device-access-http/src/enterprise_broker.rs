@@ -54,26 +54,28 @@ pub fn mount(
 fn register() -> Router<Arc<Services>, impl rss_mdm_http_contract::module::Declaration + use<>> {
     {
         rss_mdm_http_contract::route_module! { struct RegisterModule1 for [Browser] { post_initialize, post_begin, post_complete, get_status, post_cancel, post_consume, get_current } }
+        let cookie = axum::middleware::from_fn(crate::browser_ingress::cookie_route);
         RegisterModule1 {
             post_initialize: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker/browser",
-                post(initialize, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                post(initialize, &catalog::DEVICE_ACCESS, &[Operation::Action])
+                    .layer(cookie.clone()),
             ),
             post_begin: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker",
-                post(begin, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                post(begin, &catalog::DEVICE_ACCESS, &[Operation::Action]).layer(cookie.clone()),
             ),
             post_complete: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker/complete",
-                post(complete, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                post(complete, &catalog::DEVICE_ACCESS, &[Operation::Action]).layer(cookie.clone()),
             ),
             get_status: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker/{id}",
-                get(status, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                get(status, &catalog::DEVICE_ACCESS, &[Operation::Action]).layer(cookie.clone()),
             ),
             post_cancel: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker/{id}/cancel",
-                post(cancel, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                post(cancel, &catalog::DEVICE_ACCESS, &[Operation::Action]).layer(cookie.clone()),
             ),
             post_consume: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/relying-parties/{rp}/consume",
@@ -160,6 +162,7 @@ fn backend<'a>(
     Ok(c)
 }
 async fn begin(
+    Extension(address): Extension<rss_mdm_identity_http::ClientAddress>,
     Path(_tenant): Path<Uuid>,
     Extension(execution): Extension<rss_transactional_messaging::fence::ExecutionBinding>,
     Extension(control): Extension<rss_axum::RequestControl>,
@@ -183,7 +186,7 @@ async fn begin(
                 input.binding_id,
                 rss_identity_postgres::platform::PlatformPurpose::EnterpriseRp(input.relying_party),
                 browser.expose().to_owned(),
-                rss_identity_postgres::AttemptSource::parse("mdm-enterprise-broker")
+                rss_identity_postgres::AttemptSource::parse(&address.0.to_string())
                     .map_err(failure)?,
                 control.deadline(),
             )

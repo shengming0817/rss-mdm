@@ -20,7 +20,7 @@ make ci-plan CI_BASE=origin/develop
 
 构建需要 libxml2 开发头文件、pkg-config 和 libclang；Linux 使用 `libxml2-dev clang pkg-config`，macOS 使用 `brew install libxml2 pkg-config llvm`。WSTEP 证书签名验证使用 libxml2 的原始 DOM 规范化，运行镜像需提供 libxml2；[Dockerfile](../../deployment/Dockerfile) 持有镜像依赖。
 
-遥测查询 T2 使用宿主 PATH 中的 nginx 启动独立 loopback HTTPS 入口。运行 `make t2 MODULE=telemetry.query`、选中该模块的 affected 验证或 `make ci-full` 前，安装带 HTTP SSL 模块的 nginx；T2 结果会记录实际版本。
+遥测查询（`telemetry.query`）和独立 DA（`device_access.foundation`）的 T2 使用宿主 PATH 中带 HTTP SSL 模块的 nginx，结果记录实际版本。运行 DA 模块前，确保 IPv4 和 IPv6 loopback 均可用，两个客户端分别从 `127.0.0.1` 和 `::1` 连接网关。
 
 ## 后台运行预算
 

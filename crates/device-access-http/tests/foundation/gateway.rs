@@ -72,8 +72,21 @@ pub(super) async fn verify(
             ],
         )
         .await?;
-        // Change the policy after a successful direct bearer issuance. The same real peer
-        // must now be denied by the host before its request reaches password verification.
+        // An existing, valid bearer still requires the direct socket peer to match the
+        // protected resource's live network policy. Use the same token for both requests.
+        let bearer = material::administrator(c).await?;
+        let client = material.client(None)?;
+        let trust = || {
+            client
+                .get(format!(
+                    "https://localhost:{backend_port}/api/v1/tenants/{}/da/pki/da_device/trust",
+                    c.tenant
+                ))
+                .header("host", format!("localhost:{front}"))
+                .bearer_auth(&bearer)
+                .send()
+        };
+        assert_eq!(trust().await?.status(), 200);
         let networks: serde_json::Value =
             sqlx::query_scalar("SELECT networks FROM rss_da.api_network_policy WHERE tenant_id=$1")
                 .bind(management)
@@ -86,15 +99,7 @@ pub(super) async fn verify(
                 .execute(&c.operator)
         };
         change(serde_json::json!([])).await?;
-        let denied = material
-            .client(None)?
-            .post(format!(
-                "https://localhost:{backend_port}/api/v1/identity/tenants/{management}/bearer/login"
-            ))
-            .header("host", format!("localhost:{front}"))
-            .json(&serde_json::json!({"login":login,"password":"host-account-test-only-88!"}))
-            .send()
-            .await;
+        let denied = trust().await;
         change(networks).await?;
         assert_eq!(denied?.status(), 403);
         host::identity_http::federation_surface(

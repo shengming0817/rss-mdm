@@ -23,9 +23,10 @@ def profiles(modules):
 
 @contextmanager
 def prepared(root, modules, binary, command, resources):
-    if 'telemetry.query' in modules:
+    nginx_modules = sorted({'telemetry.query', 'device_access.foundation'}.intersection(modules))
+    if nginx_modules:
         binary_path = shutil.which('nginx')
-        require(binary_path is not None, 'telemetry.query requires nginx on the host PATH')
+        require(binary_path is not None, f'{", ".join(nginx_modules)} requires nginx on the host PATH')
         version = subprocess.run([binary_path, '-v'], capture_output=True, text=True, check=True)
         resources.append(dict(kind='nginx', identity=version.stderr.strip(), action='host-loopback'))
     environment = Environment(root, group='foundation-t2')
