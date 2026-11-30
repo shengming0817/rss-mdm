@@ -10,19 +10,24 @@ use tower::ServiceExt;
 
 #[tokio::test]
 #[ignore = "T2: the MDM installer checks live Audit structure on reentry"]
-async fn installer_rejects_a_renamed_audit_conflict_target() -> Result<()> {
+async fn installer_rejects_a_missing_audit_index() -> Result<()> {
     let inputs = Inputs::load()?;
     let owner = inputs.options("audit_installation", "mdm_owner")?;
     let admin = inputs.pool("audit_installation", "postgres").await?;
     let installation = inputs.installation();
-    sqlx::query("ALTER TABLE rss_audit.records RENAME CONSTRAINT records_pkey TO renamed_pkey")
+    let index: String = sqlx::query_scalar(
+        "SELECT pg_get_indexdef('rss_audit.records_tenant_ledger_sequence_uidx'::regclass)",
+    )
+    .fetch_one(&admin)
+    .await?;
+    sqlx::query("DROP INDEX rss_audit.records_tenant_ledger_sequence_uidx")
         .execute(&admin)
         .await?;
     let rejected = crate::migration::migrate(&owner, &installation).await;
-    sqlx::query("ALTER TABLE rss_audit.records RENAME CONSTRAINT renamed_pkey TO records_pkey")
+    sqlx::raw_sql(sqlx::AssertSqlSafe(index.as_str()))
         .execute(&admin)
         .await?;
-    let error = rejected.expect_err("installation accepted a different Audit conflict target");
+    let error = rejected.expect_err("installation accepted a missing Audit index");
     assert_eq!(
         (error.unit(), error.phase()),
         ("audit-v1", "storage structure rejected")
