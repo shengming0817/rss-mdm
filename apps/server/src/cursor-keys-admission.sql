@@ -2,7 +2,7 @@
 WITH target AS (
  SELECT * FROM pg_class WHERE oid=to_regclass('public.mdm_cursor_keys')
 ), allowed AS (
- SELECT oid FROM pg_roles WHERE rolname IN ('mdm_owner','mdm_access')
+ SELECT oid FROM pg_roles WHERE rolname IN ('mdm_owner','mdm_access',current_user)
 )
 SELECT (SELECT count(*)=1 AND bool_and(relkind='r' AND relpersistence='p'
   AND row_security_active(oid) AND relrowsecurity AND relforcerowsecurity AND pg_get_userbyid(relowner)='mdm_owner') FROM target)

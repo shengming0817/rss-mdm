@@ -181,7 +181,7 @@ struct Installed {
     gateway: maintenance::Gateway,
 }
 const SPLIT: [&str; 4] = [
-    "installation_inventory",
+    "PUBLIC",
     "installation_command",
     "installation_group",
     "installation_asset",

@@ -3,7 +3,7 @@
   "functions": [
     {
       "name": "rss_audit.append_batch",
-      "search_path": "search_path=pg_catalog, rss_audit"
+      "search_path": "search_path=pg_catalog, pg_temp"
     },
     {
       "name": "rss_transactional_messaging.check_execution",

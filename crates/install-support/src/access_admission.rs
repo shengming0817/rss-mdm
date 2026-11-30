@@ -27,9 +27,14 @@ pub async fn verify(
     sqlx::query("SELECT set_config('search_path','pg_catalog',true)")
         .execute(&mut *connection)
         .await?;
-    sqlx::query_scalar(include_str!("access-admission.sql"))
+    let rejected: Option<String> = sqlx::query_scalar(include_str!("access-admission.sql"))
         .bind(policy_target)
         .bind(merged)
-        .fetch_one(connection)
-        .await
+        .fetch_optional(connection)
+        .await?;
+    if let Some(object) = rejected {
+        eprintln!("installed access contract rejected: {object}");
+        return Ok(false);
+    }
+    Ok(true)
 }
