@@ -156,8 +156,7 @@ async fn expire_overloaded(
     ensure!(received.delivery == Pending && !received.replayed);
     let fingerprint = attempt(admin, tenant, id, "pending").await?;
     // Advance this row's retry clock. The installed relay still owns the dead-letter settlement.
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second',retry_after=clock_timestamp() WHERE tenant_id=$1 AND domain='mdm-telemetry' AND message_id=$2")
-        .bind(tenant).bind(id.to_string()).execute(admin).await?;
+    expire_retry_window(admin, tenant, id).await?;
     tokio::time::timeout(Duration::from_secs(30), async {
         while service.status(&upload.principal, id).await?.delivery != Blocked {
             tokio::time::sleep(Duration::from_millis(20)).await;

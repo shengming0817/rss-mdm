@@ -8,6 +8,20 @@ mod preparation;
 mod recovery;
 use crate::installation::{configure, install, providers::telemetry, runtime_files};
 
+async fn expire_retry_window(admin: &sqlx::PgPool, tenant: Uuid, batch: Uuid) -> Result<()> {
+    let mut tx = admin.begin().await?;
+    sqlx::query("SELECT set_config('rss.storage_target',encode(s.target,'hex'),true),set_config('rss.storage_lineage',encode(s.lineage,'hex'),true),set_config('rss.tenant_id',e.tenant_id::text,true),set_config('rss.execution_epoch',e.epoch::text,true) FROM rss_transactional_messaging.storage_lineage s CROSS JOIN rss_transactional_messaging.tenant_epoch e WHERE s.singleton AND e.tenant_id=$1")
+        .bind(tenant).fetch_one(&mut *tx).await?;
+    let advanced = sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second',retry_after=clock_timestamp() WHERE tenant_id=$1 AND domain='mdm-telemetry' AND message_id=$2")
+        .bind(tenant).bind(batch.to_string()).execute(&mut *tx).await?.rows_affected();
+    ensure!(
+        advanced == 1,
+        "expire the original batch under the installed storage fence"
+    );
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn resources(
     root: &Path,
     first: &install::Receipt,
@@ -431,16 +445,7 @@ pub(super) async fn exercise(
         .more(service, 2)
         .await
         .context("intake before retry expiry")?;
-    let mut tx = admin.begin().await?;
-    sqlx::query("SELECT set_config('rss.storage_target',encode(s.target,'hex'),true),set_config('rss.storage_lineage',encode(s.lineage,'hex'),true),set_config('rss.tenant_id',e.tenant_id::text,true),set_config('rss.execution_epoch',e.epoch::text,true) FROM rss_transactional_messaging.storage_lineage s CROSS JOIN rss_transactional_messaging.tenant_epoch e WHERE s.singleton AND e.tenant_id=$1")
-        .bind(b).fetch_one(&mut *tx).await?;
-    let advanced = sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second',retry_after=clock_timestamp() WHERE tenant_id=$1 AND domain='mdm-telemetry' AND message_id=$2")
-        .bind(b).bind(expired.to_string()).execute(&mut *tx).await?.rows_affected();
-    ensure!(
-        advanced == 1,
-        "expire the original batch under the installed storage fence"
-    );
-    tx.commit().await?;
+    expire_retry_window(&admin, b, expired).await?;
     tokio::time::timeout(Duration::from_secs(45),async {
         loop{
             let status:String=sqlx::query_scalar("SELECT status FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND message_id=$2").bind(b).bind(expired.to_string()).fetch_one(&admin).await?;
