@@ -12,6 +12,7 @@ def all_tools(root=ROOT):
 
 
 TOOL_INPUTS = {'deployment/da.compose.yaml': ('test_release',),
+ 'deployment/da-browser-upstream.conf': ('test_release',),
  'deployment/initialize_da.py': ('test_release',),
  'deployment/da-config.example.json': ('test_release',),'.env.example': ('test_dev_environment',),
  'apps/server/tests/api/mod.rs': ('test_app_test_layout',),

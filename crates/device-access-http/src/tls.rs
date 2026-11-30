@@ -67,35 +67,73 @@ pub fn registration(
     ))
 }
 
-/// Browser TLS has a separate boundary and never treats a Cookie as device authentication.
-pub fn browser(
-    tcp: TcpListener,
-    certificates: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-    router: axum::Router,
-    policy: rss_axum::Http1ServePolicy,
-) -> std::io::Result<rss_runtime::ManagedTaskRegistration> {
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certificates, key)
-        .map_err(std::io::Error::other)?;
-    let router = router.layer(axum::middleware::from_fn(
-        |Extension(info): Extension<AcceptedConnectionInfo<Peer>>,
-         mut request: axum::extract::Request,
-         next: axum::middleware::Next| async move {
-            request
-                .extensions_mut()
-                .insert(rss_mdm_identity_http::ClientAddress(
-                    info.socket_peer().ip(),
-                ));
-            next.run(request).await
-        },
-    ));
-    Ok(rss_axum::serve_http1_registration(
-        tcp,
-        router,
-        Transport(TlsAcceptor::from(Arc::new(config))),
-        "da-browser",
-        policy,
-    ))
+/// TLS identity and HTTP attribution are configured together for the standalone browser port.
+/// ref: rustls 0.23.46 rustls/src/webpki/client_verifier.rs.
+pub struct BrowserTls {
+    acceptor: TlsAcceptor,
+    gateway_enabled: bool,
+}
+
+impl BrowserTls {
+    pub fn new(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        gateway_roots: Option<tokio_rustls::rustls::RootCertStore>,
+    ) -> std::io::Result<Self> {
+        let gateway_enabled = gateway_roots.is_some();
+        let builder = ServerConfig::builder();
+        let builder = match gateway_roots {
+            Some(roots) => {
+                // Programmatic clients may connect anonymously. Only a verified client leaf
+                // from the dedicated gateway CA can attest browser request sources.
+                let verifier =
+                    tokio_rustls::rustls::server::WebPkiClientVerifier::builder(roots.into())
+                        .allow_unauthenticated()
+                        .build()
+                        .map_err(std::io::Error::other)?;
+                builder.with_client_cert_verifier(verifier)
+            }
+            None => builder.with_no_client_auth(),
+        };
+        let config = builder
+            .with_single_cert(chain, key)
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            gateway_enabled,
+        })
+    }
+
+    pub fn serve(
+        self,
+        tcp: TcpListener,
+        router: axum::Router,
+        policy: rss_axum::Http1ServePolicy,
+    ) -> rss_runtime::ManagedTaskRegistration {
+        let gateway_enabled = self.gateway_enabled;
+        let router = router.layer(axum::middleware::from_fn(
+            move |Extension(info): Extension<AcceptedConnectionInfo<Peer>>,
+                  mut request: axum::extract::Request,
+                  next: axum::middleware::Next| async move {
+                use crate::browser_ingress::Peer;
+                let ip = info.socket_peer().ip().to_canonical();
+                let peer = if !gateway_enabled {
+                    Peer::Direct(ip)
+                } else if info.metadata().0.is_some() {
+                    Peer::Gateway
+                } else {
+                    Peer::Programmatic(ip)
+                };
+                request.extensions_mut().insert(peer);
+                next.run(request).await
+            },
+        ));
+        rss_axum::serve_http1_registration(
+            tcp,
+            router,
+            Transport(self.acceptor),
+            "da-browser",
+            policy,
+        )
+    }
 }

@@ -11,7 +11,7 @@ pub const API_VERSION: u8 = 1;
 pub const SCHEMA_MANIFEST: &str = include_str!("../schema/enterprise/manifest.json");
 /// Digest of generated schema bytes in manifest order.
 pub const SCHEMA_FINGERPRINT: &str =
-    "4dd2205ff82ae0b26cce20f370a30b10a025aeafd5148d69c1144c516cf65bcb";
+    "6533cb2d8529cce506dfe828cd2bf70375de9974d740f0438a942d493c8fdab2";
 
 /// Outcome of continuing a previously registered Windows key after employee recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -130,6 +130,8 @@ pub struct Complete {
 pub enum Phase {
     /// Intent committed; Identity challenge not yet durably attached.
     Preparing,
+    /// The authority declined before challenge creation. Retry the same operation after Retry-After.
+    Retryable,
     /// Waiting for native user interaction.
     AwaitingProof,
     /// A single completion attempt owns the interaction.

@@ -9,6 +9,11 @@
           "type": "string"
         },
         {
+          "const": "retryable",
+          "description": "The authority declined before challenge creation. Retry the same operation after Retry-After.",
+          "type": "string"
+        },
+        {
           "const": "awaiting_proof",
           "description": "Waiting for native user interaction.",
           "type": "string"

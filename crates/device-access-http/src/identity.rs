@@ -35,6 +35,48 @@ pub(crate) fn failure(e: AuthorityError) -> Error {
         _ => Error::Unavailable,
     }
 }
+/// Challenge creation shares Identity's rate-limit projection and its published Retry-After header.
+pub(crate) enum ChallengeError {
+    Product(Error),
+    Limited(rss_mdm_identity_http::HttpError),
+}
+impl From<Error> for ChallengeError {
+    fn from(value: Error) -> Self {
+        Self::Product(value)
+    }
+}
+impl From<rss_mdm_device_access_postgres::Error> for ChallengeError {
+    fn from(value: rss_mdm_device_access_postgres::Error) -> Self {
+        Self::Product(value.into())
+    }
+}
+impl From<AuthorityError> for ChallengeError {
+    fn from(value: AuthorityError) -> Self {
+        match value {
+            AuthorityError::RateLimited { .. } => Self::Limited(value.into()),
+            _ => Self::Product(failure(value)),
+        }
+    }
+}
+impl axum::response::IntoResponse for ChallengeError {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Product(error) => error.into_response(),
+            Self::Limited(error) => error.into_response(),
+        }
+    }
+}
+impl rss_mdm_http_contract::signature::Output for ChallengeError {
+    fn responses() -> Vec<rss_mdm_http_contract::signature::Response> {
+        let mut responses = Error::responses();
+        responses.extend(
+            rss_mdm_identity_http::HttpError::responses()
+                .into_iter()
+                .filter(|r| r.status == 429),
+        );
+        responses
+    }
+}
 impl Identity {
     pub fn execution(
         &self,
@@ -89,35 +131,12 @@ impl rss_mdm_http_contract::signature::Input for CeremonyHeaders {
     }
 }
 
-fn scope_rejections(_: &str, path: &str) -> Vec<rss_mdm_http_contract::signature::Response> {
-    use rss_mdm_http_contract::signature::{Output, Response};
-    if path == rss_mdm_identity_http::CALLBACK_PATH {
-        return Vec::new();
-    }
-    let mut responses = vec![Response::empty(400), Response::empty(403)];
-    responses.extend(
-        Error::responses()
-            .into_iter()
-            .filter(|r| matches!(r.status, 400 | 413 | 503)),
-    );
-    let mut secured: Vec<_> = responses
-        .into_iter()
-        .map(|r| {
-            let close = r.status == 413;
-            crate::browser::rejection_headers(r, close)
-        })
-        .collect();
-    // Reading the body can also time out with a closed connection before a transaction starts.
-    if let Some(deadline) = Error::responses().into_iter().find(|r| r.status == 503) {
-        secured.push(crate::browser::rejection_headers(deadline, true));
-    }
-    secured
-}
 pub fn routes(
-    state: Option<&Identity>,
+    services: Option<&crate::browser::Services>,
     oidc: bool,
 ) -> rss_mdm_http_contract::Router<(), impl rss_mdm_http_contract::module::Declaration + use<>> {
     use rss_mdm_identity_http as shared;
+    let state = services.map(|s| s.identity.as_ref());
     let local = state.map(|s| shared::AppState {
         wall_time: rss_mdm_audit_integration::budget::RuntimeTimer::wall_time,
         authority: s.authority.clone(),
@@ -137,13 +156,25 @@ pub fn routes(
         .and_then(|s| s.federation.as_ref())
         .zip(local.as_ref());
     rss_mdm_http_contract::route_module! {struct DaIdentity for [Browser]{local,bearer,profile,tenants [optional],callback [optional]}}
+    let cookie = axum::middleware::from_fn(crate::browser_ingress::cookie_route);
+    let mut bearer = shared::bearer_routes(local.as_ref());
+    if let Some(services) = services {
+        bearer = bearer.route_layer(axum::middleware::from_fn_with_state(
+            services.authorization.clone(),
+            crate::browser_ingress::bearer_route,
+        ));
+    }
     DaIdentity {
-        local: shared::local_routes(local.as_ref().zip(state.map(|s| &s.webauthn))),
-        bearer: shared::bearer_routes(local.as_ref()),
-        profile,
-        tenants: shared::federation_routes(federation).when("oidc", oidc),
-        callback: shared::callback_route(federation).when("oidc", oidc),
+        local: shared::local_routes(local.as_ref().zip(state.map(|s| &s.webauthn)))
+            .layer(cookie.clone()),
+        bearer,
+        profile: profile.layer(cookie.clone()),
+        tenants: shared::federation_routes(federation)
+            .layer(cookie.clone())
+            .when("oidc", oidc),
+        callback: shared::callback_route(federation)
+            .layer(cookie)
+            .when("oidc", oidc),
     }
     .assemble()
-    .rejections(scope_rejections)
 }

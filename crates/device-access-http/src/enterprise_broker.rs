@@ -54,26 +54,28 @@ pub fn mount(
 fn register() -> Router<Arc<Services>, impl rss_mdm_http_contract::module::Declaration + use<>> {
     {
         rss_mdm_http_contract::route_module! { struct RegisterModule1 for [Browser] { post_initialize, post_begin, post_complete, get_status, post_cancel, post_consume, get_current } }
+        let cookie = axum::middleware::from_fn(crate::browser_ingress::cookie_route);
         RegisterModule1 {
             post_initialize: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker/browser",
-                post(initialize, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                post(initialize, &catalog::DEVICE_ACCESS, &[Operation::Action])
+                    .layer(cookie.clone()),
             ),
             post_begin: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker",
-                post(begin, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                post(begin, &catalog::DEVICE_ACCESS, &[Operation::Action]).layer(cookie.clone()),
             ),
             post_complete: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker/complete",
-                post(complete, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                post(complete, &catalog::DEVICE_ACCESS, &[Operation::Action]).layer(cookie.clone()),
             ),
             get_status: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker/{id}",
-                get(status, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                get(status, &catalog::DEVICE_ACCESS, &[Operation::Action]).layer(cookie.clone()),
             ),
             post_cancel: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/broker/{id}/cancel",
-                post(cancel, &catalog::DEVICE_ACCESS, &[Operation::Action]),
+                post(cancel, &catalog::DEVICE_ACCESS, &[Operation::Action]).layer(cookie.clone()),
             ),
             post_consume: rss_mdm_http_contract::module::Route::new(
                 "/api/v1/tenants/{tenant}/device-access/relying-parties/{rp}/consume",
@@ -159,7 +161,12 @@ fn backend<'a>(
     }
     Ok(c)
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the typed broker signature includes the verified client address, tenant, execution context and browser credentials"
+)]
 async fn begin(
+    Extension(address): Extension<rss_mdm_identity_http::ClientAddress>,
     Path(_tenant): Path<Uuid>,
     Extension(execution): Extension<rss_transactional_messaging::fence::ExecutionBinding>,
     Extension(control): Extension<rss_axum::RequestControl>,
@@ -167,43 +174,65 @@ async fn begin(
     Extension(a): Extension<RequestAudit>,
     BrowserWriteHeaders(h): BrowserWriteHeaders,
     Json(input): Json<wire::Begin>,
-) -> Result<BrowserResponse<wire::Challenge>, Error> {
+) -> Result<BrowserResponse<wire::Challenge>, crate::identity::ChallengeError> {
+    use rss_identity_postgres::AuthorityError;
+    use rss_mdm_device_access_postgres::enterprise::broker::Preparation;
     let browser = browser(&s, &h, false, true)?;
     let client = client(&s, execution, &input.relying_party)?;
-    let (context, created) = s
+    let preparation = s
         .registration
         .broker_prepare(&input, &browser, client, s.admission.as_ref(), &a)
         .await?;
-    let challenge = if created {
-        let challenge = s
-            .identity
-            .authority
-            .begin_platform_login(
-                execution,
-                input.binding_id,
-                rss_identity_postgres::platform::PlatformPurpose::EnterpriseRp(input.relying_party),
-                browser.expose().to_owned(),
-                rss_identity_postgres::AttemptSource::parse("mdm-enterprise-broker")
-                    .map_err(failure)?,
-                control.deadline(),
-            )
-            .await
-            .map_err(failure)?;
-        s.registration
-            .broker_attach_challenge(
-                input.operation_id,
-                &browser,
-                challenge,
-                s.admission.as_ref(),
-                &a,
-            )
-            .await?
-    } else if context.phase == wire::Phase::AwaitingProof {
-        context.challenge.ok_or(Error::Conflict)?
-    } else {
-        return Err(Error::Conflict);
+    let challenge = match preparation {
+        Preparation::Replay(challenge) => challenge,
+        Preparation::Limited(retry_after_seconds) => {
+            return Err(AuthorityError::RateLimited {
+                retry_after_seconds,
+            }
+            .into());
+        }
+        Preparation::Start => {
+            let challenge = match s
+                .identity
+                .authority
+                .begin_platform_login(
+                    execution,
+                    input.binding_id,
+                    rss_identity_postgres::platform::PlatformPurpose::EnterpriseRp(
+                        input.relying_party,
+                    ),
+                    browser.expose().to_owned(),
+                    rss_identity_postgres::AttemptSource::parse(&address.0.to_string())
+                        .map_err(failure)?,
+                    control.deadline(),
+                )
+                .await
+            {
+                Ok(challenge) => challenge,
+                Err(
+                    error @ AuthorityError::RateLimited {
+                        retry_after_seconds,
+                    },
+                ) => {
+                    s.registration
+                        .broker_rate_limited(input.operation_id, &browser, retry_after_seconds, &a)
+                        .await?;
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            s.registration
+                .broker_attach_challenge(
+                    input.operation_id,
+                    &browser,
+                    challenge,
+                    s.admission.as_ref(),
+                    &a,
+                )
+                .await?
+        }
     };
-    BrowserResponse::new(challenge, &browser)
+    Ok(BrowserResponse::new(challenge, &browser)?)
 }
 
 async fn complete(

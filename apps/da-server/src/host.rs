@@ -647,15 +647,14 @@ pub async fn assemble(
         requests: Arc::new(tokio::sync::Semaphore::new(32)),
     });
 
-    let identity_routes =
-        http::identity::routes(Some(&state.identity), state.identity.federation.is_some())
-            .route_layer(axum::middleware::from_fn_with_state(
-                IdentityExecution {
-                    installation: config.installation.clone(),
-                    rp: compiled.identity.rp,
-                },
-                identity_execution,
-            ));
+    let identity_routes = http::identity::routes(Some(&state), state.identity.federation.is_some())
+        .route_layer(axum::middleware::from_fn_with_state(
+            IdentityExecution {
+                installation: config.installation.clone(),
+                rp: compiled.identity.rp,
+            },
+            identity_execution,
+        ));
     let browser = http::browser::with_identity(Some(&state), identity_routes);
 
     let browser_requests = state.requests.clone();
@@ -773,14 +772,45 @@ fn certificates(
 
     Ok((chain, key))
 }
+fn browser_tls(config: &Config) -> Result<http::tls::BrowserTls> {
+    use crate::config::BrowserIngress;
+    use tokio_rustls::rustls::{
+        RootCertStore,
+        pki_types::{CertificateDer, pem::PemObject},
+    };
+
+    let roots = match &config.browser_ingress {
+        BrowserIngress::Direct {} => None,
+        BrowserIngress::GatewayMtls { client_ca_file } => {
+            if !client_ca_file.is_absolute() {
+                return Err(Error::AdmissionAt("browser gateway CA path"));
+            }
+            let pem = read(client_ca_file, 131072, false)
+                .map_err(|_| Error::AdmissionAt("browser gateway CA read"))?;
+            let mut roots = RootCertStore::empty();
+            for certificate in CertificateDer::pem_slice_iter(&pem) {
+                roots
+                    .add(certificate.map_err(|_| Error::AdmissionAt("browser gateway CA PEM"))?)
+                    .map_err(|_| Error::AdmissionAt("browser gateway CA trust anchor"))?;
+            }
+            if roots.is_empty() {
+                return Err(Error::AdmissionAt("empty browser gateway CA"));
+            }
+            Some(roots)
+        }
+    };
+    let (chain, key) = certificates(&config.browser)?;
+    http::tls::BrowserTls::new(chain, key, roots)
+        .map_err(|_| Error::AdmissionAt("browser TLS configuration"))
+}
+
 pub(crate) fn validate_tls(config: &Config) -> Result<()> {
-    for listener in [&config.browser, &config.registration.listener] {
-        let (chain, key) = certificates(listener)?;
-        tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .map_err(|_| Error::Configuration)?;
-    }
+    browser_tls(config)?;
+    let (chain, key) = certificates(&config.registration.listener)?;
+    tokio_rustls::rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|_| Error::Configuration)?;
     Ok(())
 }
 pub async fn serve(
@@ -788,6 +818,7 @@ pub async fn serve(
     stop: impl std::future::Future<Output = std::io::Result<()>>,
 ) -> Result<()> {
     let compiled = config.compile()?;
+    let browser_tls = browser_tls(&config)?;
 
     let mut scope = LifecycleScope::<(), Error, std::io::Error>::try_new(
         TotalDrainBudget::new(compiled.http.total).map_err(|_| Error::Lifecycle)?,
@@ -799,11 +830,9 @@ pub async fn serve(
   let cutoff=rss_request_context::Deadline::from_timeout(&Timer,compiled.identity.startup).map_err(|_|Error::Configuration)?;
   let app=tokio::time::timeout_at(cutoff.instant().into(),assemble(&config,&compiled,cutoff,|r|startup.stage_resource(r))).await.map_err(|_|Error::Lifecycle)??;
 
-  let (chain,key)=certificates(&config.browser)?;
-
   let tcp=tokio::net::TcpListener::bind(config.browser.listen).await.map_err(|_|Error::Lifecycle)?;
 
-  let listener=http::tls::browser(tcp,chain,key,app.browser,compiled.http.listener).map_err(|_|Error::Lifecycle)?;
+  let listener=browser_tls.serve(tcp,app.browser,compiled.http.listener);
 
   startup.stage_task_with_token(listener.critical());
 

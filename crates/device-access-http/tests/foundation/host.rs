@@ -44,8 +44,6 @@ pub async fn verify(
         sqlx::query_scalar("SELECT management_tenant_id FROM rss_da.authorization_installation")
             .fetch_one(&c.operator)
             .await?;
-    sqlx::query("INSERT INTO rss_da.api_network_policy(tenant_id,instance,revision,networks) VALUES($1,$2::uuid,1,$3) ON CONFLICT DO NOTHING")
-        .bind(management).bind(&c.inputs.installation.instance_id).bind(serde_json::json!(["127.0.0.1/32","::1/128"])).execute(&c.operator).await?;
     let browser_address = browser.local_addr()?;
     let protocol_address = protocol.local_addr()?;
     let origin = format!("https://localhost:{}", browser_address.port());
@@ -89,6 +87,7 @@ pub async fn verify(
         "installation":{"instance":c.inputs.installation.instance_id,"tenant":c.tenant.to_string(),
           "management_tenant":management,"target":c.inputs.installation.target,"lineage":c.inputs.installation.lineage,"epoch":1},
         "database":c.inputs.database("da_access"),"identity_database":c.inputs.database("da_identity_runtime"),"inventory_database":c.inputs.database("da_report_projection"),"projection_batch":2,"projection_page_bytes":rss_mdm_device_access_postgres::reports::inventory::MIN_PAGE_BYTES,
+        "browser_ingress":example["browser_ingress"],
         "audit":c.audit,"browser":listener(browser_address,&origin),
         "registration":{"listener":listener(protocol_address,&trust.origin),"trust_file":trust_file,
           "providers":[{"purpose":"da_device","issuer":trust.issuers[0].digest,
@@ -149,30 +148,15 @@ pub async fn verify(
     );
     drop((browser, protocol));
     let oidc = super::device_oidc::Keycloak::start(&c.inputs.directory, &origin).await?;
-    let (end, end_requested) = tokio::sync::oneshot::channel();
-    let federated_host = tokio::spawn(rss_da_app::host::serve(
-        serde_json::from_value(value.clone())?,
-        async move { end_requested.await.map_err(std::io::Error::other) },
-    ));
-    let client = m.client(None)?;
-    let probe = async {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while client
-                .head(format!("{origin}/api/v1/identity/oidc/callback"))
-                .send()
-                .await
-                .is_err()
-            {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await?;
-        identity_http::federation_surface(&client, &origin, &c.tenant.to_string(), false).await
-    }
-    .await;
-    let _ = end.send(());
-    federated_host.await??;
-    probe?;
+    super::gateway::verify(
+        c,
+        m,
+        value.clone(),
+        browser_address.port(),
+        &login,
+        management,
+    )
+    .await?;
     let mut value = value;
     value["oidc"] = identity_http::federation_config(&m.directory, &origin, false)?;
     oidc.configure(&mut value["oidc"], &c.tenant.to_string());
@@ -195,6 +179,15 @@ pub async fn verify(
         })
         .await?;
         assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let spoofed = client
+            .post(format!("{base}/login"))
+            .header("origin", &origin)
+            .header("x-identity-request", "1")
+            .header("x-forwarded-for", "192.0.2.1")
+            .json(&serde_json::json!({"login":login,"password":password}))
+            .send()
+            .await?;
+        assert_eq!(spoofed.status(), 403);
         let too_large = client
             .post(format!("{base}/login"))
             .body(vec![0_u8; 131_073])
@@ -432,4 +425,4 @@ async fn vault_user_http(c: &Context, client: &reqwest::Client, origin: &str) ->
 }
 
 #[path = "../../../../hack/test-support/identity_http.rs"]
-mod identity_http;
+pub(super) mod identity_http;

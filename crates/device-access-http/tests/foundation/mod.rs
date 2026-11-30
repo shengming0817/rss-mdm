@@ -8,6 +8,7 @@ mod credentials;
 use context::device_oidc;
 mod enterprise;
 mod exports;
+mod gateway;
 mod host;
 mod installation;
 mod inventory;
@@ -635,7 +636,7 @@ async fn installed_journey(
         401
     );
 
-    let platform_session = Box::pin(platform::verify(
+    let (platform_session, binding) = Box::pin(platform::verify(
         c,
         &material,
         &renewed_receipt,
@@ -653,6 +654,28 @@ async fn installed_journey(
         )
         .await
         .context("platform session is active before registration revocation")?;
+    stop.send(())
+        .map_err(|_| anyhow::anyhow!("DA stopped before topology switch"))?;
+    tokio::time::timeout(Duration::from_secs(50), running).await???;
+    Box::pin(gateway::broker(
+        c,
+        &material,
+        &installed_host.runtime_file,
+        &binding,
+    ))
+    .await
+    .context("gateway Broker rate-limit and concurrent retry")?;
+    let config = rss_da_app::config::load(&installed_host.runtime_file)?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let running = tokio::spawn(rss_da_app::host::serve(config, async move {
+        stopped.await.map_err(std::io::Error::other)
+    }));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while client.get(&c.browser_origin).send().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
     // Keep the last accepted report pending through revocation. The worker must finish
     // delivery and close this stream even when the device never reconnects.
     let mut delivery_gate = c.operator.begin().await?;

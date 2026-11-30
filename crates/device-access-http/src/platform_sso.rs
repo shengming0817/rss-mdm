@@ -81,9 +81,9 @@ post_nonce: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-ss
 post_token: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/token", post(token, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action])),
 post_begin: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/begin", post(begin, &contracts::PROTOCOL_APPLE_CHANNEL,
-                &[RouteOperation::Action]).settles_transaction()),
+                &[RouteOperation::Action]).settles_transaction().layer(axum::middleware::from_fn(crate::browser_ingress::cookie_route))),
 post_complete: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/complete", post(complete, &contracts::PROTOCOL_APPLE_CHANNEL,
-                &[RouteOperation::Action]).settles_transaction()) }.assemble()
+                &[RouteOperation::Action]).settles_transaction().layer(axum::middleware::from_fn(crate::browser_ingress::cookie_route))) }.assemble()
 }
         .layer(DefaultBodyLimit::max(65536))
         .fixed_response_headers(&[
@@ -374,12 +374,13 @@ fn identity_error(e: rss_identity_postgres::AuthorityError) -> Error {
     }
 }
 async fn begin(
+    Extension(address): Extension<rss_mdm_identity_http::ClientAddress>,
     Extension(deadline): Extension<rss_request_context::Deadline>,
     State(app): State<Arc<HttpState>>,
     Path(t): Path<Uuid>,
     BeginHeaders(headers): BeginHeaders,
     body: Result<Json<BrowserBegin>, axum::extract::rejection::JsonRejection>,
-) -> Result<BrowserBeginResponse, Error> {
+) -> Result<BrowserBeginResponse, crate::identity::ChallengeError> {
     let execution = tenant(&app, t)?;
     origin(&app, &headers)?;
     let input = body.map_err(|_| Error::Malformed)?.0;
@@ -391,12 +392,11 @@ async fn begin(
             input.binding_id,
             rss_identity_postgres::platform::PlatformPurpose::BrowserLogin,
             browser.clone(),
-            rss_identity_postgres::AttemptSource::parse("mdm-platform-sso")
+            rss_identity_postgres::AttemptSource::parse(&address.0.to_string())
                 .map_err(|_| Error::Malformed)?,
             deadline,
         )
-        .await
-        .map_err(identity_error)?;
+        .await?;
     let cookie = format!(
         "{COOKIE}={}.{}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=120",
         challenge.id, browser
