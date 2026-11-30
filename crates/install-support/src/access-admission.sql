@@ -9,16 +9,17 @@ WITH contract AS (
  SELECT * FROM jsonb_to_recordset($2->'functions') AS f(name text, search_path text, security_definer boolean)
 )
 SELECT (SELECT count(*) FROM owned)=(SELECT count(*) FROM contract)
- AND NOT EXISTS(SELECT FROM owned WHERE NOT relrowsecurity OR NOT relforcerowsecurity)
+ AND NOT EXISTS(SELECT FROM owned WHERE NOT relrowsecurity OR NOT relforcerowsecurity OR NOT row_security_active(oid))
  AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE c.relkind='v' AND $2->'external_relations' ? (n.nspname||'.'||c.relname)
- AND NOT coalesce(c.reloptions @> ARRAY['security_barrier=true'],false))
+ AND (NOT coalesce(c.reloptions @> ARRAY['security_barrier=true'],false) OR pg_has_role(current_user,c.relowner,'USAGE')))
  AND NOT EXISTS(SELECT FROM functions f WHERE (SELECT count(*) FROM pg_proc p
  JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname||'.'||p.proname=f.name
+ AND p.prokind='f' AND (NOT p.prosecdef OR NOT pg_has_role(current_user,p.proowner,'USAGE'))
  AND p.prosecdef=coalesce(f.security_definer,true) AND p.proconfig @> ARRAY[f.search_path])<>1)
  AND NOT EXISTS(SELECT 1 FROM owned c WHERE
   EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polpermissive AND p.polname<>'tenant'
-   AND (0::oid=ANY(p.polroles) OR EXISTS(SELECT FROM unnest(p.polroles) r WHERE r<>0 AND pg_has_role(current_user,r,'USAGE'))))
+   AND (0::oid=ANY(p.polroles) OR EXISTS(SELECT FROM pg_roles r WHERE r.oid=ANY(p.polroles) AND pg_has_role(current_user,r.oid,'USAGE'))))
   OR
   (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid AND (0::oid=ANY(polroles) OR $1::text::regrole::oid=ANY(polroles)))<>1+(c.delete_policy IS NOT NULL AND c.delete_policy<>'tenant')::int+(c.insert_policy IS NOT NULL)::int+(c.update_policy IS NOT NULL)::int
   OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid] AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid' AND pg_get_expr(p.polqual,p.polrelid)=pg_get_expr(p.polwithcheck,p.polrelid))

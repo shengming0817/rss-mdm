@@ -347,6 +347,9 @@ impl Host for Standalone {
             rss_mdm_install_support::verify_manifest(c, DA, &standalone_units(self.ledger))
                 .await
                 .map_err(|_| Error::at("da", "complete standalone manifest"))?;
+            rss_audit_postgres::validate_structure(c)
+                .await
+                .map_err(|_| Error::at("da", "Audit installation structure"))?;
             verify_standalone_catalog(c)
                 .await
                 .map_err(|_| Error::at("da", "standalone owner catalog"))
