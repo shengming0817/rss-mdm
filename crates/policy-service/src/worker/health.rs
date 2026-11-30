@@ -137,30 +137,7 @@ impl Application {
             .lock()
             .expect("automation observation")
             .snapshot();
-        let scan = |value: rss_mdm_recovery_observation::Scan| RunObservation {
-            failure: value.failure.map(reconcile_kind),
-            observed_at: value.observed_at,
-        };
-        AutomationHealth {
-            relay: self.configuration.as_ref().map(|_| match snapshot.relay {
-                None => rss_mdm_recovery_observation::Phase::Unobserved,
-                Some(rss_mdm_recovery_observation::Scan {
-                    failure: Some(kind),
-                    ..
-                }) => rss_mdm_recovery_observation::Phase::Failed(kind),
-                Some(_) => rss_mdm_recovery_observation::Phase::Healthy,
-            }),
-            discovery: snapshot.discovery.map(scan),
-            recovery: snapshot.recovery,
-            scan: snapshot.scan.map(scan),
-            unresolved_attempts: snapshot.unresolved_attempts,
-            truncated: snapshot.truncated,
-            latest_failure: snapshot.latest_failure.map(|failure| AttemptFailure {
-                stage: failure.stage,
-                failure: reconcile_kind(failure.failure),
-                observed_at: failure.observed_at,
-            }),
-        }
+        project_health(snapshot, self.configuration.is_some())
     }
     pub(crate) fn record_discovery(
         &self,
@@ -204,6 +181,35 @@ impl Application {
             .settled(target, completion);
     }
 }
+fn project_health(
+    snapshot: rss_mdm_recovery_observation::Snapshot,
+    relay_enabled: bool,
+) -> AutomationHealth {
+    let scan = |value: rss_mdm_recovery_observation::Scan| RunObservation {
+        failure: value.failure.map(reconcile_kind),
+        observed_at: value.observed_at,
+    };
+    AutomationHealth {
+        relay: relay_enabled.then(|| match snapshot.relay {
+            None => rss_mdm_recovery_observation::Phase::Unobserved,
+            Some(rss_mdm_recovery_observation::Scan {
+                failure: Some(kind),
+                ..
+            }) => rss_mdm_recovery_observation::Phase::Failed(kind),
+            Some(_) => rss_mdm_recovery_observation::Phase::Healthy,
+        }),
+        discovery: snapshot.discovery.map(scan),
+        recovery: snapshot.runner,
+        scan: snapshot.scan.map(scan),
+        unresolved_attempts: snapshot.unresolved_attempts,
+        truncated: snapshot.truncated,
+        latest_failure: snapshot.latest_failure.map(|failure| AttemptFailure {
+            stage: failure.stage,
+            failure: reconcile_kind(failure.failure),
+            observed_at: failure.observed_at,
+        }),
+    }
+}
 fn reconcile_kind(kind: rss_reconcile::ErrorKind) -> AutomationFailure {
     use rss_reconcile::ErrorKind;
     match kind {
@@ -231,6 +237,22 @@ fn health_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relay_only_observations_leave_policy_recovery_unobserved() {
+        use rss_mdm_recovery_observation::{Observations, Phase};
+        let mut observations = Observations::<()>::default();
+        observations.relay_round("policy", Ok(()), None);
+        let health = project_health(observations.snapshot(), true);
+        assert_eq!(health.relay, Some(Phase::Healthy));
+        assert_eq!(health.recovery, Phase::Unobserved);
+        observations.relay_round("policy", Err(rss_reconcile::ErrorKind::CommitUnknown), None);
+        let health = project_health(observations.snapshot(), true);
+        assert_eq!(
+            health.relay,
+            Some(Phase::Failed(rss_reconcile::ErrorKind::CommitUnknown))
+        );
+        assert_eq!(health.recovery, Phase::Unobserved);
+    }
     #[test]
     fn uncertain_settlement_keeps_the_product_failure_category() {
         for kind in [
