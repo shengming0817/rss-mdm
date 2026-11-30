@@ -294,9 +294,9 @@ MODULES = {
         prefix='installation::backup::accounts::t2::', profiles=('account_recovery',),
         inputs=('apps/server/src/installation/backup/accounts.rs', 'apps/server/src/identity/*', 'crates/authorization-service/src/*')),
     'foundation.audit': dict(
-        prefix='foundation_t2::audit::', profiles=('audit', 'audit_plain', 'audit_ledger'),
+        prefix='foundation_t2::audit::', profiles=('audit', 'audit_plain', 'audit_ledger', 'audit_installation'),
         inputs=('crates/management-http/src/boundary.rs', 'crates/timeline-service/*', 'apps/server/src/config.rs', 'apps/server/src/installation/backup/*', 'apps/server/src/database.rs', 'crates/audit-integration/src/*',
-                'apps/server/schema/audit-*.sql', 'apps/server/tests/foundation/audit.rs')),
+                'apps/server/schema/audit-*.sql', 'apps/server/src/migration.rs', 'apps/server/tests/foundation/audit.rs')),
     'foundation.tenants': dict(
         prefix='foundation_t2::tenants::', profiles=('shared',),
         inputs=('apps/server/src/administration/tenants/*', 'apps/server/schema/installation.sql',

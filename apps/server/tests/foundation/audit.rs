@@ -1,4 +1,4 @@
-//! The real HTTP boundary must withhold sensitive content when durable audit fails.
+//! Audit installation, durable writes and protected HTTP responses on PostgreSQL.
 use crate::authority_t2_support::*;
 use anyhow::Result;
 use axum::{Extension, Json, extract::State};
@@ -7,6 +7,30 @@ use rss_mdm_authorization_service::{Permission, context::AuthorizedPrincipal};
 use rss_mdm_http_contract::{Operation, catalog, module::Route, routing::get};
 use std::sync::Arc;
 use tower::ServiceExt;
+
+#[tokio::test]
+#[ignore = "T2: the MDM installer checks live Audit structure on reentry"]
+async fn installer_rejects_a_renamed_audit_conflict_target() -> Result<()> {
+    let inputs = Inputs::load()?;
+    let owner = inputs.options("audit_installation", "mdm_owner")?;
+    let admin = inputs.pool("audit_installation", "postgres").await?;
+    let installation = inputs.installation();
+    sqlx::query("ALTER TABLE rss_audit.records RENAME CONSTRAINT records_pkey TO renamed_pkey")
+        .execute(&admin)
+        .await?;
+    let rejected = crate::migration::migrate(&owner, &installation).await;
+    sqlx::query("ALTER TABLE rss_audit.records RENAME CONSTRAINT renamed_pkey TO records_pkey")
+        .execute(&admin)
+        .await?;
+    let error = rejected.expect_err("installation accepted a different Audit conflict target");
+    assert_eq!(
+        (error.unit(), error.phase()),
+        ("audit-v1", "storage structure rejected")
+    );
+    crate::migration::migrate(&owner, &installation).await?;
+    admin.close().await;
+    Ok(())
+}
 
 const CONTENT: &str = "foundation-sensitive-content";
 async fn content(
