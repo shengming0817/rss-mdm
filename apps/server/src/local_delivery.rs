@@ -417,35 +417,7 @@ where
                 )
             }
             Evidence::Source { failure, .. } => {
-                let settled = match failure.recovery() {
-                    Some(recovery) => matches!(
-                        read_while_running(
-                            cancel,
-                            self.projection.resolve_outbox_settlement(
-                                recovery,
-                                OperationDeadline::from_remaining(Duration::from_secs(1)),
-                            )
-                        )
-                        .await
-                        .map(|a| a.into_result()),
-                        Some(Ok(Some(_)))
-                    ),
-                    None => false,
-                };
-                if settled {
-                    true
-                } else if let Some(message) = &original.source {
-                    // A later claim may complete the goal even when the original claim or
-                    // Retry settlement has no terminal receipt. Preserve the original outcome.
-                    read_while_running(
-                        cancel,
-                        rss_mdm_work_page::relay::published(&self.runtime, &self.writer, message),
-                    )
-                    .await
-                        == Some(true)
-                } else {
-                    false
-                }
+                self.verify_source(failure, &original.source, cancel).await
             }
         };
         if confirmed {
@@ -460,6 +432,43 @@ where
                 worker = self.name,
                 "original projection durable receipt confirmed"
             );
+        }
+    }
+
+    async fn verify_source(
+        &self,
+        failure: &rss_transactional_messaging_postgres::PgOutboxFailure,
+        source: &Option<rss_transactional_messaging::outbox::OutboxMessage>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let settled = match failure.recovery() {
+            Some(recovery) => matches!(
+                read_while_running(
+                    cancel,
+                    self.projection.resolve_outbox_settlement(
+                        recovery,
+                        OperationDeadline::from_remaining(Duration::from_secs(1)),
+                    )
+                )
+                .await
+                .map(|a| a.into_result()),
+                Some(Ok(Some(_)))
+            ),
+            None => false,
+        };
+        if settled {
+            true
+        } else if let Some(message) = source {
+            // A later claim may complete the goal even when the original claim or
+            // Retry settlement has no terminal receipt. Preserve the original outcome.
+            read_while_running(
+                cancel,
+                rss_mdm_work_page::relay::published(&self.runtime, &self.writer, message),
+            )
+            .await
+                == Some(true)
+        } else {
+            false
         }
     }
 

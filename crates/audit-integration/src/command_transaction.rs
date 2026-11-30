@@ -274,10 +274,11 @@ mod tests {
         use rss_transactional_messaging::error::MessagingErrorKind as K;
         for kind in [K::Permanent, K::Invariant] {
             let error = || {
-                Fault::Provider(PgError::classified(
-                    kind,
-                    std::io::Error::other("provider test"),
-                ))
+                Fault::Provider(match kind {
+                    K::Permanent => PgError::InvalidScanBudget,
+                    K::Invariant => PgError::OutboxIntegrity,
+                    _ => unreachable!(),
+                })
             };
             let request = Mutex::new(None);
             let original = Transaction::<Fault>::rejection(error(), &request);

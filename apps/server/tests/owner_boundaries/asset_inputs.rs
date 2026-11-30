@@ -2522,13 +2522,13 @@ async fn local_delivery_source_uncertainty_converges_without_restart() -> Result
             .await?,
         )?;
         publish_pair(&c, c.tenant, Uuid::new_v4()).await?;
-        let (envelope, _) = message(&c).await?;
+        let (message_id, schema): (String, String) = sqlx::query_as("SELECT message_id,envelope->>'schema' FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain='mdm-assets' AND envelope->>'route'='object.published'")
+            .bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
         if retry {
-            let contract = envelope.metadata().contract();
             let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
             sqlx::query("INSERT INTO rss_transactional_messaging.inbox(tenant_id,message_id,consumer_group,contract,lease_token,lease_until) VALUES($1::uuid,$2,$3,$4,$5,clock_timestamp()+interval '2 minutes')")
-                .bind(c.tenant.to_string()).bind(envelope.id().as_str()).bind(asset_inputs::CONSUMER)
-                .bind(serde_json::to_string(&(contract.id().as_str(),contract.version().to_string(),contract.schema_digest().as_str()))?)
+                .bind(c.tenant.to_string()).bind(message_id.as_str()).bind(asset_inputs::CONSUMER)
+                .bind(serde_json::to_string(&("mdm.device.object-published",rss_contract::ContractVersion::from_static_major(1).to_string(),schema.as_str()))?)
                 .bind(Uuid::new_v4()).execute(&mut *tx).await?;
             tx.commit().await?;
         }
@@ -2570,7 +2570,7 @@ async fn local_delivery_source_uncertainty_converges_without_restart() -> Result
         tokio::time::timeout(Duration::from_secs(35), async {
             loop {
                 let published: bool = sqlx::query_scalar("SELECT status='published' FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain='mdm-assets' AND message_id=$2")
-                    .bind(c.tenant.to_string()).bind(envelope.id().as_str()).fetch_one(&c.operator).await?;
+                    .bind(c.tenant.to_string()).bind(message_id.as_str()).fetch_one(&c.operator).await?;
                 if published && assets.unresolved_transactions().is_empty() && !assets.recovery_failed() { return Ok::<_,anyhow::Error>(()); }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }

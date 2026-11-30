@@ -190,7 +190,7 @@ fn project_health(
         observed_at: value.observed_at,
     };
     AutomationHealth {
-        relay: relay_enabled.then(|| match snapshot.relay {
+        relay: relay_enabled.then_some(match snapshot.relay {
             None => rss_mdm_recovery_observation::Phase::Unobserved,
             Some(rss_mdm_recovery_observation::Scan {
                 failure: Some(kind),
