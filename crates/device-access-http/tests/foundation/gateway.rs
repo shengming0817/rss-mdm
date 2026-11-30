@@ -110,20 +110,22 @@ pub(super) async fn broker(
     let app = rp["target"]["id"].as_str().unwrap().to_owned();
     // Reuse the real RP installed by the enterprise configuration journey and the
     // native binding already qualified by the Platform SSO journey.
+    let mut seed = c.seed().await?;
     sqlx::query(
         "UPDATE rss_da.relying_parties SET document = document || $3 WHERE tenant_id=$1 AND id=$2",
     )
     .bind(binding.tenant)
     .bind(&app)
     .bind(serde_json::json!({"enabled":true,"capabilities":["native_key","password"]}))
-    .execute(&c.operator)
+    .execute(&mut *seed)
     .await?;
     sqlx::query("INSERT INTO rss_da.subjects(tenant_id,provider,principal,revision,document) VALUES($1,$2,$3,1,$4)")
         .bind(binding.tenant).bind(provider).bind(binding.person.principal)
         .bind(serde_json::json!({"provider":provider,"person":binding.person,"revision":1,"enabled":true,
-            "subject":"broker-fixture","username":"broker-fixture"})).execute(&c.operator).await?;
+            "subject":"broker-fixture","username":"broker-fixture"})).execute(&mut *seed).await?;
     sqlx::query("DELETE FROM identity_authority.attempts WHERE tenant_id=$1 AND key IN ('s:127.0.0.1','s:::1')")
-        .bind(binding.tenant).execute(&c.operator).await?;
+        .bind(binding.tenant).execute(&mut *seed).await?;
+    seed.commit().await?;
     runtime["identity_policy"]["source_attempts"] = 1.into();
     runtime["identity_policy"]["scope_attempts"] = 64.into();
     runtime["identity_policy"]["source_window_seconds"] = 6.into();
