@@ -2,7 +2,7 @@
 use crate::tasks::{Error, Service};
 use rss_mdm_audit_integration::RequestAudit;
 use rss_reconcile::{ActualState, DesiredState, ReconcileDiff, ReconcileStep, Reconciler};
-use rss_transactional_messaging::outbox::{OutboxRelayStore, OutboxSettlement};
+use rss_transactional_messaging::outbox::OutboxRelayStore;
 use rss_transactional_messaging_postgres::{PgOutboxStore, PgTransaction};
 use std::{
     sync::{Arc, Mutex},
@@ -159,12 +159,12 @@ impl Worker {
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         limit: std::num::NonZeroUsize,
-    ) -> std::result::Result<
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
         Vec<(
-            rss_mdm_recovery_observation::RelayMessage,
-            impl Future<Output = std::result::Result<(), Error>> + Send + '_,
+            rss_transactional_messaging::outbox::OutboxMessage,
+            impl Future<Output = rss_mdm_recovery_observation::RelayAttempt<Error>> + Send + '_,
         )>,
-        Error,
+        rss_transactional_messaging::outbox::OutboxFailure,
     > {
         if !self.service.accepts_new_work() {
             return Ok(Vec::new());
@@ -172,49 +172,51 @@ impl Worker {
         let claims = self
             .outbox
             .claim_partition_heads(binding, limit, crate::tasks::transaction::deadline())
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        Ok(claims
-            .into_iter()
-            .map(|claim| {
-                (
-                    rss_mdm_recovery_observation::RelayMessage::from(PgOutboxStore::<()>::message(
-                        &claim,
-                    )),
-                    self.relay_claim(binding, claim),
-                )
-            })
-            .collect())
+            .await;
+        claims.map(|claims| {
+            claims
+                .into_iter()
+                .map(|claim| {
+                    (
+                        rss_transactional_messaging::outbox::OutboxMessage::new(
+                            binding,
+                            PgOutboxStore::<()>::message(&claim),
+                        ),
+                        self.relay_claim(binding, claim),
+                    )
+                })
+                .collect()
+        })
     }
     async fn relay_claim(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         claim: rss_transactional_messaging_postgres::PgOutboxClaim,
-    ) -> std::result::Result<(), Error> {
+    ) -> rss_mdm_recovery_observation::RelayAttempt<Error> {
+        use rss_transactional_messaging::transaction::LocalTxAttempt;
         let message = PgOutboxStore::<()>::message(&claim);
+
         let id = message
             .message_id()
             .as_str()
             .strip_prefix("credential.")
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or(Error::Invariant)?;
-        let result = self
-            .service
-            .accept_action_dispatch(binding, id, message.fingerprint().as_bytes().to_vec())
-            .await;
-        if result.as_ref().err().is_some_and(permanent) {
-            return result;
-        }
-        let settlement = if result.is_ok() {
-            OutboxSettlement::Published(())
-        } else {
-            OutboxSettlement::Retry
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let business = match id {
+            Some(id) => {
+                self.service
+                    .accept_action_dispatch(binding, id, message.fingerprint().as_bytes().to_vec())
+                    .await
+            }
+            None => LocalTxAttempt::not_started(Error::Invariant),
         };
-        self.outbox
-            .settle(claim, settlement, crate::tasks::transaction::deadline())
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        result
+        rss_mdm_work_page::relay::settle(
+            &self.outbox,
+            claim,
+            business,
+            permanent,
+            crate::tasks::transaction::deadline(),
+        )
+        .await
     }
 }
 fn permanent(e: &Error) -> bool {

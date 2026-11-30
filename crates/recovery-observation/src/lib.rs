@@ -10,7 +10,7 @@ use std::sync::{
 mod observations;
 mod relay;
 pub use observations::{Attempt, Observations, RelayPage, Scan, Snapshot};
-pub use relay::{RelayCheck, RelayMessage};
+pub use relay::{RelayAttempt, RelayCheck, RelayMessage, attempt_kind, outbox_kind};
 mod store;
 pub use store::ObservedStore;
 

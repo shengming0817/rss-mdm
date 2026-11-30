@@ -4,6 +4,7 @@ pub use admission::Work;
 pub mod capacity;
 pub mod external;
 pub mod reconcile;
+pub mod relay;
 pub mod scheduler;
 
 use std::{

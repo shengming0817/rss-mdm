@@ -4760,6 +4760,7 @@ dependencies = [
  "rss-request-context",
  "rss-runtime",
  "rss-transactional-messaging",
+ "rss-transactional-messaging-postgres",
  "tokio",
  "tokio-util",
  "uuid",
@@ -5355,9 +5356,12 @@ name = "rss-mdm-work-page"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "rss-mdm-recovery-observation",
  "rss-reconcile",
  "rss-reconcile-postgres",
  "rss-request-context",
+ "rss-transactional-messaging",
+ "rss-transactional-messaging-postgres",
  "sqlx",
  "tokio",
  "tokio-util",

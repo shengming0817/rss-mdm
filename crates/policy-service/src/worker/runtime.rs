@@ -802,15 +802,15 @@ impl PolicyWork {
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         limit: std::num::NonZeroUsize,
-    ) -> std::result::Result<
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
         Vec<(
-            rss_mdm_recovery_observation::RelayMessage,
-            impl Future<Output = std::result::Result<(), Error>> + Send + '_,
+            rss_transactional_messaging::outbox::OutboxMessage,
+            impl Future<Output = rss_mdm_recovery_observation::RelayAttempt<Error>> + Send + '_,
         )>,
-        Error,
+        rss_transactional_messaging::outbox::OutboxFailure,
     > {
         let Some(configuration) = self.service.configuration.as_ref() else {
-            return Ok(Vec::new());
+            return rss_transactional_messaging::transaction::LocalTxAttempt::committed(Vec::new());
         };
         configuration
             .claim_relay(binding, limit, Duration::from_secs(18))

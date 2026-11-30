@@ -64,7 +64,8 @@ impl Service {
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         id: Uuid,
         fingerprint: Vec<u8>,
-    ) -> std::result::Result<(), crate::enrollment::tasks::Error> {
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<(), crate::enrollment::tasks::Error>
+    {
         let profile = self.profile();
 
         let audit = rss_mdm_audit_integration::RequestAudit::new(
@@ -82,11 +83,14 @@ impl Service {
         );
         audit.target(&id.to_string());
         audit.identify_service("enrollment-dispatch");
-        let result = crate::enrollment::tasks::transaction::run(
+        let result = rss_mdm_audit_integration::command_transaction::Transaction::<
+            crate::enrollment::tasks::transaction::Fault,
+        >::run_attempt(
             &self.transactions.audit_store,
             &self.transactions.runtime,
             binding,
             &audit,
+            crate::enrollment::tasks::transaction::deadline(),
             (self, id, fingerprint, &audit),
             |ctx, tx| {
                 Box::pin(async move {
@@ -161,6 +165,7 @@ impl Service {
         audit.finalize(
             result
                 .as_ref()
+                .into_result()
                 .err()
                 .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
         );
