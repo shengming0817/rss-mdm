@@ -92,11 +92,31 @@ impl<F: CommandFault> Transaction<F> {
         Op: for<'c> FnOnce(&'c mut C, &'c mut PgTransaction<'_>) -> BoxFuture<'c, Result<R, F>>
             + Send,
     {
+        Self::run_attempt(audit_store, runtime, binding, audit, deadline(), context, operation)
+            .await.fold(Ok, Err, Err,
+                |_| Err(Failure::RollbackFailed.into()),
+                |_| Err(Failure::CommitUnknown.into()),
+                |_| Err(Failure::Conflict.into()))
+    }
+    /// The owner locks its actual business objects before declaring partitions.
+    pub async fn run_attempt<C: Send, R: Send, Op>(
+        audit_store: &crate::AuditStore,
+        runtime: &PgRuntime,
+        binding: ExecutionBinding,
+        audit: &RequestAudit,
+        budget: rss_transactional_messaging::policy::OperationDeadline,
+        context: C,
+        operation: Op,
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<R, F::Error>
+    where
+        Op: for<'c> FnOnce(&'c mut C, &'c mut PgTransaction<'_>) -> BoxFuture<'c, Result<R, F>>
+            + Send,
+    {
         let failure = Mutex::new(None);
         let attempt = runtime
             .local_tx_with_context(
                 binding,
-                deadline(),
+                budget,
                 (audit_store, context, Some(operation), audit, &failure),
                 |state, tx| {
                     Box::pin(async move {
@@ -116,7 +136,9 @@ impl<F: CommandFault> Transaction<F> {
                 },
             )
             .await;
-        Self::settle(attempt, audit, failure)
+        audit.observe_attempt(attempt).map_err(|_| {
+            failure.into_inner().expect("request result").unwrap_or_else(|| Failure::Storage.into())
+        })
     }
     /// Short preflight read/row-lock transaction. It must not persist business changes or audit facts.
     /// It deliberately does not advance the outer request's single mutation settlement state.
