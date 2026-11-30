@@ -37,12 +37,42 @@ impl Health {
     }
 }
 pub(crate) struct Lane<'a> {
-    pub database: &'a crate::config::Database,
-    pub domain: &'static str,
-    pub consumer: &'static str,
-    pub name: &'static str,
-    pub scopes: &'static str,
-    pub tenant_tables: &'static [&'static str],
+    database: &'a crate::config::Database,
+    domain: &'static str,
+    consumer: &'static str,
+    name: &'static str,
+    scopes: &'static str,
+    tenant_tables: &'static [&'static str],
+}
+impl<'a> Lane<'a> {
+    pub(crate) fn scope_group(config: &'a crate::config::Config) -> Self {
+        Self {
+            database: &config.scope_group_database,
+            tenant_tables: &["mdm_scope.group_changes", "mdm_scope.asset_dispatch"],
+            domain: rss_mdm_scope_service::group_changes::DOMAIN,
+            consumer: rss_mdm_scope_service::group_changes::CONSUMER,
+            name: "scope-group-delivery",
+            scopes: "SELECT * FROM mdm_group.delivery_scopes($1,$2)",
+        }
+    }
+    pub(crate) fn asset_input(config: &'a crate::config::Config) -> Self {
+        Self {
+            database: &config.asset_input_database,
+            tenant_tables: &[
+                "mdm_assets.group_dispatch",
+                "mdm_devices.checkpoints",
+                "mdm_compliance.dispatch",
+                "mdm_scope.asset_dispatch",
+                "mdm_planning.configuration_source_dispatch",
+                "mdm_devices.control_source_dispatch",
+                "mdm_software_deployment.device_source_dispatch",
+            ],
+            domain: crate::asset_inputs::DOMAIN,
+            consumer: crate::asset_inputs::CONSUMER,
+            name: "asset-input-delivery",
+            scopes: "SELECT * FROM mdm_devices.asset_delivery_scopes($1,$2)",
+        }
+    }
 }
 pub(crate) struct Delivery<H, V> {
     name: &'static str,
@@ -140,7 +170,7 @@ where
                 let (effect, validator) = bind(runtime.clone(), binding, messaging);
                 let capture = PgRecoveryCapture::new(runtime.clone(), protection, deadline())
                     .await
-                    .map_err(|e| startup_error("recovery_capture", e))?;
+                    .map_err(|e| startup_error("recovery_capture", e.into()))?;
                 let projection = PgLocalProjection::new(
                     capture,
                     ConsumerGroup::parse(lane.consumer).expect("constant consumer"),

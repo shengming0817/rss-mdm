@@ -324,13 +324,7 @@ async fn projection_lanes(
         c.database.archive_pool(),
         protection.clone(),
         Arc::default(),
-        local_delivery::Lane {
-            database: &config.asset_input_database,
-            domain: asset_inputs::DOMAIN,
-            consumer: asset_inputs::CONSUMER,
-            name: "asset-input-test",
-            scopes: "SELECT * FROM mdm_devices.asset_delivery_scopes($1,$2)",
-        },
+        local_delivery::Lane::asset_input(config),
         |_, binding, messaging| {
             (
                 asset_inputs::Receiver { messaging },
@@ -346,13 +340,7 @@ async fn projection_lanes(
         c.database.archive_pool(),
         protection,
         Arc::default(),
-        local_delivery::Lane {
-            database: &config.scope_group_database,
-            domain: rss_mdm_scope_service::group_changes::DOMAIN,
-            consumer: rss_mdm_scope_service::group_changes::CONSUMER,
-            name: "group-input-test",
-            scopes: "SELECT * FROM mdm_group.delivery_scopes($1,$2)",
-        },
+        local_delivery::Lane::scope_group(config),
         |runtime, binding, messaging| {
             (
                 rss_mdm_scope_service::group_changes::Receiver::new(
