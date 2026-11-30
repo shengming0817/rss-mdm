@@ -348,14 +348,14 @@ impl Service {
         .map_err(rss_runtime::ShutdownError::new)?;
         let store = Arc::new(
             PgOutboxStore::<Published>::new(
-                relay_runtime,
+                relay_runtime.clone(),
                 MessagingDomain::parse(DOMAIN).map_err(rss_runtime::ShutdownError::new)?,
                 budget,
             )
             .map_err(rss_runtime::ShutdownError::new)?,
         );
         let (result, ()) = tokio::join!(
-            self.relay_scopes(store, &cancel),
+            self.relay_scopes(store, &relay_runtime, &cancel),
             self.maintain_scopes(&cancel)
         );
         match result {
@@ -367,6 +367,7 @@ impl Service {
     async fn relay_scopes(
         self: &Arc<Self>,
         store: Arc<PgOutboxStore<Published>>,
+        runtime: &rss_transactional_messaging_postgres::PgRuntime,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<(), std::convert::Infallible> {
         let idle = Duration::from_millis(500);
@@ -388,6 +389,7 @@ impl Service {
                             &observations,
                             DOMAIN,
                             store.as_ref(),
+                            runtime,
                         )
                         .await;
                         self.work_scopes(after.map(|row| row.id))
@@ -557,7 +559,16 @@ impl Service {
         .bind(after.map(|x| x.1))
         .fetch_all(&self.read_pool)
         .await
-        .map_err(Into::into)
+        .map_err(|error| {
+            rss_mdm_recovery_observation::discovery_failed(
+                DOMAIN,
+                error
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .is_some_and(|c| c == "42501"),
+            );
+            error.into()
+        })
     }
     fn work_binding(
         &self,

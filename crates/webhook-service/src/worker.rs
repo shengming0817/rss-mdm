@@ -169,10 +169,11 @@ where
             transport::Limits::new(4, 64 * 1024, 16, 64, 32768, None)
                 .expect("bounded HTTP resources"),
         ),
-        runtime,
+        runtime: runtime.clone(),
         timer: timer.clone(),
     });
     let lanes = RelayLanes {
+        runtime,
         storage,
         pool: discovery_pool,
         timer,
@@ -193,6 +194,7 @@ where
 }
 
 struct RelayLanes<T, E> {
+    runtime: Arc<PgRuntime>,
     storage: rss_transactional_messaging::fence::StorageIdentity,
     pool: sqlx::PgPool,
     timer: Arc<T>,
@@ -232,6 +234,7 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                             &observations,
                             domain,
                             store.as_ref(),
+                            &self.runtime,
                         )
                         .await;
                         let bindings: Vec<(Uuid, i64)> = sqlx::query_as(
@@ -242,7 +245,11 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                     .bind(after.map(|v| v.1))
                     .fetch_all(&self.pool)
                     .await
-                    .map_err(|_| rss_mdm_work_page::Failure::Retry)?;
+                    .map_err(|error| {
+                        rss_mdm_recovery_observation::discovery_failed(domain,
+                            error.as_database_error().and_then(|e| e.code()).is_some_and(|c| c == "42501"));
+                        rss_mdm_work_page::Failure::Retry
+                    })?;
                         // Independent RSS claims share the lane budget. Keep at least one slot
                         // for a newly arriving tenant even if all this binding’s HTTP calls stall.
                         let per_binding = capacity.saturating_sub(1).max(1);

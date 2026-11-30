@@ -14,6 +14,15 @@ pub enum RelayEvidence<R = ()> {
     Claim(Arc<LocalTxFailure<OutboxFailure>>),
     Delivery(RelayAttempt<rss_reconcile::ErrorKind, R>),
 }
+impl<R> RelayEvidence<R> {
+    pub fn recovery(&self) -> Option<&R> {
+        match self {
+            Self::Runtime(failure) => failure.recovery(),
+            Self::Delivery(attempt) => attempt.recovery.as_deref(),
+            Self::Claim(_) => None,
+        }
+    }
+}
 
 /// Captures the failed observation before the caller begins a durable read.
 pub struct RelayCheck<'a, R = ()> {
@@ -23,6 +32,7 @@ pub struct RelayCheck<'a, R = ()> {
     sequence: u128,
     pub message: OutboxMessage,
     pub evidence: Option<Arc<RelayEvidence<R>>>,
+    pub followup: Option<Arc<RelayEvidence<R>>>,
 }
 impl<'a, R> RelayCheck<'a, R> {
     pub fn begin(state: &'a Mutex<Observations<R>>, domain: &str) -> Option<Self> {
@@ -32,6 +42,7 @@ impl<'a, R> RelayCheck<'a, R> {
             message,
             sequence,
             evidence,
+            followup,
         } = state
             .lock()
             .expect("relay observations")
@@ -43,6 +54,7 @@ impl<'a, R> RelayCheck<'a, R> {
             sequence,
             message,
             evidence,
+            followup,
         })
     }
     pub fn binding(&self) -> ExecutionBinding {
@@ -164,10 +176,10 @@ pub(crate) fn log_claim(
     let status = status(failure.as_attempt());
     let cause = failure.error().kind();
     if failure.error().messages().is_empty() {
-        tracing::error!(event="mdm_command_relay_failure", phase="claim", owner, tenant=%binding.tenant(), epoch=binding.epoch().get(), status, ?cause, "relay claim failed before verified message identity");
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="claim", owner, tenant=%binding.tenant(), epoch=binding.epoch().get(), status, ?cause, "relay claim failed before verified message identity");
     }
     for message in failure.error().messages() {
-        tracing::error!(event="mdm_command_relay_failure", phase="claim", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=?message.fingerprint, partition=?message.partition, status, ?cause, "relay claim failed");
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="claim", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status, ?cause, "relay claim failed");
     }
 }
 pub(crate) fn log_delivery<R>(
@@ -175,12 +187,61 @@ pub(crate) fn log_delivery<R>(
     message: &OutboxMessage,
     attempt: &RelayAttempt<rss_reconcile::ErrorKind, R>,
 ) {
-    if let Some(cause) = attempt_kind(attempt.business.as_ref(), |e| *e) {
-        tracing::error!(event="mdm_command_relay_failure", phase="accept", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=?message.fingerprint, partition=?message.partition, status=status(attempt.business.as_ref()), ?cause, "relay business attempt failed");
+    if let Err(failure) = attempt.business.as_ref().into_result() {
+        let cause = failure.error();
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="accept", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status=status(attempt.business.as_ref()), ?cause, "relay business attempt failed");
     }
     if let Some(source) = &attempt.settlement
         && let Err(failure) = source.as_ref().as_ref().into_result()
     {
-        tracing::error!(event="mdm_command_relay_failure", phase="settle", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=?message.fingerprint, partition=?message.partition, status=status(failure.as_attempt()), cause=?failure.error().kind(), "relay source settlement failed");
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="settle", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status=status(failure.as_attempt()), cause=?failure.error().kind(), "relay source settlement failed");
     }
+}
+
+/// Stable correlation values; partition keys and payloads never enter the product sink.
+pub fn fingerprint(message: &OutboxMessage) -> String {
+    use std::fmt::Write;
+    message
+        .fingerprint
+        .as_bytes()
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            write!(&mut s, "{b:02x}").expect("string write");
+            s
+        })
+}
+fn partition(message: &OutboxMessage) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    message
+        .partition
+        .as_ref()
+        .map(|p| format!("{:x}", Sha256::digest(p.key().as_str().as_bytes())))
+}
+pub(crate) fn log_runtime<R>(
+    owner: &str,
+    binding: ExecutionBinding,
+    failure: &rss_transactional_messaging_runtime::relay::RelayFailure<R>,
+) {
+    use rss_transactional_messaging_runtime::relay::RelayFailureKind as F;
+    let status = match failure.outcome() {
+        F::Preparation(_) => "not_started",
+        F::RejectedCommitted(_) => "committed_rejected",
+        F::Unobserved(_) => "unobserved",
+        F::Transaction(e) => status(e.as_attempt()),
+    };
+    if failure.evidence().messages().is_empty() {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_relay_failure", owner, tenant=%binding.tenant(), epoch=binding.epoch().get(), operation=?failure.operation(), status, cause=?failure.kind(), "relay operation failed before verified message identity");
+    }
+    for message in failure.evidence().messages() {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_relay_failure", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), operation=?failure.operation(), status, cause=?failure.kind(), "relay original message failed");
+    }
+}
+/// Call at the provider boundary, before an owner projects the discovery error.
+pub fn discovery_failed(owner: &str, permission_denied: bool) {
+    let cause = if permission_denied {
+        "permission_denied"
+    } else {
+        "storage_unavailable"
+    };
+    tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_relay_discovery_failed", owner, cause, "relay discovery failed");
 }

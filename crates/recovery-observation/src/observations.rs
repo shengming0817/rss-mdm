@@ -49,6 +49,7 @@ struct Failure<R> {
     sequence: u128,
     check_order: u128,
     relay: Option<Arc<RelayEvidence<R>>>,
+    followup: Option<Arc<RelayEvidence<R>>>,
     terminal: bool,
     kind: ErrorKind,
     stage: Option<Stage>,
@@ -61,6 +62,8 @@ pub struct Snapshot {
     pub relay: Option<Scan>,
     pub inputs: Option<Scan>,
     pub recovery: Phase,
+    /// Runner discovery, scans and target execution, independently of relay delivery.
+    pub runner: Phase,
     /// Only target execution failures; phase failures are represented by their summaries.
     pub unresolved_attempts: u64,
     pub truncated: bool,
@@ -81,6 +84,7 @@ pub(crate) struct RelayCandidate<R> {
     pub message: OutboxMessage,
     pub sequence: u128,
     pub evidence: Option<Arc<RelayEvidence<R>>>,
+    pub followup: Option<Arc<RelayEvidence<R>>>,
 }
 
 /// One bounded table per owner. Lost failure identities remain unresolved until restart.
@@ -128,6 +132,7 @@ impl<R> Observations<R> {
             message: message.clone(),
             sequence: failure.sequence,
             evidence: failure.relay.clone(),
+            followup: failure.followup.clone(),
         })
     }
     fn relay_record(
@@ -143,6 +148,21 @@ impl<R> Observations<R> {
             .get(&key)
             .is_some_and(|f| f.sequence > started)
         {
+            return;
+        }
+        if let Some(failure) = self.failures.get_mut(&key)
+            && matches!(
+                failure.kind,
+                ErrorKind::CommitUnknown | ErrorKind::RollbackFailed
+            )
+        {
+            // Preserve the original result. A later terminal settlement may supply an
+            // additional readback coordinate, but never rewrites the original certainty.
+            if evidence.as_deref().is_some_and(|e| e.recovery().is_some()) {
+                self.sequence = self.sequence.saturating_add(1);
+                failure.sequence = self.sequence;
+                failure.followup = evidence;
+            }
             return;
         }
         self.record(key.clone(), outcome, None, at);
@@ -265,7 +285,12 @@ impl<R> Observations<R> {
                 _ => crate::outbox_kind(failure.kind()),
             };
             let failure = Arc::new(failure);
-            tracing::error!(event="mdm_relay_failure", owner=scope.reconciler(), tenant=%binding.tenant(), epoch=binding.epoch().get(), operation=?failure.operation(), outcome=?failure.outcome(), "relay operation failed");
+            crate::relay::log_runtime(scope.reconciler(), binding, &failure);
+            // Confirmed no-effect transient failures need backoff and diagnostics, not
+            // a durable recovery slot. Never let their history crowd out unknown results.
+            if safe_retry {
+                continue;
+            }
             let messages = failure.evidence().messages();
             let evidence = Some(Arc::new(RelayEvidence::Runtime(failure.clone())));
             if messages.is_empty() {
@@ -277,7 +302,6 @@ impl<R> Observations<R> {
                 }
             } else {
                 for message in messages {
-                    tracing::error!(event="mdm_relay_failure", owner=scope.reconciler(), tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=?message.fingerprint, operation=?failure.operation(), outcome=?failure.outcome(), "relay original message failed");
                     if message.binding == binding {
                         self.relay_record(
                             Key::Relay(scope.clone(), binding.epoch().get(), Some(message.clone())),
@@ -362,6 +386,7 @@ impl<R> Observations<R> {
                     Failure {
                         sequence: self.sequence,
                         relay: None,
+                        followup: None,
                         terminal: false,
                         check_order,
                         kind,
@@ -462,12 +487,27 @@ impl<R> Observations<R> {
         } else {
             Phase::Unobserved
         };
+        let runner = if self.truncated {
+            Phase::Failed(ErrorKind::Invariant)
+        } else if let Some((_, failure)) = self
+            .failures
+            .iter()
+            .filter(|(key, _)| !matches!(key.phase(), Some(2 | 3)))
+            .max_by_key(|(_, failure)| failure.sequence)
+        {
+            Phase::Failed(failure.kind)
+        } else if self.latest[..2].iter().any(Option::is_some) {
+            Phase::Healthy
+        } else {
+            Phase::Unobserved
+        };
         Snapshot {
             discovery: self.phase(0),
             scan: self.phase(1),
             relay: self.phase(2),
             inputs: self.phase(3),
             recovery,
+            runner,
             unresolved_attempts: attempts.count() as u64,
             truncated: self.truncated,
             latest_failure,

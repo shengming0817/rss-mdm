@@ -316,3 +316,90 @@ fn stale_and_later_unrelated_claim_failures_cannot_replace_an_unconfirmed_claim(
         Some(ErrorKind::CommitUnknown)
     );
 }
+
+#[test]
+fn later_known_failures_preserve_original_uncertainty_until_exact_publication() {
+    use rss_mdm_recovery_observation::{RelayAttempt, RelayCheck, RelayEvidence, status};
+    use rss_transactional_messaging::{
+        fence::*, message::*, outbox::OutboxMessage, transaction::LocalTxAttempt as A,
+    };
+    use std::sync::{Arc, Mutex};
+    let scope = scope(1, "jobs");
+    let binding = ExecutionBinding::new(
+        StorageIdentity::new([1; 16], [2; 16]).unwrap(),
+        scope.tenant(),
+        Epoch::new(1).unwrap(),
+    );
+    let message = OutboxMessage {
+        binding,
+        domain: MessagingDomain::parse("dispatch").unwrap(),
+        id: MessageId::parse("original").unwrap(),
+        fingerprint: MessageFingerprint::from_bytes([7; 32]),
+        partition: None,
+    };
+    for (business, expected) in [
+        (A::commit_unknown(ErrorKind::Transient), "commit_unknown"),
+        (A::rollback_failed(ErrorKind::Transient), "rollback_failed"),
+    ] {
+        let state = Mutex::new(Observations::<u32>::default());
+        let receipt = Arc::new(17);
+        {
+            let mut state = state.lock().unwrap();
+            let mark = state.relay_mark();
+            state.relay_attempt(
+                &scope,
+                &message,
+                mark,
+                RelayAttempt {
+                    business,
+                    settlement: None,
+                    recovery: Some(receipt.clone()),
+                },
+                None,
+            );
+            for known in [
+                A::not_started(ErrorKind::Permanent),
+                A::rolled_back(ErrorKind::Transient),
+            ] {
+                let mark = state.relay_mark();
+                state.relay_attempt(
+                    &scope,
+                    &message,
+                    mark,
+                    RelayAttempt {
+                        business: known,
+                        settlement: None,
+                        recovery: None,
+                    },
+                    None,
+                );
+            }
+        }
+        let check = RelayCheck::begin(&state, "jobs").unwrap();
+        let Some(RelayEvidence::Delivery(attempt)) = check.evidence.as_deref() else {
+            panic!("original delivery lost")
+        };
+        assert_eq!(status(attempt.business.as_ref()), expected);
+        assert!(Arc::ptr_eq(attempt.recovery.as_ref().unwrap(), &receipt));
+        check.published();
+        assert_eq!(
+            state.lock().unwrap().snapshot().relay.unwrap().failure,
+            None
+        );
+    }
+}
+
+#[test]
+fn relay_observation_does_not_invent_a_runner_observation() {
+    let mut state = Observations::<()>::default();
+    state.relay_round("jobs", Ok(()), None);
+    assert_eq!(state.snapshot().runner, Phase::Unobserved);
+    state.relay_round("jobs", Err(ErrorKind::CommitUnknown), None);
+    assert_eq!(state.snapshot().runner, Phase::Unobserved);
+    state.discovery("jobs", Ok(()), None);
+    assert_eq!(state.snapshot().runner, Phase::Healthy);
+    assert_eq!(
+        state.snapshot().relay.unwrap().failure,
+        Some(ErrorKind::CommitUnknown)
+    );
+}

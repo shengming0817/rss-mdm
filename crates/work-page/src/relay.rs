@@ -18,6 +18,44 @@ use rss_transactional_messaging::{
 use rss_transactional_messaging_postgres::{PgOutboxClaim, PgOutboxStore};
 use std::sync::Arc;
 
+/// Only a confirmed terminal source disposition advances the host's immediate scan.
+pub fn progressed<E>(attempt: &Attempt<E>) -> bool {
+    (attempt.business.as_ref().into_result().is_ok()
+        || attempt
+            .recovery
+            .as_ref()
+            .is_some_and(|r| r.disposition() == D::DeadLetter))
+        && attempt
+            .settlement
+            .as_ref()
+            .is_some_and(|a| a.as_ref().as_ref().into_result().is_ok())
+}
+
+/// Read the original publication goal under its original storage/tenant/epoch and fingerprint.
+/// This does not assert that any earlier unknown transaction committed.
+pub async fn published(
+    runtime: &rss_transactional_messaging_postgres::PgRuntime,
+    writer: &rss_transactional_messaging_postgres::PgOutboxWriter,
+    message: &rss_transactional_messaging::outbox::OutboxMessage,
+) -> bool {
+    matches!(
+        runtime
+            .local_tx_with_context(
+                message.binding,
+                OperationDeadline::from_remaining(std::time::Duration::from_secs(1)),
+                (writer, message),
+                |(writer, message), tx| Box::pin(async move {
+                    writer
+                        .is_published(tx, &message.domain, &message.id, message.fingerprint)
+                        .await
+                }),
+            )
+            .await
+            .into_result(),
+        Ok(true)
+    )
+}
+
 pub async fn settle<E>(
     store: &PgOutboxStore<()>,
     claim: PgOutboxClaim,
@@ -70,11 +108,13 @@ pub async fn verify(
     receipt: &'static str,
     id: Option<uuid::Uuid>,
 ) {
-    use rss_mdm_recovery_observation::RelayEvidence;
     use std::time::Duration;
     let deadline = || OperationDeadline::from_remaining(Duration::from_secs(1));
-    if let Some(RelayEvidence::Delivery(attempt)) = probe.evidence.as_deref()
-        && let Some(recovery) = &attempt.recovery
+    if let Some(recovery) = probe
+        .followup
+        .as_deref()
+        .and_then(Evidence::recovery)
+        .or_else(|| probe.evidence.as_deref().and_then(Evidence::recovery))
         && recovery.disposition() == D::DeadLetter
     {
         if matches!(
@@ -144,26 +184,39 @@ pub async fn verify_runtime<T>(
     >,
     domain: &str,
     store: &PgOutboxStore<T>,
+    runtime: &rss_transactional_messaging_postgres::PgRuntime,
 ) {
     let Some(probe) = Check::begin(state, domain) else {
         return;
     };
-    let Some(Evidence::Runtime(failure)) = probe.evidence.as_deref() else {
-        return;
-    };
-    let Some(recovery) = failure.recovery() else {
-        return;
-    };
-    match store
-        .resolve_settlement(
-            recovery,
-            OperationDeadline::from_remaining(std::time::Duration::from_secs(1)),
-        )
-        .await
-        .into_result()
+    if let Some(recovery) = probe
+        .followup
+        .as_deref()
+        .and_then(Evidence::recovery)
+        .or_else(|| probe.evidence.as_deref().and_then(Evidence::recovery))
     {
-        Ok(Some(D::Published)) => probe.published(),
-        Ok(Some(D::DeadLetter)) => probe.dead_lettered(),
-        _ => {}
+        match store
+            .resolve_settlement(
+                recovery,
+                OperationDeadline::from_remaining(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .into_result()
+        {
+            Ok(Some(D::Published)) => {
+                probe.published();
+                return;
+            }
+            Ok(Some(D::DeadLetter)) => {
+                probe.dead_lettered();
+                return;
+            }
+            _ => {}
+        }
+    }
+    // Claim/lease uncertainty and Retry have no terminal settlement receipt.
+    // A later durable claim can still complete this exact original message.
+    if published(runtime, store.writer(), &probe.message).await {
+        probe.published();
     }
 }
