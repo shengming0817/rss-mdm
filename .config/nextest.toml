@@ -24,6 +24,7 @@ slow-timeout = { period = "360s", terminate-after = 1 }
 [[profile.t2.overrides]]
 filter = 'test(=foundation_t2::shared_telemetry_on_a_running_installation)'
 slow-timeout = { period = "660s", terminate-after = 1 }
+junit.store-success-output = true
 
 # The DA host exercises two real Keycloak TOTP ceremonies and the full device lifecycle in one installation.
 [[profile.t2.overrides]]

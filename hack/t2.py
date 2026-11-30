@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run discovered owner proofs through nextest and existing resource/build owners."""
 import argparse
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,11 @@ def run_group(modules, output=None):
                 for case in cases]
             require(execution.returncode == 0, 'T2 execution failed; see execution.log')
             evidence['executedCases'] = verify_report(output / 'junit.xml', expected)
+            for owner, names in found.items():
+                if verifier := MODULES[owner].get('output_verifier'):
+                    for case in cases:
+                        if case.attrib['name'] in names:
+                            import_module(verifier).verify_output(case.findtext('system-err', ''))
             evidence['reason'] = 'cleanup'
         require(working_source_state() == state, 'source changed during T2')
         evidence.update(status='passed', reason='executed')

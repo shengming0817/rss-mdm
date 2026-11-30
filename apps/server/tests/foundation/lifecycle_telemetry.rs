@@ -55,7 +55,7 @@ async fn resources(
             config["backend"] = json!({"kind":kind,"database":db,"prepare":crate::telemetry::PrepareCapacity::installation(),"chunk_micros":86400000000u64});
         }
         if kind == "timescale_shared" {
-            config["connections"] = json!(3);
+            config["connections"] = json!(2);
             config["backend"]["prepare"]["max_prepare_batches"] = json!(1);
             config["backend"]["prepare"]["max_prepare_waiters"] = json!(0);
         }
@@ -278,8 +278,17 @@ pub(super) async fn exercise(
             matches!(error,crate::installation::Error::MinimumCapacity{field:key,minimum:n} if key==format!("backend.prepare.{field}") && n==minimum)
         );
     }
-    for resource in &resources {
-        let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":resource["configuration"]}});
+    let mut plain_request: Value = serde_json::from_slice(&std::fs::read(
+        root.join("installation/telemetry-request.json"),
+    )?)?;
+    let default_pg = &mut plain_request["configuration"];
+    default_pg["backend"]["prepare"]["max_prepare_batches"] = json!(1);
+    default_pg["backend"]["prepare"]["max_prepare_waiters"] = json!(0);
+    default_pg["connections"] = json!(2);
+    for settings in std::iter::once(&plain_request["configuration"])
+        .chain(resources.iter().map(|r| &r["configuration"]))
+    {
+        let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":settings}});
         let receipt = configure::run(serde_json::from_value(request)?).await?;
         ensure!(receipt.deployment_required);
         runtime = maintenance::desired(root, first.host_id)?;
@@ -702,19 +711,13 @@ pub(super) async fn exercise(
     backend["tenant"] = json!(dedicated_tenant);
     backend["resolutions"] = json!([60000000]);
     dedicated["administrator"]["name"] = json!("dedicated_metrics");
-    telemetry::prepare(serde_json::from_value(dedicated.clone())?).await?;
+    telemetry::prepare(serde_json::from_value(dedicated.clone())?)
+        .await
+        .context("install dedicated Timescale")?;
     let config_request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":dedicated["configuration"]}});
-    configure::run(serde_json::from_value(config_request)?).await?;
-    runtime = maintenance::desired(root, first.host_id)?;
-    let mut plain_request: Value = serde_json::from_slice(&std::fs::read(
-        root.join("installation/telemetry-request.json"),
-    )?)?;
-    let default_pg = &mut plain_request["configuration"];
-    default_pg["backend"]["prepare"]["max_prepare_batches"] = json!(1);
-    default_pg["backend"]["prepare"]["max_prepare_waiters"] = json!(0);
-    default_pg["connections"] = json!(3);
-    let config_request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":default_pg}});
-    configure::run(serde_json::from_value(config_request)?).await?;
+    configure::run(serde_json::from_value(config_request)?)
+        .await
+        .context("configure dedicated host resource")?;
     runtime = maintenance::desired(root, first.host_id)?;
     let running = Box::pin(maintenance::Running::open(&runtime)).await?;
     runtime_files::observe_installation(serde_json::from_value(source.clone())?).await?;
