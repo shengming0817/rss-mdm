@@ -3,25 +3,15 @@ use crate::Observations;
 use rss_reconcile::Scope;
 use rss_transactional_messaging::{
     fence::ExecutionBinding,
-    message::{MessageFingerprint, MessageId, MessagingDomain},
-    outbox::PendingMessage,
+    outbox::{OutboxFailure, OutboxMessage},
+    transaction::LocalTxFailure,
 };
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct RelayMessage {
-    pub domain: MessagingDomain,
-    pub id: MessageId,
-    pub fingerprint: MessageFingerprint,
-}
-impl<P> From<&PendingMessage<P>> for RelayMessage {
-    fn from(message: &PendingMessage<P>) -> Self {
-        Self {
-            domain: message.envelope().metadata().domain().clone(),
-            id: message.message_id().clone(),
-            fingerprint: message.fingerprint(),
-        }
-    }
+/// Evidence is read-only and must never be used to authorize claims or retries.
+pub enum RelayEvidence {
+    Claim(Arc<LocalTxFailure<OutboxFailure>>),
+    Delivery(RelayAttempt<rss_reconcile::ErrorKind>),
 }
 
 /// Captures the failed observation before the caller begins a durable read.
@@ -30,30 +20,29 @@ pub struct RelayCheck<'a> {
     scope: Scope,
     epoch: i64,
     sequence: u128,
-    pub message: RelayMessage,
+    pub message: OutboxMessage,
+    pub evidence: Option<Arc<RelayEvidence>>,
 }
 impl<'a> RelayCheck<'a> {
-    pub fn begin(
-        state: &'a Mutex<Observations>,
-        domain: &str,
-        binding: ExecutionBinding,
-    ) -> Option<Self> {
-        let scope = Scope::new(binding.tenant(), domain).expect("registered owner domain");
-        let epoch = binding.epoch().get();
-        let (message, sequence) = state
+    pub fn begin(state: &'a Mutex<Observations>, domain: &str) -> Option<Self> {
+        let (scope, epoch, message, sequence, evidence) = state
             .lock()
             .expect("relay observations")
-            .next_relay_check(&scope, epoch)?;
+            .next_relay_check(domain)?;
         Some(Self {
             state,
             scope,
             epoch,
             sequence,
             message,
+            evidence,
         })
     }
+    pub fn binding(&self) -> ExecutionBinding {
+        self.message.binding
+    }
 
-    /// Call only after reading a published receipt for this exact message.
+    /// Call only after reading a business acceptance and publication evidence for this exact message.
     pub fn published(self) {
         self.state
             .lock()

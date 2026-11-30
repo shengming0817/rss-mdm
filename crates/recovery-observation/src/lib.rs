@@ -9,8 +9,8 @@ use std::sync::{
 
 mod observations;
 mod relay;
-pub use observations::{Attempt, Observations, RelayPage, Scan, Snapshot};
-pub use relay::{RelayAttempt, RelayCheck, RelayMessage, attempt_kind, outbox_kind};
+pub use observations::{Attempt, Observations, Scan, Snapshot};
+pub use relay::{RelayAttempt, RelayCheck, RelayEvidence, attempt_kind, outbox_kind};
 mod store;
 pub use store::ObservedStore;
 
@@ -151,29 +151,42 @@ impl Readiness {
             r.scan(scope, outcome, None);
         }
     }
-    pub fn relay_page(&self, after: Option<(uuid::Uuid, i64)>) -> RelayPage<'_> {
-        RelayPage::begin(&self.rounds, &self.domain, after)
+    pub fn relay_mark(&self) -> u128 {
+        self.rounds.lock().expect("relay observations").relay_mark()
     }
-    pub fn relay_check(
+    pub fn relay_check(&self) -> Option<RelayCheck<'_>> {
+        RelayCheck::begin(&self.rounds, &self.domain)
+    }
+    pub fn relay_attempt(
+        &self,
+        message: &rss_transactional_messaging::outbox::OutboxMessage,
+        started: u128,
+        attempt: RelayAttempt<ErrorKind>,
+    ) {
+        let scope = Scope::new(message.binding.tenant(), &self.domain).expect("owner domain");
+        self.rounds
+            .lock()
+            .expect("relay observations")
+            .relay_attempt(&scope, message, started, attempt, None);
+    }
+    pub fn relay_claim(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
-    ) -> Option<RelayCheck<'_>> {
-        RelayCheck::begin(&self.rounds, &self.domain, binding)
-    }
-    pub fn relay_scope(
-        &self,
-        scope: &Scope,
-        epoch: i64,
-        message: Option<&RelayMessage>,
-        outcome: Result<(), ErrorKind>,
+        started: u128,
+        outcome: Result<
+            (),
+            rss_transactional_messaging::transaction::LocalTxFailure<
+                rss_transactional_messaging::outbox::OutboxFailure,
+            >,
+        >,
     ) {
-        if self.relay_enabled
-            && self.check(scope).is_ok()
-            && let Ok(mut r) = self.rounds.lock()
-        {
-            r.relay(scope, epoch, message, outcome, None);
-        }
+        let scope = Scope::new(binding.tenant(), &self.domain).expect("owner domain");
+        self.rounds
+            .lock()
+            .expect("relay observations")
+            .relay_claim(&scope, binding, started, outcome, None);
     }
+
     fn settled(&self, target: &Target, completion: Completion) {
         if let Ok(mut r) = self.rounds.lock() {
             r.settled(target, completion);

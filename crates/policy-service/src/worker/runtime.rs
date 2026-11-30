@@ -780,11 +780,6 @@ impl PolicyWork {
         if self.service.configuration.is_none() {
             return Ok(Vec::new());
         }
-        let page = rss_mdm_recovery_observation::RelayPage::begin(
-            &self.service.automation_observation,
-            crate::worker::jobs::domain(self.profile()),
-            after,
-        );
         let result = sqlx::query_as(
             "SELECT tenant_id,expected_epoch FROM mdm_planning.configuration_relay_scopes($1,$2)",
         )
@@ -793,9 +788,6 @@ impl PolicyWork {
         .fetch_all(&self.read_pool)
         .await
         .map_err(|_| Error::Unavailable(Failure::PolicyStorage));
-        if let Ok(rows) = &result {
-            page.confirm(rows);
-        }
         result
     }
     pub async fn claim_relay(
@@ -818,7 +810,6 @@ impl PolicyWork {
     }
     pub fn relay_check(
         &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
     ) -> Option<(
         rss_mdm_recovery_observation::RelayCheck<'_>,
         &rss_transactional_messaging_postgres::PgRuntime,
@@ -828,17 +819,81 @@ impl PolicyWork {
         let check = rss_mdm_recovery_observation::RelayCheck::begin(
             &self.service.automation_observation,
             crate::worker::jobs::domain(self.profile()),
-            binding,
         )?;
         Some((check, &config.runtime, &config.outbox))
     }
-    pub fn observe_relay(
+    pub fn relay_mark(&self) -> u128 {
+        self.service
+            .automation_observation
+            .lock()
+            .expect("automation observation")
+            .relay_mark()
+    }
+    pub fn observe_claim(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
-        message: Option<&rss_mdm_recovery_observation::RelayMessage>,
-        result: std::result::Result<(), &Error>,
+        started: u128,
+        outcome: std::result::Result<
+            (),
+            rss_transactional_messaging::transaction::LocalTxFailure<
+                rss_transactional_messaging::outbox::OutboxFailure,
+            >,
+        >,
     ) {
-        self.service.record_relay(binding, message, result);
+        let scope = rss_reconcile::Scope::new(
+            binding.tenant(),
+            crate::worker::jobs::domain(self.profile()),
+        )
+        .expect("owner domain");
+        self.service
+            .automation_observation
+            .lock()
+            .expect("automation observation")
+            .relay_claim(
+                &scope,
+                binding,
+                started,
+                outcome,
+                self.service.clock.unix_seconds().ok(),
+            );
+    }
+    pub fn observe_relay(
+        &self,
+        message: &rss_transactional_messaging::outbox::OutboxMessage,
+        started: u128,
+        attempt: &rss_mdm_recovery_observation::RelayAttempt<Error>,
+    ) {
+        let scope = rss_reconcile::Scope::new(
+            message.binding.tenant(),
+            crate::worker::jobs::domain(self.profile()),
+        )
+        .expect("owner domain");
+        self.service
+            .automation_observation
+            .lock()
+            .expect("automation observation")
+            .relay_attempt(
+                &scope,
+                message,
+                started,
+                attempt.diagnostic(|e| reconcile_error(e.clone()).kind()),
+                self.service.clock.unix_seconds().ok(),
+            );
+    }
+    pub async fn verify_relay(&self) {
+        let Some((probe, runtime, store)) = self.relay_check() else {
+            return;
+        };
+        let Some(id) = probe
+            .message
+            .id
+            .as_str()
+            .strip_prefix("dispatch.")
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return;
+        };
+        rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM mdm_planning.configuration_operations WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
     }
 }
 

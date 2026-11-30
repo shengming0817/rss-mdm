@@ -1,8 +1,14 @@
 //! Exact identities survive unrelated successes. No execution or retry policy lives here.
 //! ref: kube-rs kube-runtime/src/controller/mod.rs@f2774b13d66910a8a0fe456cc8e6e52414eb1d0e
-use crate::{Phase, RelayMessage};
+use crate::{Phase, RelayAttempt, RelayEvidence};
 use rss_reconcile::{Completion, ErrorKind, Observation, Scope, Stage, Target};
+use rss_transactional_messaging::{
+    fence::ExecutionBinding,
+    outbox::{OutboxFailure, OutboxMessage},
+    transaction::LocalTxFailure,
+};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const FAILURE_LIMIT: usize = 1000;
 
@@ -12,7 +18,7 @@ enum Key {
     Scan(Scope),
     Attempt(Target),
     RelayRound(String),
-    Relay(Scope, i64, Option<RelayMessage>),
+    Relay(Scope, i64, Option<OutboxMessage>),
     Inputs(Scope),
 }
 impl Key {
@@ -39,10 +45,11 @@ pub struct Attempt {
     pub failure: ErrorKind,
     pub observed_at: Option<i64>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Failure {
     sequence: u128,
     check_order: u128,
+    relay: Option<Arc<RelayEvidence>>,
     kind: ErrorKind,
     stage: Option<Stage>,
     observed_at: Option<i64>,
@@ -76,79 +83,133 @@ pub struct Observations {
     sequence: u128,
     truncated: bool,
 }
-/// Correlates a successful ordered discovery page with failures observed before its query.
-pub struct RelayPage<'a> {
-    observations: &'a std::sync::Mutex<Observations>,
-    sequence: u128,
-    domain: &'a str,
-    after: Option<(uuid::Uuid, i64)>,
-}
-impl<'a> RelayPage<'a> {
-    pub fn begin(
-        observations: &'a std::sync::Mutex<Observations>,
-        domain: &'a str,
-        after: Option<(uuid::Uuid, i64)>,
-    ) -> Self {
-        let sequence = observations.lock().expect("relay observations").sequence;
-        Self {
-            observations,
-            sequence,
-            domain,
-            after,
-        }
-    }
-    /// Every pending or publishing message keeps its binding discoverable.
-    /// Absence in the covered interval proves that another worker may have drained it.
-    pub fn confirm(self, rows: &[(uuid::Uuid, i64)]) {
-        let mut state = self.observations.lock().expect("relay observations");
-        let before = state.failures.len();
-        state.failures.retain(|key, failure| {
-            let Key::Relay(scope, epoch, _) = key else {
-                return true;
-            };
-            let binding = (uuid::Uuid::from_bytes(scope.tenant().octets()), *epoch);
-            scope.reconciler() != self.domain
-                || failure.sequence > self.sequence
-                || self.after.is_some_and(|after| binding <= after)
-                || rows.last().is_some_and(|last| binding > *last)
-                || rows.binary_search(&binding).is_ok()
-        });
-        if state.failures.len() < before {
-            state.latest[2] = Some(Scan {
-                failure: None,
-                observed_at: None,
-            });
-        }
-    }
-}
 impl Observations {
     // One check per admitted batch. Rotate across outstanding messages even
     // when a long-lived failure or a failed read remains unresolved.
+    pub fn relay_mark(&self) -> u128 {
+        self.sequence
+    }
     pub(crate) fn next_relay_check(
         &mut self,
-        scope: &Scope,
-        epoch: i64,
-    ) -> Option<(RelayMessage, u128)> {
-        let (message, failure) = self
+        domain: &str,
+    ) -> Option<(Scope, i64, OutboxMessage, u128, Option<Arc<RelayEvidence>>)> {
+        let (scope, epoch, message, failure) = self
             .failures
             .iter_mut()
             .filter_map(|(key, failure)| match key {
-                Key::Relay(owner, at, Some(message)) if owner == scope && *at == epoch => {
-                    Some((message, failure))
+                Key::Relay(scope, epoch, Some(message)) if scope.reconciler() == domain => {
+                    Some((scope, epoch, message, failure))
                 }
                 _ => None,
             })
-            .min_by_key(|(_, f)| f.check_order)?;
+            .min_by_key(|(_, _, _, f)| f.check_order)?;
         self.sequence = self.sequence.saturating_add(1);
         failure.check_order = self.sequence;
-        Some((message.clone(), failure.sequence))
+        Some((
+            scope.clone(),
+            *epoch,
+            message.clone(),
+            failure.sequence,
+            failure.relay.clone(),
+        ))
+    }
+    fn relay_record(
+        &mut self,
+        key: Key,
+        started: u128,
+        outcome: Result<(), ErrorKind>,
+        evidence: Option<Arc<RelayEvidence>>,
+        at: Option<i64>,
+    ) {
+        if outcome.is_ok()
+            && self
+                .failures
+                .get(&key)
+                .is_some_and(|f| f.sequence > started)
+        {
+            return;
+        }
+        self.record(key.clone(), outcome, None, at);
+        if let Some(f) = self.failures.get_mut(&key) {
+            f.relay = evidence;
+        }
+    }
+    pub fn relay_attempt(
+        &mut self,
+        scope: &Scope,
+        message: &OutboxMessage,
+        started: u128,
+        attempt: RelayAttempt<ErrorKind>,
+        at: Option<i64>,
+    ) {
+        if scope.tenant() != message.binding.tenant() {
+            return;
+        }
+        let outcome = attempt.kind(|kind| *kind).map_or(Ok(()), Err);
+        let key = Key::Relay(
+            scope.clone(),
+            message.binding.epoch().get(),
+            Some(message.clone()),
+        );
+        self.relay_record(
+            key,
+            started,
+            outcome,
+            Some(Arc::new(RelayEvidence::Delivery(attempt))),
+            at,
+        );
+    }
+    pub fn relay_claim(
+        &mut self,
+        scope: &Scope,
+        binding: ExecutionBinding,
+        started: u128,
+        outcome: Result<(), LocalTxFailure<OutboxFailure>>,
+        at: Option<i64>,
+    ) {
+        let key = Key::Relay(scope.clone(), binding.epoch().get(), None);
+        match outcome {
+            Ok(()) => {
+                // An empty or unrelated claim cannot resolve an earlier unknown transaction.
+                if self.failures.get(&key).is_some_and(|f| {
+                    matches!(f.kind, ErrorKind::CommitUnknown | ErrorKind::RollbackFailed)
+                }) {
+                    return;
+                }
+                self.relay_record(key, started, Ok(()), None, at);
+            }
+            Err(failure) => {
+                let kind =
+                    crate::attempt_kind(failure.as_attempt(), |e| crate::outbox_kind(e.kind()))
+                        .expect("unsuccessful claim");
+                let failure = Arc::new(failure);
+                let messages = failure.error().messages();
+                let evidence = Arc::new(RelayEvidence::Claim(failure.clone()));
+                if messages.is_empty() {
+                    self.relay_record(key, started, Err(kind), Some(evidence), at);
+                } else {
+                    for message in messages {
+                        if message.binding != binding {
+                            continue;
+                        }
+                        self.relay_record(
+                            Key::Relay(scope.clone(), binding.epoch().get(), Some(message.clone())),
+                            started,
+                            Err(kind),
+                            Some(evidence.clone()),
+                            at,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn confirm_publication(
         &mut self,
         scope: Scope,
         epoch: i64,
-        message: RelayMessage,
+        message: OutboxMessage,
         sequence: u128,
     ) {
         let key = Key::Relay(scope, epoch, Some(message));
@@ -194,6 +255,7 @@ impl Observations {
                     key,
                     Failure {
                         sequence: self.sequence,
+                        relay: None,
                         check_order,
                         kind,
                         stage,
@@ -237,21 +299,7 @@ impl Observations {
     pub fn relay_round(&mut self, domain: &str, outcome: Result<(), ErrorKind>, at: Option<i64>) {
         self.record(Key::RelayRound(domain.into()), outcome, None, at);
     }
-    pub fn relay(
-        &mut self,
-        scope: &Scope,
-        epoch: i64,
-        message: Option<&RelayMessage>,
-        outcome: Result<(), ErrorKind>,
-        at: Option<i64>,
-    ) {
-        self.record(
-            Key::Relay(scope.clone(), epoch, message.cloned()),
-            outcome,
-            None,
-            at,
-        );
-    }
+
     /// The owner supplies the actual durable input target, never a tenant-only alias.
     pub fn inputs(&mut self, target: &Target, outcome: Result<(), ErrorKind>, at: Option<i64>) {
         self.record(Key::Inputs(target.scope().clone()), outcome, None, at);
@@ -333,7 +381,7 @@ mod tests {
         )
         .unwrap();
         let mut state = Observations::default();
-        let message = |id| RelayMessage {
+        let message = |id| OutboxMessage {
             domain: MessagingDomain::parse("dispatch").unwrap(),
             id: MessageId::parse(id).unwrap(),
             fingerprint: MessageFingerprint::from_bytes([7; 32]),

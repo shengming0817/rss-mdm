@@ -178,34 +178,6 @@ impl Application {
             );
     }
 
-    pub(crate) fn record_relay(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        message: Option<&rss_mdm_recovery_observation::RelayMessage>,
-        result: std::result::Result<(), &Error>,
-    ) {
-        let scope = rss_reconcile::Scope::new(
-            binding.tenant(),
-            crate::worker::jobs::domain(self.profile()),
-        )
-        .expect("fixed relay domain");
-        let outcome = result.map_err(|error| match error {
-            Error::CommitUnknown => rss_reconcile::ErrorKind::CommitUnknown,
-            Error::RollbackFailed => rss_reconcile::ErrorKind::RollbackFailed,
-            _ => rss_reconcile::ErrorKind::Transient,
-        });
-        self.automation_observation
-            .lock()
-            .expect("automation observation")
-            .relay(
-                &scope,
-                binding.epoch().get(),
-                message,
-                outcome,
-                self.clock.unix_seconds().ok(),
-            );
-    }
-
     pub(crate) fn record_runner_failure(&self, event: rss_reconcile::Observation) {
         self.automation_observation
             .lock()

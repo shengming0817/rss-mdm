@@ -146,7 +146,7 @@ impl Service {
                             })
                         })
                         .await?
-                        .ok_or(crate::enrollment::tasks::Error::Invariant)?;
+                        .ok_or(crate::enrollment::tasks::Error::Unavailable)?;
                     if old {
                         audit.management_result(
                             rss_mdm_audit_integration::ManagementResult::Replayed,

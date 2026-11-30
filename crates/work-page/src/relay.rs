@@ -50,3 +50,81 @@ pub async fn settle<E>(
         recovery,
     }
 }
+
+/// One bounded readback selected by the observation queue, independently of discovery pages.
+/// The business owner supplies its exact id/fingerprint receipt query; no ACL inference is made.
+pub async fn verify(
+    probe: rss_mdm_recovery_observation::RelayCheck<'_>,
+    runtime: &rss_transactional_messaging_postgres::PgRuntime,
+    store: &PgOutboxStore<()>,
+    receipt: &'static str,
+    id: uuid::Uuid,
+) {
+    use rss_mdm_recovery_observation::RelayEvidence;
+    use std::time::Duration;
+    let deadline = || OperationDeadline::from_remaining(Duration::from_secs(1));
+    let confirmed = runtime
+        .local_tx_with_context(
+            probe.binding(),
+            deadline(),
+            (store, &probe.message, receipt, id),
+            |(store, message, receipt, id), tx| {
+                Box::pin(async move {
+                    let tenant = message.binding.tenant().to_string();
+                    let id = id.to_string();
+                    let fingerprint = message.fingerprint.as_bytes().to_vec();
+                    let receipt = *receipt;
+                    let accepted = tx
+                        .with_connection(move |c| {
+                            Box::pin(async move {
+                                sqlx::query_scalar::<_, bool>(receipt)
+                                    .bind(tenant)
+                                    .bind(id)
+                                    .bind(fingerprint)
+                                    .fetch_optional(c)
+                                    .await
+                            })
+                        })
+                        .await?
+                        == Some(true);
+                    if !accepted {
+                        return Ok(false);
+                    }
+                    store
+                        .writer()
+                        .is_published(tx, &message.domain, &message.id, message.fingerprint)
+                        .await
+                })
+            },
+        )
+        .await
+        .into_result();
+    if !matches!(confirmed, Ok(true)) {
+        return;
+    }
+    if let Some(RelayEvidence::Delivery(attempt)) = probe.evidence.as_deref()
+        && let Some(settlement) = &attempt.settlement
+        && settlement.as_ref().as_ref().fold(
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| true,
+            |_| true,
+            |_| false,
+        )
+    {
+        let Some(recovery) = &attempt.recovery else {
+            return;
+        };
+        if !matches!(
+            store
+                .resolve_settlement(recovery, deadline())
+                .await
+                .into_result(),
+            Ok(Some(D::Published))
+        ) {
+            return;
+        }
+    }
+    probe.published();
+}

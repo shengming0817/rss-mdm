@@ -710,39 +710,65 @@ impl Service {
         &self,
         after: Option<(Uuid, i64)>,
     ) -> std::result::Result<Vec<(Uuid, i64)>, Error> {
-        let page = self.readiness.relay_page(after);
         let result = sqlx::query_as("SELECT tenant_id,expected_epoch FROM mdm_recovery_tasks.native_work_relay_scopes($1,$2)").bind(after.map(|x|x.0)).bind(after.map(|x|x.1)).fetch_all(&self.read_pool).await.map_err(|_|Error::Unavailable(Failure::CommandStorage));
-        if let Ok(rows) = &result {
-            page.confirm(rows);
-        }
         self.record_relay_health(&result);
         result
     }
     pub fn relay_check(
         &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
     ) -> Option<(
         rss_mdm_recovery_observation::RelayCheck<'_>,
         &rss_transactional_messaging_postgres::PgRuntime,
         &rss_transactional_messaging_postgres::PgOutboxStore<()>,
     )> {
         Some((
-            self.readiness.relay_check(binding)?,
+            self.readiness.relay_check()?,
             &self.transactions.runtime,
             &self.outbox,
         ))
     }
-    pub fn observe_relay(
+    pub fn relay_mark(&self) -> u128 {
+        self.readiness.relay_mark()
+    }
+    pub fn observe_claim(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
-        message: Option<&rss_mdm_recovery_observation::RelayMessage>,
-        result: std::result::Result<(), &Error>,
+        started: u128,
+        outcome: std::result::Result<
+            (),
+            rss_transactional_messaging::transaction::LocalTxFailure<
+                rss_transactional_messaging::outbox::OutboxFailure,
+            >,
+        >,
     ) {
-        self.readiness.relay_scope(
-            &recovery_scope(binding.tenant()),
-            binding.epoch().get(),
+        self.readiness.relay_claim(binding, started, outcome);
+    }
+    pub fn observe_relay(
+        &self,
+        message: &rss_transactional_messaging::outbox::OutboxMessage,
+        started: u128,
+        attempt: &rss_mdm_recovery_observation::RelayAttempt<Error>,
+    ) {
+        self.readiness.relay_attempt(
             message,
-            result.map_err(|e| failure(e.clone()).kind()),
+            started,
+            attempt.diagnostic(|e| failure(e.clone()).kind()),
         );
+    }
+    pub async fn verify_relay(&self) {
+        let Some((probe, runtime, store)) = self.relay_check() else {
+            return;
+        };
+
+        let Some(id) = probe
+            .message
+            .id
+            .as_str()
+            .strip_prefix("dispatch.")
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return;
+        };
+        rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM mdm_recovery_tasks.operations WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
     }
 }
