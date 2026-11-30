@@ -91,6 +91,9 @@ pub(crate) struct Delivery<H, V> {
     scopes: &'static str,
     projection: PgLocalProjection<H, rss_mdm_native_protection::Protector>,
     validator: V,
+    writer: rss_transactional_messaging_postgres::PgOutboxWriter,
+    #[cfg(test)]
+    claim_fault: std::sync::Mutex<Option<rss_transactional_messaging_postgres::PgTransactionFault>>,
 }
 fn deadline() -> OperationDeadline {
     OperationDeadline::from_remaining(Duration::from_secs(6))
@@ -197,6 +200,8 @@ where
                 .map_err(|e| startup_error("projection", e))?;
                 Ok(Arc::new(Self {
                     name: lane.name,
+                    #[cfg(test)]
+                    claim_fault: std::sync::Mutex::new(None),
                     health,
                     runtime: runtime.clone(),
                     storage: binding.storage(),
@@ -204,6 +209,7 @@ where
                     scopes: lane.scopes,
                     projection,
                     validator,
+                    writer: rss_transactional_messaging_postgres::PgOutboxWriter::new(runtime.clone(), MessagingDomain::parse(lane.domain).expect("constant domain")),
                 }))
             }
             .await;
@@ -214,6 +220,17 @@ where
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_claim_fault(
+        &self,
+        fault: rss_transactional_messaging_postgres::PgTransactionFault,
+    ) {
+        *self.claim_fault.lock().expect("claim fault") = Some(fault);
+    }
+    #[cfg(test)]
+    pub(crate) fn recovery_failed(&self) -> bool {
+        self.health.failed()
+    }
     #[cfg(test)]
     pub(crate) fn inject_projection_fault(
         &self,
@@ -249,6 +266,10 @@ where
         }
         if cancel.is_cancelled() {
             return Ok(0);
+        }
+        #[cfg(test)]
+        if let Some(fault) = self.claim_fault.lock().expect("claim fault").take() {
+            self.runtime.inject_next_transaction_fault(fault);
         }
         let batch = self
             .projection
@@ -341,7 +362,7 @@ where
                 | PgProjectionOutcome::DeliveryExpired
                 | PgProjectionOutcome::Rejected(_),
             ) => {
-                tracing::error!(event="mdm_projection_failure", worker=self.name, tenant=%binding.tenant(), epoch=binding.epoch().get(), message_id=message.as_str(), status="dead_lettered", "projection ingress isolated");
+                tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_projection_failure", worker=self.name, tenant=%binding.tenant(), epoch=binding.epoch().get(), message_id=message.as_str(), status="dead_lettered", "projection ingress isolated");
                 Err(PollFailure::RecoveryRequired("ingress"))
             }
             Err(e) => Err(self.source_failure(binding, "delivery", e)),
@@ -381,7 +402,7 @@ where
         let Some(original) = next else {
             return;
         };
-        let confirmed = match original.as_ref() {
+        let confirmed = match original.evidence.as_ref() {
             Evidence::Consumer { recovery, .. } => {
                 matches!(
                     read_while_running(
@@ -395,21 +416,37 @@ where
                     Some(Ok(Some(_)))
                 )
             }
-            Evidence::Source { failure, .. } => match failure.recovery() {
-                Some(recovery) => matches!(
+            Evidence::Source { failure, .. } => {
+                let settled = match failure.recovery() {
+                    Some(recovery) => matches!(
+                        read_while_running(
+                            cancel,
+                            self.projection.resolve_outbox_settlement(
+                                recovery,
+                                OperationDeadline::from_remaining(Duration::from_secs(1)),
+                            )
+                        )
+                        .await
+                        .map(|a| a.into_result()),
+                        Some(Ok(Some(_)))
+                    ),
+                    None => false,
+                };
+                if settled {
+                    true
+                } else if let Some(message) = &original.source {
+                    // A later claim may complete the goal even when the original claim or
+                    // Retry settlement has no terminal receipt. Preserve the original outcome.
                     read_while_running(
                         cancel,
-                        self.projection.resolve_outbox_settlement(
-                            recovery,
-                            OperationDeadline::from_remaining(Duration::from_secs(1))
-                        )
+                        rss_mdm_work_page::relay::published(&self.runtime, &self.writer, message),
                     )
                     .await
-                    .map(|a| a.into_result()),
-                    Some(Ok(Some(_)))
-                ),
-                None => false,
-            },
+                        == Some(true)
+                } else {
+                    false
+                }
+            }
         };
         if confirmed {
             self.health
@@ -418,6 +455,7 @@ where
                 .expect("projection observations")
                 .confirmed(&original);
             tracing::info!(
+                target: "rss_mdm_app::storage_diagnostic",
                 event = "mdm_projection_recovered",
                 worker = self.name,
                 "original projection durable receipt confirmed"

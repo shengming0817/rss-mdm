@@ -2505,3 +2505,154 @@ async fn local_delivery_drain_keeps_original_unknown_without_readback() -> Resul
     c.close().await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "T2: original projection claim and Retry uncertainty converge through later exact publication in the same process"]
+async fn local_delivery_source_uncertainty_converges_without_restart() -> Result<()> {
+    use rss_transactional_messaging_postgres::PgTransactionFault as Fault;
+    for retry in [false, true] {
+        let c = Context::open("projection_outcomes", &[]).await?;
+        let config = serde_json::from_value(
+            crate::host_t2_support::configuration(
+                &c.inputs,
+                "projection_outcomes",
+                "127.0.0.1:0".parse()?,
+                Uuid::new_v4(),
+            )
+            .await?,
+        )?;
+        publish_pair(&c, c.tenant, Uuid::new_v4()).await?;
+        let (envelope, _) = message(&c).await?;
+        if retry {
+            let contract = envelope.metadata().contract();
+            let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+            sqlx::query("INSERT INTO rss_transactional_messaging.inbox(tenant_id,message_id,consumer_group,contract,lease_token,lease_until) VALUES($1::uuid,$2,$3,$4,$5,clock_timestamp()+interval '2 minutes')")
+                .bind(c.tenant.to_string()).bind(envelope.id().as_str()).bind(asset_inputs::CONSUMER)
+                .bind(serde_json::to_string(&(contract.id().as_str(),contract.version().to_string(),contract.schema_digest().as_str()))?)
+                .bind(Uuid::new_v4()).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
+        let (assets, groups) = projection_lanes(&c, &config).await?;
+        if retry {
+            assets.inject_projection_fault(Fault::CommitUnknownAfterAck, async {})?;
+        } else {
+            assets.inject_claim_fault(Fault::CommitUnknownAfterAck);
+        }
+        let mut stack = rss_runtime::ShutdownStack::try_new(
+            rss_runtime::TotalDrainBudget::new(Duration::from_secs(25))?,
+            Arc::new(crate::lifecycle::RuntimeTimer),
+        )?;
+        let mut startup = stack.startup()?;
+        startup.stage_resource(rss_runtime::DynManagedResource::new_box(
+            local_delivery::Resource(assets.clone()),
+        ));
+        startup.stage_resource(rss_runtime::DynManagedResource::new_box(
+            local_delivery::Resource(groups),
+        ));
+        let mut launch = startup.commit();
+        let hint = Arc::new(tokio::sync::Notify::new());
+        launch.stage_task_with_token(assets.clone().registration(hint.clone()).critical());
+        launch.finish();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while assets.unresolved_transactions().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(assets.unresolved_transactions(), vec!["commit_unknown"]);
+        let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second',retry_after=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND domain='mdm-assets'")
+            .bind(c.tenant.to_string()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND consumer_group=$2 AND disposition IS NULL")
+            .bind(c.tenant.to_string()).bind(asset_inputs::CONSUMER).execute(&mut *tx).await?;
+        tx.commit().await?;
+        hint.notify_one();
+        tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                let published: bool = sqlx::query_scalar("SELECT status='published' FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain='mdm-assets' AND message_id=$2")
+                    .bind(c.tenant.to_string()).bind(envelope.id().as_str()).fetch_one(&c.operator).await?;
+                if published && assets.unresolved_transactions().is_empty() && !assets.recovery_failed() { return Ok::<_,anyhow::Error>(()); }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await??;
+        assert!(stack.shutdown().join().await?.is_clean());
+        c.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: a real RSS external relay claim without settlement recovery clears only after exact original publication"]
+async fn runtime_claim_recovery_observes_later_publication() -> Result<()> {
+    use rss_transactional_messaging::{observability::*, policy::DeliveryBudget, transport::*};
+    use rss_transactional_messaging_postgres::{PgOutboxStore, PgTransactionFault};
+    struct Publisher;
+    impl rss_transactional_messaging::transport::Publisher<Vec<u8>> for Publisher {
+        type Receipt = ();
+        async fn publish(
+            &self,
+            _: &MessageEnvelope<Vec<u8>>,
+            _: OperationDeadline,
+        ) -> PublishOutcome<()> {
+            PublishOutcome::Confirmed(())
+        }
+    }
+    struct Sink;
+    impl TransactionalMessagingEmitter for Sink {
+        fn emit(&self, _: TransactionalMessagingObservation) {}
+    }
+    let c = Context::open("projection_outcomes", &[]).await?;
+    publish_pair(&c, c.tenant, Uuid::new_v4()).await?;
+    let runtime = consumer(&c).await?;
+    let store = PgOutboxStore::<()>::new(
+        runtime.clone(),
+        MessagingDomain::parse(asset_inputs::DOMAIN)?,
+        DeliveryBudget::new(
+            Duration::from_secs(60),
+            Duration::from_secs(6),
+            Duration::from_secs(6),
+            Duration::from_secs(6),
+        )?,
+    )?;
+    runtime.inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
+    let failures = rss_transactional_messaging_runtime::relay::relay_once(
+        c.execution(),
+        &store,
+        &Publisher,
+        &crate::lifecycle::RuntimeTimer,
+        &Sink,
+        std::num::NonZeroUsize::MIN,
+    )
+    .await
+    .expect_err("injected original claim");
+    let observations = std::sync::Mutex::new(rss_mdm_recovery_observation::Observations::default());
+    let scope = rss_reconcile::Scope::new(c.tenant, asset_inputs::DOMAIN)?;
+    {
+        let mut state = observations.lock().unwrap();
+        let mark = state.relay_mark();
+        assert!(!state.relay_runtime(&scope, c.execution(), mark, failures));
+    }
+    rss_mdm_work_page::relay::verify_runtime(&observations, asset_inputs::DOMAIN, &store, &runtime)
+        .await;
+    assert!(observations.lock().unwrap().snapshot().failed());
+    let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND domain='mdm-assets' AND status='publishing'")
+        .bind(c.tenant.to_string()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let report = rss_transactional_messaging_runtime::relay::relay_once(
+        c.execution(),
+        &store,
+        &Publisher,
+        &crate::lifecycle::RuntimeTimer,
+        &Sink,
+        std::num::NonZeroUsize::MIN,
+    )
+    .await?;
+    assert_eq!(report.published(), 1);
+    rss_mdm_work_page::relay::verify_runtime(&observations, asset_inputs::DOMAIN, &store, &runtime)
+        .await;
+    assert!(!observations.lock().unwrap().snapshot().failed());
+    runtime.close().await;
+    c.close().await;
+    Ok(())
+}
