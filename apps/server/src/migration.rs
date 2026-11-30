@@ -281,8 +281,6 @@ async fn verify_profiles(
             .execute(&mut *conn)
             .await?;
     }
-    // mdm_access deliberately has no role memberships. Its source-admission profile is
-    // checked by database::admission using an actual access-role connection at startup.
     Ok(())
 }
 async fn verify_installation(

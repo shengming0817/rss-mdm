@@ -67,7 +67,7 @@ pub(crate) async fn claim_use(
     Ok(())
 }
 
-/// These installation-owned read relations augment the closed access-role union.
+/// Installation relations and the tenant-use function required by the host.
 pub(crate) const ACCESS_CONTRACT: &str = r#"{"tables":[],"functions":[{"name":"public.claim_tenant_use","search_path":"search_path=pg_catalog, pg_temp"}],"external_relations":["public.mdm_migrations","public.mdm_installation","public.mdm_tenants","rss_transactional_messaging.tenant_epoch"]}"#;
 pub(crate) async fn verify_read_profile(conn: &mut PgConnection) -> std::result::Result<(), Error> {
     // Pin the complete function, not merely its name or SECURITY DEFINER flag.

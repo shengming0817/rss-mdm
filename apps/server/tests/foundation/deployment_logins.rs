@@ -42,16 +42,61 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         exercise(&mut business, tenant, &operator)
             .await
             .context(profile)?;
-        let command: crate::config::Database =
-            serde_json::from_value(runtime["command_database"].clone())?;
-        verify_command_policy(&command, tenant).await?;
+        verify_command(serde_json::from_value(runtime)?, tenant).await?;
         running.close().await?;
         operator.close().await;
     }
     Ok(())
 }
 
-async fn verify_command_policy(db: &crate::config::Database, tenant: Uuid) -> Result<()> {
+pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) -> Result<()> {
+    use rss_device_command::{BatchLimit, Coordinate, DeviceId, Scope, Store};
+    use rss_transactional_messaging::policy::OperationDeadline;
+    let db = &config.command_database;
+    let open = || {
+        crate::identity::open_runtime(
+            db,
+            &config.storage_binding.target,
+            &config.storage_binding.lineage,
+            1,
+        )
+    };
+    let runtime = open().await?;
+    let other = open().await?;
+    let tenant_id = rss_request_context::TenantId::parse(&tenant.to_string())?;
+    let scope = Scope::new(tenant_id, DeviceId::parse(&Uuid::new_v4().to_string())?);
+    let coordinate = Coordinate::new(1, 1)?;
+    let binding = config.storage_binding.execution(tenant_id)?;
+    let same = runtime.clone();
+    let distinct = other.clone();
+    runtime
+        .local_tx(
+            binding,
+            OperationDeadline::from_remaining(Duration::from_secs(8)),
+            move |tx| {
+                Box::pin(async move {
+                    assert!(
+                        distinct.validate_transaction(tx).is_err(),
+                        "another pool using the same login accepted this transaction"
+                    );
+                    let (_, store) = crate::assembly::host_storage::bind_command_in(
+                        same,
+                        tx,
+                        rss_device_command_postgres::CommandClock::Postgres,
+                        BatchLimit::default(),
+                        rss_mdm_device_service::control::messaging_domain(),
+                    )
+                    .await?;
+                    store.initialize(tx, scope, coordinate).await?;
+                    store.initialize(tx, scope, coordinate).await
+                })
+            },
+        )
+        .await
+        .fold(Ok, Err, Err, Err, Err, Err)?;
+    runtime.close().await;
+    other.close().await;
+
     use sqlx::Connection;
     let mut c = sqlx::PgConnection::connect_with(&db.options()?).await?;
     let mut tx = c.begin().await?;

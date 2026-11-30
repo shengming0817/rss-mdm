@@ -373,7 +373,7 @@ docker compose exec -T gateway nginx -s reload -c /run/gateway/nginx.conf
 
 启用新入口后，租户管理员新建的安装文件包含当前地址；原文件及已接纳任务保留原 URL。更换域名时，运维根据仍有效的安装材料、离线设备和未完成任务安排旧入口的可达窗口。所有已知入口失联时，管理员可从管理端下载该租户最近签发的连接配置。文件包含可达入口时，可在设备通过受保护的离线导入恢复；不得重建注册、密钥、缓存或未决操作。程序更新保留这些状态。Windows/Apple 原生注册 URL 继续由各自原生配置持有，Agent 连接配置不改变其换址机制。
 
-Group、Scope、查询、合规与剩余任务共享容量为 2 的调度池，Group→Scope 和资产事实投影各使用独立的 4 连接池。每条投影通道支持最多 3 个并发队首，同租户最多 2 个，预留 1 条连接续租。App 负责关闭这些池。运行配置必须提供 `scope_group_database`，登录角色为 `mdm_scope_group_consumer`，指向同一产品数据库。部署时为该实际连接角色启用 LOGIN 并设置独立秘密，再执行迁移；安装只授予固定 Group domain / Scope consumer group 的 RSS 消费能力和 Scope 接收状态写权限，不授予 Group 生产者权限。资产/对象事实投影配置 `asset_input_database` 与独立登录角色 `mdm_asset_ingress_consumer`。
+Group、Scope、查询、合规与剩余任务共享容量为 2 的调度池，Group→Scope 和资产事实投影各使用独立的 4 连接池。每条投影通道支持最多 3 个并发队首，同租户最多 2 个，预留 1 条连接续租。App 负责关闭这些池。运行配置中的 `scope_group_database` 和 `asset_input_database` 指向同一产品库，使用首次安装指定的登录名和秘密。两条通道分别绑定自己的消息域、消费者组和接收逻辑。
 该角色仅具备固定 `mdm-assets` domain / `mdm-asset-inputs` consumer 的 RSS 消费权限与 Reconcile runtime 权限，
 不具备资产或各业务 owner 表写权限，也不具备消息生产权限；原子登记的固定输入目标由产品代码绑定。
 投影池的租户绑定跟随当前 host，恢复使用既有 native protector。Scope 的 `mdm.scopes` worker 独立注册、监视和关闭，复用原业务 runtime 与共享调度池，不另建数据库连接池。

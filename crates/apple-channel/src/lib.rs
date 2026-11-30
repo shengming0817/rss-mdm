@@ -504,7 +504,7 @@ pub mod boundary;
 /// Exact read/write privileges required from the host access role.
 pub const ACCESS_ADMISSION_SQL: &str = include_str!("access-admission.sql");
 
-/// This capability's closed privileges in the shared access connection.
+/// Schema objects and policies used by the shared access connection.
 pub const ACCESS_CONTRACT: &str = include_str!("access-contract.json");
 
 pub const ACCOUNT_ENROLLMENT_SQL: &str = include_str!("../schema/account-enrollment.sql");
