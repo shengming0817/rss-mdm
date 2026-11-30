@@ -22,7 +22,7 @@ impl Authority for Stream {
                 scope == &self.0
             }
             Access::ReadJournal { tenant } => tenant == self.0.tenant(),
-            Access::Maintain { .. } => false,
+            Access::Maintain { .. } | Access::Retire { .. } => false,
         };
         if allowed {
             Ok(())
@@ -229,8 +229,8 @@ async fn report_page_settlement_and_cost() -> Result<()> {
     assert_eq!(
         installed,
         (
-            "rss-observation-postgres:5".into(),
-            "rss-projection-postgres:5".into(),
+            "rss-observation-postgres:1".into(),
+            "rss-projection-postgres:1".into(),
             false
         )
     );

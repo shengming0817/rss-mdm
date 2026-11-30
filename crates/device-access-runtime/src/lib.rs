@@ -52,6 +52,10 @@ pub struct Runtime {
 impl Runtime {
     pub fn assemble(r: Resources, registration: Option<Registration>) -> Result<Self, Error> {
         let store = Arc::new(registration::Store::for_device_access(r.pool));
+        let report_history_seconds = r
+            .report_projection
+            .as_ref()
+            .map(|_| r.report_limits.history_seconds);
         let business = Arc::new(pg::Service::new(pg::Assembly {
             recovery: r.recovery,
             report_limits: r.report_limits,
@@ -84,6 +88,7 @@ impl Runtime {
         let (registrations, configurations) = if let Some(inputs) = registration {
             let service = Arc::new(registration::agent::da::RegistrationService::new(
                 registration::agent::da::Assembly {
+                    report_history_seconds,
                     cursor: r.cursor,
                     probe: r.probe,
                     store,

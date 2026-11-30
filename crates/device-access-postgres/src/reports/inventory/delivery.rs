@@ -34,7 +34,8 @@ impl Authority for Accepted<'_> {
         }
     }
 }
-fn report(
+/// Build the canonical Observation batch from a persisted product report.
+pub fn report(
     kind: &str,
     sequence: i64,
     received: i64,
@@ -107,10 +108,13 @@ impl Worker {
             )
             .await
             .map_err(|_| Error::Storage)?;
-        if let Err(e) = self.observation.receive(&verified, deadline).await
-            && e.kind() != rss_observation::ErrorKind::HistoryExpired
-        {
-            return Err(Error::Storage);
+        let confirmed = self
+            .observation
+            .receive(&verified, deadline)
+            .await
+            .map_err(|_| Error::Storage)?;
+        if !confirmed.record().decision().outcome().is_applicable() {
+            return Err(Error::Conflict);
         }
         sqlx::query("UPDATE rss_da.report_history SET delivery_pending=false WHERE tenant_id=$1::uuid AND device=$2 AND registration_epoch=$3 AND kind=$4 AND sequence=$5")
            .bind(self.binding.tenant().to_string()).bind(device).bind(registration).bind(&kind).bind(sequence).execute(&mut *tx).await.map_err(crate::database::db)?;

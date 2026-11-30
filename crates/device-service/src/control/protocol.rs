@@ -87,6 +87,7 @@ pub async fn settle_one(
         } => (dc::DeviceEvent::Received, query_complete, values_complete),
     };
     let mut report = dc::DeviceReport {
+        source: dc::ReportSource::Outbox,
         scope: op.scope,
         command_id: op.command_id()?,
         coordinate: op.coordinate,

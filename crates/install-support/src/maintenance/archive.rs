@@ -73,9 +73,9 @@ pub async fn capture(journal: &Journal, database: &Database<'_>) -> Result<Datab
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3600),
         tokio::process::Command::new(client(database, false).await?)
+            .args(database.dump_exclusions())
             .args([
                 "--format=custom",
-                database.exclude_marker(),
                 "--no-password",
                 "--host",
                 database.host,
@@ -161,6 +161,11 @@ pub struct Bundle {
     pub format: u32,
     pub operation: uuid::Uuid,
     files: Vec<FileRecord>,
+}
+impl Bundle {
+    pub fn contains(&self, path: &Path) -> bool {
+        self.files.iter().any(|f| f.relative == path)
+    }
 }
 /// 清单只包含停写快照及其原保管文件，不包含仍会推进的操作检查点。
 pub fn seal(journal: &Journal, operation: uuid::Uuid) -> Result<String> {
@@ -351,10 +356,13 @@ pub struct Database<'a> {
     pub profile: crate::StorageProfile,
 }
 impl Database<'_> {
-    fn exclude_marker(&self) -> &'static str {
+    fn dump_exclusions(&self) -> &'static [&'static str] {
         match self.profile {
-            crate::StorageProfile::Mdm => "--exclude-table=public.mdm_restore_operation",
-            crate::StorageProfile::Da => "--exclude-table=public.da_restore_operation",
+            crate::StorageProfile::Mdm => &["--exclude-table=public.mdm_restore_operation"],
+            crate::StorageProfile::Da => &[
+                "--exclude-table=public.da_restore_operation",
+                "--exclude-table-data=rss_da.report_reclaim_approvals",
+            ],
         }
     }
 }

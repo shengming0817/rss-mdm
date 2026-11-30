@@ -73,7 +73,7 @@ MODULES = {
                 'crates/management-http/src/assets/*', 'crates/management-http/src/decimal.rs', 'crates/http-contract/*', 'crates/authorization-service/*',
                 'crates/group-postgres/*', 'crates/device-service/src/planning*', 'apps/server/src/assembly/inventory.rs',
                 'apps/server/tests/software_assets/*')),
-    'vault.sync': dict(package='rss-mdm-device-access-http', target='vault_sync', installer=None, prefix='vault_sync::', profiles=('da_foundation',), inputs=('crates/vault-sync/*', 'crates/agent-wire/src/vault.rs', 'crates/device-access-http/src/vault.rs', 'crates/device-access-http/src/browser.rs', 'crates/device-access-http/tests/vault_sync*', 'apps/da-server/*', 'crates/device-access-runtime/src/installation.rs')),
+    'vault.sync': dict(package='rss-mdm-device-access-http', target='vault_sync', installer=None, prefix='vault_sync::', profiles=('da_foundation',), inputs=('crates/vault-sync/*', 'crates/agent-wire/src/vault.rs', 'crates/device-access-http/src/vault.rs', 'crates/device-access-http/src/browser.rs', 'crates/device-access-http/tests/vault_sync*', 'crates/device-access-http/tests/foundation/inputs.rs', 'crates/device-access-http/tests/foundation/context.rs', 'crates/device-access-http/tests/foundation/installation.rs', 'apps/da-server/*', 'crates/device-access-runtime/src/installation.rs')),
     'execution.directory': dict(prefix='assembly::execution_owners_t2::directory::', profiles=('shared','operations_http_host'),
         inputs=('crates/agent-wire/src/identity.rs', 'crates/management-http/src/operation_reads/*', 'crates/management-http/src/policy_task_reads/*', 'apps/server/src/assembly/query_snapshot.rs', 'apps/server/src/assembly/owner_errors.rs', 'apps/server/src/assembly/policy_task_reads/*', 'apps/server/tests/support/host.rs', 'crates/management-http/src/router.rs', 'apps/server/src/assembly/http.rs', 'fixtures/mdm-config.example.json',
                 'crates/timeline-service/*', 'apps/server/src/assembly/timeline_associations.rs',
@@ -101,7 +101,7 @@ MODULES = {
 
     'device_access.foundation': dict(package='rss-mdm-device-access-http', target='foundation', installer=None,
         prefix='foundation::',profiles=('da_foundation',),
-        inputs=(*DEVICE_OIDC, 'hack/test-support/da-delivery-checkpoints.sql','hack/test-support/inventory-pages.sql', 'crates/agent-wire/src/identity.rs', 'apps/da-server/*','crates/apple-mdm/src/da.rs','crates/windows-mdm/src/da.rs','crates/device-access/*','crates/device-access-postgres/*','crates/device-access-runtime/*','crates/recovery-credentials/*','crates/policy-postgres/src/device_access.rs','crates/device-access-http/*','crates/certificate/*','crates/device-trust/*','crates/agent-wire/src/da.rs','crates/agent-wire/src/da/*',
+        inputs=(*DEVICE_OIDC, 'hack/test-support/da-delivery-checkpoints.sql','hack/test-support/inventory-pages.sql', 'crates/agent-wire/src/identity.rs', 'apps/da-server/*','crates/apple-mdm/src/da.rs','crates/windows-mdm/src/da.rs','crates/device-access/*','crates/device-access-postgres/*','crates/device-access-runtime/*','crates/recovery-credentials/*','crates/policy-postgres/src/device_access.rs','crates/device-access-http/Cargo.toml','crates/device-access-http/src/*','crates/device-access-http/tests/foundation*','crates/certificate/*','crates/device-trust/*','crates/agent-wire/src/da.rs','crates/agent-wire/src/da/*',
                 'crates/agent-wire/src/enroll.rs','crates/agent-wire/src/pki.rs','crates/agent-wire/src/task_trust.rs',
                 'crates/agent-wire/src/runtime.rs','crates/agent-wire/src/device_access.rs','crates/agent-wire/src/platform_sso.rs',
                 'crates/native-protection/*',
@@ -326,6 +326,18 @@ MODULES = {
                 'apps/server/tests/foundation/lifecycle.rs','apps/server/tests/foundation/lifecycle_installation.rs','apps/server/tests/foundation/lifecycle_maintenance*.rs','apps/server/tests/support/host.rs', 'apps/server/src/installation/*', 'apps/server/src/administration/baseline/*', 'apps/server/src/administration/tenants/*')),
 }
 SUPPORT = ('apps/server/tests/support/authority.rs',)
+
+
+MODULES['device_access.report_retention_ledger'] = dict(
+    package='rss-mdm-device-access-http', target='report_retention_ledger', installer=None,
+    prefix='report_retention_ledger::', profiles=('da_foundation',),
+    inputs=('apps/da-server/src/reclaim*', 'apps/da-server/src/backup*', 'apps/da-server/src/config.rs',
+            'crates/device-access-runtime/src/installation*', 'crates/device-access-runtime/src/report-retention-triggers.sql',
+            'crates/device-access-runtime/schema/report-retention.sql', 'crates/device-access-runtime/schema/standalone-*.sql',
+            'crates/audit-integration/*', 'crates/install-support/src/maintenance/archive.rs',
+            'crates/device-access-postgres/src/reports/inventory*', 'crates/device-access-postgres/schema/report-inventory.sql',
+            'crates/device-access-http/tests/foundation/inputs.rs', 'crates/device-access-http/tests/foundation/installation.rs',
+            'crates/device-access-http/tests/report_retention_ledger*', 'hack/t2_environment.py'))
 
 
 def affected(paths):

@@ -5,7 +5,7 @@ pub struct Copies {
     runtime: Arc<PgRuntime>,
 
     protection: Arc<rss_mdm_native_protection::Protector>,
-    store: rss_device_command_postgres::PgStore<()>,
+    store: rss_device_command_postgres::PgStore,
     channel: Arc<dyn ChannelCopies>,
 }
 impl Copies {

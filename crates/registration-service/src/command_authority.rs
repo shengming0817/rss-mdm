@@ -23,7 +23,7 @@ fn valid<T, E>(value: Result<T, E>) -> Result<T, CommandAuthorityError> {
     value.map_err(|_| CommandAuthorityError::Conflict)
 }
 pub async fn resolve_in(
-    store: &rss_device_command_postgres::PgStore<()>,
+    store: &rss_device_command_postgres::PgStore,
     tx: &mut PgTransaction<'_>,
     device: &rss_mdm_agent_wire::DeviceId,
 ) -> Result<CommandAuthority, CommandAuthorityError> {
@@ -88,4 +88,42 @@ pub async fn resolve_in(
 pub struct CommandBinding {
     pub operation: Uuid,
     pub device: rss_mdm_agent_wire::DeviceId,
+}
+
+/// Restore the Outbox command selected by a product retirement function under its registration lock.
+pub fn retiring_command(
+    row: &sqlx::postgres::PgRow,
+    tenant: rss_request_context::TenantId,
+) -> Result<dc::Command, CommandAuthorityError> {
+    use rss_transactional_messaging::message::{MessageFingerprint, MessageId, MessagingDomain};
+    let device: Uuid = row.try_get("device_id")?;
+    let spec = dc::CommandSpec::new(
+        dc::Scope::new(tenant, valid(dc::DeviceId::parse(&device.to_string()))?),
+        valid(dc::CommandId::parse(row.try_get("command_id")?))?,
+        valid(dc::Coordinate::new(
+            row.try_get("generation")?,
+            row.try_get("authority_epoch")?,
+        ))?,
+        dc::StateDigest::from_bytes(valid(
+            row.try_get::<Vec<u8>, _>("expected_digest")?.try_into(),
+        )?),
+        row.try_get("deadline")?,
+    );
+    valid(dc::Command::restore(dc::Record {
+        spec,
+        delivery: dc::Delivery::Outbox(dc::OutboxIdentity {
+            domain: valid(MessagingDomain::parse(row.try_get("outbox_domain")?))?,
+            message_id: valid(MessageId::parse(row.try_get("outbox_message_id")?))?,
+            fingerprint: MessageFingerprint::from_bytes(valid(
+                row.try_get::<Vec<u8>, _>("outbox_fingerprint")?.try_into(),
+            )?),
+        }),
+        claim_id: None,
+        version: row.try_get("version")?,
+        status: valid(dc::Status::restore(row.try_get("status")?))?,
+        queued_at: row.try_get("queued_at")?,
+        dispatched_at: row.try_get("dispatched_at")?,
+        received_at: row.try_get("received_at")?,
+        terminal_at: row.try_get("terminal_at")?,
+    }))
 }

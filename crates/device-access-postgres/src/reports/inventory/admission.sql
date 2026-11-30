@@ -12,7 +12,8 @@ SELECT current_user='da_report_projection' AND current_user=session_user
   AND has_schema_privilege(current_user,'rss_da','USAGE')
   AND NOT has_schema_privilege(current_user,'rss_da','CREATE')
   AND has_function_privilege(current_user,'rss_transactional_messaging.check_execution()','EXECUTE')
-  AND NOT EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace='rss_da'::regnamespace AND has_function_privilege(current_user,p.oid,'EXECUTE'))
+  AND has_function_privilege(current_user,'rss_da.retire_drained_report()','EXECUTE')
+  AND NOT EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace='rss_da'::regnamespace AND p.oid<>'rss_da.retire_drained_report()'::regprocedure AND has_function_privilege(current_user,p.oid,'EXECUTE'))
   AND NOT EXISTS (SELECT FROM pg_class r,assets,history WHERE r.relnamespace='rss_da'::regnamespace
        AND r.relkind IN ('r','v','p') AND r.oid NOT IN (assets.oid,history.oid)
        AND (has_any_column_privilege(current_user,r.oid,'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user,r.oid,'DELETE,TRUNCATE,TRIGGER')))

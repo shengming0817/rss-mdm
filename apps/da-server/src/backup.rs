@@ -1,4 +1,5 @@
 //! Cold DA backup: original installation, CA, protected material and Audit history move together.
+mod reports;
 use crate::{
     Error, Result,
     config::{self, Config, Database},
@@ -196,8 +197,11 @@ pub async fn capture(input: Request) -> Result<()> {
         return Err(Error::Admission);
     }
     if progress.stage == Stage::Complete {
-        archive::verify(&journal, progress.digest.as_deref().ok_or(Error::Storage)?)
+        let bundle = archive::verify(&journal, progress.digest.as_deref().ok_or(Error::Storage)?)
             .map_err(storage)?;
+        if !bundle.contains(std::path::Path::new(reports::FILE)) {
+            return Err(Error::Admission);
+        }
 
         root.save("backup-operation.json", &Option::<Uuid>::None)
             .map_err(storage)?;
@@ -258,6 +262,13 @@ pub async fn capture(input: Request) -> Result<()> {
             verify_owner(&mut c, &config).await?;
 
             authorities(&frozen, &config)?;
+            let baselines = reports::snapshot(&mut c, &config.installation).await?;
+            journal
+                .secret(
+                    reports::FILE,
+                    &serde_json::to_vec(&baselines).map_err(|_| Error::Storage)?,
+                )
+                .map_err(storage)?;
 
             journal
                 .secret(
@@ -305,8 +316,16 @@ pub async fn capture(input: Request) -> Result<()> {
                 .save("backup-progress.json", &progress)
                 .map_err(storage)?;
         }
-        archive::verify(&journal, progress.digest.as_deref().ok_or(Error::Storage)?)
-            .map_err(storage)?;
+        let digest = progress.digest.as_deref().ok_or(Error::Storage)?;
+        let bundle = archive::verify(&journal, digest).map_err(storage)?;
+        if !bundle.contains(std::path::Path::new(reports::FILE)) {
+            return Err(Error::Admission);
+        }
+        let baselines: Vec<reports::Baseline> = journal
+            .load(reports::FILE)
+            .map_err(storage)?
+            .ok_or(Error::Storage)?;
+        reports::publish(&mut c, progress.operation, digest, &baselines).await?;
 
         fence::connection_fence(&mut c, &journal, false)
             .await
@@ -358,7 +377,8 @@ pub async fn restore(input: Restore) -> Result<()> {
         .map_err(storage)?
         .ok_or(Error::Storage)?;
 
-    if bundle.operation != frozen.request.operation_id
+    if !bundle.contains(std::path::Path::new(reports::FILE))
+        || bundle.operation != frozen.request.operation_id
         || input.directory != frozen.request.directory
         || !input
             .administrator
@@ -390,7 +410,7 @@ pub async fn restore(input: Restore) -> Result<()> {
    if !empty{return Err(Error::Admission)}
    let mut tx=c.begin().await.map_err(|_|Error::Storage)?;
 
-   sqlx::raw_sql("CREATE TABLE public.da_restore_operation(singleton boolean PRIMARY KEY CHECK(singleton),operation uuid NOT NULL,manifest text NOT NULL,baseline_verified boolean NOT NULL DEFAULT false,complete boolean NOT NULL DEFAULT false); REVOKE ALL ON public.da_restore_operation FROM PUBLIC; GRANT SELECT(complete) ON public.da_restore_operation TO da_access;").execute(&mut *tx).await.map_err(|_|Error::Storage)?;
+   sqlx::raw_sql("CREATE TABLE public.da_restore_operation(singleton boolean PRIMARY KEY CHECK(singleton),operation uuid NOT NULL,manifest text NOT NULL,baseline_verified boolean NOT NULL DEFAULT false,complete boolean NOT NULL DEFAULT false); REVOKE ALL ON public.da_restore_operation FROM PUBLIC; GRANT SELECT(complete) ON public.da_restore_operation TO da_access,da_owner;").execute(&mut *tx).await.map_err(|_|Error::Storage)?;
 
    sqlx::query("INSERT INTO public.da_restore_operation(singleton,operation,manifest) VALUES(true,$1,$2)").bind(input.operation_id).bind(&input.backup_manifest_sha256).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
 tx.commit().await.map_err(|_|Error::Storage)?;
@@ -421,6 +441,9 @@ authorities(&frozen,&config)?;
 }
   verify_owner(&mut c,&config).await?;
 
+  let baselines:Vec<reports::Baseline>=journal.load(reports::FILE).map_err(storage)?.ok_or(Error::Storage)?;
+  if reports::snapshot(&mut c,&config.installation).await?!=baselines {return Err(Error::Admission)}
+  reports::publish(&mut c,bundle.operation,&input.backup_manifest_sha256,&baselines).await?;
   let expected:serde_json::Value=journal.load("ledger-checkpoints.json").map_err(storage)?.ok_or(Error::Storage)?;
 
   if serde_json::to_value(heads(&config,&input.administrator).await?).map_err(|_|Error::Storage)?!=expected{return Err(Error::Admission)}

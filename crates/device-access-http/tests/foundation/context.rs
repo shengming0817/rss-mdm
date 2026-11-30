@@ -1,51 +1,10 @@
 use super::*;
 use rss_transactional_messaging::fence::{Epoch, ExecutionBinding, StorageIdentity};
 use rss_transactional_messaging_postgres::{PgConfig, PgPassword, PgPrivateCa, PgRuntime};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use std::{collections::BTreeMap, path::PathBuf};
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct Database {
-    host: String,
-    port: u16,
-    name: String,
-    user: String,
-    ca_file: PathBuf,
-    password_file: PathBuf,
-}
-impl Database {
-    pub fn options(&self) -> Result<PgConnectOptions> {
-        Ok(PgConnectOptions::new()
-            .host(&self.host)
-            .port(self.port)
-            .database(&self.name)
-            .username(&self.user)
-            .password(std::fs::read_to_string(&self.password_file)?.trim())
-            .ssl_mode(PgSslMode::VerifyFull)
-            .ssl_root_cert(&self.ca_file))
-    }
-    pub async fn pool(&self) -> Result<sqlx::PgPool> {
-        Ok(PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(self.options()?)
-            .await?)
-    }
-}
-#[derive(serde::Deserialize)]
-pub struct Identity {
-    pub instance_id: String,
-    pub target: [u8; 16],
-    pub lineage: [u8; 16],
-}
-#[derive(serde::Deserialize)]
-pub struct Inputs {
-    pub installation: Identity,
-    pub databases: BTreeMap<String, BTreeMap<String, Database>>,
-    pub directory: PathBuf,
-}
+#[path = "inputs.rs"]
+mod inputs;
+pub use inputs::Inputs;
 impl Inputs {
-    pub fn database(&self, role: &str) -> &Database {
-        &self.databases["da_foundation"][role]
-    }
     pub async fn runtime(&self, role: &str) -> Result<Arc<PgRuntime>> {
         let db = self.database(role);
         let config = PgConfig::new(
@@ -92,6 +51,7 @@ pub struct Context {
     pub access: sqlx::PgPool,
     pub runtime: Arc<PgRuntime>,
     pub(super) identity_runtime: Arc<PgRuntime>,
+    pub audit: rss_da_app::config::Audit,
     pub proof_audit: Arc<rss_mdm_audit_integration::AuditStore>,
     access_runtime: Arc<PgRuntime>,
     pub access_audit: Arc<rss_mdm_audit_integration::AuditStore>,
@@ -121,7 +81,8 @@ impl Context {
         let operator = inputs.database("postgres").pool().await?;
         let tenant = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
         let management = Uuid::new_v4();
-        let host = installation::host(&inputs, tenant, management)?;
+        let audit_config = rss_da_app::config::Audit::Plain;
+        let host = installation::host(&inputs, tenant, management, false)?;
         let binding = host.binding()?;
         // Interrupt the real unit executor after Observation commits, before Projection can start.
         sqlx::query("CREATE SCHEMA rss_projection")
@@ -130,7 +91,7 @@ impl Context {
         let interrupted = rss_mdm_install_support::install(
             &inputs.database("da_owner").options()?,
             &binding,
-            &installation::units(),
+            &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
             &host,
         )
         .await;
@@ -143,7 +104,8 @@ impl Context {
             sqlx::query_as(prefix_query).fetch_all(&operator).await?;
         anyhow::ensure!(
             prefix.iter().map(|r| r.0.as_str()).collect::<Vec<_>>()
-                == ["audit-v1", "observation-v1"]
+                == vec!["audit-v1", "observation-v1"],
+            "unexpected durable install prefix {prefix:?}, interrupted at {interrupted:?}"
         );
         sqlx::query("DROP SCHEMA rss_projection")
             .execute(&operator)
@@ -151,7 +113,7 @@ impl Context {
         rss_mdm_install_support::install(
             &inputs.database("da_owner").options()?,
             &binding,
-            &installation::units(),
+            &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
             &host,
         )
         .await?;
@@ -167,19 +129,22 @@ impl Context {
         assert_eq!(
             revisions,
             (
-                "rss-observation-postgres:5".into(),
-                "rss-projection-postgres:5".into()
+                "rss-observation-postgres:1".into(),
+                "rss-projection-postgres:1".into()
             )
         );
         let mut check = operator.acquire().await?;
         let after = rss_mdm_install_support::read_receipts(&mut check, DA).await?;
-        assert_eq!(after.len(), installation::units().len());
+        assert_eq!(
+            after.len(),
+            rss_mdm_device_access_runtime::installation::standalone_units(host.ledger).len()
+        );
         drop(check);
         // Reentry validates all receipts and never reruns a completed owner unit.
         rss_mdm_install_support::install(
             &inputs.database("da_owner").options()?,
             &binding,
-            &installation::units(),
+            &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
             &host,
         )
         .await?;
@@ -194,7 +159,7 @@ impl Context {
             rss_mdm_install_support::install(
                 &inputs.database("da_owner").options()?,
                 &wrong,
-                &installation::units(),
+                &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
                 &host
             )
             .await
@@ -214,7 +179,7 @@ impl Context {
         let audit = Arc::new(
             rss_mdm_audit_integration::AuditStore::new(
                 audit_pool.clone(),
-                rss_audit_postgres::Integrity::Plain,
+                audit_config.integrity()?,
                 runtime.clone(),
                 binding,
                 &budget.control(),
@@ -245,7 +210,7 @@ impl Context {
             rss_identity_postgres::AuthorityConfig::new(
                 rss_identity_core::InstanceId::parse(&inputs.installation.instance_id)?,
                 rss_identity_core::session::SessionPolicy::new(900, 14400)?,
-                rss_audit_postgres::Integrity::Plain,
+                audit_config.integrity()?,
                 rss_mdm_audit_integration::budget::write_budget(4)?,
             )?
             .with_platform(platform.clone()),
@@ -276,6 +241,7 @@ impl Context {
             oidc: Default::default(),
             platform,
             business: std::sync::OnceLock::new(),
+            audit: audit_config,
             proof_audit,
             authority,
             authorization,

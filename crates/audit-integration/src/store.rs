@@ -263,6 +263,15 @@ impl AuditStore {
         tx: &mut SourceTransaction<'_, '_>,
         fact: &Fact,
     ) -> Result<(), Error> {
+        self.stage_fact(tx, fact).await.map(|_| ())
+    }
+    /// Stage the business fact on the original transaction and expose its exact bytes to
+    /// an independent maintenance approver before the RSS owner settles the transaction.
+    pub async fn stage_fact<'a>(
+        &self,
+        tx: &'a mut SourceTransaction<'_, '_>,
+        fact: &Fact,
+    ) -> Result<&'a rss_audit_core::PreparedAuditV1, Error> {
         self.runtime
             .validate_transaction(tx.inner)
             .map_err(rss_audit_postgres::Error::from)?;
@@ -274,7 +283,7 @@ impl AuditStore {
             rss_audit_core::prepare(fact.event(now)?, now)
                 .map_err(rss_audit_postgres::Error::from)?,
         );
-        Ok(())
+        tx.facts.last().ok_or(Error::Receipt)
     }
     /// Stage on the caller's already-bound business transaction; the caller alone settles.
     pub async fn append_in(&self, tx: &mut PgTransaction<'_>, fact: &Fact) -> Result<(), Error> {

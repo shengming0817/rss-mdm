@@ -50,7 +50,11 @@ workspace = true
 [[test]]
 name = "foundation"
 path = "tests/foundation.rs"
+[[test]]
+name = "report_retention_ledger"
+path = "tests/report_retention_ledger.rs"
 [dev-dependencies]
+rss-ledger-postgres.workspace = true
 rss-projection.workspace = true
 rss-observation.workspace = true
 tokio-util.workspace = true

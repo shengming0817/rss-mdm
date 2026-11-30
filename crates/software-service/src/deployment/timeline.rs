@@ -176,6 +176,7 @@ pub(crate) fn native_activity(
     }
     activity.execution = Some(match status {
         crate::deployment::dc::Status::Queued => ActivityExecution::Queued,
+        crate::deployment::dc::Status::Claimed => ActivityExecution::Unknown,
         crate::deployment::dc::Status::Published => ActivityExecution::Published,
         crate::deployment::dc::Status::Received => ActivityExecution::Received,
         crate::deployment::dc::Status::Applied => ActivityExecution::Applied,

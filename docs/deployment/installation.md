@@ -335,7 +335,7 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
 
 ## 运行配置与网络
 
-运行配置必须显式包含 `identity.runtime`、`background.scheduling`、`http`、`inventory_runtime` 与 `audit_query`，完整形状见 [MDM 配置示例](../../fixtures/mdm-config.example.json)。安装生成器写入当前保守值；恢复时保留原安装 target、lineage、tenant epoch 和 `rp_generation`，新安装 RP generation 为 1。Identity 公共数据库 schema 使用固定 RSS 的版本 24，自有 HTTP、Agent 和安装格式仍为 V1。
+运行配置必须显式包含 `identity.runtime`、`background.scheduling`、`http`、`inventory_runtime` 与 `audit_query`，完整形状见 [MDM 配置示例](../../fixtures/mdm-config.example.json)。安装生成器写入当前保守值；恢复时保留原安装 target、lineage、tenant epoch 和 `rp_generation`，新安装 RP generation 为 1。Identity 公共数据库 schema 使用固定 RSS 的版本 1，自有 HTTP、Agent 和安装格式仍为 V1。
 
 `background.scheduling` 分别配置 device、commands、tasks、planning、policy 的领取量、扫描量、lease、执行、重试及排空预算。标准部署的 `MDM_DEVICE_CONCURRENCY` 和 `MDM_PLANNING_CONCURRENCY` 各取 8，由安装器写入 background 配置。设备恢复共用执行容量，每类计算的租户共享该类总额度。领取／扫描默认 64；领取支持至 1024，扫描独立配置。`command_recovery_batch_size` 和 `command_supersede_batch_size` 分别控制恢复遍历与替代命令的处理批次，默认 64。并发对应的物理池预算在启动前统一 checked 校验。
 
@@ -613,6 +613,12 @@ journal 必须保留：新布局使用新建实例，不能修改旧安装账本
 `deployment/initialize_da.py` 顺序消费安装目录中的 `database.json`、`install.json`、`accounts.json` 列出的维护配置和 `runtime/runtime.json`，所有持久操作仍由 Rust CLI 执行。安装根及 `runtime/` 使用 0700，秘密文件使用 0600；`runtime/` 只保存运行配置、runtime 数据库密码和运行所需证书/密钥，维护配置的 `runtime_file` 指向该目录内的原文件。server 仅只读挂载 `runtime/`，installer 挂载安装根；管理员、owner、maintenance 密码、账户原密码及恢复请求必须放在 `runtime/` 之外，仅向 installer 提供。`deployment/da.compose.yaml` 使用独立 server/installer 镜像，直接发布 8443/8444 TLS 端口。PostgreSQL、CA 和证书材料由部署方提供；无反向代理身份注入。发布入口 `hack/release.py --product da` 生成对应 OCI/Compose 输入和精确 HTTP、状态映射合同；构建输入与镜像 digest 仍由原发布机制固定。
 
 独立冷备入口为 `backup-installation --config`，包含操作 ID、独立归档目录、安装目录、runtime 文件、管理员数据库连接和完整在线/离线 CA 材料。先停止应用、CA 和所有写入进程。备份保留原数据库、Identity、签名回执、Audit/可选 Ledger、保护钥、配置和 CA 身份；失败后保持数据库 CONNECT fencing，使用同一操作查询/重入。`restore-installation` 必须提供独立保存的 manifest SHA-256、原数据库坐标、操作 ID，以及每个原租户管理员的 `tenant/principal/login/password_file`；仅接受空目标或同一恢复操作的中断状态。恢复核验原 owner、原 Audit 链和原账户，不能用于迁移历史结构或覆盖已推进的数据。
+
+独立 DA 撤销登记时关闭旧流的上报入口。重新注册通过新 grant 建立独立设备 UUID、登记代际和报告流。已接受的状态和应用报告仍按序交付，最后一次确认后由后台持久退休对应流；设备可以一直离线。仅轮换同一登记的证书时沿用原流。每条流在关闭时固定当时的 `reports.historySeconds`（默认 30 天），从关闭和最后交付确认的较晚时间计算。Observation 另行检查重试和安全窗口。
+
+维护员用独立保管的 `da_observation_maintenance` 登录执行 `rss-da reclaim-report-history --config <文件>`。`database` 使用此维护登录，`audit_database` 使用同库的业务写入登录 `da_access`。维护登录按实际写事务逐页批准坐标和审计摘要。其余输入含 `installation`、与安装一致的 `audit`、`tenant`、`device`、`registration_epoch`、`kind`（`status` 或 `application`）、稳定的 `operation_id`、已封存冷备的 `backup_id` 和独立保存的 `backup_manifest_sha256`。冷备成功输出的 `operation` 和 `digest` 分别对应这两个字段。数据库管理员可从 `rss_da.report_retirements` 按租户、设备和种类查出已退役的 `registration_epoch`。使用 Compose 时，通过 installer 服务执行 `docker compose run --rm installer reclaim-report-history --config <容器内文件>`。从 `page: 1` 开始，`page_size` 取 1 至 1024。回执包含扫描数、释放数、字节数、最后序号和 `complete`。相同输入和页码可在断线后重试；收到回执再推进下一页。整次操作固定截止时间。窗口尚未结束时待到期重试，覆盖不足时重新封存合格冷备，结果未知时重试原页。完成后如有在该截止时间后才满足保留条件的原文，用新操作编号重新扫描。每页与审计事实及可选 Ledger 共同提交。冷备保留回收作业、页码和回执。恢复完成后用原操作编号续页，维护登录为新事务重新授权。
+
+冷备在停写后按租户核对完整日志前缀的投影回执、各流最新资产与 checkpoint，把坐标及摘要纳入清单，封存验证成功后才发布维护依据。旧备份未覆盖某条流最后位置时，先取得覆盖该位置的新备份。释放后保留已投影的资产、完整去重回执和维护审计，原始 Observation 查询返回 `Expired`。恢复以所选冷备的停写时点为界；两次备份之间新增的原始报告可能永久丢失。归档与清单摘要由备份操作方独立保管。
 
 独立 DA 报告出现 `HistoryExpired` 或启动拒绝 `DA Inventory checkpoint requires a verified recovery baseline` 时，停止该实例的进程和写流量，保留原库。在隔离恢复环境选择受信冷备，核对安装实例、target、lineage、租户、投影代际和报告覆盖范围。该备份须同时覆盖缺失前缀的资产、完整投影回执、对应 checkpoint，以及继续投影所需的报告后缀和待交付记录。用独立保存的 manifest SHA-256 按上面的 `restore-installation` 恢复到空库；该入口在开放运行前用实际 Inventory 凭据检查角色、执行围栏、数据源边界与 checkpoint。随后运行 `diagnose`，启动隔离实例，对照备份的资产、回执和重放后的 checkpoint，再恢复对外流量。覆盖不全时保持原库封存和入口关闭。维护时由数据库管理员为指定的 Observation 维护角色单独启用 LOGIN、分发仅限维护作业的凭据，操作结束后撤销登录资格。
 

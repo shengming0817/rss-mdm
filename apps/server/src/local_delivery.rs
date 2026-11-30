@@ -246,9 +246,11 @@ where
                 }
             }
             Ok(PgProjectionOutcome::InProgress) => Ok(false),
-            Ok(PgProjectionOutcome::DeliveryExpired | PgProjectionOutcome::Rejected(_)) => {
-                Err(PollFailure::RecoveryRequired)
-            }
+            Ok(
+                PgProjectionOutcome::SourceCorrupt
+                | PgProjectionOutcome::DeliveryExpired
+                | PgProjectionOutcome::Rejected(_),
+            ) => Err(PollFailure::RecoveryRequired),
             Err(_) => Err(PollFailure::Unavailable),
         }
     }

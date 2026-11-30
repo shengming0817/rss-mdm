@@ -67,6 +67,7 @@ pub(crate) fn native_activity(
     activity.origin = ActivityOrigin::Human;
     activity.execution = Some(match status {
         crate::native::dc::Status::Queued => ActivityExecution::Queued,
+        crate::native::dc::Status::Claimed => ActivityExecution::Unknown,
         crate::native::dc::Status::Published => ActivityExecution::Published,
         crate::native::dc::Status::Received => ActivityExecution::Received,
         crate::native::dc::Status::Applied => ActivityExecution::Applied,

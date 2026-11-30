@@ -165,9 +165,20 @@ impl Host for Composition {
 pub async fn verify_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
     verify_catalog_with(c, manifests()).await
 }
+/// Verify the database triggers that bind closure, delivery and release to their transactions.
+pub async fn report_triggers_admitted(c: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(include_str!("report-retention-triggers.sql"))
+        .fetch_one(c)
+        .await
+}
 pub async fn verify_standalone_catalog(c: &mut PgConnection) -> Result<(), sqlx::Error> {
     let mut objects = manifests();
-    objects.push(r#"{"tables":["rss_da.inventory_assets"],"functions":[]}"#);
+    objects.push(r#"{"tables":["rss_da.inventory_assets","rss_da.report_retirements","rss_da.report_backups","rss_da.report_reclaims","rss_da.report_reclaim_pages","rss_da.report_reclaim_approvals"],"functions":["rss_da.audit_v1_fields","rss_da.reclaim_audit_header","rss_da.approve_report_page","rss_da.close_report_streams","rss_da.confirm_report_delivery","rss_da.retire_drained_report","rss_da.reclaim_report_page","rss_da.require_reclaim_audit"]}"#);
+    if !report_triggers_admitted(c).await? {
+        return Err(sqlx::Error::Protocol(
+            "DA report retention triggers rejected".into(),
+        ));
+    }
     verify_catalog_with(c, objects).await
 }
 async fn verify_catalog_with(c: &mut PgConnection, objects: Vec<&str>) -> Result<(), sqlx::Error> {
@@ -191,6 +202,14 @@ pub fn access_contracts() -> Vec<&'static str> {
     ]
 }
 
+// Include the Audit producer's exact schema identity in the installed unit receipt.
+static REPORT_RETENTION_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let digest =
+        rss_mdm_audit_integration::Fact::schema_digest().expect("product fact schema digest");
+    include_str!("../schema/report-retention.sql")
+        .replace("__PRODUCT_FACT_SCHEMA_DIGEST__", digest.as_str())
+});
+
 /// Standalone components precede the exact same DA-owned units used by MDM.
 pub fn standalone_units(ledger: bool) -> Vec<Unit> {
     let mut result = vec![("audit-v1", rss_audit_postgres::MIGRATION_SQL)];
@@ -211,6 +230,7 @@ pub fn standalone_units(ledger: bool) -> Vec<Unit> {
         "report-inventory-v1",
         rss_mdm_device_access_postgres::reports::inventory::INSTALL_SQL,
     ));
+    result.push(("report-retention-v1", REPORT_RETENTION_SQL.as_str()));
     result.push((
         "standalone-grants-v1",
         include_str!("../schema/standalone-grants.sql"),
@@ -339,17 +359,23 @@ pub async fn verify_standalone_access(
 ) -> Result<(), sqlx::Error> {
     rss_mdm_install_support::verify_manifest(c, DA, &standalone_units(ledger)).await?;
     verify_standalone_catalog(c).await?;
-    let mut contracts = access_contracts();
-    contracts.push(r#"{"tables":[],"functions":[],"external_relations":["public.da_restore_operation"],"verified_schemas":[]}"#);
-    if ledger {
-        contracts.push(rss_mdm_audit_integration::LEDGER_ACCESS_CONTRACT);
-    }
+    let contracts = standalone_access_contracts(ledger);
     if !rss_mdm_install_support::access_admission::verify(c, "da_access", &contracts).await? {
         return Err(sqlx::Error::Protocol(
             "DA standalone access rejected".into(),
         ));
     }
     Ok(())
+}
+
+/// Effective contracts for a standalone DA business login.
+pub fn standalone_access_contracts(ledger: bool) -> Vec<&'static str> {
+    let mut contracts = access_contracts();
+    contracts.push(r#"{"tables":[],"functions":[{"name":"rss_da.reclaim_report_page","search_path":"search_path=pg_catalog, pg_temp","security_definer":true}],"external_relations":["public.da_restore_operation"],"verified_schemas":[]}"#);
+    if ledger {
+        contracts.push(rss_mdm_audit_integration::LEDGER_ACCESS_CONTRACT);
+    }
+    contracts
 }
 
 pub const ROLES_SQL: &str = include_str!("../schema/roles.sql");

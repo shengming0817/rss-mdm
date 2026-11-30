@@ -2,8 +2,6 @@
 //! ref: rss device-command-postgres persistence.rs@c83978d9b43d40f6663dc923c3e2afb3e9f51895
 use crate::native::{Error, database::db, dc};
 use rss_mdm_audit_integration::{Fact, RequestAudit};
-use sqlx::Row;
-use uuid::Uuid;
 
 pub async fn retire_in(
     execution: rss_transactional_messaging::fence::ExecutionBinding,
@@ -38,41 +36,13 @@ pub async fn retire_in(
         .await
         .map_err(db)?;
         for row in rows {
-            let device: Uuid = row.try_get::<Uuid, _>("device_id").map_err(db)?;
-            let id: String = row.try_get("command_id").map_err(db)?;
+            let mut command =
+                rss_mdm_registration_service::command_authority::retiring_command(&row, tenant_id)
+                    .map_err(|_| Error::Conflict)?;
+            let id = command.spec().id().as_str().to_owned();
             after.clone_from(&id);
-            let coordinate = dc::Coordinate::new(
-                row.try_get("generation").map_err(db)?,
-                row.try_get("authority_epoch").map_err(db)?,
-            )
-            .map_err(|_| Error::Conflict)?;
-            let spec = dc::CommandSpec::new(
-                dc::Scope::new(
-                    tenant_id,
-                    dc::DeviceId::parse(&device.to_string()).map_err(|_| Error::Conflict)?,
-                ),
-                dc::CommandId::parse(&id).map_err(|_| Error::Conflict)?,
-                coordinate,
-                dc::StateDigest::from_bytes(
-                    row.try_get::<Vec<u8>, _>("expected_digest")
-                        .map_err(db)?
-                        .try_into()
-                        .map_err(|_| Error::Conflict)?,
-                ),
-                row.try_get("deadline").map_err(db)?,
-            );
-            let previous: i64 = row.try_get("version").map_err(db)?;
-            let mut command = dc::Command::restore(dc::Record {
-                spec,
-                version: previous,
-                status: dc::Status::restore(&row.try_get::<String, _>("status").map_err(db)?)
-                    .map_err(|_| Error::Conflict)?,
-                queued_at: row.try_get("queued_at").map_err(db)?,
-                published_at: row.try_get("published_at").map_err(db)?,
-                received_at: row.try_get("received_at").map_err(db)?,
-                terminal_at: None,
-            })
-            .map_err(|_| Error::Conflict)?;
+            let coordinate = command.spec().coordinate();
+            let previous = command.version();
             if command
                 .transition(dc::Event::Cancel, coordinate, now)
                 .map_err(|_| Error::Conflict)?
