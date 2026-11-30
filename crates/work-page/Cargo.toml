@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 rss-transactional-messaging.workspace = true
-rss-transactional-messaging-runtime.workspace = true
+rss-transactional-messaging-runtime = { workspace = true, features = ["producer"] }
 rss-transactional-messaging-postgres.workspace = true
 rss-mdm-recovery-observation.workspace = true
 futures.workspace = true

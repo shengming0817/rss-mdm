@@ -167,7 +167,15 @@ impl Worker {
         rss_transactional_messaging::outbox::OutboxFailure,
     > {
         if !self.service.accepts_new_work() {
-            return Ok(Vec::new());
+            return rss_transactional_messaging::transaction::LocalTxAttempt::not_started(
+                rss_transactional_messaging::outbox::OutboxFailure::new(
+                    rss_transactional_messaging::error::MessagingError::new(
+                        rss_transactional_messaging::error::MessagingErrorKind::Permanent,
+                        Error::Forbidden,
+                    ),
+                    Vec::new(),
+                ),
+            );
         }
         let claims = self
             .outbox

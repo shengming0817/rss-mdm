@@ -596,6 +596,7 @@ mod discovery;
 async fn registered_relay(
     h: &Harness,
     hint: Arc<tokio::sync::Notify>,
+    width: usize,
 ) -> Result<rss_runtime::ShutdownStack> {
     let r = &h.a.resources;
     let owner = planning::owner(&h.c, "mdm_policy_runtime").await?;
@@ -650,7 +651,7 @@ async fn registered_relay(
             h.a.access_execution.worker.clone(),
             Vec::new(),
             None,
-            4,
+            width,
             h.c.execution().storage(),
             hint,
         )
@@ -685,7 +686,7 @@ async fn accept_collection(h: &Harness) -> Result<Uuid> {
 #[tokio::test]
 #[ignore = "T2: registered relay overlaps two devices, admits another tenant and owner, then drains on shutdown"]
 async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Result<()> {
-    let h = Harness::open().await?;
+    let mut h = Harness::open().await?;
     let late = Harness::open().await?;
     let trust: serde_json::Value = sqlx::query_scalar("SELECT body FROM mdm_task_signing.versions WHERE tenant_id=$1 AND usage='agent_task' AND revision=1")
         .bind(Uuid::from_bytes(h.c.tenant.octets())).fetch_one(&h.c.operator).await?;
@@ -715,6 +716,7 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         h.admit_on(peer_version, b, *second.device()).await?,
         w::PolicyEventDecision::Accepted { .. }
     ));
+    let (poison, successor) = relay_outcomes::ordered_sources(&h, b).await?;
     let collection = accept_collection(&h).await?;
     let mut lock = command::seed_transaction(&h.c).await?;
     sqlx::query("SELECT 1 FROM mdm_script.runs WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
@@ -729,7 +731,9 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     let receipt: (String, Vec<u8>) = sqlx::query_as(
         "SELECT domain,fingerprint FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND message_id=$2",
     ).bind(Uuid::from_bytes(h.c.tenant.octets())).bind(format!("script.{b}")).fetch_one(&h.c.operator).await?;
-    let message = rss_mdm_recovery_observation::RelayMessage {
+    let message = rss_transactional_messaging::outbox::OutboxMessage {
+        binding,
+        partition: Some(relay_outcomes::healthy_partition(&h)?),
         domain: rss_transactional_messaging::message::MessagingDomain::parse(&receipt.0)?,
         id: rss_transactional_messaging::message::MessageId::parse(&format!("script.{b}"))?,
         fingerprint: rss_transactional_messaging::message::MessageFingerprint::from_bytes(
@@ -740,13 +744,20 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         ),
     };
     let observer = &late.a.script_work;
-    observer.observe_relay(binding, Some(&message), Err(&script::Error::CommitUnknown));
-    crate::assembly::task_relay::verify_publication(binding, observer.relay_check(binding)).await;
+    let unknown = rss_mdm_recovery_observation::RelayAttempt {
+        business: rss_transactional_messaging::transaction::LocalTxAttempt::commit_unknown(
+            script::Error::Unavailable,
+        ),
+        settlement: None,
+        recovery: None,
+    };
+    observer.observe_relay(&message, observer.relay_mark(), &unknown);
+    observer.verify_relay().await;
     assert!(matches!(
         observer.health().relay,
         Some(rss_mdm_recovery_observation::Phase::Failed(_))
     ));
-    let stack = registered_relay(&h, hint.clone()).await?;
+    let stack = registered_relay(&h, hint.clone(), 4).await?;
     let status = |message: String| {
         sqlx::query_scalar::<_, String>(
             "SELECT status FROM rss_transactional_messaging.outbox WHERE message_id=$1",
@@ -763,10 +774,38 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         })
         .await?
     };
+    wait(poison.clone(), "dead_letter").await?;
+    assert_eq!(status(successor.clone()).await?, "pending");
     wait(format!("script.{b}"), "published").await?;
     wait(format!("collection.{collection}"), "published").await?;
     assert_eq!(status(format!("script.{a}")).await?, "publishing");
-    crate::assembly::task_relay::verify_publication(binding, observer.relay_check(binding)).await;
+    let mut receipt_tx = command::seed_transaction(&h.c).await?;
+    sqlx::query(
+        "UPDATE mdm_script.runs SET gateway_accepted=false WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(h.c.tenant.to_string())
+    .bind(b)
+    .execute(&mut *receipt_tx)
+    .await?;
+    receipt_tx.commit().await?;
+    observer.verify_relay().await;
+    assert!(
+        matches!(
+            observer.health().relay,
+            Some(rss_mdm_recovery_observation::Phase::Failed(_))
+        ),
+        "publication alone must not stand in for the business receipt"
+    );
+    let mut receipt_tx = command::seed_transaction(&h.c).await?;
+    sqlx::query(
+        "UPDATE mdm_script.runs SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(h.c.tenant.to_string())
+    .bind(b)
+    .execute(&mut *receipt_tx)
+    .await?;
+    receipt_tx.commit().await?;
+    observer.verify_relay().await;
     assert_eq!(
         observer.health().relay,
         Some(rss_mdm_recovery_observation::Phase::Healthy)
@@ -796,7 +835,18 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     assert!(drain.join().await?.is_clean());
     assert_eq!(status(format!("script.{a}")).await?, "published");
     assert_eq!(status(format!("script.{restart}")).await?, "pending");
-    let stack = registered_relay(&h, hint).await?;
+    let fresh = Fixture::open(&h.c).await?;
+    assert!(!Arc::ptr_eq(&h.a.script_work, &fresh.script_work));
+    let old = std::mem::replace(&mut h.a, fresh);
+    let (audit, transport) = delivery(&h.c, &h.a).await?;
+    h.audit = audit;
+    h.delivery = transport;
+    old.close().await?;
+    assert_eq!(
+        h.a.script_work.health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Unobserved)
+    );
+    let stack = registered_relay(&h, hint, 4).await?;
     wait(format!("script.{restart}"), "published").await?;
     assert!(stack.shutdown().join().await?.is_clean());
     let scripts: i64 = sqlx::query_scalar("SELECT count(*) FROM mdm_script.runs r JOIN rss_transactional_messaging.outbox o
@@ -804,6 +854,8 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         WHERE r.id=ANY($1) AND r.gateway_accepted AND o.status='published' AND o.fingerprint=r.dispatch_fingerprint")
         .bind([a,b,refill,arrived,restart].as_slice()).fetch_one(&h.c.operator).await?;
     assert_eq!(scripts, 5);
+    assert_eq!(status(poison).await?, "dead_letter");
+    assert_eq!(status(successor).await?, "pending");
     let accepted: bool = sqlx::query_scalar(
         "SELECT gateway_accepted FROM mdm_inventory.collection_tasks WHERE tenant_id=$1 AND id=$2",
     )
@@ -1573,3 +1625,6 @@ async fn scheduler_connections_remain_available_to_a_late_tenant() -> Result<()>
     b.close().await;
     a.close().await
 }
+
+#[path = "relay_outcomes.rs"]
+mod relay_outcomes;

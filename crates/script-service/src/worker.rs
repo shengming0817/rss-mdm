@@ -9,7 +9,32 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+#[cfg(feature = "integration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayFaultPhase {
+    Claim,
+    Business,
+    Settlement,
+}
+#[cfg(feature = "integration")]
+#[derive(Default)]
+struct RelayProbe {
+    fault: Mutex<
+        Option<(
+            RelayFaultPhase,
+            rss_transactional_messaging_postgres::PgTransactionFault,
+        )>,
+    >,
+    observed: Mutex<
+        Option<(
+            Option<rss_transactional_messaging::outbox::OutboxMessage>,
+            Arc<rss_mdm_recovery_observation::RelayEvidence>,
+        )>,
+    >,
+}
 pub struct Worker {
+    #[cfg(feature = "integration")]
+    relay_probe: RelayProbe,
     read_pool: sqlx::PgPool,
     storage: rss_transactional_messaging::fence::StorageIdentity,
     readiness: rss_mdm_recovery_observation::Readiness,
@@ -43,6 +68,8 @@ impl Worker {
         );
         let readiness = rss_mdm_recovery_observation::Readiness::new("mdm.script.v1", true, false);
         Ok(Self {
+            #[cfg(feature = "integration")]
+            relay_probe: RelayProbe::default(),
             read_pool,
             storage,
             readiness,
@@ -139,6 +166,8 @@ impl Worker {
         )>,
         rss_transactional_messaging::outbox::OutboxFailure,
     > {
+        #[cfg(feature = "integration")]
+        self.inject_phase(RelayFaultPhase::Claim);
         let claims = self
             .outbox
             .claim_partition_heads(binding, limit, crate::transaction::deadline())
@@ -171,6 +200,8 @@ impl Worker {
             .as_str()
             .strip_prefix("script.")
             .and_then(|s| Uuid::parse_str(s).ok());
+        #[cfg(feature = "integration")]
+        self.inject_phase(RelayFaultPhase::Business);
         let business = match id {
             Some(id) => {
                 self.service
@@ -179,6 +210,17 @@ impl Worker {
             }
             None => LocalTxAttempt::not_started(Error::Invariant),
         };
+        #[cfg(feature = "integration")]
+        if business.as_ref().fold(
+            |_| true,
+            |_| true,
+            |_| true,
+            |_| false,
+            |_| false,
+            |_| false,
+        ) {
+            self.inject_phase(RelayFaultPhase::Settlement);
+        }
         rss_mdm_work_page::relay::settle(
             &self.outbox,
             claim,
@@ -525,6 +567,15 @@ impl Worker {
             >,
         >,
     ) {
+        #[cfg(feature = "integration")]
+        if let Err(error) = &outcome {
+            *self.relay_probe.observed.lock().expect("relay probe") = Some((
+                error.error().messages().first().cloned(),
+                Arc::new(rss_mdm_recovery_observation::RelayEvidence::Claim(
+                    error.clone(),
+                )),
+            ));
+        }
         self.readiness.relay_claim(binding, started, outcome);
     }
     pub fn observe_relay(
@@ -533,6 +584,15 @@ impl Worker {
         started: u128,
         attempt: &rss_mdm_recovery_observation::RelayAttempt<Error>,
     ) {
+        #[cfg(feature = "integration")]
+        {
+            *self.relay_probe.observed.lock().expect("relay probe") = Some((
+                Some(message.clone()),
+                Arc::new(rss_mdm_recovery_observation::RelayEvidence::Delivery(
+                    attempt.diagnostic(|e| failure(e.clone()).kind()),
+                )),
+            ));
+        }
         self.readiness.relay_attempt(
             message,
             started,
@@ -554,5 +614,43 @@ impl Worker {
             return;
         };
         rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM mdm_script.runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
+    }
+}
+
+#[cfg(feature = "integration")]
+impl Worker {
+    /// Use only with a fixture-owned runtime and a single admitted relay slot.
+    /// The probe arms the next real transaction immediately at the selected owner seam.
+    pub fn inject_relay_fault(
+        &self,
+        phase: RelayFaultPhase,
+        fault: rss_transactional_messaging_postgres::PgTransactionFault,
+    ) {
+        *self.relay_probe.fault.lock().expect("relay probe") = Some((phase, fault));
+    }
+    fn inject_phase(&self, phase: RelayFaultPhase) {
+        let mut next = self.relay_probe.fault.lock().expect("relay probe");
+        if next
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == phase)
+        {
+            let (_, fault) = next.take().expect("matching relay phase");
+            self.service
+                .transactions
+                .runtime
+                .inject_next_transaction_fault(fault);
+        }
+    }
+    pub fn take_relay_observation(
+        &self,
+    ) -> Option<(
+        Option<rss_transactional_messaging::outbox::OutboxMessage>,
+        Arc<rss_mdm_recovery_observation::RelayEvidence>,
+    )> {
+        self.relay_probe
+            .observed
+            .lock()
+            .expect("relay probe")
+            .take()
     }
 }

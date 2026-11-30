@@ -37,9 +37,6 @@ impl<F: CommandFault> Transaction<F> {
                     MessagingErrorKind::OwnershipLost | MessagingErrorKind::Conflict => {
                         Failure::Conflict.into()
                     }
-                    MessagingErrorKind::Permanent | MessagingErrorKind::Invariant => {
-                        Failure::Invariant.into()
-                    }
                     _ => Failure::Storage.into(),
                 };
                 (reason, e)

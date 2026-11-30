@@ -155,14 +155,40 @@ async fn only_same_scope_scan_and_confirmed_target_finish_recover_health() {
             .is_empty()
     );
     assert_eq!(health.health().recovery, Phase::Healthy);
-    health.relay_scope(&scope, 1, None, Err(ErrorKind::Transient));
-    health.relay_scope(&other_tenant, 1, None, Ok(()));
-    health.relay_scope(&scope, 2, None, Ok(()));
+    let binding = |scope: &Scope, epoch| {
+        use rss_transactional_messaging::fence::*;
+        ExecutionBinding::new(
+            StorageIdentity::new([1; 16], [2; 16]).unwrap(),
+            scope.tenant(),
+            Epoch::new(epoch).unwrap(),
+        )
+    };
+    use rss_transactional_messaging::{
+        error::{MessagingError, MessagingErrorKind},
+        outbox::OutboxFailure,
+        transaction::LocalTxAttempt,
+    };
+    let failed = LocalTxAttempt::<(), _>::not_started(OutboxFailure::new(
+        MessagingError::new(
+            MessagingErrorKind::Transient,
+            std::io::Error::other("unavailable"),
+        ),
+        vec![],
+    ))
+    .into_result()
+    .unwrap_err();
+    health.relay_claim(
+        binding(&scope, 1),
+        health.relay_mark(),
+        Err(std::sync::Arc::new(failed)),
+    );
+    health.relay_claim(binding(&other_tenant, 1), health.relay_mark(), Ok(()));
+    health.relay_claim(binding(&scope, 2), health.relay_mark(), Ok(()));
     assert_eq!(
         health.health().recovery,
         Phase::Failed(ErrorKind::Transient)
     );
-    health.relay_scope(&scope, 1, None, Ok(()));
+    health.relay_claim(binding(&scope, 1), health.relay_mark(), Ok(()));
     assert_eq!(health.health().recovery, Phase::Healthy);
 
     let target = Token(Target::new(scope.clone(), "a").unwrap());

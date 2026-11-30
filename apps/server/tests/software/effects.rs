@@ -133,7 +133,8 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
     a.software
         .service
         .accept_action_dispatch(c.execution(), id, fingerprint)
-        .await?;
+        .await
+        .into_result()?;
     recover_run(&c, &a, id, native.device)
         .await
         .context("create Windows software operation")?;

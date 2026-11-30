@@ -249,7 +249,7 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                         .flat_map(|(tenant, epoch)| {
                             (0..per_binding).map(move |slot| (tenant, epoch, slot))
                         })
-                        .collect())
+                        .collect::<Vec<_>>())
                 },
             ),
             |(tenant, epoch, _), _admission| {

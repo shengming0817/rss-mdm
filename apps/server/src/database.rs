@@ -282,7 +282,7 @@ pub(crate) async fn admission(
             .fetch_one(&mut *tx)
             .await
             .map_err(db)?;
-    rss_identity_postgres::verify_platform_subject_admission(
+    rss_identity_postgres::verify_storage_on(
         &mut tx,
         rss_identity_core::InstanceId::parse(&instance)
             .map_err(|_| Error::Unavailable(Failure::AccessAdmission))?,

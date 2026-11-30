@@ -24,10 +24,16 @@ async fn start_rechecks_current_profile_without_creating_another_attempt() -> Re
     let claims =
         h.a.script_work
             .claim_relay(h.c.execution(), std::num::NonZeroUsize::MIN)
-            .await?;
+            .await
+            .into_result()?;
     assert_eq!(claims.len(), 1);
     for (_, publish) in claims {
-        publish.await?;
+        assert!(
+            publish
+                .await
+                .kind(|_| rss_reconcile::ErrorKind::Transient)
+                .is_none()
+        );
     }
     let claim = w::TaskClaimRequest::new(
         Uuid::new_v4(),

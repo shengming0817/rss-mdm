@@ -393,50 +393,69 @@ mod tests {
         )
         .unwrap();
         let mut state = Observations::default();
+        let record = |state: &mut Observations, message: &OutboxMessage, kind| {
+            use rss_transactional_messaging::transaction::LocalTxAttempt as A;
+            let business = if kind == ErrorKind::CommitUnknown {
+                A::commit_unknown(ErrorKind::Transient)
+            } else {
+                A::rolled_back(kind)
+            };
+            state.relay_attempt(
+                &scope,
+                message,
+                state.relay_mark(),
+                RelayAttempt {
+                    business,
+                    settlement: None,
+                    recovery: None,
+                },
+                None,
+            );
+        };
         let message = |id| OutboxMessage {
+            binding: ExecutionBinding::new(
+                rss_transactional_messaging::fence::StorageIdentity::new([1; 16], [2; 16]).unwrap(),
+                scope.tenant(),
+                rss_transactional_messaging::fence::Epoch::new(1).unwrap(),
+            ),
+            partition: None,
             domain: MessagingDomain::parse("dispatch").unwrap(),
             id: MessageId::parse(id).unwrap(),
             fingerprint: MessageFingerprint::from_bytes([7; 32]),
         };
         for id in ["first", "second"] {
-            state.relay(
-                &scope,
-                1,
-                Some(&message(id)),
-                Err(ErrorKind::Transient),
-                None,
-            );
+            record(&mut state, &message(id), ErrorKind::Transient);
         }
-        let (first, seq) = state.next_relay_check(&scope, 1).unwrap();
+        let (_, _, first, seq, _) = state.next_relay_check("jobs").unwrap();
         assert_eq!(first.id.as_str(), "first");
-        let (second, _) = state.next_relay_check(&scope, 1).unwrap();
+        let (_, _, second, _, _) = state.next_relay_check("jobs").unwrap();
         assert_eq!(second.id.as_str(), "second");
         // Both original messages have had a turn. A stream of new failures
         // and repeat reports for the second must leave the first at the head.
         for new_id in ["new-a", "new-b", "new-c"] {
             let new = message(new_id);
-            state.relay(&scope, 1, Some(&new), Err(ErrorKind::Transient), None);
-            state.relay(&scope, 1, Some(&second), Err(ErrorKind::Transient), None);
+            record(&mut state, &new, ErrorKind::Transient);
+            record(&mut state, &second, ErrorKind::Transient);
         }
-        let (oldest, _) = state.next_relay_check(&scope, 1).unwrap();
+        let (_, _, oldest, _, _) = state.next_relay_check("jobs").unwrap();
         assert_eq!(oldest.id.as_str(), "first");
-        let (next_original, next) = state.next_relay_check(&scope, 1).unwrap();
+        let (_, _, next_original, next, _) = state.next_relay_check("jobs").unwrap();
         assert_eq!(next_original.id.as_str(), "second");
         // Later reports must also keep their place relative to new arrivals.
         for new_id in ["new-a", "new-b", "new-c"] {
-            state.relay(&scope, 1, Some(&first), Err(ErrorKind::Transient), None);
-            let (checked, watermark) = state.next_relay_check(&scope, 1).unwrap();
+            record(&mut state, &first, ErrorKind::Transient);
+            let (_, _, checked, watermark, _) = state.next_relay_check("jobs").unwrap();
             assert_eq!(checked.id.as_str(), new_id);
             state.confirm_publication(scope.clone(), 1, checked, watermark);
         }
-        state.relay(&scope, 1, Some(&first), Err(ErrorKind::CommitUnknown), None);
+        record(&mut state, &first, ErrorKind::CommitUnknown);
         state.confirm_publication(scope.clone(), 1, first, seq);
         state.confirm_publication(scope.clone(), 1, second, next);
         assert_eq!(
             state.snapshot().relay.unwrap().failure,
             Some(ErrorKind::CommitUnknown)
         );
-        let (remaining, seq) = state.next_relay_check(&scope, 1).unwrap();
+        let (_, _, remaining, seq, _) = state.next_relay_check("jobs").unwrap();
         state.confirm_publication(scope, 1, remaining, seq);
         assert_eq!(state.snapshot().relay.unwrap().failure, None);
     }

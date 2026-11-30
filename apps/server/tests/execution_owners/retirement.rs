@@ -290,9 +290,15 @@ async fn cleanup_waits_for_script_and_agent_collection() -> Result<()> {
     for (_, claim) in
         h.a.service
             .claim_relay(h.c.execution(), std::num::NonZeroUsize::new(2).unwrap())
-            .await?
+            .await
+            .into_result()?
     {
-        claim.await?;
+        assert!(
+            claim
+                .await
+                .kind(|_| rss_reconcile::ErrorKind::Transient)
+                .is_none()
+        );
     }
     let offer = h.claim().await?;
     assert!(matches!(offer.payload, w::TaskPayload::Unmanage(_)));

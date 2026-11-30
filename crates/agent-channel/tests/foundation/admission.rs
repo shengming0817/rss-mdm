@@ -20,7 +20,7 @@ pub async fn access(c: &Context) -> Result<()> {
         rss_mdm_install_support::access_admission::verify(&mut tx, "da_access", &contracts).await?,
         "DA access contract rejected"
     );
-    rss_identity_postgres::verify_platform_subject_admission(
+    rss_identity_postgres::verify_storage_on(
         &mut tx,
         rss_identity_core::InstanceId::parse(&c.inputs.installation.instance_id)?,
     )
