@@ -190,6 +190,39 @@ const SPLIT: [&str; 4] = [
 #[path = "deployment_logins.rs"]
 mod deployment_logins;
 
+async fn verify_rejected_inputs(root: &Path, installation_input: &Value) -> Result<()> {
+    use crate::installation::install::install;
+    for name in ["mdm_api", "mdm_group_runtime", "pg_deployment", " "] {
+        let mut invalid = installation_input.clone();
+        invalid["database"]["command"]["user"] = json!(name);
+        ensure!(matches!(
+            Box::pin(install(serde_json::from_value(invalid)?)).await,
+            Err(crate::installation::Error::Input)
+        ));
+        ensure!(!root.join("installation/installation.json").exists());
+    }
+    let mut invalid_capacity = installation_input.clone();
+    invalid_capacity["external_calls"]["apns"] = json!({"total":2,"per_credential":3});
+    ensure!(matches!(
+        Box::pin(install(serde_json::from_value(invalid_capacity)?)).await,
+        Err(crate::installation::Error::Capacity(
+            "background.external_calls.apns.per_credential"
+        ))
+    ));
+    ensure!(!root.join("installation/installation.json").exists());
+    let mut rejected = installation_input.clone();
+    rejected["planning_concurrency"] = json!(1_000_000);
+    ensure!(matches!(
+        install(serde_json::from_value(rejected)?).await,
+        Err(crate::installation::Error::Input)
+    ));
+    ensure!(
+        !root.join("installation/installation.json").exists(),
+        "an invalid pool budget cannot bind the installation"
+    );
+    Ok(())
+}
+
 async fn fresh(
     root: &Path,
     administrator: &crate::config::Database,
@@ -238,34 +271,7 @@ async fn fresh(
     assert_eq!(input.external_calls.apns.per_credential.get(), 8);
     assert_eq!(input.external_calls.wns.per_credential.get(), 3);
     assert_eq!(input.external_calls.publication.per_source.get(), 8);
-    for name in ["mdm_api", "mdm_group_runtime", "pg_deployment", " "] {
-        let mut invalid = installation_input.clone();
-        invalid["database"]["command"]["user"] = json!(name);
-        ensure!(matches!(
-            Box::pin(install(serde_json::from_value(invalid)?)).await,
-            Err(crate::installation::Error::Input)
-        ));
-        ensure!(!root.join("installation/installation.json").exists());
-    }
-    let mut invalid_capacity = installation_input.clone();
-    invalid_capacity["external_calls"]["apns"] = json!({"total":2,"per_credential":3});
-    ensure!(matches!(
-        Box::pin(install(serde_json::from_value(invalid_capacity)?)).await,
-        Err(crate::installation::Error::Capacity(
-            "background.external_calls.apns.per_credential"
-        ))
-    ));
-    ensure!(!root.join("installation/installation.json").exists());
-    let mut rejected = installation_input.clone();
-    rejected["planning_concurrency"] = json!(1_000_000);
-    ensure!(matches!(
-        install(serde_json::from_value(rejected)?).await,
-        Err(crate::installation::Error::Input)
-    ));
-    ensure!(
-        !root.join("installation/installation.json").exists(),
-        "an invalid pool budget cannot bind the installation"
-    );
+    verify_rejected_inputs(root, &installation_input).await?;
     let first = Box::pin(install(input))
         .await
         .context("initialize fresh installation")?;
