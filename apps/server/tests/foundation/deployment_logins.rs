@@ -75,6 +75,15 @@ pub(super) async fn verify_credentials(runtime: &Value, logins: [&str; 4]) -> Re
             "SELECT session_user::text, current_setting('transaction_isolation'), ARRAY(SELECT pg_has_role(current_user, role, 'USAGE') FROM unnest($1::text[]) role)")
             .bind(grants.as_slice()).fetch_one(&mut c).await?;
         ensure!(user == db.user && isolation == "read committed");
+        let private_connect: bool = sqlx::query_scalar(
+            "SELECT coalesce(bool_or(a.grantee=r.oid),false) AND NOT bool_or(a.grantee=0)
+             FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
+             JOIN pg_roles r ON r.rolname=current_user
+             WHERE d.datname=current_database() AND a.privilege_type='CONNECT'",
+        )
+        .fetch_one(&mut c)
+        .await?;
+        ensure!(private_connect, "database CONNECT grant for {}", db.user);
         for (other, login) in logins.iter().enumerate() {
             ensure!(
                 capabilities[other] == (*login == db.user),
@@ -174,13 +183,22 @@ pub(super) async fn exercise(
     let change = json!({"operationId":operation,"expectedRevision":0,"input":{"action":"create",
         "presentation":{"name":"Installed group","description":""},"criteria":null,"assetContext":"endpoint"}});
     for _ in 0..2 {
-        let (status, receipt) = business
-            .call(Method::POST, &path, Some(change.clone()), Some(operation))
-            .await?;
-        ensure!(
-            (200..300).contains(&status),
-            "group mutation: {status} {receipt}"
-        );
+        // Fresh-tenant initialization can still hold the group graph lock after readiness.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, receipt) = business
+                .call(Method::POST, &path, Some(change.clone()), Some(operation))
+                .await?;
+            if status == 503 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            ensure!(
+                (200..300).contains(&status),
+                "group mutation: {status} {receipt}"
+            );
+            break;
+        }
     }
     let key = "custom.installation.ready";
     let field = FieldDefinition {

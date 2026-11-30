@@ -497,6 +497,7 @@ pub(super) async fn exercise(
         desired(root, first.host_id)? == write,
         "restore retains the latest complete input and key"
     );
+    super::deployment_logins::verify_credentials(&write, super::SPLIT).await?;
     let running = Running::open(&desired(root, first.host_id)?).await?;
     runtime_files::observe_installation(input(source)?).await?;
     let mut browser = Browser::new(source["listen"].as_str().unwrap().parse()?)?;
