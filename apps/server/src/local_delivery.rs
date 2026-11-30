@@ -316,7 +316,7 @@ where
                                 .await
                                 .map_err(|error| {
                                     let code = error.as_database_error().and_then(|e| e.code());
-                                    tracing::error!(
+                                    tracing::error!(target: "rss_mdm_app::storage_diagnostic",
                                         lane = lane.name,
                                         sqlstate = code.as_deref(),
                                         "projection discovery failed"
