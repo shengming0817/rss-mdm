@@ -128,7 +128,7 @@ impl Database {
 
 pub(crate) fn db(error: sqlx::Error) -> Error {
     if let Some(code) = error.as_database_error().and_then(|cause| cause.code()) {
-        tracing::warn!(sqlstate = %code, "MDM database operation failed");
+        tracing::warn!(target: "rss_mdm_app::storage_diagnostic", sqlstate = %code, "MDM database operation failed");
     }
     Error::Unavailable(Failure::Database)
 }

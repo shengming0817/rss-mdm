@@ -181,9 +181,9 @@ struct Installed {
     gateway: maintenance::Gateway,
 }
 const SPLIT: [&str; 4] = [
-    "PUBLIC",
+    "installation_inventory",
     "installation_command",
-    "installation_group",
+    "PUBLIC",
     "installation_asset",
 ];
 
@@ -196,6 +196,19 @@ async fn fresh(
     logins: [&str; 4],
 ) -> Result<Installed> {
     use crate::installation::install::{Input, install};
+
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            *meta.level() <= tracing::Level::WARN
+                && (meta
+                    .target()
+                    .starts_with("rss_transactional_messaging_postgres")
+                    || meta.target().starts_with("rss_mdm_")
+                    || meta.target().starts_with("rss_device_command_postgres"))
+        }))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .try_init();
 
     let pg_root = administrator
         .ca_file

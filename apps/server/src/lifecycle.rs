@@ -232,7 +232,7 @@ let asset_input_health=Arc::new(crate::local_delivery::Health::default());
                         let users=Arc::new(rss_mdm_device_service::personnel::QualifiedUsers {
                             authority:identity.authority.clone(), platform:serde_json::to_value(platform).map_err(|_|assembly_error(crate::Error::Configuration(crate::ConfigIssue::DeviceAccess)))?,
                         });
-let inventory_services=crate::assembly::inventory::Services::new(runtime.clone(),access.archive_pool(),&inventory_owner,probe,&cursor_key,application_clock.clone(),users.clone()).await.map_err(assembly_error)?;
+let inventory_services=crate::assembly::inventory::Services::new(runtime.clone(),access.archive_pool(),&inventory_owner,probe,&cursor_key,application_clock.clone(),users.clone()).await.map_err(|e|ProcessError::at("startup.inventory",e))?;
                         if let Some(da)=&da {
                         if let Some(pki)=&da.pki {startup.stage_task_with_token(crate::device_pki::registration("da-device-pki-maintenance",pki.clone()));}
                         if let Some(listener)=crate::assembly::device_access::listener(&compiled.config,compiled.http,&identity,da).await.map_err(assembly_error)? {startup.stage_task_with_token(listener.critical());}
@@ -259,7 +259,7 @@ Some(crate::assembly::content::access(&content_owner,&identity,access.authorizat
                             |resource| startup.stage_resource(resource),
                         )
                         .await
-                        .map_err(assembly_error)?;
+                        .map_err(|e|ProcessError::at("startup.command_storage",e))?;
                         let channels = Arc::new(crate::channel_status::Channels::new(config,protection.clone()));
                         let providers =
                             crate::device_pki::prepare(&config.device_pki, &channels).map_err(assembly_error)?;

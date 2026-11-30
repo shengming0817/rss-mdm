@@ -190,7 +190,7 @@ BEGIN
  EXECUTE format('COMMENT ON ROLE mdm_owner IS %L',current_setting('rss.installation.identity')||':ready');
 END $profiles$;"#).execute(&mut *tx).await.map_err(|error| {
             let code = error.as_database_error().and_then(|e|e.code());
-            tracing::error!(sqlstate=code.as_deref(), "installation role creation failed");
+            tracing::error!(target: "rss_mdm_app::storage_diagnostic", sqlstate=code.as_deref(), "installation role creation failed");
             match code.as_deref() { Some("42710") => Error::Conflict, Some("42939") => Error::Input, _ => Error::Storage }
         })?;
     } else if marker.as_deref() != Some(format!("{tag}:ready").as_str()) {

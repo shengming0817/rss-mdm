@@ -407,15 +407,6 @@ pub(crate) async fn admit_policy_participant(
             Box::pin(async move {
                 crate::deployment::verify_authority(c).await?;
                 crate::deployment::storage_authority::verify_effect_storage(c).await?;
-                let role: String = sqlx::query_scalar("SELECT current_user::text")
-                    .fetch_one(&mut *c)
-                    .await?;
-                if role == "mdm_command_runtime" {
-                    return Ok(true);
-                }
-                if role != "mdm_policy_runtime" {
-                    return Ok(false);
-                }
                 rss_mdm_inventory_postgres::verify_asset_history(c).await?;
                 sqlx::query_scalar::<_, bool>(include_str!("policy-participant-admission.sql"))
                     .fetch_one(c)
