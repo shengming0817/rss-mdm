@@ -4,6 +4,19 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "T2: ordinary installation and live local delivery with shared and partially shared credentials"]
 async fn shared_and_partially_shared_logins() -> Result<()> {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    let diagnostics = tempfile::NamedTempFile::new()?;
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target() == "rss_mdm_app::storage_diagnostic"
+        }))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(std::sync::Mutex::new(diagnostics.as_file().try_clone()?)),
+        )
+        .try_init()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     for (profile, logins) in [
         ("installation_shared", ["deployment_writer"; 4]),
         (
@@ -31,6 +44,23 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
             GRANT USAGE ON SCHEMA deployment_reports TO deployment_writer;
             GRANT SELECT,INSERT ON deployment_reports.totals TO deployment_writer").execute(&operator).await?;
         let runtime = maintenance::desired(&root, installed.first.host_id)?;
+        let partial = profile == "installation_partial";
+        if partial {
+            sqlx::query("ALTER ROLE deployment_receiver BYPASSRLS")
+                .execute(&operator)
+                .await?;
+            let rejected = Box::pin(maintenance::Running::open(&runtime))
+                .await
+                .err()
+                .context("projection accepted inactive tenant RLS")?;
+            ensure!(
+                format!("{rejected:#}").contains("startup.scope_group_delivery"),
+                "{rejected:#}"
+            );
+            sqlx::query("ALTER ROLE deployment_receiver NOBYPASSRLS")
+                .execute(&operator)
+                .await?;
+        }
         let running = Box::pin(maintenance::Running::open(&runtime))
             .await
             .context(profile)?;
@@ -39,9 +69,14 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         business
             .login(&tenant.to_string(), "administrator", FIRST_PASSWORD)
             .await?;
-        exercise(&mut business, tenant, &operator)
-            .await
-            .context(profile)?;
+        exercise(
+            &mut business,
+            tenant,
+            &operator,
+            partial.then_some(diagnostics.path()),
+        )
+        .await
+        .context(profile)?;
         verify_command(serde_json::from_value(runtime)?, tenant).await?;
         running.close().await?;
         operator.close().await;
@@ -175,6 +210,7 @@ pub(super) async fn exercise(
     business: &mut Browser,
     tenant: Uuid,
     operator: &sqlx::PgPool,
+    denied_log: Option<&Path>,
 ) -> Result<()> {
     use rss_mdm_inventory::{FieldDefinition, FieldKey, Platform, Sensitivity, Source, ValueType};
     let group = Uuid::new_v4();
@@ -182,6 +218,11 @@ pub(super) async fn exercise(
     let path = format!("/api/v1/tenants/{tenant}/groups/{group}");
     let change = json!({"operationId":operation,"expectedRevision":0,"input":{"action":"create",
         "presentation":{"name":"Installed group","description":""},"criteria":null,"assetContext":"endpoint"}});
+    if denied_log.is_some() {
+        sqlx::query("REVOKE INSERT ON mdm_scope.group_changes FROM mdm_scope_group_consumer")
+            .execute(operator)
+            .await?;
+    }
     for _ in 0..2 {
         // Fresh-tenant initialization can still hold the group graph lock after readiness.
         let (status, receipt) = tokio::time::timeout(Duration::from_secs(30), async {
@@ -201,6 +242,37 @@ pub(super) async fn exercise(
             (200..300).contains(&status),
             "group mutation: {status} {receipt}"
         );
+    }
+    if let Some(log) = denied_log {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let logged = std::fs::read_to_string(log)?
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .any(|event| {
+                        let f = &event["fields"];
+                        f["worker"] == "scope-group-delivery"
+                            && f["stage"] == "effect"
+                            && f["reason"] == "permission_denied"
+                            && f["tenant"] == tenant.to_string()
+                    });
+                if logged {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("classified scope effect permission denial")??;
+        let pending: bool = sqlx::query_scalar("SELECT o.status <> 'published' AND NOT EXISTS (
+            SELECT FROM rss_transactional_messaging.inbox i WHERE i.tenant_id=o.tenant_id
+            AND i.message_id=o.message_id AND i.consumer_group='mdm-scope-group-changes' AND i.disposition='succeeded')
+            FROM rss_transactional_messaging.outbox o WHERE o.tenant_id=$1 AND o.domain='mdm-group' AND o.message_id=$2")
+            .bind(tenant).bind(format!("group.changed.v1:{operation}")).fetch_one(operator).await?;
+        ensure!(pending, "denied effect settled the group change");
+        sqlx::query("GRANT INSERT ON mdm_scope.group_changes TO mdm_scope_group_consumer")
+            .execute(operator)
+            .await?;
     }
     let key = "custom.installation.ready";
     let field = FieldDefinition {

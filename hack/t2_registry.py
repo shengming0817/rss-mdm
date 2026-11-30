@@ -324,7 +324,7 @@ MODULES = {
                 'crates/policy-service/src/worker/completion.rs', 'crates/policy-service/src/configuration/source_changes.rs',
                 'crates/policy-service/schema/configuration-source-changes.sql',
                 'apps/server/src/delivery_capacity.rs','apps/server/src/local_delivery.rs','apps/server/src/asset_inputs.rs', 'apps/server/src/assembly/*',
-                'apps/server/tests/foundation/lifecycle.rs','apps/server/tests/foundation/lifecycle_installation.rs','apps/server/tests/foundation/deployment_logins.rs','apps/server/tests/foundation/lifecycle_maintenance*.rs','apps/server/tests/support/host.rs', 'apps/server/src/installation/*', 'apps/server/src/administration/baseline/*', 'apps/server/src/administration/tenants/*')),
+                'crates/install-support/src/maintenance/fence.rs', 'apps/server/tests/foundation/lifecycle.rs','apps/server/tests/foundation/lifecycle_installation.rs','apps/server/tests/foundation/deployment_logins.rs','apps/server/tests/foundation/lifecycle_maintenance*.rs','apps/server/tests/support/host.rs', 'apps/server/src/installation/*', 'apps/server/src/administration/baseline/*', 'apps/server/src/administration/tenants/*')),
 }
 SUPPORT = ('apps/server/tests/support/authority.rs',)
 

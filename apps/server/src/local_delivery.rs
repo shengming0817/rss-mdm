@@ -11,8 +11,8 @@ use rss_transactional_messaging::{
 };
 use rss_transactional_messaging_postgres::PgConsumerEffect;
 use rss_transactional_messaging_postgres::{
-    PgConfig, PgLocalProjection, PgPassword, PgPrivateCa, PgProjectionOutcome, PgRecoveryCapture,
-    PgRuntime,
+    PgConfig, PgError, PgLocalProjection, PgPassword, PgPrivateCa, PgProjectionOutcome,
+    PgRecoveryCapture, PgRuntime,
 };
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
@@ -42,6 +42,7 @@ pub(crate) struct Lane<'a> {
     pub consumer: &'static str,
     pub name: &'static str,
     pub scopes: &'static str,
+    pub tenant_tables: &'static [&'static str],
 }
 pub(crate) struct Delivery<H, V> {
     name: &'static str,
@@ -100,23 +101,46 @@ where
                 .map_err(|_| Error::Malformed)?,
             )
             .with_pool_limits(0, CONNECTIONS);
+            let startup_error = |stage, error| {
+                let failure = PollFailure::storage(stage, error);
+                tracing::error!(target: "rss_mdm_app::storage_diagnostic", lane=lane.name,
+                    stage, reason=failure.reason(), "projection startup failed");
+                unavailable()
+            };
             let runtime = Arc::new(
                 PgRuntime::connect(pg, crate::lifecycle::RuntimeTimer, binding.storage())
                     .await
-                    .map_err(|_| unavailable())?,
+                    .map_err(|e| startup_error("connect", e))?,
             );
             let result = async {
+                let tables = lane.tenant_tables;
+                let active = runtime.local_tx(binding, deadline(), move |tx| Box::pin(async move {
+                    tx.with_connection(move |c| Box::pin(async move {
+                        sqlx::query_scalar::<_,bool>(
+                            "SELECT bool_and(pg_catalog.row_security_active(t::regclass)) FROM unnest(
+                             $1::text[] || ARRAY['rss_transactional_messaging.inbox','rss_transactional_messaging.outbox',
+                             'rss_transactional_messaging.outbox_partitions','rss_transactional_messaging.consumer_dead_letter',
+                             'rss_transactional_messaging.tenant_epoch','rss_reconcile.targets','rss_reconcile.resources',
+                             'rss_reconcile.target_resources','rss_reconcile.scans']) AS t")
+                            .bind(tables).fetch_one(c).await
+                    })).await
+                })).await.fold(Ok,Err,Err,Err,Err,Err).map_err(|e| startup_error("tenant_rls", e))?;
+                if !active {
+                    tracing::error!(target: "rss_mdm_app::storage_diagnostic",lane=lane.name,
+                        stage="tenant_rls",reason="inactive", "projection startup failed");
+                    return Err(Error::Configuration(crate::ConfigIssue::BusinessDatabase));
+                }
                 let messaging = Box::pin(rss_reconcile_postgres::PgMessagingStore::new(
                     runtime.clone(),
                     binding,
                     deadline(),
                 ))
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(|e| startup_error("messaging", e))?;
                 let (effect, validator) = bind(runtime.clone(), binding, messaging);
                 let capture = PgRecoveryCapture::new(runtime.clone(), protection, deadline())
                     .await
-                    .map_err(|_| unavailable())?;
+                    .map_err(|e| startup_error("recovery_capture", e))?;
                 let projection = PgLocalProjection::new(
                     capture,
                     ConsumerGroup::parse(lane.consumer).expect("constant consumer"),
@@ -132,7 +156,7 @@ where
                     LeaseRenewalPolicy::from_ttl(Duration::from_secs(30))
                         .map_err(|_| Error::Malformed)?,
                 )
-                .map_err(|_| unavailable())?;
+                .map_err(|e| startup_error("projection", e))?;
                 Ok(Arc::new(Self {
                     name: lane.name,
                     health,
@@ -166,8 +190,8 @@ where
         else {
             return Ok(0);
         };
-        if dead.map_err(|_| PollFailure::Unavailable)? {
-            return Err(PollFailure::RecoveryRequired);
+        if dead.map_err(|e| PollFailure::storage("dead_letters", e))? {
+            return Err(PollFailure::RecoveryRequired("dead_letters"));
         }
         if cancel.is_cancelled() {
             return Ok(0);
@@ -182,7 +206,7 @@ where
                 Duration::from_secs(6),
             )
             .await
-            .map_err(|_| PollFailure::Unavailable)?;
+            .map_err(|e| PollFailure::storage("claim", e))?;
         // RSS may claim fewer heads than requested. Its stream bounds tell us
         // how many reservations can be returned before a slow effect completes.
         if let Some(upper) = batch.size_hint().1 {
@@ -203,10 +227,7 @@ where
         while let Some(result) = outcomes.next().await {
             match result {
                 Ok(committed) => progress += usize::from(committed),
-                Err(PollFailure::RecoveryRequired) => failure = Some(PollFailure::RecoveryRequired),
-                Err(PollFailure::Unavailable) => {
-                    failure.get_or_insert(PollFailure::Unavailable);
-                }
+                Err(error) => failure = failure.max(Some(error)),
             }
         }
         failure.map_or(Ok(progress), Err)
@@ -231,12 +252,12 @@ where
                     {
                         None => Ok(false),
                         Some(result) => result
-                            .ok()
-                            .flatten()
+                            .map_err(|e| PollFailure::storage("resolve", e))?
                             .map(|_| true)
-                            .ok_or(PollFailure::Unavailable),
+                            .ok_or(PollFailure::Unavailable("resolve")),
                     },
-                    _ => Err(PollFailure::Unavailable),
+                    Status::PermissionDenied => Err(PollFailure::PermissionDenied("effect")),
+                    _ => Err(PollFailure::Unavailable("effect")),
                 }
             }
             Ok(PgProjectionOutcome::InProgress) => Ok(false),
@@ -244,8 +265,8 @@ where
                 PgProjectionOutcome::SourceCorrupt
                 | PgProjectionOutcome::DeliveryExpired
                 | PgProjectionOutcome::Rejected(_),
-            ) => Err(PollFailure::RecoveryRequired),
-            Err(_) => Err(PollFailure::Unavailable),
+            ) => Err(PollFailure::RecoveryRequired("ingress")),
+            Err(e) => Err(PollFailure::storage("delivery", e)),
         }
     }
 
@@ -259,9 +280,9 @@ where
             return Ok(Duration::ZERO);
         };
         let tenant = rss_request_context::TenantId::parse(&key.0.to_string())
-            .map_err(|_| PollFailure::Unavailable)?;
+            .map_err(|_| PollFailure::Unavailable("binding"))?;
         let epoch = rss_transactional_messaging::fence::Epoch::new(key.1)
-            .map_err(|_| PollFailure::Unavailable)?;
+            .map_err(|_| PollFailure::Unavailable("binding"))?;
         let binding = ExecutionBinding::new(self.storage, tenant, epoch);
         if self.poll(binding, stop, slots).await? > 0 {
             return Ok(Duration::ZERO);
@@ -274,7 +295,7 @@ where
             .await
             .transpose()
             .map(|delay| delay.unwrap_or_default())
-            .map_err(|_| PollFailure::Unavailable)
+            .map_err(|e| PollFailure::storage("next_wakeup", e))
     }
     pub(crate) async fn next_delay(
         &self,
@@ -318,6 +339,8 @@ where
                                     let code = error.as_database_error().and_then(|e| e.code());
                                     tracing::error!(target: "rss_mdm_app::storage_diagnostic",
                                         lane = lane.name,
+                                        stage = "discovery",
+                                        reason = if code.as_deref()==Some("42501") { "permission_denied" } else { "unavailable" },
                                         sqlstate = code.as_deref(),
                                         "projection discovery failed"
                                     );
@@ -331,12 +354,11 @@ where
                     let cancel = stop.clone();
                     async move {
                         lane.batch(key, &cancel, &budget).await.map_err(|error| {
-                            let event = serde_json::json!({
-                                "event":"local_delivery_unavailable", "worker":lane.name,
-                                "tenant":key.0, "epoch":key.1,
-                                "recoveryRequired":matches!(error, PollFailure::RecoveryRequired)
-                            });
-                            eprintln!("{event}");
+                            tracing::error!(target: "rss_mdm_app::storage_diagnostic",
+                                event="local_delivery_unavailable", worker=lane.name, tenant=%key.0, epoch=key.1,
+                                stage=error.stage(), reason=error.reason(),
+                                recoveryRequired=matches!(error, PollFailure::RecoveryRequired(_)),
+                                "local projection failed");
                         })
                     }
                 },
@@ -354,9 +376,33 @@ where
         })
     }
 }
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum PollFailure {
-    Unavailable,
-    RecoveryRequired,
+    Unavailable(&'static str),
+    PermissionDenied(&'static str),
+    RecoveryRequired(&'static str),
+}
+impl PollFailure {
+    fn storage(stage: &'static str, error: PgError) -> Self {
+        match error {
+            PgError::PermissionDenied(_) => Self::PermissionDenied(stage),
+            _ => Self::Unavailable(stage),
+        }
+    }
+    fn stage(self) -> &'static str {
+        match self {
+            Self::Unavailable(stage)
+            | Self::PermissionDenied(stage)
+            | Self::RecoveryRequired(stage) => stage,
+        }
+    }
+    fn reason(self) -> &'static str {
+        match self {
+            Self::PermissionDenied(_) => "permission_denied",
+            Self::RecoveryRequired(_) => "recovery_required",
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
 }
 
 pub(crate) struct Resource<H, V>(pub Arc<Delivery<H, V>>);

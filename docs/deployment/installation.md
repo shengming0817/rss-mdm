@@ -241,7 +241,16 @@ Identity callback 固定 `/api/v1/identity/oidc/callback`，其它 API 保留后
 
 由数据库管理员创建专用数据库和 `mdm_owner`、`mdm_runtime`、`mdm_api`、`mdm_access` 基础角色。所有产品角色均禁止 SUPERUSER、BYPASSRLS 和高权继承；`mdm_owner` 需要该数据库与 public schema 的 CREATE 权限，但不持有 CREATEROLE。下述角色脚本创建 `da_owner` 后，同样向其授予目标数据库与 public schema 的 CREATE；它仅持有 `rss_da`，不继承 `mdm_owner`。`mdm_api` 是组件 reader 的验证角色，不进入 serve 配置。
 
-再按顺序安装候选目录 deployment/ 中的 `business-roles.sql`、`software-publication-roles.sql`、`identity-roles.sql`、`commands-roles.sql`、`audit-roles.sql`、`webhook-roles.sql`、`device-access-roles.sql`。脚本创建的 NOLOGIN profile 保持为权限角色；仅对实际配置的连接角色启用 LOGIN 并设置独立秘密，不额外授予继承权限。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
+再按顺序安装候选目录 deployment/ 中的 `business-roles.sql`、`software-publication-roles.sql`、`identity-roles.sql`、`commands-roles.sql`、`audit-roles.sql`、`webhook-roles.sql`、`device-access-roles.sql`。每个不同的部署登录只创建一次，使用 INHERIT 和私有明文密码文件。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
+
+| 首装配置 | 授予实际登录的权限组 |
+|---|---|
+| `database.inventory` | `mdm_inventory_runtime` |
+| `database.command` | `mdm_command_runtime` |
+| `database.scope_group` | `mdm_scope_group_consumer` |
+| `database.asset_input` | `mdm_asset_ingress_consumer` |
+
+对每一行执行 `GRANT <权限组> TO <实际登录> WITH INHERIT TRUE`。同一登录承接多行时逐项授权。为每个登录执行 `GRANT CONNECT ON DATABASE <目标库> TO <实际登录>` 和 `ALTER ROLE <实际登录> SET default_transaction_isolation TO 'read committed'`。将占位符替换为正确引用的 PostgreSQL 标识符。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
 
 Audit 与 Ledger 的组件 SQL 分别由 `mdm_audit_owner`、`mdm_ledger_owner` 安装，两个 owner 均为 NOLOGIN、NOSUPERUSER、NOBYPASSRLS。管理员须对目标数据库执行 `audit-roles.sql` 中的 CREATE 授权。实际业务运行角色只取得组件表 SELECT 和固定追加函数 EXECUTE；业务状态、操作回执与最终审计共同提交。Plain 默认安装不创建 Ledger schema，显式 Ledger 才安装和授予其能力。
 

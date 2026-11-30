@@ -215,6 +215,37 @@ async fn capture(root: &Path, source: &Value, name: &str) -> Result<backup::Rece
     .await?)
 }
 
+async fn verify_cold_connection_fence(
+    root: &Path,
+    source: install::Input,
+    host: Uuid,
+) -> Result<()> {
+    use rss_mdm_install_support::maintenance::{fence::connection_fence, journal::Journal};
+    use sqlx::Connection;
+    let runtime = desired(root, host)?;
+    let config: crate::config::Config = serde_json::from_value(runtime.clone())?;
+    let login = &config.business_databases.inventory;
+    ensure!(login.user == "PUBLIC");
+    let mut database = source.database.administrator;
+    database.name = login.name.clone();
+    let mut admin = sqlx::PgConnection::connect_with(&database.options()?).await?;
+    let journal = Journal::open(&root.join("fence-proof"))?;
+    connection_fence(&mut admin, &journal, true).await?;
+    let denied = sqlx::PgConnection::connect_with(&login.options()?).await;
+    connection_fence(&mut admin, &journal, false).await?;
+    ensure!(
+        denied
+            .err()
+            .and_then(|e| e.as_database_error()?.code().map(|code| code.into_owned()))
+            .as_deref()
+            == Some("42501"),
+        "fenced database must deny a fresh connection for the quoted login"
+    );
+    super::deployment_logins::verify_credentials(&runtime, super::SPLIT).await?;
+    admin.close().await?;
+    Ok(())
+}
+
 #[allow(
     clippy::cognitive_complexity,
     reason = "one installation carries original operations through configuration, four rotations and interrupted-provisioning cold recovery"
@@ -225,6 +256,7 @@ pub(super) async fn exercise(
     first: &install::Receipt,
     management: &str,
 ) -> Result<()> {
+    verify_cold_connection_fence(root, input(source)?, first.host_id).await?;
     // The ordinary initial installation must already be cold-backup eligible.
     let initial = capture(root, source, "initial-backup")
         .await

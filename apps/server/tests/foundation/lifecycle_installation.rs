@@ -197,19 +197,6 @@ async fn fresh(
 ) -> Result<Installed> {
     use crate::installation::install::{Input, install};
 
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-    let _ = tracing_subscriber::registry()
-        .with(tracing_subscriber::filter::filter_fn(|meta| {
-            *meta.level() <= tracing::Level::WARN
-                && (meta
-                    .target()
-                    .starts_with("rss_transactional_messaging_postgres")
-                    || meta.target().starts_with("rss_mdm_")
-                    || meta.target().starts_with("rss_device_command_postgres"))
-        }))
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-        .try_init();
-
     let pg_root = administrator
         .ca_file
         .parent()
@@ -226,7 +213,7 @@ async fn fresh(
     )
     .await?;
     // Deserialize the same current input contract used by the ordinary install command.
-    let installation_input = json!({
+    let mut installation_input = json!({
         "directory":root.join("installation"),
         "deployment":{"directory":root.join("runtime"),"gateway_directory":root.join("gateway"),"probe_address":gateway.address.to_string(),
             "probe_addresses":{"https://mdm.example.test:8443":gateway.address.to_string()},
@@ -240,6 +227,32 @@ async fn fresh(
         "platform_password_file":root.join("platform-password"),"administrator_password_file":root.join("administrator-password"),
         "origin":"https://mdm.example.test","listen":address,"trusted_gateway":"127.0.0.1"
     });
+    if logins[2] == "deployment_receiver" {
+        let scope_password = root.join("scope-input");
+        let asset_password = root.join("asset-input");
+        installation_input["database"]["scope_group"]["password_file"] = json!(scope_password);
+        installation_input["database"]["asset_input"]["password_file"] = json!(asset_password);
+        for bad in [
+            "short",
+            "md50123456789abcdef0123456789abcdef",
+            "SCRAM-SHA-256$4096:YWJj$YWJj:YWJj",
+        ] {
+            private(&scope_password, bad)?;
+            private(&asset_password, bad)?;
+            ensure!(matches!(
+                Box::pin(install(serde_json::from_value(installation_input.clone())?)).await,
+                Err(crate::installation::Error::Input)
+            ));
+            ensure!(!root.join("installation/installation.json").exists());
+        }
+        private(&scope_password, "Valid-terminal-role-password")?;
+        private(&asset_password, "Conflicting-terminal-role-password")?;
+        ensure!(matches!(
+            Box::pin(install(serde_json::from_value(installation_input.clone())?)).await,
+            Err(crate::installation::Error::Conflict)
+        ));
+        private(&asset_password, "Valid-terminal-role-password")?;
+    }
     private(
         &root.join("install.json"),
         serde_json::to_vec(&installation_input)?,
@@ -356,7 +369,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         let mut business = Browser::new(address)?;
         business.login(&first.tenant_id.to_string(), "administrator", FIRST_PASSWORD).await?;
         business.defaults(&first.tenant_id.to_string()).await?;
-        deployment_logins::exercise(&mut business, first.tenant_id, &operator).await?;
+        deployment_logins::exercise(&mut business, first.tenant_id, &operator, None).await?;
         deployment_logins::verify_command(serde_json::from_slice(&runtime_before)?, first.tenant_id).await?;
         let (status, before) = business.call(Method::GET, "/readyz", None, None).await?;
         ensure!(matches!(status, 200 | 503) && before["observation"].is_object(), "original process observation unavailable: {status}: {before}");

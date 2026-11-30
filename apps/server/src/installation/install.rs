@@ -368,17 +368,37 @@ fn protected(
         Err(_) => Err(Error::Corrupt),
     }
 }
-fn password(
-    journal: &Journal,
-    name: &str,
-    input: Option<&Path>,
-    first: bool,
-) -> Result<zeroize::Zeroizing<String>> {
-    let path = journal.path(name)?;
-    let supplied = input
+fn supplied_password(path: Option<&Path>) -> Result<Option<zeroize::Zeroizing<String>>> {
+    let value = path
         .map(crate::config::secret)
         .transpose()
         .map_err(invalid)?;
+    if let Some(value) = &value {
+        rss_identity_core::account::Password::new(value.to_string()).map_err(invalid)?;
+    }
+    Ok(value)
+}
+
+fn database_password(path: Option<&Path>) -> Result<Option<zeroize::Zeroizing<String>>> {
+    let value = supplied_password(path)?;
+    if let Some(value) = &value
+        && (value.starts_with("SCRAM-SHA-256$")
+            || value.strip_prefix("md5").is_some_and(|hash| {
+                hash.len() == 32 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+            }))
+    {
+        return Err(Error::Input);
+    }
+    Ok(value)
+}
+
+fn password(
+    journal: &Journal,
+    name: &str,
+    supplied: Option<zeroize::Zeroizing<String>>,
+    first: bool,
+) -> Result<zeroize::Zeroizing<String>> {
+    let path = journal.path(name)?;
     let value = match std::fs::symlink_metadata(&path) {
         Ok(_) => crate::config::secret(&path).map_err(|_| Error::Corrupt)?,
         Err(e) if first && e.kind() == std::io::ErrorKind::NotFound => {
@@ -413,7 +433,14 @@ fn coordinates(input: &Input, saved: &Saved) -> Installation {
 /// Resume the original installation. Host activation is separately observed by the deployment owner.
 /// Passwords are delivered through owner-only journal files, never the serialized receipt or logs.
 pub async fn install(input: Input) -> Result<Receipt> {
-    let credentials = input.database.password_inputs()?;
+    let credentials = input
+        .database
+        .password_inputs()?
+        .into_iter()
+        .map(|(user, path)| Ok((user, database_password(path)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let platform_input = supplied_password(input.platform_password_file.as_deref())?;
+    let administrator_input = supplied_password(input.administrator_password_file.as_deref())?;
     let journal = admit_installation(&input)?;
     if journal
         .load::<Option<Uuid>>("backup-operation.json")?
@@ -446,16 +473,11 @@ pub async fn install(input: Input) -> Result<Receipt> {
             })?;
     }
     let fingerprint_key = protected(&journal, "operation.key", 32, first)?;
-    let platform = password(
-        &journal,
-        "platform-password",
-        input.platform_password_file.as_deref(),
-        first,
-    )?;
+    let platform = password(&journal, "platform-password", platform_input, first)?;
     let administrator = password(
         &journal,
         "administrator-password",
-        input.administrator_password_file.as_deref(),
+        administrator_input,
         first,
     )?;
     let mut database_passwords = Vec::new();
