@@ -177,7 +177,7 @@
     "host": "postgres.example.test",
     "port": 5432,
     "name": "mdm",
-    "user": "mdm_command_runtime",
+    "user": "mdm_command_login",
     "password_file": "/run/secrets/command-password",
     "ca_file": "/run/mdm/database-ca.pem"
   },
@@ -222,8 +222,8 @@
     "host": "postgres.example.test",
     "port": 5432,
     "name": "mdm",
-    "user": "mdm_scope_group_consumer",
-    "password_file": "/run/secrets/mdm_scope_group_consumer_password",
+    "user": "mdm_scope_group_login",
+    "password_file": "/run/secrets/mdm_scope_group_login_password",
     "ca_file": "/run/mdm/database-ca.pem"
   },
   "storage_binding": {
@@ -281,7 +281,7 @@
       "host": "postgres.example.test",
       "port": 5432,
       "name": "mdm",
-      "user": "mdm_inventory_runtime",
+      "user": "mdm_inventory_login",
       "password_file": "/run/mdm/mdm-planning-password",
       "ca_file": "/run/mdm/database-ca.pem"
     },
@@ -367,8 +367,8 @@
     "host": "postgres.example.test",
     "port": 5432,
     "name": "mdm",
-    "user": "mdm_asset_ingress_consumer",
-    "password_file": "/run/secrets/mdm_asset_ingress_consumer_password",
+    "user": "mdm_asset_input_login",
+    "password_file": "/run/secrets/mdm_asset_input_login_password",
     "ca_file": "/run/mdm/database-ca.pem"
   },
   "http": {

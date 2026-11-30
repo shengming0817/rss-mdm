@@ -151,7 +151,7 @@ COMMIT;
                 service_change_task_trust_1: concat!("SELECT EXISTS(SELECT 1 FROM ", $versions, " WHERE usage='", $usage, "' AND tenant_id=$1::uuid AND operation_id=$2)"),
                 service_acknowledge_task_trust_1: concat!("SELECT EXISTS(SELECT 1 FROM ", $acknowledgements, " WHERE usage='", $usage, "' AND tenant_id=$1::uuid AND operation_id=$2)"),
                 object_manifest: concat!(r###"{"tables":[""###,$exports,r###"",""###, $acknowledgements, r###"",""###, $heads, r###"",""###, $keys, r###"",""###, $observations, r###"",""###, $versions, r###""],"functions":[],"views":[]}"###),
-                access_contract: concat!(r###"{"tables":[{"###,$contract_exports,r###","read_write":true,"updates":[],"delete_policy":null},{"###, $contract_table_12, r###","read_write":true,"updates":["revision"],"delete_policy":null},{"###, $contract_table_13, r###","read_write":true,"updates":["private_key","max_verify_until"],"delete_policy":null},{"###, $contract_table_14, r###","read_write":true,"updates":[],"delete_policy":null},{"###, $contract_table_15, r###","read_write":true,"updates":[],"delete_policy":null},{"###, $contract_table_16, r###","read_write":true,"updates":[],"delete_policy":null}],"functions":[],"external_relations":[],"verified_schemas":[]}"###),
+                access_contract: concat!(r###"{"tables":[{"###,$contract_exports,r###","delete_policy":null},{"###, $contract_table_12, r###","delete_policy":null},{"###, $contract_table_13, r###","delete_policy":null},{"###, $contract_table_14, r###","delete_policy":null},{"###, $contract_table_15, r###","delete_policy":null},{"###, $contract_table_16, r###","delete_policy":null}],"functions":[],"external_relations":[]}"###),
             };
         }
     };

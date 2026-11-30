@@ -21,16 +21,10 @@ pub async fn bind_command_in(
     )
     .map_err(|_| sqlx::Error::Protocol("command delivery budget".into()))?;
     let outbox = Arc::new(PgOutboxStore::new(runtime, messaging_domain(), budget)?);
-    let callers = rss_device_command_postgres::CallerRoles::new(&[
-        "mdm_command_runtime",
-        "mdm_policy_runtime",
-    ])
-    .map_err(|_| PgError::from(sqlx::Error::Protocol("command caller declaration".into())))?;
     let store = rss_device_command_postgres::PgStore::new(
         tx,
         outbox.writer().clone(),
         clock,
-        &callers,
         supersede_batch,
     )
     .await?;
@@ -413,15 +407,6 @@ pub(crate) async fn admit_policy_participant(
             Box::pin(async move {
                 crate::deployment::verify_authority(c).await?;
                 crate::deployment::storage_authority::verify_effect_storage(c).await?;
-                let role: String = sqlx::query_scalar("SELECT current_user::text")
-                    .fetch_one(&mut *c)
-                    .await?;
-                if role == "mdm_command_runtime" {
-                    return Ok(true);
-                }
-                if role != "mdm_policy_runtime" {
-                    return Ok(false);
-                }
                 rss_mdm_inventory_postgres::verify_asset_history(c).await?;
                 sqlx::query_scalar::<_, bool>(include_str!("policy-participant-admission.sql"))
                     .fetch_one(c)

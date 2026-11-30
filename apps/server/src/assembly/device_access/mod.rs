@@ -45,8 +45,7 @@ pub(crate) async fn open(
     mut acquire: impl FnMut(Box<rss_runtime::DynManagedResource<'static>>),
 ) -> Result<Assembly, Error> {
     let d = config.device_access.as_ref().ok_or_else(invalid)?;
-    if d.database.user != "da_access"
-        || d.database.host != config.access_database.host
+    if d.database.host != config.access_database.host
         || d.database.port != config.access_database.port
         || d.database.name != config.access_database.name
     {

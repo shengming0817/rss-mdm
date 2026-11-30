@@ -6,6 +6,5 @@
       "search_path": "search_path=pg_catalog"
     }
   ],
-  "external_relations": [],
-  "verified_schemas": []
+  "external_relations": []
 }

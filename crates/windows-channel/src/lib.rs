@@ -774,7 +774,7 @@ pub const RELATIONS_SQL: &str = include_str!("../schema/relations.sql");
 
 pub mod boundary;
 
-/// This capability's closed privileges in the shared access connection.
+/// Schema objects and policies used by the shared access connection.
 pub const ACCESS_CONTRACT: &str = include_str!("access-contract.json");
 
 mod template_collection;
@@ -816,12 +816,6 @@ pub const ENTRA_SQL: &str = include_str!("../schema/entra.sql");
 
 /// Durable browser TOU flows and explicit legacy policy upgrade.
 pub const ENTRA_WEB_SQL: &str = include_str!("../schema/entra-web.sql");
-
-/// This owner's exact privileges in the shared host transaction role.
-pub const UPDATE_COLUMNS: &str = include_str!("update-columns.sql");
-
-/// This owner's exact privileges in the shared host transaction role.
-pub const ALLOWED_TABLES: &str = include_str!("allowed-tables.sql");
 
 /// Structural contract for this owner's durable delivery facts; App verifies the complete role.
 pub async fn verify_delivery(c: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {

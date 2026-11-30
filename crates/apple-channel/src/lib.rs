@@ -504,7 +504,7 @@ pub mod boundary;
 /// Exact read/write privileges required from the host access role.
 pub const ACCESS_ADMISSION_SQL: &str = include_str!("access-admission.sql");
 
-/// This capability's closed privileges in the shared access connection.
+/// Schema objects and policies used by the shared access connection.
 pub const ACCESS_CONTRACT: &str = include_str!("access-contract.json");
 
 pub const ACCOUNT_ENROLLMENT_SQL: &str = include_str!("../schema/account-enrollment.sql");
@@ -537,15 +537,6 @@ mod identity_seed_tests {
 
 mod storage_authority;
 pub use storage_authority::verify_authority;
-
-/// This owner's exact privileges in the shared host transaction role.
-pub const UPDATE_COLUMNS: &str = include_str!("update-columns.sql");
-
-/// Minimal read columns for borrowed device retirement; token material stays private.
-pub const READ_COLUMNS: &str = include_str!("read-columns.sql");
-
-/// This owner's exact privileges in the shared host transaction role.
-pub const ALLOWED_TABLES: &str = include_str!("allowed-tables.sql");
 
 pub mod command_binding;
 pub const NATIVE_COMMANDS_SQL: &str = include_str!("../schema/native-commands.sql");

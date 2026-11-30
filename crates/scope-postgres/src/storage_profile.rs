@@ -64,7 +64,6 @@ pub(crate) struct Statements {
     pub authority_verify_authority_1: &'static str,
     pub authority_verify_authority_2: &'static str,
     pub authority_verify_authority_3: &'static str,
-    pub group_change_admission: &'static str,
     pub object_manifest: &'static str,
     pub access_contract: &'static str,
     pub operation_lock: &'static str,
@@ -832,25 +831,8 @@ ORDER BY e.signature LIMIT 1
                 authority_verify_authority_1: concat!($scope_admission_header),
                 authority_verify_authority_2: concat!($scope_state_header),
                 authority_verify_authority_3: concat!($channel_admission_header),
-                group_change_admission: concat!(r###"WITH execution_roles AS (SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(session_user,oid,'SET')), reachable AS (SELECT r.oid FROM pg_roles r WHERE EXISTS(SELECT 1 FROM execution_roles e WHERE pg_has_role(e.oid,r.oid,'USAGE')))
-SELECT EXISTS(SELECT FROM pg_class c WHERE c.oid='"###, $group_changes, r###"'::regclass AND c.relkind='r'
- AND c.relrowsecurity AND c.relforcerowsecurity AND c.relowner NOT IN(SELECT oid FROM reachable)
- AND has_table_privilege(current_user,c.oid,'SELECT')
- AND has_table_privilege(current_user,c.oid,'INSERT')=$1::boolean
- AND NOT has_table_privilege(current_user,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
- AND NOT EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-  AND (has_column_privilege(current_user,c.oid,a.attnum,'UPDATE')<>(NOT $1::boolean AND a.attname IN('cursor','completed'))
-    OR has_column_privilege(current_user,c.oid,a.attnum,'REFERENCES')))
- AND (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid AND polroles && (ARRAY[0::oid] || ARRAY(SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(current_user,oid,'MEMBER'))))=1
- AND EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]
-  AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'
-  AND pg_get_expr(p.polqual,p.polrelid)=pg_get_expr(p.polwithcheck,p.polrelid))
- AND NOT EXISTS(SELECT FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE a.grantee=0 OR (a.grantee IN(SELECT oid FROM reachable) AND a.is_grantable))
- AND NOT EXISTS(SELECT FROM pg_attribute col CROSS JOIN LATERAL aclexplode(col.attacl) a WHERE col.attrelid=c.oid AND (a.grantee=0 OR (a.grantee IN(SELECT oid FROM reachable) AND a.is_grantable))))
- AND NOT EXISTS(SELECT FROM pg_roles WHERE oid IN(SELECT oid FROM reachable) AND (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))
-"###),
                 object_manifest: concat!(r###"{"tables":[""###, $asset_dispatch, r###"",""###, $group_changes, r###"",""###, $schema, r###"scope_channel_results",""###, $schema, r###"scope_projection_runs",""###, $schema, r###"scope_results",""###, $schema, r###"scope_runs",""###, $schema, r###"scope_source_members",""###, $schema, r###"scope_sources",""###, $schema, r###"scope_versions",""###, $schema, r###"scopes",""###, $tasks, r###"",""###, $operations, "\"],\"functions\":[", "\"", $schema, "scope_work_scopes", "\"", ",", "\"", $schema, "scope_work_epoch", "\"", ",", "\"", $schema, r###"channel_admission",""###, $schema, r###"guard_scope_channel_result",""###, $schema, r###"scope_admission",""###, $schema, r###"scope_state"],"views":[]}"###),
-                access_contract: concat!("{\"tables\":[],\"functions\":[", "{\"name\":\"", $schema, "scope_work_scopes", "\",\"search_path\":\"search_path=pg_catalog, pg_temp\"}", ",", "{\"name\":\"", $schema, "scope_work_epoch", "\",\"search_path\":\"search_path=pg_catalog, pg_temp\"}", ",", "{\"name\":\"", $schema, r###"scope_admission","search_path":"search_path=pg_catalog"},{"name":""###, $schema, r###"scope_state","search_path":"search_path=pg_catalog"},{"name":""###, $schema, r###"channel_admission","search_path":"search_path=pg_catalog"}],"external_relations":["###, $access_contract_external_relations, r###"],"verified_schemas":[]}"###),
+                access_contract: concat!("{\"tables\":[],\"functions\":[", "{\"name\":\"", $schema, "scope_work_scopes", "\",\"search_path\":\"search_path=pg_catalog, pg_temp\"}", ",", "{\"name\":\"", $schema, "scope_work_epoch", "\",\"search_path\":\"search_path=pg_catalog, pg_temp\"}", ",", "{\"name\":\"", $schema, r###"scope_admission","search_path":"search_path=pg_catalog"},{"name":""###, $schema, r###"scope_state","search_path":"search_path=pg_catalog"},{"name":""###, $schema, r###"channel_admission","search_path":"search_path=pg_catalog"}],"external_relations":["###, $access_contract_external_relations, r###"]}"###),
                 operation_lock: concat!("SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text,'", $operations, "',$2::text,$3::text)::text,2889))"),
                 operation_replay: concat!("SELECT fingerprint,response,instance::text FROM ", $operations, " WHERE tenant_id=$1::uuid AND actor=$2 AND id=$3"),
                 operation_receipt: concat!("INSERT INTO ", $operations, "(tenant_id,actor,id,fingerprint,response,instance) VALUES($1::uuid,$2,$3,$4,$5,$6::uuid)"),

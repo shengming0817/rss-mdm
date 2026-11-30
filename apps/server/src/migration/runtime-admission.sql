@@ -1,6 +1,5 @@
 -- Installation receipt ownership and effective runtime authority, not database shape.
-SELECT current_user='mdm_access' AND session_user=current_user
- AND EXISTS(SELECT 1 FROM pg_class c WHERE c.oid='public.mdm_migrations'::regclass
+SELECT EXISTS(SELECT 1 FROM pg_class c WHERE c.oid='public.mdm_migrations'::regclass
  AND c.relkind='r' AND c.relowner='mdm_owner'::regrole
  AND has_table_privilege(current_user,c.oid,'SELECT')
  AND NOT EXISTS(SELECT 1 FROM pg_roles r WHERE

@@ -104,11 +104,6 @@ fn startup_configuration_diagnostics_identify_safe_fields() {
     for (pointer, value, field) in [
         ("/listen", serde_json::json!("0.0.0.0:8080"), "Listen"),
         (
-            "/command_database/user",
-            serde_json::json!("mdm_access"),
-            "CommandStorage",
-        ),
-        (
             "/command_database/host",
             serde_json::json!("other-host"),
             "CommandStorage",
@@ -124,11 +119,6 @@ fn startup_configuration_diagnostics_identify_safe_fields() {
             "CommandStorage",
         ),
         (
-            "/access_database/user",
-            serde_json::json!("postgres"),
-            "AccessDatabase",
-        ),
-        (
             "/product_origin",
             serde_json::json!("https://synthetic-secret@example.test"),
             "ProductOrigin",
@@ -139,8 +129,8 @@ fn startup_configuration_diagnostics_identify_safe_fields() {
             "Instance",
         ),
         (
-            "/identity/database/user",
-            serde_json::json!("postgres"),
+            "/identity/database/name",
+            serde_json::json!("other-db"),
             "IdentityDatabase",
         ),
         (

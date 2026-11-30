@@ -51,13 +51,7 @@ impl Transactions {
                         .with_connection(|c| {
                             Box::pin(async move {
                                 super::verify_authority(c).await?;
-                                let policy: bool =
-                                    sqlx::query_scalar("SELECT current_user='mdm_policy_runtime'")
-                                        .fetch_one(&mut *c)
-                                        .await?;
-                                if policy {
-                                    super::source_changes::verify_storage(c).await?;
-                                }
+                                super::source_changes::verify_storage(c).await?;
                                 sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
                                     .fetch_one(c)
                                     .await
@@ -88,16 +82,10 @@ impl Transactions {
                     )
                     .map_err(|_| sqlx::Error::Protocol("configuration delivery budget".into()))?;
                     let outbox = Arc::new(PgOutboxStore::new(caller, messaging_domain(), budget)?);
-                    let roles = rss_device_command_postgres::CallerRoles::new(&[
-                        "mdm_command_runtime",
-                        "mdm_policy_runtime",
-                    ])
-                    .map_err(|_| sqlx::Error::Protocol("configuration caller profile".into()))?;
                     let store = rss_device_command_postgres::PgStore::new(
                         tx,
                         outbox.writer().clone(),
                         rss_device_command_postgres::CommandClock::Postgres,
-                        &roles,
                         supersede_batch,
                     )
                     .await?;

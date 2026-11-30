@@ -29,6 +29,5 @@
     "mdm_planning.configuration_objects",
     "mdm_planning.configuration_operations",
     "mdm_planning.configuration_execution_facts"
-  ],
-  "verified_schemas": []
+  ]
 }

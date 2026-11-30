@@ -5,6 +5,5 @@
     "mdm_agent_packages.releases",
     "mdm_software.sources",
     "mdm_software.versions"
-  ],
-  "verified_schemas": []
+  ]
 }

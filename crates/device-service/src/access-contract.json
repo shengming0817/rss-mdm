@@ -3,157 +3,81 @@
     {
       "schema": "mdm_devices",
       "table": "associations",
-      "read_write": true,
-      "updates": [
-        "version",
-        "state",
-        "evidence",
-        "confirmed_by",
-        "confirmed_at",
-        "revoked_by",
-        "revoked_at",
-        "reason",
-        "hardware"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "members",
-      "read_write": true,
-      "updates": [
-        "released"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "operations",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "checkpoints",
-      "read_write": true,
-      "updates": [
-        "cursor",
-        "rebuild_after",
-        "rebuilding",
-        "object_revision",
-        "current_cut",
-        "from_cut",
-        "to_cut",
-        "event_after",
-        "page_through"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "retirements",
-      "read_write": true,
-      "updates": [
-        "forced_at",
-        "forced_by"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "retirement_channels",
-      "read_write": true,
-      "updates": [
-        "stage",
-        "effect",
-        "execution",
-        "reason",
-        "blocking_execution"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "retirement_work",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "asset_states",
-      "read_write": true,
-      "updates": [
-        "state"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "retirement_policies",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "endpoint_identities",
-      "read_write": true,
-      "updates": [
-        "input",
-        "hardware"
-      ],
       "delete_policy": "tenant"
     },
     {
       "schema": "mdm_devices",
       "table": "identity_keys",
-      "read_write": true,
-      "updates": [],
       "delete_policy": "tenant"
     },
     {
       "schema": "mdm_devices",
       "table": "object_cuts",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "object_versions",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "object_heads",
-      "read_write": true,
-      "updates": [
-        "revision"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "object_changes",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "association_work",
-      "read_write": true,
-      "updates": [
-        "requested",
-        "completed",
-        "watermark",
-        "cursor"
-      ],
       "delete_policy": null
     }
   ],
@@ -247,6 +171,5 @@
     "rss_reconcile.resources",
     "rss_reconcile.target_resources",
     "rss_reconcile.scans"
-  ],
-  "verified_schemas": []
+  ]
 }

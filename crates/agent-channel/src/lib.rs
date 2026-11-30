@@ -604,7 +604,7 @@ pub const fn relations_sql(profile: rss_mdm_install_support::StorageProfile) -> 
 
 pub mod boundary;
 
-/// This capability's closed privileges in the shared access connection.
+/// Schema objects and policies used by the shared access connection.
 pub const ACCESS_CONTRACT: &str =
     crate::storage_profile::sql(rss_mdm_install_support::StorageProfile::Mdm).access_contract;
 
@@ -649,16 +649,6 @@ impl contract::BodyDecoder for ReportDecoder {
             bytes: bytes.len(),
         })
     }
-}
-
-/// This owner's exact privileges in the shared host transaction role.
-pub const fn update_columns_sql(profile: rss_mdm_install_support::StorageProfile) -> &'static str {
-    storage_profile::sql(profile).update_columns
-}
-
-/// This owner's exact privileges in the shared host transaction role.
-pub const fn allowed_tables_sql(profile: rss_mdm_install_support::StorageProfile) -> &'static str {
-    storage_profile::sql(profile).allowed_tables
 }
 
 /// Structural contract for this owner's durable delivery facts; App verifies the complete role.

@@ -1,9 +1,6 @@
 //! One-time restricted role preparation, owned by the deployment operator.
 //! ref: PostgreSQL CREATE ROLE/CREATE DATABASE; sqlx 0.9.0 src/sql_str.rs.
-use super::{
-    Error, Result,
-    install::{Input, ROLES},
-};
+use super::{Error, Result, install::Input};
 use sqlx::Connection;
 use std::collections::BTreeMap;
 
@@ -20,6 +17,27 @@ pub(super) async fn connection_budget(connection: &mut sqlx::PgConnection) -> Re
     u32::try_from(available).map_err(|_| Error::Input)
 }
 
+const ROLE_BOOTSTRAP: &[&str] = &[
+    "CREATE ROLE mdm_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; CREATE ROLE mdm_api NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; CREATE ROLE mdm_access NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;",
+    include_str!("../../schema/business-roles.sql"),
+    include_str!("../../../../crates/device-access-runtime/schema/roles.sql"),
+    include_str!("../../schema/software-publication-roles.sql"),
+    include_str!("../../schema/commands-roles.sql"),
+    include_str!("../../schema/identity-roles.sql"),
+    include_str!("../../schema/audit-roles.sql"),
+    include_str!("../../schema/webhook-roles.sql"),
+    "CREATE ROLE mdm_group_owner NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; GRANT rss_tmsg_relay TO mdm_group_owner; GRANT CREATE ON SCHEMA public TO mdm_owner,mdm_group_owner;",
+];
+
+/// All bootstrap statements use literal, unquoted names after CREATE ROLE.
+pub(super) fn reserved_role(name: &str) -> bool {
+    ROLE_BOOTSTRAP.iter().any(|sql| {
+        sql.split("CREATE ROLE ")
+            .skip(1)
+            .any(|statement| statement.split_ascii_whitespace().next() == Some(name))
+    })
+}
+
 const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 pub(super) async fn available_connections(input: &Input) -> Result<u32> {
     tokio::time::timeout(PREPARE_TIMEOUT, async {
@@ -31,6 +49,21 @@ pub(super) async fn available_connections(input: &Input) -> Result<u32> {
         let mut connection = sqlx::PgConnection::connect_with(&options)
             .await
             .map_err(|_| Error::Storage)?;
+        let names: Vec<_> = input
+            .database
+            .grants()
+            .iter()
+            .map(|(_, login)| login.user.clone())
+            .collect();
+        let occupied: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_roles WHERE rolname::text=ANY($1))")
+                .bind(names)
+                .fetch_one(&mut connection)
+                .await
+                .map_err(|_| Error::Storage)?;
+        if occupied {
+            return Err(Error::Conflict);
+        }
         let budget = connection_budget(&mut connection).await?;
         connection.close().await.map_err(|_| Error::Storage)?;
         Ok(budget)
@@ -47,9 +80,9 @@ async fn prepare_inner(input: &Input, instance: uuid::Uuid) -> Result<()> {
     let admin = &input.database.administrator;
     let tag = format!("rss-mdm-installation:{instance}");
     let mut passwords = BTreeMap::new();
-    for role in ROLES {
+    for (role, _) in input.database.password_inputs()? {
         passwords.insert(
-            *role,
+            role,
             crate::config::secret(&input.database(role)?.password_file)
                 .map_err(|_| Error::Corrupt)?,
         );
@@ -118,34 +151,48 @@ async fn prepare_roles(input: &Input, tag: &str, secrets: &str) -> Result<()> {
     .await
     .map_err(|_| Error::Storage)?;
     if marker.as_deref() == Some(format!("{tag}:reserved").as_str()) {
-        for sql in [
-            "CREATE ROLE mdm_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; CREATE ROLE mdm_api NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; CREATE ROLE mdm_access NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;",
-            include_str!("../../schema/business-roles.sql"),
-            include_str!("../../../../crates/device-access-runtime/schema/roles.sql"),
-            include_str!("../../schema/software-publication-roles.sql"),
-            include_str!("../../schema/commands-roles.sql"),
-            include_str!("../../schema/identity-roles.sql"),
-            include_str!("../../schema/audit-roles.sql"),
-            include_str!("../../schema/webhook-roles.sql"),
-            "CREATE ROLE mdm_group_owner NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; GRANT rss_tmsg_relay TO mdm_group_owner; GRANT CREATE ON SCHEMA public TO mdm_owner,mdm_group_owner;",
-        ] {
+        for &sql in ROLE_BOOTSTRAP {
             sqlx::raw_sql(sql)
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| Error::Storage)?;
         }
+        // These roles are new installation-owned logins. CREATE and all grants share the
+        // reservation transaction, so an existing unrelated role is never adopted or altered.
+        let grants: BTreeMap<_, _> = input
+            .database
+            .grants()
+            .into_iter()
+            .map(|(role, login)| (role, login.user.as_str()))
+            .collect();
+        sqlx::query("SELECT set_config('rss.installation.grants',$1,true)")
+            .bind(serde_json::to_string(&grants).map_err(|_| Error::Input)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?;
         sqlx::raw_sql(r#"GRANT rss_tmsg_relay TO da_owner;
 DO $profiles$
-DECLARE role_name text; secret text;
+DECLARE role_name text; secret text; entry record;
 BEGIN
  EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC',current_database());
+ FOR role_name IN SELECT DISTINCT value FROM jsonb_each_text(current_setting('rss.installation.grants')::jsonb) LOOP
+  EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION',role_name);
+  EXECUTE format('ALTER ROLE %I SET default_transaction_isolation TO %L',role_name,'read committed');
+ END LOOP;
+ FOR entry IN SELECT key,value FROM jsonb_each_text(current_setting('rss.installation.grants')::jsonb) LOOP
+  EXECUTE format('GRANT %I TO %I',entry.key,entry.value);
+ END LOOP;
  FOR role_name,secret IN SELECT key,value FROM jsonb_each_text(current_setting('rss.installation.roles')::jsonb) LOOP
   EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L',role_name,secret);
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I',current_database(),role_name);
  END LOOP;
  EXECUTE format('GRANT CREATE ON DATABASE %I TO mdm_owner,mdm_audit_owner,mdm_ledger_owner,mdm_group_owner,da_owner',current_database());
  EXECUTE format('COMMENT ON ROLE mdm_owner IS %L',current_setting('rss.installation.identity')||':ready');
-END $profiles$;"#).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
+END $profiles$;"#).execute(&mut *tx).await.map_err(|error| {
+            let code = error.as_database_error().and_then(|e|e.code());
+            tracing::error!(target: "rss_mdm_app::storage_diagnostic", sqlstate=code.as_deref(), "installation role creation failed");
+            match code.as_deref() { Some("42710") => Error::Conflict, Some("42939") => Error::Input, _ => Error::Storage }
+        })?;
     } else if marker.as_deref() != Some(format!("{tag}:ready").as_str()) {
         return Err(Error::Conflict);
     }

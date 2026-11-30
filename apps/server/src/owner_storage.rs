@@ -41,33 +41,23 @@ pub(crate) struct Databases {
 }
 impl Databases {
     pub(crate) fn validate(&self, base: &crate::config::Database) -> Result<(), Error> {
-        for (database, role) in [
-            (&self.inventory, "mdm_inventory_runtime"),
-            (&self.scope, "mdm_scope_runtime"),
-            (&self.policy, "mdm_policy_runtime"),
-            (&self.resource, "mdm_resource_runtime"),
-            (&self.software, "mdm_software_runtime"),
-            (&self.content, "mdm_content_runtime"),
-            (&self.telemetry, "mdm_telemetry_runtime"),
-            (&self.scheduler, "mdm_scheduler_runtime"),
-            (&self.wns, "mdm_wns_runtime"),
+        for database in [
+            &self.inventory,
+            &self.scope,
+            &self.policy,
+            &self.resource,
+            &self.software,
+            &self.content,
+            &self.telemetry,
+            &self.scheduler,
+            &self.wns,
         ] {
-            if database.user != role
-                || database.host != base.host
-                || database.port != base.port
-                || database.name != base.name
-            {
+            if !database.same_database(base) {
                 return Err(Error::Configuration(ConfigIssue::BusinessDatabase));
             }
         }
         Ok(())
     }
-}
-/// Match the capability exercised by this business owner, at connection admission.
-#[derive(Clone, Copy)]
-pub(crate) enum Messaging<'a> {
-    Producer(&'a crate::config::Database),
-    Runtime(&'a crate::config::Database),
 }
 pub(crate) struct OwnerRuntime {
     pub runtime: Arc<PgRuntime>,
@@ -75,16 +65,13 @@ pub(crate) struct OwnerRuntime {
 }
 impl OwnerRuntime {
     pub(crate) async fn open(
-        messaging: Messaging<'_>,
+        database: &crate::config::Database,
         binding: ExecutionBinding,
         connections: u32,
         audit: Arc<rss_mdm_audit_integration::AuditStore>,
         name: &'static str,
         mut acquire: impl FnMut(Resource),
     ) -> Result<Self, Error> {
-        let database = match messaging {
-            Messaging::Producer(database) | Messaging::Runtime(database) => database,
-        };
         let invalid = || Error::Configuration(ConfigIssue::BusinessDatabase);
         let pg = PgConfig::new(
             &database.host,
@@ -99,20 +86,9 @@ impl OwnerRuntime {
         )
         .with_pool_limits(0, connections);
         let runtime = Arc::new(
-            match messaging {
-                Messaging::Producer(_) => {
-                    PgRuntime::connect_producer(
-                        pg,
-                        crate::lifecycle::RuntimeTimer,
-                        binding.storage(),
-                    )
-                    .await
-                }
-                Messaging::Runtime(_) => {
-                    PgRuntime::connect(pg, crate::lifecycle::RuntimeTimer, binding.storage()).await
-                }
-            }
-            .map_err(|_| Error::Unavailable(Failure::Database))?,
+            PgRuntime::connect(pg, crate::lifecycle::RuntimeTimer, binding.storage())
+                .await
+                .map_err(|_| Error::Unavailable(Failure::Database))?,
         );
         acquire(Resource::new(runtime.clone(), name));
         let budget = rss_mdm_audit_integration::budget::AuditBudget::new(Duration::from_secs(5));
@@ -121,36 +97,6 @@ impl OwnerRuntime {
                 .on_runtime(runtime.clone(), binding, &budget.control())
                 .await?,
         );
-        runtime
-            .local_tx(binding, crate::identity::deadline(), |tx| {
-                Box::pin(async move {
-                    tx.with_connection(|c| {
-                        Box::pin(async move {
-                            if !sqlx::query_scalar::<_, bool>(include_str!(
-                                "../schema/installation-reader-admission.sql"
-                            ))
-                            .fetch_one(c)
-                            .await?
-                            {
-                                return Err(sqlx::Error::Protocol(
-                                    "installation reader admission rejected".into(),
-                                ));
-                            }
-                            Ok(())
-                        })
-                    })
-                    .await
-                })
-            })
-            .await
-            .fold(
-                Ok,
-                |_| Err(Error::Unavailable(Failure::AccessAdmission)),
-                |_| Err(Error::Unavailable(Failure::AccessAdmission)),
-                |_| Err(Error::RollbackFailed),
-                |_| Err(Error::CommitUnknown),
-                |_| Err(Error::Unavailable(Failure::AccessAdmission)),
-            )?;
         Ok(Self { runtime, audit })
     }
 }

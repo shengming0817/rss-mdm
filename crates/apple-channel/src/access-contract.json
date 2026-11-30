@@ -3,45 +3,26 @@
     {
       "schema": "mdm_apple_runtime",
       "table": "heads",
-      "read_write": true,
-      "updates": [
-        "revision",
-        "desired_revision"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_apple_runtime",
       "table": "versions",
-      "read_write": true,
-      "updates": [
-        "revoked",
-        "private_key",
-        "selected"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_apple_runtime",
       "table": "operations",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_apple_runtime",
       "table": "account_bindings",
-      "read_write": true,
-      "updates": [
-        "revision"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_apple_runtime",
       "table": "identity",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     }
   ],
@@ -91,8 +72,5 @@
       "search_path": "search_path=pg_catalog"
     }
   ],
-  "external_relations": [],
-  "verified_schemas": [
-    "mdm_apple"
-  ]
+  "external_relations": []
 }

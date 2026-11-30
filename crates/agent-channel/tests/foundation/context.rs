@@ -48,11 +48,7 @@ impl Inputs {
         )
         .with_pool_limits(0, 4);
         let storage = StorageIdentity::new(self.installation.target, self.installation.lineage)?;
-        let runtime = if role == "da_command_runtime" {
-            PgRuntime::connect(config, Timer, storage).await
-        } else {
-            PgRuntime::connect_producer(config, Timer, storage).await
-        };
+        let runtime = PgRuntime::connect(config, Timer, storage).await;
         Ok(Arc::new(
             runtime.map_err(|e| anyhow::anyhow!("DA runtime {role}: {e}"))?,
         ))

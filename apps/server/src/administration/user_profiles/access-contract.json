@@ -1,9 +1,8 @@
 {
  "tables":[
-  {"schema":"mdm_user_profiles","table":"definitions","read_write":true,"updates":["revision","collected_after_micros","value"],"delete_policy":null},
-  {"schema":"mdm_user_profiles","table":"operations","read_write":true,"updates":[],"delete_policy":null}
+  {"schema":"mdm_user_profiles","table":"definitions","delete_policy":null},
+  {"schema":"mdm_user_profiles","table":"operations","delete_policy":null}
  ],
  "functions":[],
- "external_relations":["mdm_user_profiles.device_fields","mdm_user_profiles.device_group_members","mdm_user_profiles.attributed_devices"],
- "verified_schemas":["identity_authority"]
+ "external_relations":["mdm_user_profiles.device_fields","mdm_user_profiles.device_group_members","mdm_user_profiles.attributed_devices"]
 }

@@ -244,4 +244,4 @@ pub mod retirement;
 pub mod queries;
 
 /// Narrow access-role work discovery exported by this owner.
-pub const WORK_ACCESS_CONTRACT: &str = r#"{"tables":[],"functions":[{"name":"mdm_registration_tasks.native_work_scopes","search_path":"search_path=pg_catalog, pg_temp"},{"name":"mdm_registration_tasks.native_work_epoch","search_path":"search_path=pg_catalog, pg_temp"},{"name":"mdm_registration_tasks.native_work_relay_scopes","search_path":"search_path=pg_catalog, pg_temp"}],"external_relations":[],"verified_schemas":[]}"#;
+pub const WORK_ACCESS_CONTRACT: &str = r#"{"tables":[],"functions":[{"name":"mdm_registration_tasks.native_work_scopes","search_path":"search_path=pg_catalog, pg_temp"},{"name":"mdm_registration_tasks.native_work_epoch","search_path":"search_path=pg_catalog, pg_temp"},{"name":"mdm_registration_tasks.native_work_relay_scopes","search_path":"search_path=pg_catalog, pg_temp"}],"external_relations":[]}"#;

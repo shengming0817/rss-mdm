@@ -102,9 +102,9 @@ REVOKE ALL ON FUNCTION rss_transactional_messaging.read_dr(p_operation uuid, p_d
 
 REVOKE ALL ON FUNCTION rss_transactional_messaging.read_outbox_frame(data bytea, pos integer, tag integer) FROM PUBLIC;
 
-REVOKE ALL ON FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid, p_seq bigint, p_token uuid, p_lease_us bigint, p_disposition text, p_dr uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid, p_seq bigint, p_token uuid, p_lease_us bigint, p_disposition text, p_dr uuid, p_group text) FROM PUBLIC;
 
-GRANT ALL ON FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid, p_seq bigint, p_token uuid, p_lease_us bigint, p_disposition text, p_dr uuid) TO mdm_command_runtime,mdm_policy_runtime;
+GRANT ALL ON FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid, p_seq bigint, p_token uuid, p_lease_us bigint, p_disposition text, p_dr uuid, p_group text) TO mdm_command_runtime,mdm_policy_runtime;
 
 GRANT SELECT,INSERT,UPDATE ON TABLE rss_transactional_messaging.dr_members TO rss_tmsg_relay;
 

@@ -1,24 +1,17 @@
-//! Closed admission composed from capability-owned contracts.
+//! Read-only inspection of the tables, policies, views and functions used by the host.
 use serde_json::{Value, json};
 
-/// Verify a connection role and the union of its owners' exact privilege contracts.
-/// Additional relations, column privileges, functions or policies fail admission.
+/// The policy target identifies a role named in the installed RLS definition.
 pub async fn verify(
     connection: &mut sqlx::PgConnection,
-    role: &str,
+    policy_target: &str,
     contracts: &[&str],
 ) -> Result<bool, sqlx::Error> {
-    let mut merged =
-        json!({"tables":[],"functions":[],"external_relations":[],"verified_schemas":[]});
+    let mut merged = json!({"tables":[],"functions":[],"external_relations":[]});
     for contract in contracts {
         let value: Value = serde_json::from_str(contract)
             .map_err(|_| sqlx::Error::Protocol("invalid static access contract".into()))?;
-        for key in [
-            "tables",
-            "functions",
-            "external_relations",
-            "verified_schemas",
-        ] {
+        for key in ["tables", "functions", "external_relations"] {
             let entries = value[key]
                 .as_array()
                 .ok_or_else(|| sqlx::Error::Protocol("invalid static access contract".into()))?;
@@ -34,9 +27,14 @@ pub async fn verify(
     sqlx::query("SELECT set_config('search_path','pg_catalog',true)")
         .execute(&mut *connection)
         .await?;
-    sqlx::query_scalar(include_str!("access-admission.sql"))
-        .bind(role)
+    let rejected: Option<String> = sqlx::query_scalar(include_str!("access-admission.sql"))
+        .bind(policy_target)
         .bind(merged)
-        .fetch_one(connection)
-        .await
+        .fetch_optional(connection)
+        .await?;
+    if let Some(object) = rejected {
+        eprintln!("installed access contract rejected: {object}");
+        return Ok(false);
+    }
+    Ok(true)
 }

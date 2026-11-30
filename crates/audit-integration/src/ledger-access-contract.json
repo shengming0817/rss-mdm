@@ -3,16 +3,15 @@
   "functions": [
     {
       "name": "rss_ledger.prepare_append",
-      "search_path": "search_path=pg_catalog, rss_ledger"
+      "search_path": "search_path=pg_catalog, pg_temp"
     },
     {
       "name": "rss_ledger.insert_entries",
-      "search_path": "search_path=pg_catalog, rss_ledger"
+      "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],
   "external_relations": [
     "rss_ledger.heads",
     "rss_ledger.entries"
-  ],
-  "verified_schemas": []
+  ]
 }

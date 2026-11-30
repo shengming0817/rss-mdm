@@ -254,9 +254,9 @@ COMMIT;
 GRANT USAGE ON SCHEMA "###, $access_schema, " TO ", $resource_runtime, ",", $software_runtime, ",", $content_runtime, r###";
 "###),
                 admission: concat!(r###"-- Only authorization/fencing kernels; bodies come directly from their owner's installation SQL.
-WITH expected(signature,language,result,definer,returns_set,volatility,names,config,body,roles) AS (VALUES
- ('"###, $access_schema, ".operation_authority_valid_until(jsonb,text,text,bigint)', 'sql', 'bigint', true, false, 's', ARRAY['authority','product','requested','as_of']::text[], ARRAY['search_path=pg_catalog']::text[], $1::text, ARRAY['", $access_role, "','", $command_runtime, "','", $inventory_runtime, "','", $scope_runtime, "','", $policy_runtime, "','", $resource_runtime, "','", $software_runtime, "','", $content_runtime, "','", $telemetry_runtime, "','", $identity_runtime, "','", $owner, "','", $software_driver, r###"']::text[]),
- ('"###, $access_schema, ".operation_authority_valid(jsonb,text,text,bigint)', 'sql', 'boolean', true, false, 's', ARRAY['authority','product','requested','as_of']::text[], ARRAY['search_path=pg_catalog']::text[], $2::text, ARRAY['", $access_role, "','", $command_runtime, "','", $inventory_runtime, "','", $scope_runtime, "','", $policy_runtime, "','", $resource_runtime, "','", $software_runtime, "','", $content_runtime, "','", $telemetry_runtime, "','", $identity_runtime, "','", $owner, "','", $software_driver, r###"']::text[])
+WITH expected(signature,language,result,definer,returns_set,volatility,names,config,body) AS (VALUES
+ ('"###, $access_schema, r###".operation_authority_valid_until(jsonb,text,text,bigint)', 'sql', 'bigint', true, false, 's', ARRAY['authority','product','requested','as_of']::text[], ARRAY['search_path=pg_catalog']::text[], $1::text),
+ ('"###, $access_schema, r###".operation_authority_valid(jsonb,text,text,bigint)', 'sql', 'boolean', true, false, 's', ARRAY['authority','product','requested','as_of']::text[], ARRAY['search_path=pg_catalog']::text[], $2::text)
 )
 SELECT e.signature FROM expected e
 LEFT JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
@@ -269,7 +269,7 @@ WHERE p.oid IS NULL OR l.lanname<>e.language OR p.prorettype<>to_regtype(e.resul
  OR r.rolname<>'"###, $owner, r###"' OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
  OR pg_has_role(current_user,r.oid,'MEMBER')
  OR EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
- WHERE a.grantee=0 OR (a.grantee<>p.proowner AND (a.is_grantable OR a.privilege_type<>'EXECUTE' OR NOT pg_get_userbyid(a.grantee)=ANY(e.roles || $3::text[]))))
+ WHERE a.grantee=0 OR (a.grantee<>p.proowner AND (a.is_grantable OR a.privilege_type<>'EXECUTE')))
 ORDER BY e.signature LIMIT 1
 "###),
                 identity_management_authorize_1: concat!("SELECT EXISTS(SELECT 1 FROM ", $access_schema, ".authorization_initializations WHERE tenant_id=$1::uuid AND instance=$2::uuid AND principal=$3::uuid)"),
@@ -303,7 +303,7 @@ ORDER BY e.signature LIMIT 1
                 api_key_authenticate_key_2: concat!("SELECT authority_revision,credential_revision,extract(epoch FROM (to_timestamp(expires_at)-clock_timestamp()))::double precision AS remaining FROM ", $access_schema, ".api_keys WHERE tenant_id=$1::uuid AND instance=$2::uuid AND id=$3 AND secret_digest=$4 AND enabled AND NOT revoked AND (expires_at IS NULL OR to_timestamp(expires_at)>clock_timestamp())"),
                 tenancy_load_1: concat!("SELECT instance_id::text,management_tenant_id::text FROM ", $installation),
                 object_manifest: concat!(r###"{"tables":[""###, $access_schema, r###".api_keys",""###, $access_schema, r###".api_network_policy",""###, $access_schema, r###".authorization_initializations",""###, $access_schema, r###".authorization_operations",""###, $access_schema, r###".authorization_rules",""###, $access_schema, r###".user_groups"],"functions":[""###, $access_schema, r###".operation_authority_valid",""###, $access_schema, r###".operation_authority_valid_until"],"views":[]}"###),
-                access_contract: concat!(r###"{"tables":[{"###, $contract_table_20, r###","read_write":true,"updates":[],"delete_policy":null},{"###, $contract_table_21, r###","read_write":true,"updates":[],"delete_policy":null},{"###, $contract_table_22, r###","read_write":true,"updates":["revision","document"],"delete_policy":null},{"###, $contract_table_23, r###","read_write":true,"updates":["revision","document"],"delete_policy":null},{"###, $contract_table_24, r###","read_write":true,"updates":["revision","authority_revision","credential_revision","metadata","secret_digest","revoked"],"delete_policy":null},{"###, $contract_table_25, r###","read_write":true,"updates":["revision","networks"],"delete_policy":null}],"functions":[{"name":""###, $access_schema, r###".operation_authority_valid","search_path":"search_path=pg_catalog"},{"name":""###, $access_schema, r###".operation_authority_valid_until","search_path":"search_path=pg_catalog"}],"external_relations":[],"verified_schemas":[]}"###),
+                access_contract: concat!(r###"{"tables":[{"###, $contract_table_20, r###","delete_policy":null},{"###, $contract_table_21, r###","delete_policy":null},{"###, $contract_table_22, r###","delete_policy":null},{"###, $contract_table_23, r###","delete_policy":null},{"###, $contract_table_24, r###","delete_policy":null},{"###, $contract_table_25, r###","delete_policy":null}],"functions":[{"name":""###, $access_schema, r###".operation_authority_valid","search_path":"search_path=pg_catalog"},{"name":""###, $access_schema, r###".operation_authority_valid_until","search_path":"search_path=pg_catalog"}],"external_relations":[]}"###),
             };
         }
     };

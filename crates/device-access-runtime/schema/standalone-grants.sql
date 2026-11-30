@@ -7,5 +7,5 @@ GRANT SELECT ON rss_audit.records TO da_access,da_identity_runtime,da_identity_m
 GRANT EXECUTE ON FUNCTION rss_audit.append_batch(uuid,text[],text[],bigint[],bytea[],bigint[]) TO da_access,da_identity_runtime,da_identity_maintenance,da_identity_provisioning;
 GRANT USAGE ON SCHEMA rss_transactional_messaging TO da_access;
 GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO da_access;
-GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution(),rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb),rss_transactional_messaging.consumer_scope_domain(),rss_transactional_messaging.consumer_inbox_allowed(uuid,text,text),rss_transactional_messaging.projection_scope_matches(text,text) TO da_access;
+GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution(),rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO da_access;
 COMMIT;
