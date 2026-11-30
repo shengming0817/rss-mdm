@@ -47,6 +47,10 @@ done
 for name in database-password platform-password administrator-password; do openssl rand -hex 24 > "$name"; done
 ```
 
+首次安装时，`database.inventory`、`database.command`、`database.scope_group` 和 `database.asset_input` 分别配置 Inventory/Group 写入、命令、Scope 接收 Group 事件以及资产输入接收连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。四个连接使用同一产品数据库，Identity、Access 和其他独立服务沿用各自的凭据。
+
+Compose 部署通过 `MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置这四个名称。默认使用四个独立账号。需要共用时，把对应变量设为相同名称。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
+
 候选归档通过 `docker load -i server.oci.tar`、`docker load -i installer.oci.tar` 和 `docker load -i identity-ui.image.tar` 导入。按 candidate.json 的固定镜像选择设置环境；Compose 使用当前 Docker context，无宿主 socket 路径准备：
 
 ```sh

@@ -257,8 +257,7 @@ impl Config {
         if self.listen.ip().is_unspecified() || self.trusted_gateway.is_unspecified() {
             return Err(Error::Configuration(ConfigIssue::Listen));
         }
-        if !self.runtime_database.same_database(&self.access_database)
-        {
+        if !self.runtime_database.same_database(&self.access_database) {
             return Err(Error::Configuration(ConfigIssue::RuntimeDatabase));
         }
         let product = https_url(&self.product_origin)
@@ -272,8 +271,7 @@ impl Config {
         if instance.to_string() != self.identity.instance_id {
             return Err(Error::Configuration(ConfigIssue::Instance));
         }
-        if !self.identity.database.same_database(&self.access_database)
-        {
+        if !self.identity.database.same_database(&self.access_database) {
             return Err(Error::Configuration(ConfigIssue::IdentityDatabase));
         }
         self.native_protector()?;
@@ -282,12 +280,21 @@ impl Config {
         if tenant.is_nil() || tenant.to_string() != self.identity.management_tenant {
             return Err(Error::Configuration(ConfigIssue::Tenant));
         }
-        if [&self.command_database, &self.scope_group_database, &self.asset_input_database].iter().any(|db| !db.same_database(&self.access_database))
+        if [
+            &self.command_database,
+            &self.scope_group_database,
+            &self.asset_input_database,
+        ]
+        .iter()
+        .any(|db| !db.same_database(&self.access_database))
         {
             return Err(Error::Configuration(ConfigIssue::CommandStorage));
         }
         self.business_databases.validate(&self.access_database)?;
-        if !self.publication.database.same_database(&self.access_database)
+        if !self
+            .publication
+            .database
+            .same_database(&self.access_database)
             || self.publication.sources.len() > 16
         {
             return Err(Error::Configuration(ConfigIssue::Publication));

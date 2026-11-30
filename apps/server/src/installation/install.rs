@@ -51,7 +51,6 @@ pub struct DatabaseInput {
     pub command: Login,
     pub scope_group: Login,
     pub asset_input: Login,
-
 }
 impl DatabaseInput {
     // Installation grants only. Messaging domains and consumer groups are bound by the product.
@@ -64,14 +63,19 @@ impl DatabaseInput {
         ]
     }
 
-    pub(super) fn password_inputs(&self) -> Result<std::collections::BTreeMap<&str, Option<&Path>>> {
+    pub(super) fn password_inputs(
+        &self,
+    ) -> Result<std::collections::BTreeMap<&str, Option<&Path>>> {
         let mut inputs = std::collections::BTreeMap::from_iter(
             FIXED_LOGINS.iter().map(|&role| (role, None::<&Path>)),
         );
         for (_, login) in self.grants() {
             let user = login.user.as_str();
-            if user.is_empty() || user.len() > 63 || user.contains('\0')
-                || FIXED_LOGINS.contains(&user) || user == self.administrator.user
+            if user.is_empty()
+                || user.len() > 63
+                || user.contains('\0')
+                || FIXED_LOGINS.contains(&user)
+                || user == self.administrator.user
                 || self.grants().iter().any(|(role, _)| user == *role)
             {
                 return Err(Error::Input);
@@ -301,7 +305,13 @@ impl Input {
         Ok(())
     }
     pub(super) fn database(&self, role: &str) -> Result<crate::config::Database> {
-        if !FIXED_LOGINS.contains(&role) && !self.database.grants().iter().any(|(_, login)| login.user == role) {
+        if !FIXED_LOGINS.contains(&role)
+            && !self
+                .database
+                .grants()
+                .iter()
+                .any(|(_, login)| login.user == role)
+        {
             return Err(Error::Input);
         }
         Ok(crate::config::Database {

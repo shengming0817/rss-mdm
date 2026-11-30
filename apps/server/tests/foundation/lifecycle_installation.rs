@@ -180,7 +180,21 @@ struct Installed {
     address: SocketAddr,
     gateway: maintenance::Gateway,
 }
-async fn fresh(root: &Path, administrator: &crate::config::Database) -> Result<Installed> {
+const SPLIT: [&str; 4] = [
+    "installation_inventory",
+    "installation_command",
+    "installation_group",
+    "installation_asset",
+];
+
+#[path = "deployment_logins.rs"]
+mod deployment_logins;
+
+async fn fresh(
+    root: &Path,
+    administrator: &crate::config::Database,
+    logins: [&str; 4],
+) -> Result<Installed> {
     use crate::installation::install::{Input, install};
 
     let pg_root = administrator
@@ -206,8 +220,8 @@ async fn fresh(root: &Path, administrator: &crate::config::Database) -> Result<I
             "certificate_file":pg_root.join("server.crt"),"private_key_file":pg_root.join("server.key"),
             "trust_file":administrator.ca_file,"content_volume":root.join("content")},
         "database":{"name":"mdm_installation_proof","administrator":administrator,
-            "inventory":{"user":"installation_inventory"},"command":{"user":"installation_command"},
-            "scope_group":{"user":"installation_group"},"asset_input":{"user":"installation_asset"}},
+            "inventory":{"user":logins[0]},"command":{"user":logins[1]},
+            "scope_group":{"user":logins[2]},"asset_input":{"user":logins[3]}},
         "request_slots":32,"buffered_body_bytes":134217728,
         "external_calls":{"apns":{"total":8},"wns":{"total":8,"per_credential":3},"ade":8,"publication":{"total":8}},"device_concurrency":8,"planning_concurrency":8,"organization_name":"First organization","platform_login":"platform","administrator_login":"administrator",
         "platform_password_file":root.join("platform-password"),"administrator_password_file":root.join("administrator-password"),
@@ -277,7 +291,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         management,
         address,
         gateway,
-    } = fresh(&root, &administrator).await?;
+    } = fresh(&root, &administrator, SPLIT).await?;
     let management = management.as_str();
     let runtime_path = root.join("installation/runtime.json");
     let runtime_before = std::fs::read(&runtime_path)?;
@@ -318,6 +332,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         let mut business = Browser::new(address)?;
         business.login(&first.tenant_id.to_string(), "administrator", FIRST_PASSWORD).await?;
         business.defaults(&first.tenant_id.to_string()).await?;
+        deployment_logins::exercise(&mut business, first.tenant_id, &operator).await?;
         let (status, before) = business.call(Method::GET, "/readyz", None, None).await?;
         ensure!(matches!(status, 200 | 503) && before["observation"].is_object(), "original process observation unavailable: {status}: {before}");
         let operation = Uuid::new_v4();
@@ -377,7 +392,7 @@ pub(in crate::foundation_t2) async fn shared_telemetry() -> Result<()> {
     let admin = inputs.database("shared_telemetry", "postgres");
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let installed = Box::pin(fresh(&root, &admin)).await?;
+    let installed = Box::pin(fresh(&root, &admin, SPLIT)).await?;
     let original = maintenance::desired(&root, installed.first.host_id)?;
     let running = maintenance::Running::open(&original).await?;
     crate::installation::runtime_files::observe_installation(serde_json::from_value(

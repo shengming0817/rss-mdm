@@ -195,7 +195,6 @@ async fn verify_runtime_storage(connection: &mut sqlx::PgConnection) -> Result<(
     rss_mdm_authorization_service::verify_authority(
         rss_mdm_install_support::StorageProfile::Mdm,
         connection,
-
     )
     .await
     .map_err(storage_admission_error)?;

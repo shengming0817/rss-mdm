@@ -178,9 +178,7 @@ pub const fn group_reference_facts_sql(
     storage_profile::sql(profile).group_reference_facts
 }
 
-impl ScopeBinding {
-
-}
+impl ScopeBinding {}
 
 /// Current Scope schema.
 pub const fn install_sql(profile: rss_mdm_install_support::StorageProfile) -> &'static str {

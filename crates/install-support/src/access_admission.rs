@@ -7,16 +7,11 @@ pub async fn verify(
     policy_target: &str,
     contracts: &[&str],
 ) -> Result<bool, sqlx::Error> {
-    let mut merged =
-        json!({"tables":[],"functions":[],"external_relations":[]});
+    let mut merged = json!({"tables":[],"functions":[],"external_relations":[]});
     for contract in contracts {
         let value: Value = serde_json::from_str(contract)
             .map_err(|_| sqlx::Error::Protocol("invalid static access contract".into()))?;
-        for key in [
-            "tables",
-            "functions",
-            "external_relations",
-        ] {
+        for key in ["tables", "functions", "external_relations"] {
             let entries = value[key]
                 .as_array()
                 .ok_or_else(|| sqlx::Error::Protocol("invalid static access contract".into()))?;

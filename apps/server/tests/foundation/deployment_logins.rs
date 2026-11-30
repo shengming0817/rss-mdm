@@ -1,0 +1,183 @@
+//! First-install credentials are exercised through the running host and its two local consumers.
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "T2: ordinary installation and live local delivery with shared and partially shared credentials"]
+async fn shared_and_partially_shared_logins() -> Result<()> {
+    for (profile, logins) in [
+        ("installation_shared", ["deployment_writer"; 4]),
+        (
+            "installation_partial",
+            [
+                "deployment_writer",
+                "deployment_command",
+                "deployment_receiver",
+                "deployment_receiver",
+            ],
+        ),
+    ] {
+        let mut admin = Inputs::load()?.database(profile, "postgres");
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let installed = Box::pin(fresh(&root, &admin, logins))
+            .await
+            .context(profile)?;
+        admin.name = "mdm_installation_proof".into();
+        let operator = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(admin.options()?)
+            .await?;
+        sqlx::raw_sql("CREATE SCHEMA deployment_reports; CREATE TABLE deployment_reports.totals(day date, total bigint);
+            GRANT USAGE ON SCHEMA deployment_reports TO deployment_writer;
+            GRANT SELECT,INSERT ON deployment_reports.totals TO deployment_writer").execute(&operator).await?;
+        let runtime = maintenance::desired(&root, installed.first.host_id)?;
+        let running = Box::pin(maintenance::Running::open(&runtime))
+            .await
+            .context(profile)?;
+        let tenant = installed.first.tenant_id;
+        let mut business = Browser::new(installed.address)?;
+        business
+            .login(&tenant.to_string(), "administrator", FIRST_PASSWORD)
+            .await?;
+        exercise(&mut business, tenant, &operator)
+            .await
+            .context(profile)?;
+        let command: crate::config::Database =
+            serde_json::from_value(runtime["command_database"].clone())?;
+        verify_command_policy(&command, tenant).await?;
+        running.close().await?;
+        operator.close().await;
+    }
+    Ok(())
+}
+
+async fn verify_command_policy(db: &crate::config::Database, tenant: Uuid) -> Result<()> {
+    use sqlx::Connection;
+    let mut c = sqlx::PgConnection::connect_with(&db.options()?).await?;
+    let mut tx = c.begin().await?;
+    sqlx::query(
+        "SELECT set_config('rss.tenant_id',$1,true),set_config('rss.execution_epoch','1',true)",
+    )
+    .bind(tenant.to_string())
+    .execute(&mut *tx)
+    .await?;
+    let rejected = sqlx::query("INSERT INTO mdm_access.certificate_grants(tenant_id,id,operation_id,source,device,platform,spki,secret_digest,request_digest,state,expires_at)
+        VALUES ($1,$2,$3,'browser',$4,'windows',repeat('a',64),repeat('b',64),repeat('c',64),'pending',now()+interval '1 day')")
+        .bind(tenant).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(&mut *tx).await.unwrap_err();
+    let reason = rejected.as_database_error().context("database rejection")?;
+    ensure!(
+        reason.code().as_deref() == Some("42501")
+            && reason.message().contains("row-level security"),
+        "{reason}"
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
+pub(super) async fn exercise(
+    business: &mut Browser,
+    tenant: Uuid,
+    operator: &sqlx::PgPool,
+) -> Result<()> {
+    use rss_mdm_inventory::{FieldDefinition, FieldKey, Platform, Sensitivity, Source, ValueType};
+    let group = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let path = format!("/api/v1/tenants/{tenant}/groups/{group}");
+    let change = json!({"operationId":operation,"expectedRevision":0,"input":{"action":"create",
+        "presentation":{"name":"Installed group","description":""},"criteria":null,"assetContext":"endpoint"}});
+    for _ in 0..2 {
+        let (status, receipt) = business
+            .call(Method::POST, &path, Some(change.clone()), Some(operation))
+            .await?;
+        ensure!(
+            (200..300).contains(&status),
+            "group mutation: {status} {receipt}"
+        );
+    }
+    let key = "custom.installation.ready";
+    let field = FieldDefinition {
+        key: FieldKey::parse(key)?,
+        version: 1,
+        value_type: ValueType::Boolean,
+        nullable: false,
+        manual: false,
+        sources: [(Source::MdmWindows, 0)].into(),
+        platforms: [Platform::Windows].into(),
+        sensitivity: Sensitivity::Standard,
+        unit: None,
+        searchable: true,
+        item_key: None,
+        time_series: None,
+    };
+    let id = Uuid::new_v4();
+    let (status, receipt) = business.call(Method::PUT, &format!("/api/v1/tenants/{tenant}/asset-fields/{key}"),
+        Some(json!({"operationId":id,"expectedRevision":0,"input":{"action":"put","definition":field}})),Some(id)).await?;
+    ensure!(
+        (200..300).contains(&status),
+        "field mutation: {status} {receipt}"
+    );
+    tokio::time::timeout(Duration::from_secs(60),async {
+        loop {
+            let confirmed: (i64,i64)=sqlx::query_as("SELECT count(*) FILTER (WHERE i.consumer_group='mdm-scope-group-changes'
+                AND o.domain='mdm-group' AND o.message_id=$2 AND EXISTS(SELECT FROM mdm_scope.group_changes g WHERE g.tenant_id=o.tenant_id AND g.event_id=o.message_id AND g.group_id=$3)),
+                count(*) FILTER (WHERE i.consumer_group='mdm-asset-inputs' AND o.domain='mdm-assets'
+                AND EXISTS(SELECT FROM mdm.asset_changes a WHERE a.tenant_id=o.tenant_id AND a.kind='catalog' AND a.identity->>'fact'=$4
+                AND o.message_id='asset.changed.v1:'||a.source_epoch::text||':'||a.revision::text))
+                FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id)
+                WHERE o.tenant_id=$1 AND o.status='published' AND i.disposition='succeeded' AND o.fingerprint=i.fingerprint")
+                .bind(tenant).bind(format!("group.changed.v1:{operation}")).bind(group).bind(key).fetch_one(operator).await?;
+            if confirmed == (1,1) { return Ok::<_,anyhow::Error>(()) }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.context("matching group and asset delivery receipts")??;
+    account_directory(business, tenant).await
+}
+
+async fn account_directory(business: &mut Browser, tenant: Uuid) -> Result<()> {
+    let accounts = format!("/api/v1/identity/tenants/{tenant}/accounts");
+    let (status, created) = business
+        .call(
+            Method::POST,
+            &accounts,
+            Some(json!({"login":"directory-reader","password":FIRST_PASSWORD})),
+            None,
+        )
+        .await?;
+    ensure!(status == 201, "create directory account: {created}");
+    let (status, first) = business
+        .call(Method::GET, &format!("{accounts}?limit=1"), None, None)
+        .await?;
+    ensure!(
+        status == 200
+            && first["accounts"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1),
+        "first page: {first}"
+    );
+    let cursor = first["nextCursor"].as_str().context("first page cursor")?;
+    let (status, next) = business
+        .call(
+            Method::GET,
+            &format!("{accounts}?limit=1&cursor={cursor}"),
+            None,
+            None,
+        )
+        .await?;
+    ensure!(
+        status == 200
+            && next["accounts"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1)
+            && first["accounts"] != next["accounts"],
+        "next page: {next}"
+    );
+    let mut restricted = Browser::new(business.address)?;
+    restricted
+        .login(&tenant.to_string(), "directory-reader", FIRST_PASSWORD)
+        .await?;
+    let (status, denied) = restricted
+        .call(Method::GET, &format!("{accounts}?limit=1"), None, None)
+        .await?;
+    ensure!(status == 403, "directory authorization: {status} {denied}");
+    Ok(())
+}

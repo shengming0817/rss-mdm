@@ -149,8 +149,8 @@ async fn grant_local_consumer(
         _ => return Ok(()),
     };
     rss_transactional_messaging_postgres::grant_consumer(tx, role)
-    .await
-    .map_err(|_| MigrationError::at(name, "local consumer grant"))
+        .await
+        .map_err(|_| MigrationError::at(name, "local consumer grant"))
 }
 
 /// The product receipt is immutable to runtime roles; it is not a live schema snapshot.
@@ -314,10 +314,12 @@ async fn verify_installation(
                 "management tenant binding mismatch".into(),
             ));
         }
-        rss_audit_postgres::validate_structure(&mut tx).await.map_err(|error| {
-            tracing::error!(%error, "Audit installation structure rejected");
-            sqlx::Error::Protocol("Audit installation structure".into())
-        })?;
+        rss_audit_postgres::validate_structure(&mut tx)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "Audit installation structure rejected");
+                sqlx::Error::Protocol("Audit installation structure".into())
+            })?;
         verify_profiles(&mut tx, instance).await?;
         tx.rollback().await
     }

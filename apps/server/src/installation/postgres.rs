@@ -1,9 +1,6 @@
 //! One-time restricted role preparation, owned by the deployment operator.
 //! ref: PostgreSQL CREATE ROLE/CREATE DATABASE; sqlx 0.9.0 src/sql_str.rs.
-use super::{
-    Error, Result,
-    install::Input,
-};
+use super::{Error, Result, install::Input};
 use sqlx::Connection;
 use std::collections::BTreeMap;
 
@@ -136,11 +133,17 @@ async fn prepare_roles(input: &Input, tag: &str, secrets: &str) -> Result<()> {
         }
         // These roles are new installation-owned logins. CREATE and all grants share the
         // reservation transaction, so an existing unrelated role is never adopted or altered.
-        let grants: BTreeMap<_, _> = input.database.grants().into_iter()
-            .map(|(role, login)| (role, login.user.as_str())).collect();
+        let grants: BTreeMap<_, _> = input
+            .database
+            .grants()
+            .into_iter()
+            .map(|(role, login)| (role, login.user.as_str()))
+            .collect();
         sqlx::query("SELECT set_config('rss.installation.grants',$1,true)")
             .bind(serde_json::to_string(&grants).map_err(|_| Error::Input)?)
-            .execute(&mut *tx).await.map_err(|_| Error::Storage)?;
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?;
         sqlx::raw_sql(r#"GRANT rss_tmsg_relay TO da_owner;
 DO $profiles$
 DECLARE role_name text; secret text; entry record;

@@ -43,8 +43,12 @@ impl Service {
             eprintln!("tenant administration admission rejected: {stage}");
             Error::Configuration(ConfigIssue::IdentityConfiguration)
         };
-        if !options.registry_database.same_database(&config.access_database)
-            || !options.provisioning_database.same_database(&config.access_database)
+        if !options
+            .registry_database
+            .same_database(&config.access_database)
+            || !options
+                .provisioning_database
+                .same_database(&config.access_database)
         {
             return Err(invalid("database coordinates"));
         }

@@ -52,8 +52,7 @@ impl Databases {
             &self.scheduler,
             &self.wns,
         ] {
-            if !database.same_database(base)
-            {
+            if !database.same_database(base) {
                 return Err(Error::Configuration(ConfigIssue::BusinessDatabase));
             }
         }
@@ -87,8 +86,9 @@ impl OwnerRuntime {
         )
         .with_pool_limits(0, connections);
         let runtime = Arc::new(
-            PgRuntime::connect(pg, crate::lifecycle::RuntimeTimer, binding.storage()).await
-            .map_err(|_| Error::Unavailable(Failure::Database))?,
+            PgRuntime::connect(pg, crate::lifecycle::RuntimeTimer, binding.storage())
+                .await
+                .map_err(|_| Error::Unavailable(Failure::Database))?,
         );
         acquire(Resource::new(runtime.clone(), name));
         let budget = rss_mdm_audit_integration::budget::AuditBudget::new(Duration::from_secs(5));
