@@ -1,4 +1,4 @@
-//! This owner checks Group schema and effective privileges; RSS checks its own schema.
+//! This owner verifies the Group schema and its trusted functions.
 use crate::storage::StorageFault;
 use rss_transactional_messaging_postgres::{PgError, PgTransaction};
 pub(crate) async fn verify(tx: &mut PgTransaction<'_>) -> Result<(), PgError> {
@@ -59,23 +59,6 @@ async fn verify_functions(tx: &mut PgTransaction<'_>) -> Result<Option<String>, 
         })
         .await?;
     Ok(rejected)
-}
-
-pub(crate) async fn verify_sources(tx: &mut PgTransaction<'_>) -> Result<(), PgError> {
-    let accepted = tx
-        .with_connection(|c| {
-            Box::pin(async move {
-                sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
-                    .fetch_one(c)
-                    .await
-            })
-        })
-        .await?;
-    if accepted && verify_functions(tx).await?.is_none() {
-        Ok(())
-    } else {
-        Err(StorageFault::Contract.error())
-    }
 }
 
 fn scope_body(declaration: &str) -> &'static str {

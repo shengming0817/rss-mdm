@@ -171,6 +171,31 @@ async fn account_directory(business: &mut Browser, tenant: Uuid) -> Result<()> {
             && first["accounts"] != next["accounts"],
         "next page: {next}"
     );
+    // An unlinked provider has no department snapshot for these local accounts.
+    let provider = Uuid::new_v4();
+    let projection = format!(
+        "{accounts}?source={provider}&fields=principalId,departmentStatus,departmentSnapshot&limit=1"
+    );
+    let (status, department) = business.call(Method::GET, &projection, None, None).await?;
+    let account = &department["accounts"][0];
+    ensure!(
+        status == 200
+            && account["departmentStatus"] == "missing"
+            && account.get("departmentSnapshot") == Some(&Value::Null),
+        "department projection: {status} {department}"
+    );
+    let (status, available) = business
+        .call(
+            Method::GET,
+            &format!("{projection}&filter=departmentStatus%3D%3Davailable"),
+            None,
+            None,
+        )
+        .await?;
+    ensure!(
+        status == 200 && available["accounts"] == json!([]),
+        "department filter: {status} {available}"
+    );
     let mut restricted = Browser::new(business.address)?;
     restricted
         .login(&tenant.to_string(), "directory-reader", FIRST_PASSWORD)
