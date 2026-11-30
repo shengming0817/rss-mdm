@@ -263,9 +263,9 @@ Identity callback 固定 `/api/v1/identity/oidc/callback`，其它 API 保留后
 
 Audit 与 Ledger 的组件 SQL 分别由 `mdm_audit_owner`、`mdm_ledger_owner` 安装，两个 owner 均为 NOLOGIN、NOSUPERUSER、NOBYPASSRLS。管理员须对目标数据库执行 `audit-roles.sql` 中的 CREATE 授权。实际业务运行角色只取得组件表 SELECT 和固定追加函数 EXECUTE；业务状态、操作回执与最终审计共同提交。Plain 默认安装不创建 Ledger schema，显式 Ledger 才安装和授予其能力。
 
-`migrate` 分别使用 `mdm_owner` 和 `da_owner` 安装各自数据；`initialize` / `recover-password` 使用 mdm_identity_maintenance；`initialize-authorization` 配置显式指定 `profile:"mdm"`，使用 mdm_access 初始化宿主唯一授权来源；`serve` 只使用对应运行角色。安装会检查实际业务及 Identity runtime/maintenance/provisioning 权限，脚本成功不代表角色准入成功。
+`migrate` 分别使用 `mdm_owner` 和 `da_owner` 安装各自数据；`initialize` / `recover-password` 使用 mdm_identity_maintenance；`initialize-authorization` 配置显式指定 `profile:"mdm"`，使用 mdm_access 初始化宿主唯一授权来源；`serve` 只使用对应运行角色。安装会检查产品业务接缝的权限，以及 Identity 的存储身份、结构和部署角色安全属性。Identity 业务授权由 PostgreSQL 在实际操作时核验；存储核验成功不证明主体共享、建账或维护操作已获授权。部署方须为实际登录授予对应操作所需的权限。
 
-新安装输入含 `database`（`mdm_owner`）、`device_access_database`（`da_owner`）和 `installation`；installation 只固定 instance_id、target、lineage 和 audit_mode（plain 或 ledger，与运行配置 audit.mode 一致）。安装创建唯一保留管理租户及 epoch=1，不创建账户、密码或权限；重放只核稳定安装身份、保留管理租户绑定、完整当前 schema 和运行权限，不比较租户全集，不改租户 epoch。安装按 audit mode 授予实际业务与 Identity 写角色权限，模式不能随重放改变。
+新安装输入含 `database`（`mdm_owner`）、`device_access_database`（`da_owner`）和 `installation`；installation 只固定 instance_id、target、lineage 和 audit_mode（plain 或 ledger，与运行配置 audit.mode 一致）。安装创建唯一保留管理租户及 epoch=1，不创建账户、密码或权限；重放只核稳定安装身份、保留管理租户绑定、完整当前 schema、产品运行权限及 Identity 存储准入条件，不比较租户全集，不改租户 epoch。安装按 audit mode 授予实际业务与 Identity 写角色权限，模式不能随重放改变。
 
 新增租户统一使用平台会话调用 `POST /api/v1/tenant-administration/provisionings`，包含 `name`、`administratorLogin`、`administratorPassword`，并提供 UUID `Idempotency-Key`。返回可查询开通回执；202 表示管理员或宿主阶段尚未完成，不能解释为租户已启用。旧裸创建 HTTP 入口与 `tenant-create` 命令已移除。元数据维护、查询和追加管理员保留独立用途。
 

@@ -26,21 +26,30 @@ pub const TRANSACTION_BUDGET: Duration = Duration::from_secs(6);
 pub fn deadline() -> rss_transactional_messaging::policy::OperationDeadline {
     rss_transactional_messaging::policy::OperationDeadline::from_remaining(TRANSACTION_BUDGET)
 }
+#[derive(Clone, Copy)]
+enum ProviderFailure {
+    Request,
+    Relay,
+}
+impl ProviderFailure {
+    fn classify(self, kind: rss_transactional_messaging::error::MessagingErrorKind) -> Failure {
+        use rss_transactional_messaging::error::MessagingErrorKind as K;
+        match kind {
+            K::OwnershipLost | K::Conflict => Failure::Conflict,
+            K::Permanent | K::Invariant if matches!(self, Self::Request) => Failure::Invariant,
+            _ => Failure::Storage,
+        }
+    }
+}
 pub struct Transaction<F>(PhantomData<F>);
 impl<F: CommandFault> Transaction<F> {
     pub fn rejection(error: F, failure: &Mutex<Option<F::Error>>) -> PgError {
+        Self::reject(error, failure, ProviderFailure::Request)
+    }
+    fn reject(error: F, failure: &Mutex<Option<F::Error>>, mode: ProviderFailure) -> PgError {
         let (reason, db) = match error.into_rejection() {
             Rejection::Request(e) => (e, sqlx::Error::Protocol("request rejected".into()).into()),
-            Rejection::Storage(e) => {
-                use rss_transactional_messaging::error::MessagingErrorKind;
-                let reason = match e.kind() {
-                    MessagingErrorKind::OwnershipLost | MessagingErrorKind::Conflict => {
-                        Failure::Conflict.into()
-                    }
-                    _ => Failure::Storage.into(),
-                };
-                (reason, e)
-            }
+            Rejection::Storage(e) => (mode.classify(e.kind()).into(), e),
             Rejection::Sql(e) => {
                 let reason = if e
                     .as_database_error()
@@ -89,12 +98,12 @@ impl<F: CommandFault> Transaction<F> {
         Op: for<'c> FnOnce(&'c mut C, &'c mut PgTransaction<'_>) -> BoxFuture<'c, Result<R, F>>
             + Send,
     {
-        Self::run_attempt(
+        Self::execute(
             audit_store,
             runtime,
             binding,
             audit,
-            deadline(),
+            (deadline(), ProviderFailure::Request),
             context,
             operation,
         )
@@ -122,6 +131,34 @@ impl<F: CommandFault> Transaction<F> {
         Op: for<'c> FnOnce(&'c mut C, &'c mut PgTransaction<'_>) -> BoxFuture<'c, Result<R, F>>
             + Send,
     {
+        Self::execute(
+            audit_store,
+            runtime,
+            binding,
+            audit,
+            (budget, ProviderFailure::Relay),
+            context,
+            operation,
+        )
+        .await
+    }
+    async fn execute<C: Send, R: Send, Op>(
+        audit_store: &crate::AuditStore,
+        runtime: &PgRuntime,
+        binding: ExecutionBinding,
+        audit: &RequestAudit,
+        options: (
+            rss_transactional_messaging::policy::OperationDeadline,
+            ProviderFailure,
+        ),
+        context: C,
+        operation: Op,
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<R, F::Error>
+    where
+        Op: for<'c> FnOnce(&'c mut C, &'c mut PgTransaction<'_>) -> BoxFuture<'c, Result<R, F>>
+            + Send,
+    {
+        let (budget, mode) = options;
         let failure = Mutex::new(None);
         let attempt = runtime
             .local_tx_with_context(
@@ -132,7 +169,7 @@ impl<F: CommandFault> Transaction<F> {
                     Box::pin(async move {
                         let (audit_store, context, operation, audit, failure) = state;
                         if let Err(error) = audit_store.bind_in(tx).await {
-                            return Err(Self::rejection(F::from(error), failure));
+                            return Err(Self::reject(F::from(error), failure, mode));
                         }
                         let f = operation.take().expect("one callback");
                         match f(context, tx).await {
@@ -140,7 +177,7 @@ impl<F: CommandFault> Transaction<F> {
                                 audit.mark_commit_started();
                                 Ok(v)
                             }
-                            Err(e) => Err(Self::rejection(e, failure)),
+                            Err(e) => Err(Self::reject(e, failure, mode)),
                         }
                     })
                 },
@@ -208,5 +245,60 @@ impl<F: CommandFault> Transaction<F> {
             |_| Err(Failure::Storage.into()),
             |_| Err(Failure::Conflict.into()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    enum Fault {
+        Provider(PgError),
+        Business,
+    }
+    impl From<crate::Error> for Fault {
+        fn from(_: crate::Error) -> Self {
+            Self::Business
+        }
+    }
+    impl CommandFault for Fault {
+        type Error = Failure;
+        fn into_rejection(self) -> Rejection<Failure> {
+            match self {
+                Self::Provider(e) => Rejection::Storage(e),
+                Self::Business => Rejection::Request(Failure::Invariant),
+            }
+        }
+    }
+    #[test]
+    fn request_invariant_is_preserved_without_authorizing_relay_dead_letter() {
+        use rss_transactional_messaging::error::MessagingErrorKind as K;
+        for kind in [K::Permanent, K::Invariant] {
+            let error = || {
+                Fault::Provider(PgError::classified(
+                    kind,
+                    std::io::Error::other("provider test"),
+                ))
+            };
+            let request = Mutex::new(None);
+            let original = Transaction::<Fault>::rejection(error(), &request);
+            assert_eq!(original.kind(), kind);
+            assert!(matches!(
+                request.into_inner().unwrap(),
+                Some(Failure::Invariant)
+            ));
+            let relay = Mutex::new(None);
+            let original = Transaction::<Fault>::reject(error(), &relay, ProviderFailure::Relay);
+            assert_eq!(original.kind(), kind);
+            assert!(matches!(
+                relay.into_inner().unwrap(),
+                Some(Failure::Storage)
+            ));
+        }
+        let business = Mutex::new(None);
+        let _ = Transaction::<Fault>::reject(Fault::Business, &business, ProviderFailure::Relay);
+        assert!(matches!(
+            business.into_inner().unwrap(),
+            Some(Failure::Invariant)
+        ));
     }
 }
