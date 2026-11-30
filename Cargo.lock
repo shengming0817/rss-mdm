@@ -5362,6 +5362,7 @@ dependencies = [
  "rss-request-context",
  "rss-transactional-messaging",
  "rss-transactional-messaging-postgres",
+ "rss-transactional-messaging-runtime",
  "sqlx",
  "tokio",
  "tokio-util",

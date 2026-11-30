@@ -128,3 +128,49 @@ pub async fn verify(
     }
     probe.published();
 }
+
+/// Consume the RSS runtime's whole batch; only confirmed no-effect transient failures retry.
+pub fn runtime_failure<R>(
+    failures: rss_transactional_messaging_runtime::relay::RelayFailures<R>,
+) -> crate::Failure<rss_transactional_messaging_runtime::relay::RelayFailures<R>> {
+    use rss_transactional_messaging::error::MessagingErrorKind as K;
+    use rss_transactional_messaging_runtime::relay::RelayFailureKind as F;
+    let transient = |kind| matches!(kind, K::Transient | K::DeadlineElapsed);
+    let retry = failures
+        .failures()
+        .iter()
+        .all(|failure| match failure.outcome() {
+            F::Preparation(e) => transient(e.kind()),
+            F::Transaction(e) => e.as_attempt().fold(
+                |_| false,
+                |e| transient(e.kind()),
+                |e| transient(e.kind()),
+                |_| false,
+                |_| false,
+                |_| false,
+            ),
+            F::RejectedCommitted(_) | F::Unobserved(_) => false,
+        });
+    for failure in failures.failures() {
+        eprintln!(
+            "relay operation={:?} outcome={:?}",
+            failure.operation(),
+            failure.outcome()
+        );
+        for message in failure.evidence().messages() {
+            eprintln!(
+                "relay tenant={} epoch={} domain={} message={} fingerprint={:?}",
+                message.binding.tenant(),
+                message.binding.epoch().get(),
+                message.domain.as_str(),
+                message.id.as_str(),
+                message.fingerprint
+            );
+        }
+    }
+    if retry {
+        crate::Failure::Retry
+    } else {
+        crate::Failure::Fatal(failures)
+    }
+}

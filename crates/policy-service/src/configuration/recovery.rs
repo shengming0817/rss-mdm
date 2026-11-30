@@ -253,6 +253,7 @@ impl Transactions {
                 rss_transactional_messaging::outbox::OutboxFailure::new(
                     rss_transactional_messaging::error::MessagingError::new(
                         rss_transactional_messaging::error::MessagingErrorKind::Transient,
+                        Error::Unavailable(Failure::PolicyStorage),
                     ),
                     Vec::new(),
                 ),

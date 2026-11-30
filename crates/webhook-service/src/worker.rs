@@ -179,11 +179,22 @@ where
         emitter,
         token,
     };
-    tokio::join!(
+    let (source, delivery) = tokio::join!(
         lanes.drive(events::SOURCE_DOMAIN, source, fanout, 2),
         lanes.drive(events::DELIVERY_DOMAIN, delivery, publisher, 4)
     );
-    Ok(())
+    let failures: Vec<_> = [source, delivery]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(MessagingError::new(
+            rss_transactional_messaging::error::MessagingErrorKind::Transient,
+            LaneFailures(failures),
+        ))
+    }
 }
 
 struct RelayLanes<T, E> {
@@ -201,38 +212,47 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
         store: Arc<PgOutboxStore<P::Receipt>>,
         publisher: Arc<P>,
         capacity: usize,
-    ) where
+    ) -> Result<
+        (),
+        rss_transactional_messaging_runtime::relay::RelayFailures<
+            rss_transactional_messaging_postgres::PgOutboxRecovery,
+        >,
+    >
+    where
         P: Publisher<Vec<u8>> + 'static,
         P::Receipt: 'static,
     {
         let idle = Duration::from_millis(500);
         let notify = tokio::sync::Notify::new();
-        rss_mdm_work_page::run(
+        let result = rss_mdm_work_page::run_fallible(
             NonZeroUsize::new(capacity).expect("relay capacity"),
             idle,
             &self.token,
             &notify,
-            |after: Option<(Uuid, i64, usize)>| async move {
-                let bindings: Vec<(Uuid, i64)> = sqlx::query_as(
-                    "SELECT tenant_id,expected_epoch FROM mdm_webhook.work_scopes($1,$2,$3)",
-                )
-                .bind(domain)
-                .bind(after.map(|v| v.0))
-                .bind(after.map(|v| v.1))
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|_| eprintln!("webhook discovery failed for {domain}"))?;
-                // Independent RSS claims share the lane budget. Keep at least one slot
-                // for a newly arriving tenant even if all this binding’s HTTP calls stall.
-                let per_binding = capacity.saturating_sub(1).max(1);
-                Ok(bindings
-                    .into_iter()
-                    .flat_map(|(tenant, epoch)| {
-                        (0..per_binding).map(move |slot| (tenant, epoch, slot))
-                    })
-                    .collect())
-            },
-            |(tenant, epoch, _)| {
+            (
+                std::convert::identity,
+                |after: Option<(Uuid, i64, usize)>| async move {
+                    let bindings: Vec<(Uuid, i64)> = sqlx::query_as(
+                        "SELECT tenant_id,expected_epoch FROM mdm_webhook.work_scopes($1,$2,$3)",
+                    )
+                    .bind(domain)
+                    .bind(after.map(|v| v.0))
+                    .bind(after.map(|v| v.1))
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|_| rss_mdm_work_page::Failure::Retry)?;
+                    // Independent RSS claims share the lane budget. Keep at least one slot
+                    // for a newly arriving tenant even if all this binding’s HTTP calls stall.
+                    let per_binding = capacity.saturating_sub(1).max(1);
+                    Ok(bindings
+                        .into_iter()
+                        .flat_map(|(tenant, epoch)| {
+                            (0..per_binding).map(move |slot| (tenant, epoch, slot))
+                        })
+                        .collect())
+                },
+            ),
+            |(tenant, epoch, _), _admission| {
                 let (store, publisher, timer, emitter) = (
                     store.clone(),
                     publisher.clone(),
@@ -242,9 +262,9 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                 let storage = self.storage;
                 async move {
                     let tenant = rss_request_context::TenantId::parse(&tenant.to_string())
-                        .map_err(|_| ())?;
-                    let epoch =
-                        rss_transactional_messaging::fence::Epoch::new(epoch).map_err(|_| ())?;
+                        .map_err(|_| rss_mdm_work_page::Failure::Retry)?;
+                    let epoch = rss_transactional_messaging::fence::Epoch::new(epoch)
+                        .map_err(|_| rss_mdm_work_page::Failure::Retry)?;
                     let binding = rss_transactional_messaging::fence::ExecutionBinding::new(
                         storage, tenant, epoch,
                     );
@@ -257,7 +277,7 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                         NonZeroUsize::MIN,
                     )
                     .await
-                    .map_err(|_| ())?;
+                    .map_err(rss_mdm_work_page::relay::runtime_failure)?;
                     Ok(if report.published() > 0 {
                         Duration::ZERO
                     } else {
@@ -268,6 +288,10 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
             |_| {},
         )
         .await;
+        if result.is_err() {
+            self.token.cancel();
+        }
+        result
     }
 }
 pub(crate) async fn delivery_execution(
@@ -300,3 +324,13 @@ impl<T: ExecutionTimer> ExecutionTimer for Timer<T> {
         self.0.sleep_until(d).await
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("webhook relay failed in {} lanes", .0.len())]
+struct LaneFailures(
+    Vec<
+        rss_transactional_messaging_runtime::relay::RelayFailures<
+            rss_transactional_messaging_postgres::PgOutboxRecovery,
+        >,
+    >,
+);

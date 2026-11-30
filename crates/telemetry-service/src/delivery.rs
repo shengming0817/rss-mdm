@@ -327,7 +327,7 @@ impl Service {
         self: Arc<Self>,
         relay_runtime: Arc<rss_transactional_messaging_postgres::PgRuntime>,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<(), Error> {
+    ) -> Result<(), rss_runtime::ShutdownError> {
         struct Running(Arc<Service>);
         impl Drop for Running {
             fn drop(&mut self) {
@@ -345,29 +345,34 @@ impl Service {
             crate::RELAY_STAGE,
             crate::RELAY_STAGE,
         )
-        .map_err(|_| Error::Invalid)?;
+        .map_err(rss_runtime::ShutdownError::new)?;
         let store = Arc::new(
             PgOutboxStore::<Published>::new(
                 relay_runtime,
-                MessagingDomain::parse(DOMAIN).map_err(|_| Error::Invalid)?,
+                MessagingDomain::parse(DOMAIN).map_err(rss_runtime::ShutdownError::new)?,
                 budget,
             )
-            .map_err(|_| Error::Storage)?,
+            .map_err(rss_runtime::ShutdownError::new)?,
         );
-        tokio::join!(
+        let (result, ()) = tokio::join!(
             self.relay_scopes(store, &cancel),
             self.maintain_scopes(&cancel)
         );
-        Ok(())
+        result.map_err(rss_runtime::ShutdownError::new)
     }
 
     async fn relay_scopes(
         self: &Arc<Self>,
         store: Arc<PgOutboxStore<Published>>,
         stop: &tokio_util::sync::CancellationToken,
-    ) {
+    ) -> Result<
+        (),
+        rss_transactional_messaging_runtime::relay::RelayFailures<
+            rss_transactional_messaging_postgres::PgOutboxRecovery,
+        >,
+    > {
         let idle = Duration::from_millis(500);
-        rss_mdm_work_page::run_grouped(
+        let result = rss_mdm_work_page::run_fallible(
             NonZeroUsize::new(crate::RELAY_CONCURRENCY as usize).unwrap(),
             idle,
             stop,
@@ -385,13 +390,14 @@ impl Service {
                                 })
                                 .collect::<Vec<_>>()
                         })
-                        .map_err(|_| eprintln!("telemetry relay discovery unconfirmed"))
+                        .map_err(|_| rss_mdm_work_page::Failure::Retry)
                 },
             ),
             |RelayScope {
                  id: (tenant, epoch),
                  probe,
-             }| {
+             },
+             _admission| {
                 let owner = self.clone();
                 let store = store.clone();
                 let stop = stop.clone();
@@ -399,7 +405,9 @@ impl Service {
                     if stop.is_cancelled() {
                         return Ok(idle);
                     }
-                    let binding = owner.work_binding(tenant, epoch).map_err(|_| ())?;
+                    let binding = owner
+                        .work_binding(tenant, epoch)
+                        .map_err(|_| rss_mdm_work_page::Failure::Retry)?;
                     if probe && owner.qualify_reader(binding).await.is_err() {
                         eprintln!("telemetry selection qualification unconfirmed");
                     }
@@ -415,7 +423,7 @@ impl Service {
                         NonZeroUsize::MIN,
                     )
                     .await
-                    .map_err(|_| eprintln!("telemetry relay unconfirmed"))?;
+                    .map_err(rss_mdm_work_page::relay::runtime_failure)?;
                     Ok(if report.claimed() > 0 {
                         Duration::ZERO
                     } else {
@@ -426,6 +434,10 @@ impl Service {
             |_| {},
         )
         .await;
+        if result.is_err() {
+            stop.cancel();
+        }
+        result
     }
 
     async fn maintain_scopes(self: &Arc<Self>, stop: &tokio_util::sync::CancellationToken) {

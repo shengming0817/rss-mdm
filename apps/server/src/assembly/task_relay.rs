@@ -48,7 +48,17 @@ impl Relay {
     ) where
         E: std::error::Error + Send + Sync + 'static,
         P: Future<Output = Result<Vec<Key>, E>>,
-        B: Future<Output = Result<usize, ()>> + Send + 'static,
+        B: Future<
+                Output = Result<
+                    usize,
+                    Arc<
+                        rss_transactional_messaging::transaction::LocalTxFailure<
+                            rss_transactional_messaging::outbox::OutboxFailure,
+                        >,
+                    >,
+                >,
+            > + Send
+            + 'static,
     {
         let notify = Arc::new(Notify::new());
         self.owners
@@ -56,7 +66,7 @@ impl Relay {
             .expect("owner notifications")
             .push(notify.clone());
         let batch = Arc::new(batch);
-        rss_mdm_work_page::run_partitioned(
+        let result: Result<(), rss_runtime::ShutdownError> = rss_mdm_work_page::run_partitioned(
             (self.capacity.total(), self.capacity.batches_per_binding()),
             IDLE,
             &self.stop,
@@ -66,13 +76,14 @@ impl Relay {
                 |after| {
                     let query = page(after);
                     async move {
-                        query.await.map_err(|error| {
+                        query.await.map_err(|_error| {
                             let event = serde_json::json!({
                                 "event": "command_relay_discovery_failed",
                                 "owner": name,
-                                "reason": error.to_string()
+                                "reason": "unavailable"
                             });
                             eprintln!("{event}");
+                            rss_mdm_work_page::Failure::Retry
                         })
                     }
                 },
@@ -86,8 +97,8 @@ impl Relay {
                     let tenant = rss_request_context::TenantId::parse(&key.0.to_string())
                         .expect("UUID tenant");
                     let epoch = Epoch::new(key.1).map_err(|error| {
-                        let _ = relay.failure.set(rss_runtime::ShutdownError::new(error));
-                        relay.stop.cancel();
+                        eprintln!("command relay invalid epoch for owner {name}: {error}");
+                        rss_mdm_work_page::Failure::Retry
                     })?;
                     let binding = ExecutionBinding::new(relay.storage, tenant, epoch);
                     if relay.stop.is_cancelled() {
@@ -96,86 +107,59 @@ impl Relay {
                     batch(binding, slots)
                         .await
                         .map(|count| if count > 0 { Duration::ZERO } else { IDLE })
+                        .or_else(|failure| {
+                            use rss_transactional_messaging::error::MessagingErrorKind as K;
+                            let retry = failure.as_attempt().fold(
+                                |_| false,
+                                |e| matches!(e.kind(), K::Transient | K::DeadlineElapsed),
+                                |e| matches!(e.kind(), K::Transient | K::DeadlineElapsed),
+                                |_| false,
+                                |_| false,
+                                |_| false,
+                            );
+                            if retry {
+                                Err(rss_mdm_work_page::Failure::Retry)
+                            } else {
+                                Ok(IDLE)
+                            }
+                        })
                 }
             },
             |_| {},
         )
         .await;
-    }
-}
-
-/// An admitted slot can check one failed message before claiming more work.
-/// An unavailable or uncertain read preserves the original failure.
-pub(crate) async fn verify_publication(
-    binding: ExecutionBinding,
-    probe: Option<(
-        rss_mdm_recovery_observation::RelayCheck<'_>,
-        &rss_transactional_messaging_postgres::PgRuntime,
-        &rss_transactional_messaging_postgres::PgOutboxStore<()>,
-    )>,
-) {
-    let Some((probe, runtime, store)) = probe else {
-        return;
-    };
-    let published = runtime
-        .local_tx_with_context(
-            binding,
-            rss_transactional_messaging::policy::OperationDeadline::from_remaining(
-                Duration::from_secs(1),
-            ),
-            (store, &probe.message),
-            |(store, message), tx| {
-                Box::pin(async move {
-                    store
-                        .writer()
-                        .is_published(tx, &message.domain, &message.id, message.fingerprint)
-                        .await
-                })
-            },
-        )
-        .await
-        .fold(
-            |published| published,
-            |_| false,
-            |_| false,
-            |_| false,
-            |_| false,
-            |_| false,
-        );
-    if published {
-        probe.published();
+        if let Err(error) = result {
+            let _ = self.failure.set(error);
+        }
     }
 }
 
 async fn settle<E>(
     claims: Vec<(
-        rss_mdm_recovery_observation::RelayMessage,
-        impl Future<Output = Result<(), E>>,
+        rss_transactional_messaging::outbox::OutboxMessage,
+        impl Future<Output = rss_mdm_recovery_observation::RelayAttempt<E>>,
     )>,
     slots: Vec<Slot>,
-    observe: impl Fn(&rss_mdm_recovery_observation::RelayMessage, Result<(), &E>),
-) -> Result<usize, ()> {
+    observe: impl Fn(
+        &rss_transactional_messaging::outbox::OutboxMessage,
+        &rss_mdm_recovery_observation::RelayAttempt<E>,
+    ),
+) -> usize {
     let count = claims.len();
     assert!(count <= slots.len(), "owner exceeded the admitted batch");
-    let work = claims.into_iter().zip(slots).map(|((id, claim), slot)| {
-        let observe = &observe;
-        async move {
-            let _slot = slot;
-            let result = claim.await;
-            observe(&id, result.as_ref().map(|_| ()));
-            result.is_ok()
-        }
-    });
-    // Poll each effect through settlement and publish its own observation immediately.
-    if futures::future::join_all(work)
-        .await
+    let work = claims
         .into_iter()
-        .all(|ok| ok)
-    {
-        Ok(count)
-    } else {
-        Err(())
-    }
+        .zip(slots)
+        .map(|((message, claim), slot)| {
+            let observe = &observe;
+            async move {
+                let _slot = slot;
+                let attempt = claim.await;
+                observe(&message, &attempt);
+            }
+        });
+    futures::future::join_all(work).await;
+    count
 }
 
 // The owners retain their concrete error types, epoch validation and scope health.
@@ -192,26 +176,36 @@ macro_rules! owner {
                     ($identity)(owner.as_ref()),
                     |after| {
                         let owner = source.clone();
-                        async move { owner.relay_page(after).await }
+                        async move {
+                            owner.verify_relay().await;
+                            owner.relay_page(after).await
+                        }
                     },
                     move |binding, slots| {
                         let owner = owner.clone();
                         let stop = stop.clone();
                         async move {
-                            tokio::select! { biased;
-                                () = stop.cancelled() => return Ok(0),
-                                () = verify_publication(binding, owner.relay_check(binding)) => {}
-                            }
                             if stop.is_cancelled() {
                                 return Ok(0);
                             }
+                            let started = owner.relay_mark();
                             let limit = NonZeroUsize::new(slots.len()).expect("admitted heads");
-                            let claims = owner.claim_relay(binding, limit).await;
-                            owner.observe_relay(binding, None, claims.as_ref().map(|_| ()));
-                            settle(claims.map_err(|_| ())?, slots, |id, outcome| {
-                                owner.observe_relay(binding, Some(id), outcome)
+                            let claims = match owner.claim_relay(binding, limit).await.into_result()
+                            {
+                                Ok(claims) => {
+                                    owner.observe_claim(binding, started, Ok(()));
+                                    claims
+                                }
+                                Err(error) => {
+                                    let error = Arc::new(error);
+                                    owner.observe_claim(binding, started, Err(error.clone()));
+                                    return Err(error);
+                                }
+                            };
+                            Ok(settle(claims, slots, |message, attempt| {
+                                owner.observe_relay(message, started, attempt)
                             })
-                            .await
+                            .await)
                         }
                     },
                 )

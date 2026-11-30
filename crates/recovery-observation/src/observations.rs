@@ -146,6 +146,19 @@ impl Observations {
             return;
         }
         let outcome = attempt.kind(|kind| *kind).map_or(Ok(()), Err);
+        if outcome.is_err() {
+            eprintln!(
+                "command_relay owner={} tenant={} epoch={} domain={} message={} fingerprint={:?} business={:?} settlement={:?}",
+                scope.reconciler(),
+                message.binding.tenant(),
+                message.binding.epoch().get(),
+                message.domain.as_str(),
+                message.id.as_str(),
+                message.fingerprint,
+                attempt.business,
+                attempt.settlement
+            );
+        }
         let key = Key::Relay(
             scope.clone(),
             message.binding.epoch().get(),
@@ -164,7 +177,7 @@ impl Observations {
         scope: &Scope,
         binding: ExecutionBinding,
         started: u128,
-        outcome: Result<(), LocalTxFailure<OutboxFailure>>,
+        outcome: Result<(), Arc<LocalTxFailure<OutboxFailure>>>,
         at: Option<i64>,
     ) {
         let key = Key::Relay(scope.clone(), binding.epoch().get(), None);
@@ -182,7 +195,6 @@ impl Observations {
                 let kind =
                     crate::attempt_kind(failure.as_attempt(), |e| crate::outbox_kind(e.kind()))
                         .expect("unsuccessful claim");
-                let failure = Arc::new(failure);
                 let messages = failure.error().messages();
                 let evidence = Arc::new(RelayEvidence::Claim(failure.clone()));
                 if messages.is_empty() {

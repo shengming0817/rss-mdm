@@ -494,8 +494,10 @@ impl Worker {
         started: u128,
         outcome: std::result::Result<
             (),
-            rss_transactional_messaging::transaction::LocalTxFailure<
-                rss_transactional_messaging::outbox::OutboxFailure,
+            std::sync::Arc<
+                rss_transactional_messaging::transaction::LocalTxFailure<
+                    rss_transactional_messaging::outbox::OutboxFailure,
+                >,
             >,
         >,
     ) {

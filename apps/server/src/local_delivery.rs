@@ -270,9 +270,9 @@ where
     ) -> Result<bool, PollFailure> {
         match item.into_outcome() {
             Ok(PgProjectionOutcome::Attempt(attempt)) => {
-                let (outcome, recovery) = attempt.into_parts();
+                let (outcome, recovery, cleanup) = attempt.into_parts();
                 use rss_transactional_messaging::observability::TransactionalMessagingTransactionStatus as Status;
-                match outcome.status() {
+                let business = match outcome.status() {
                     Status::Committed => Ok(true),
                     Status::CommitUnknown | Status::RollbackFailed => match read_while_running(
                         cancel,
@@ -288,7 +288,12 @@ where
                     },
                     Status::PermissionDenied => Err(PollFailure::PermissionDenied("effect")),
                     _ => Err(PollFailure::Unavailable("effect")),
+                };
+                if let Some(cleanup) = cleanup {
+                    tracing::error!(target: "rss_mdm_app::storage_diagnostic", worker=self.name, stage="cleanup", kind=?cleanup.error().kind(), "projection source cleanup failed");
+                    return business.and(Err(PollFailure::RecoveryRequired("cleanup")));
                 }
+                business
             }
             Ok(PgProjectionOutcome::InProgress) => Ok(false),
             Ok(
@@ -350,7 +355,7 @@ where
         let _ = self.health.task.set(status);
         task.into_registration(move |stop| async move {
             let budget = Capacity::projection();
-            rss_mdm_work_page::run_partitioned(
+            let result: Result<(), std::convert::Infallible> = rss_mdm_work_page::run_partitioned(
                 (budget.total(), budget.batches_per_binding()),
                 Duration::from_secs(60),
                 &stop,
@@ -374,6 +379,7 @@ where
                                         sqlstate = code.as_deref(),
                                         "projection discovery failed"
                                     );
+                                    rss_mdm_work_page::Failure::Retry
                                 })
                         }
                     },
@@ -389,6 +395,7 @@ where
                                 stage=error.stage(), reason=error.reason(),
                                 recoveryRequired=matches!(error, PollFailure::RecoveryRequired(_)),
                                 "local projection failed");
+                            rss_mdm_work_page::Failure::Retry
                         })
                     }
                 },
@@ -402,7 +409,7 @@ where
                 },
             )
             .await;
-            Ok(())
+            match result { Ok(()) => Ok(()), Err(never) => match never {} }
         })
     }
 }
