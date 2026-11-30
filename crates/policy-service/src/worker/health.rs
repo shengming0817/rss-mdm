@@ -122,6 +122,7 @@ pub struct AttemptFailure {
 /// Owner-local facts; no task identity or input crosses the diagnostic boundary.
 #[derive(Clone, Copy, Debug)]
 pub struct AutomationHealth {
+    pub relay: Option<rss_mdm_recovery_observation::Phase>,
     pub discovery: Option<RunObservation>,
     pub recovery: rss_mdm_recovery_observation::Phase,
     pub scan: Option<RunObservation>,
@@ -141,6 +142,14 @@ impl Application {
             observed_at: value.observed_at,
         };
         AutomationHealth {
+            relay: self.configuration.as_ref().map(|_| match snapshot.relay {
+                None => rss_mdm_recovery_observation::Phase::Unobserved,
+                Some(rss_mdm_recovery_observation::Scan {
+                    failure: Some(kind),
+                    ..
+                }) => rss_mdm_recovery_observation::Phase::Failed(kind),
+                Some(_) => rss_mdm_recovery_observation::Phase::Healthy,
+            }),
             discovery: snapshot.discovery.map(scan),
             recovery: snapshot.recovery,
             scan: snapshot.scan.map(scan),

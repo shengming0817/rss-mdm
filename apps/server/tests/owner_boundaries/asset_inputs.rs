@@ -2447,3 +2447,61 @@ async fn pending_policy_event(
     tx.commit().await?;
     Ok(id)
 }
+
+#[tokio::test]
+#[ignore = "T2: registered projection drain retains its observed CommitUnknown after shutdown cancels advisory readback"]
+async fn local_delivery_drain_keeps_original_unknown_without_readback() -> Result<()> {
+    let c = Context::open("projection_outcomes", &[]).await?;
+    let config = serde_json::from_value(
+        crate::host_t2_support::configuration(
+            &c.inputs,
+            "projection_outcomes",
+            "127.0.0.1:0".parse()?,
+            Uuid::new_v4(),
+        )
+        .await?,
+    )?;
+    publish_pair(&c, c.tenant, Uuid::new_v4()).await?;
+    let (assets, groups) = projection_lanes(&c, &config).await?;
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let permit = release.clone();
+    assets.inject_projection_fault(
+        rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
+        async move {
+            let _ = entered.send(());
+            permit.notified().await;
+        },
+    )?;
+    let mut stack = rss_runtime::ShutdownStack::try_new(
+        rss_runtime::TotalDrainBudget::new(Duration::from_secs(25))?,
+        Arc::new(crate::lifecycle::RuntimeTimer),
+    )?;
+    let mut startup = stack.startup()?;
+    startup.stage_resource(rss_runtime::DynManagedResource::new_box(
+        local_delivery::Resource(assets.clone()),
+    ));
+    startup.stage_resource(rss_runtime::DynManagedResource::new_box(
+        local_delivery::Resource(groups),
+    ));
+    let mut launch = startup.commit();
+    launch.stage_task_with_token(
+        assets
+            .clone()
+            .registration(Arc::new(tokio::sync::Notify::new()))
+            .critical(),
+    );
+    launch.finish();
+    tokio::time::timeout(Duration::from_secs(15), reached).await??;
+    let drain = stack.shutdown();
+    release.notify_one();
+    assert!(drain.join().await?.is_clean());
+    assert_eq!(assets.unresolved_transactions(), vec!["commit_unknown"]);
+    let published: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain='mdm-assets' AND status='published'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
+    assert_eq!(
+        published, 1,
+        "lost ACK must still have a real durable effect"
+    );
+    c.close().await;
+    Ok(())
+}

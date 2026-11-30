@@ -13,7 +13,9 @@ use uuid::Uuid;
 pub struct Worker {
     read_pool: sqlx::PgPool,
     storage: rss_transactional_messaging::fence::StorageIdentity,
-    readiness: rss_mdm_recovery_observation::Readiness,
+    readiness: rss_mdm_recovery_observation::Readiness<
+        rss_transactional_messaging_postgres::PgOutboxRecovery,
+    >,
     service: Arc<CollectionService>,
     store: rss_mdm_work_page::scheduler::Scheduler,
     outbox: Arc<PgOutboxStore<()>>,
@@ -139,7 +141,7 @@ impl Worker {
     ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
         Vec<(
             rss_transactional_messaging::outbox::OutboxMessage,
-            impl Future<Output = rss_mdm_recovery_observation::RelayAttempt<Error>> + Send + '_,
+            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
         )>,
         rss_transactional_messaging::outbox::OutboxFailure,
     > {
@@ -166,7 +168,7 @@ impl Worker {
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         claim: rss_transactional_messaging_postgres::PgOutboxClaim,
-    ) -> rss_mdm_recovery_observation::RelayAttempt<Error> {
+    ) -> rss_mdm_work_page::relay::Attempt<Error> {
         use rss_transactional_messaging::transaction::LocalTxAttempt;
         let message = PgOutboxStore::<()>::message(&claim);
 
@@ -562,7 +564,7 @@ impl Worker {
     pub fn relay_check(
         &self,
     ) -> Option<(
-        rss_mdm_recovery_observation::RelayCheck<'_>,
+        rss_mdm_work_page::relay::Check<'_>,
         &rss_transactional_messaging_postgres::PgRuntime,
         &rss_transactional_messaging_postgres::PgOutboxStore<()>,
     )> {
@@ -594,7 +596,7 @@ impl Worker {
         &self,
         message: &rss_transactional_messaging::outbox::OutboxMessage,
         started: u128,
-        attempt: &rss_mdm_recovery_observation::RelayAttempt<Error>,
+        attempt: &rss_mdm_work_page::relay::Attempt<Error>,
     ) {
         self.readiness.relay_attempt(
             message,
@@ -607,15 +609,12 @@ impl Worker {
             return;
         };
 
-        let Some(id) = probe
+        let id = probe
             .message
             .id
             .as_str()
             .strip_prefix("collection.")
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
-            return;
-        };
+            .and_then(|id| Uuid::parse_str(id).ok());
         rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
     }
 }

@@ -183,18 +183,13 @@ where
         lanes.drive(events::SOURCE_DOMAIN, source, fanout, 2),
         lanes.drive(events::DELIVERY_DOMAIN, delivery, publisher, 4)
     );
-    let failures: Vec<_> = [source, delivery]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(MessagingError::new(
-            rss_transactional_messaging::error::MessagingErrorKind::Transient,
-            LaneFailures(failures),
-        ))
+    for result in [source, delivery] {
+        match result {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
     }
+    Ok(())
 }
 
 struct RelayLanes<T, E> {
@@ -212,27 +207,34 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
         store: Arc<PgOutboxStore<P::Receipt>>,
         publisher: Arc<P>,
         capacity: usize,
-    ) -> Result<
-        (),
-        rss_transactional_messaging_runtime::relay::RelayFailures<
-            rss_transactional_messaging_postgres::PgOutboxRecovery,
-        >,
-    >
+    ) -> Result<(), std::convert::Infallible>
     where
         P: Publisher<Vec<u8>> + 'static,
         P::Receipt: 'static,
     {
         let idle = Duration::from_millis(500);
         let notify = tokio::sync::Notify::new();
-        let result = rss_mdm_work_page::run_fallible(
+        let observations = Arc::new(std::sync::Mutex::new(
+            rss_mdm_recovery_observation::Observations::default(),
+        ));
+        rss_mdm_work_page::run_fallible(
             NonZeroUsize::new(capacity).expect("relay capacity"),
             idle,
             &self.token,
             &notify,
             (
                 std::convert::identity,
-                |after: Option<(Uuid, i64, usize)>| async move {
-                    let bindings: Vec<(Uuid, i64)> = sqlx::query_as(
+                |after: Option<(Uuid, i64, usize)>| {
+                    let observations = observations.clone();
+                    let store = store.clone();
+                    async move {
+                        rss_mdm_work_page::relay::verify_runtime(
+                            &observations,
+                            domain,
+                            store.as_ref(),
+                        )
+                        .await;
+                        let bindings: Vec<(Uuid, i64)> = sqlx::query_as(
                         "SELECT tenant_id,expected_epoch FROM mdm_webhook.work_scopes($1,$2,$3)",
                     )
                     .bind(domain)
@@ -241,15 +243,16 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                     .fetch_all(&self.pool)
                     .await
                     .map_err(|_| rss_mdm_work_page::Failure::Retry)?;
-                    // Independent RSS claims share the lane budget. Keep at least one slot
-                    // for a newly arriving tenant even if all this binding’s HTTP calls stall.
-                    let per_binding = capacity.saturating_sub(1).max(1);
-                    Ok(bindings
-                        .into_iter()
-                        .flat_map(|(tenant, epoch)| {
-                            (0..per_binding).map(move |slot| (tenant, epoch, slot))
-                        })
-                        .collect::<Vec<_>>())
+                        // Independent RSS claims share the lane budget. Keep at least one slot
+                        // for a newly arriving tenant even if all this binding’s HTTP calls stall.
+                        let per_binding = capacity.saturating_sub(1).max(1);
+                        Ok(bindings
+                            .into_iter()
+                            .flat_map(|(tenant, epoch)| {
+                                (0..per_binding).map(move |slot| (tenant, epoch, slot))
+                            })
+                            .collect::<Vec<_>>())
+                    }
                 },
             ),
             |(tenant, epoch, _), _admission| {
@@ -260,6 +263,7 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                     self.emitter.clone(),
                 );
                 let storage = self.storage;
+                let observations = observations.clone();
                 async move {
                     let tenant = rss_request_context::TenantId::parse(&tenant.to_string())
                         .map_err(|_| rss_mdm_work_page::Failure::Retry)?;
@@ -268,7 +272,11 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                     let binding = rss_transactional_messaging::fence::ExecutionBinding::new(
                         storage, tenant, epoch,
                     );
-                    let report = relay_once(
+                    let started = observations
+                        .lock()
+                        .expect("relay observations")
+                        .relay_mark();
+                    let result = relay_once(
                         binding,
                         store.as_ref(),
                         publisher.as_ref(),
@@ -276,8 +284,23 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
                         emitter.as_ref(),
                         NonZeroUsize::MIN,
                     )
-                    .await
-                    .map_err(rss_mdm_work_page::relay::runtime_failure)?;
+                    .await;
+                    let report = match result {
+                        Ok(report) => report,
+                        Err(failures) => {
+                            let scope = rss_reconcile::Scope::new(binding.tenant(), domain)
+                                .expect("relay domain");
+                            let retry = observations
+                                .lock()
+                                .expect("relay observations")
+                                .relay_runtime(&scope, binding, started, failures);
+                            return if retry {
+                                Err(rss_mdm_work_page::Failure::Retry)
+                            } else {
+                                Ok(idle)
+                            };
+                        }
+                    };
                     Ok(if report.published() > 0 {
                         Duration::ZERO
                     } else {
@@ -287,11 +310,7 @@ impl<T: ExecutionTimer + 'static, E: TransactionalMessagingEmitter + 'static> Re
             },
             |_| {},
         )
-        .await;
-        if result.is_err() {
-            self.token.cancel();
-        }
-        result
+        .await
     }
 }
 pub(crate) async fn delivery_execution(
@@ -324,13 +343,3 @@ impl<T: ExecutionTimer> ExecutionTimer for Timer<T> {
         self.0.sleep_until(d).await
     }
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("webhook relay failed in {} lanes", .0.len())]
-struct LaneFailures(
-    Vec<
-        rss_transactional_messaging_runtime::relay::RelayFailures<
-            rss_transactional_messaging_postgres::PgOutboxRecovery,
-        >,
-    >,
-);

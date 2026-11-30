@@ -95,7 +95,9 @@ pub struct SoftwareService {
     pub(crate) sessions: Arc<authorization::session::SessionAuthority>,
     pub(crate) outbox: Arc<PgOutboxStore<()>>,
     pub(crate) reconcile: rss_mdm_work_page::scheduler::Scheduler,
-    pub(crate) readiness: rss_mdm_recovery_observation::Readiness,
+    pub(crate) readiness: rss_mdm_recovery_observation::Readiness<
+        rss_transactional_messaging_postgres::PgOutboxRecovery,
+    >,
     pub(crate) transactions: Arc<Transactions>,
 }
 impl SoftwareService {

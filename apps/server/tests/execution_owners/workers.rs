@@ -686,8 +686,8 @@ async fn accept_collection(h: &Harness) -> Result<Uuid> {
 #[tokio::test]
 #[ignore = "T2: registered relay overlaps two devices, admits another tenant and owner, then drains on shutdown"]
 async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Result<()> {
-    let mut h = Harness::open().await?;
-    let late = Harness::open().await?;
+    let mut h = Harness::open_in("relay_isolation").await?;
+    let late = Harness::open_in("relay_isolation").await?;
     let trust: serde_json::Value = sqlx::query_scalar("SELECT body FROM mdm_task_signing.versions WHERE tenant_id=$1 AND usage='agent_task' AND revision=1")
         .bind(Uuid::from_bytes(h.c.tenant.octets())).fetch_one(&h.c.operator).await?;
     let (second, _, scope) = Harness::endpoint(&h.c, &serde_json::from_value(trust)?).await?;
@@ -752,7 +752,6 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         recovery: None,
     };
     observer.observe_relay(&message, observer.relay_mark(), &unknown);
-    observer.verify_relay().await;
     assert!(matches!(
         observer.health().relay,
         Some(rss_mdm_recovery_observation::Phase::Failed(_))
@@ -779,37 +778,6 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     wait(format!("script.{b}"), "published").await?;
     wait(format!("collection.{collection}"), "published").await?;
     assert_eq!(status(format!("script.{a}")).await?, "publishing");
-    let mut receipt_tx = command::seed_transaction(&h.c).await?;
-    sqlx::query(
-        "UPDATE mdm_script.runs SET gateway_accepted=false WHERE tenant_id=$1::uuid AND id=$2",
-    )
-    .bind(h.c.tenant.to_string())
-    .bind(b)
-    .execute(&mut *receipt_tx)
-    .await?;
-    receipt_tx.commit().await?;
-    observer.verify_relay().await;
-    assert!(
-        matches!(
-            observer.health().relay,
-            Some(rss_mdm_recovery_observation::Phase::Failed(_))
-        ),
-        "publication alone must not stand in for the business receipt"
-    );
-    let mut receipt_tx = command::seed_transaction(&h.c).await?;
-    sqlx::query(
-        "UPDATE mdm_script.runs SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2",
-    )
-    .bind(h.c.tenant.to_string())
-    .bind(b)
-    .execute(&mut *receipt_tx)
-    .await?;
-    receipt_tx.commit().await?;
-    observer.verify_relay().await;
-    assert_eq!(
-        observer.health().relay,
-        Some(rss_mdm_recovery_observation::Phase::Healthy)
-    );
     let refill = Uuid::new_v4();
     assert!(matches!(
         h.admit_on(refill_version, refill, *second.device()).await?,
@@ -864,6 +832,53 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     .fetch_one(&h.c.operator)
     .await?;
     assert!(accepted);
+    let mut receipt_tx = command::seed_transaction(&h.c).await?;
+    sqlx::query(
+        "UPDATE mdm_script.runs SET gateway_accepted=false WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(h.c.tenant.to_string())
+    .bind(b)
+    .execute(&mut *receipt_tx)
+    .await?;
+    receipt_tx.commit().await?;
+    let observer_hint = Arc::new(tokio::sync::Notify::new());
+    let readbacks = observer.relay_readbacks();
+    let observer_stack = registered_relay(&late, observer_hint.clone(), 1).await?;
+    // Wait for a completed readback invoked by the actual registered owner loop.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while observer.relay_readbacks() == readbacks {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(
+        matches!(
+            observer.health().relay,
+            Some(rss_mdm_recovery_observation::Phase::Failed(_))
+        ),
+        "publication alone must not stand in for the business receipt"
+    );
+    let mut receipt_tx = command::seed_transaction(&h.c).await?;
+    sqlx::query(
+        "UPDATE mdm_script.runs SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(h.c.tenant.to_string())
+    .bind(b)
+    .execute(&mut *receipt_tx)
+    .await?;
+    receipt_tx.commit().await?;
+    observer_hint.notify_one();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while observer.health().relay != Some(rss_mdm_recovery_observation::Phase::Healthy) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(observer_stack.shutdown().join().await?.is_clean());
+    assert_eq!(
+        observer.health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Healthy)
+    );
     late.close().await?;
     h.close().await
 }

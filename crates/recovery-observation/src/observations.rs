@@ -45,11 +45,11 @@ pub struct Attempt {
     pub failure: ErrorKind,
     pub observed_at: Option<i64>,
 }
-#[derive(Clone)]
-struct Failure {
+struct Failure<R> {
     sequence: u128,
     check_order: u128,
-    relay: Option<Arc<RelayEvidence>>,
+    relay: Option<Arc<RelayEvidence<R>>>,
+    terminal: bool,
     kind: ErrorKind,
     stage: Option<Stage>,
     observed_at: Option<i64>,
@@ -76,28 +76,46 @@ impl Snapshot {
 }
 
 /// One bounded table per owner. Lost failure identities remain unresolved until restart.
-#[derive(Default)]
-pub struct Observations {
-    failures: HashMap<Key, Failure>,
+pub struct Observations<R = ()> {
+    failures: HashMap<Key, Failure<R>>,
     latest: [Option<Scan>; 4],
     sequence: u128,
     truncated: bool,
 }
-impl Observations {
+impl<R> Default for Observations<R> {
+    fn default() -> Self {
+        Self {
+            failures: HashMap::new(),
+            latest: [None; 4],
+            sequence: 0,
+            truncated: false,
+        }
+    }
+}
+impl<R> Observations<R> {
     // One check per admitted batch. Rotate across outstanding messages even
     // when a long-lived failure or a failed read remains unresolved.
-    pub fn relay_mark(&self) -> u128 {
+    pub fn relay_mark(&mut self) -> u128 {
+        self.sequence = self.sequence.saturating_add(1);
         self.sequence
     }
     pub(crate) fn next_relay_check(
         &mut self,
         domain: &str,
-    ) -> Option<(Scope, i64, OutboxMessage, u128, Option<Arc<RelayEvidence>>)> {
+    ) -> Option<(
+        Scope,
+        i64,
+        OutboxMessage,
+        u128,
+        Option<Arc<RelayEvidence<R>>>,
+    )> {
         let (scope, epoch, message, failure) = self
             .failures
             .iter_mut()
             .filter_map(|(key, failure)| match key {
-                Key::Relay(scope, epoch, Some(message)) if scope.reconciler() == domain => {
+                Key::Relay(scope, epoch, Some(message))
+                    if scope.reconciler() == domain && !failure.terminal =>
+                {
                     Some((scope, epoch, message, failure))
                 }
                 _ => None,
@@ -118,19 +136,21 @@ impl Observations {
         key: Key,
         started: u128,
         outcome: Result<(), ErrorKind>,
-        evidence: Option<Arc<RelayEvidence>>,
+        evidence: Option<Arc<RelayEvidence<R>>>,
         at: Option<i64>,
     ) {
-        if outcome.is_ok()
-            && self
-                .failures
-                .get(&key)
-                .is_some_and(|f| f.sequence > started)
+        if self
+            .failures
+            .get(&key)
+            .is_some_and(|f| f.sequence > started)
         {
             return;
         }
         self.record(key.clone(), outcome, None, at);
         if let Some(f) = self.failures.get_mut(&key) {
+            f.terminal = matches!(evidence.as_deref(), Some(RelayEvidence::Delivery(attempt))
+                if crate::attempt_kind(attempt.business.as_ref(), |kind| *kind) == Some(ErrorKind::Permanent)
+                    && attempt.settlement.as_ref().is_some_and(|a| a.as_ref().as_ref().into_result().is_ok()));
             f.relay = evidence;
         }
     }
@@ -139,26 +159,14 @@ impl Observations {
         scope: &Scope,
         message: &OutboxMessage,
         started: u128,
-        attempt: RelayAttempt<ErrorKind>,
+        attempt: RelayAttempt<ErrorKind, R>,
         at: Option<i64>,
     ) {
         if scope.tenant() != message.binding.tenant() {
             return;
         }
         let outcome = attempt.kind(|kind| *kind).map_or(Ok(()), Err);
-        if outcome.is_err() {
-            eprintln!(
-                "command_relay owner={} tenant={} epoch={} domain={} message={} fingerprint={:?} business={:?} settlement={:?}",
-                scope.reconciler(),
-                message.binding.tenant(),
-                message.binding.epoch().get(),
-                message.domain.as_str(),
-                message.id.as_str(),
-                message.fingerprint,
-                attempt.business,
-                attempt.settlement
-            );
-        }
+        crate::relay::log_delivery(scope.reconciler(), message, &attempt);
         let key = Key::Relay(
             scope.clone(),
             message.binding.epoch().get(),
@@ -192,12 +200,18 @@ impl Observations {
                 self.relay_record(key, started, Ok(()), None, at);
             }
             Err(failure) => {
+                crate::relay::log_claim(scope.reconciler(), binding, &failure);
                 let kind =
                     crate::attempt_kind(failure.as_attempt(), |e| crate::outbox_kind(e.kind()))
                         .expect("unsuccessful claim");
                 let messages = failure.error().messages();
                 let evidence = Arc::new(RelayEvidence::Claim(failure.clone()));
                 if messages.is_empty() {
+                    if self.failures.get(&key).is_some_and(|f| {
+                        matches!(f.kind, ErrorKind::CommitUnknown | ErrorKind::RollbackFailed)
+                    }) {
+                        return;
+                    }
                     self.relay_record(key, started, Err(kind), Some(evidence), at);
                 } else {
                     for message in messages {
@@ -214,6 +228,87 @@ impl Observations {
                     }
                 }
             }
+        }
+    }
+
+    /// Keep every RSS runtime failure before deriving this binding's next scheduling delay.
+    pub fn relay_runtime(
+        &mut self,
+        scope: &Scope,
+        binding: ExecutionBinding,
+        started: u128,
+        failures: rss_transactional_messaging_runtime::relay::RelayFailures<R>,
+    ) -> bool {
+        use rss_transactional_messaging::error::MessagingErrorKind as K;
+        use rss_transactional_messaging_runtime::relay::RelayFailureKind as F;
+        let transient = |kind| matches!(kind, K::Transient | K::DeadlineElapsed);
+        let mut retry = true;
+        for failure in failures.into_failures() {
+            let safe_retry = match failure.outcome() {
+                F::Preparation(e) => transient(e.kind()),
+                F::Transaction(e) => e.as_attempt().fold(
+                    |_| false,
+                    |e| transient(e.kind()),
+                    |e| transient(e.kind()),
+                    |_| false,
+                    |_| false,
+                    |_| false,
+                ),
+                F::RejectedCommitted(_) | F::Unobserved(_) => false,
+            };
+            retry &= safe_retry;
+            let kind = match failure.outcome() {
+                F::Transaction(e) => {
+                    crate::attempt_kind(e.as_attempt(), |e| crate::outbox_kind(e.kind()))
+                        .expect("failed transaction")
+                }
+                F::Unobserved(_) => ErrorKind::CommitUnknown,
+                _ => crate::outbox_kind(failure.kind()),
+            };
+            let failure = Arc::new(failure);
+            tracing::error!(event="mdm_relay_failure", owner=scope.reconciler(), tenant=%binding.tenant(), epoch=binding.epoch().get(), operation=?failure.operation(), outcome=?failure.outcome(), "relay operation failed");
+            let messages = failure.evidence().messages();
+            let evidence = Some(Arc::new(RelayEvidence::Runtime(failure.clone())));
+            if messages.is_empty() {
+                let key = Key::Relay(scope.clone(), binding.epoch().get(), None);
+                if !self.failures.get(&key).is_some_and(|f| {
+                    matches!(f.kind, ErrorKind::CommitUnknown | ErrorKind::RollbackFailed)
+                }) {
+                    self.relay_record(key, started, Err(kind), evidence, None);
+                }
+            } else {
+                for message in messages {
+                    tracing::error!(event="mdm_relay_failure", owner=scope.reconciler(), tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=?message.fingerprint, operation=?failure.operation(), outcome=?failure.outcome(), "relay original message failed");
+                    if message.binding == binding {
+                        self.relay_record(
+                            Key::Relay(scope.clone(), binding.epoch().get(), Some(message.clone())),
+                            started,
+                            Err(kind),
+                            evidence.clone(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        retry
+    }
+
+    pub(crate) fn confirm_dead_letter(
+        &mut self,
+        scope: Scope,
+        epoch: i64,
+        message: OutboxMessage,
+        sequence: u128,
+    ) {
+        if let Some(failure) = self
+            .failures
+            .get_mut(&Key::Relay(scope, epoch, Some(message)))
+            && failure.sequence == sequence
+        {
+            // The immutable original attempt remains available; this is a separate durable fact.
+            failure.kind = ErrorKind::Permanent;
+            failure.terminal = true;
         }
     }
 
@@ -268,6 +363,7 @@ impl Observations {
                     Failure {
                         sequence: self.sequence,
                         relay: None,
+                        terminal: false,
                         check_order,
                         kind,
                         stage,
@@ -392,7 +488,7 @@ mod tests {
             "jobs",
         )
         .unwrap();
-        let mut state = Observations::default();
+        let mut state = Observations::<()>::default();
         let record = |state: &mut Observations, message: &OutboxMessage, kind| {
             use rss_transactional_messaging::transaction::LocalTxAttempt as A;
             let business = if kind == ErrorKind::CommitUnknown {
@@ -400,10 +496,11 @@ mod tests {
             } else {
                 A::rolled_back(kind)
             };
+            let mark = state.relay_mark();
             state.relay_attempt(
                 &scope,
                 message,
-                state.relay_mark(),
+                mark,
                 RelayAttempt {
                     business,
                     settlement: None,

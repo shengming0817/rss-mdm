@@ -144,6 +144,9 @@ impl RuntimeDiagnostics {
                 },
                 health.recovery,
             );
+            if let Some(relay) = health.relay {
+                apply_relay(&mut policy, relay);
+            }
             let health = self.groups.runner_health();
             let mut group = worker_component(
                 ComponentName::Group,
@@ -767,7 +770,14 @@ fn recovery_component(
         let (state, reason) = match phase {
             Phase::Unobserved => (PhaseState::Unobserved, Some(Reason::Unobserved)),
             Phase::Healthy => (PhaseState::Healthy, None),
-            Phase::Failed(kind) => (PhaseState::Failed, Some(execution_failure(kind))),
+            Phase::Failed(kind) => (
+                PhaseState::Failed,
+                Some(if matches!(name, PhaseName::Relay) {
+                    relay_failure(kind)
+                } else {
+                    execution_failure(kind)
+                }),
+            ),
         };
         if let Some(reason) = reason {
             result.reasons.push(reason);
@@ -927,6 +937,36 @@ fn apply_input_queue(value: &mut Component, count: Result<u64, HealthFailure>) {
             DependencyName::BusinessQueues,
             Some(health_failure(failure)),
         ));
+    }
+}
+fn apply_relay(value: &mut Component, phase: rss_mdm_recovery_observation::Phase) {
+    use rss_mdm_recovery_observation::Phase;
+    let (state, reason) = match phase {
+        Phase::Unobserved => {
+            value.readiness = Readiness::NotReady;
+            (PhaseState::Unobserved, Some(Reason::Unobserved))
+        }
+        Phase::Healthy => (PhaseState::Healthy, None),
+        Phase::Failed(kind) => {
+            value.health = Health::Degraded;
+            value.readiness = Readiness::NotReady;
+            (PhaseState::Failed, Some(relay_failure(kind)))
+        }
+    };
+    if let Some(reason) = reason {
+        value.reasons.push(reason);
+    }
+    value.phases.push(PhaseObservation {
+        name: PhaseName::Relay,
+        state,
+        reason,
+    });
+}
+fn relay_failure(kind: rss_reconcile::ErrorKind) -> Reason {
+    match kind {
+        rss_reconcile::ErrorKind::CommitUnknown => Reason::CommitUnknown,
+        rss_reconcile::ErrorKind::RollbackFailed => Reason::RollbackFailed,
+        kind => execution_failure(kind),
     }
 }
 fn execution_failure(kind: rss_reconcile::ErrorKind) -> Reason {

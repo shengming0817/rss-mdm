@@ -797,7 +797,7 @@ impl PolicyWork {
     ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
         Vec<(
             rss_transactional_messaging::outbox::OutboxMessage,
-            impl Future<Output = rss_mdm_recovery_observation::RelayAttempt<Error>> + Send + '_,
+            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
         )>,
         rss_transactional_messaging::outbox::OutboxFailure,
     > {
@@ -811,12 +811,12 @@ impl PolicyWork {
     pub fn relay_check(
         &self,
     ) -> Option<(
-        rss_mdm_recovery_observation::RelayCheck<'_>,
+        rss_mdm_work_page::relay::Check<'_>,
         &rss_transactional_messaging_postgres::PgRuntime,
         &rss_transactional_messaging_postgres::PgOutboxStore<()>,
     )> {
         let config = self.service.configuration.as_ref()?;
-        let check = rss_mdm_recovery_observation::RelayCheck::begin(
+        let check = rss_mdm_work_page::relay::Check::begin(
             &self.service.automation_observation,
             crate::worker::jobs::domain(self.profile()),
         )?;
@@ -863,7 +863,7 @@ impl PolicyWork {
         &self,
         message: &rss_transactional_messaging::outbox::OutboxMessage,
         started: u128,
-        attempt: &rss_mdm_recovery_observation::RelayAttempt<Error>,
+        attempt: &rss_mdm_work_page::relay::Attempt<Error>,
     ) {
         let scope = rss_reconcile::Scope::new(
             message.binding.tenant(),
@@ -886,15 +886,12 @@ impl PolicyWork {
         let Some((probe, runtime, store)) = self.relay_check() else {
             return;
         };
-        let Some(id) = probe
+        let id = probe
             .message
             .id
             .as_str()
             .strip_prefix("dispatch.")
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
-            return;
-        };
+            .and_then(|id| Uuid::parse_str(id).ok());
         rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM mdm_planning.configuration_operations WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
     }
 }

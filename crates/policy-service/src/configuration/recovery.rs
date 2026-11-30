@@ -244,7 +244,7 @@ impl Transactions {
     ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
         Vec<(
             rss_transactional_messaging::outbox::OutboxMessage,
-            impl Future<Output = rss_mdm_recovery_observation::RelayAttempt<Error>> + Send + '_,
+            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
         )>,
         rss_transactional_messaging::outbox::OutboxFailure,
     > {
@@ -289,7 +289,7 @@ impl Transactions {
         claim: rss_transactional_messaging_postgres::PgOutboxClaim,
         operation: Deadline,
         cutoff: Deadline,
-    ) -> rss_mdm_recovery_observation::RelayAttempt<Error> {
+    ) -> rss_mdm_work_page::relay::Attempt<Error> {
         use rss_transactional_messaging::transaction::LocalTxAttempt;
         let message = PgOutboxStore::<()>::message(&claim);
 

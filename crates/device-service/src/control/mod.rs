@@ -65,7 +65,9 @@ pub struct Service {
     pub(crate) recovery_batch: rss_device_command::BatchLimit,
     pub(crate) outbox: Arc<PgOutboxStore<()>>,
     pub(crate) reconcile: rss_mdm_work_page::scheduler::Scheduler,
-    pub(crate) readiness: rss_mdm_recovery_observation::Readiness,
+    pub(crate) readiness: rss_mdm_recovery_observation::Readiness<
+        rss_transactional_messaging_postgres::PgOutboxRecovery,
+    >,
 
     pub(crate) transactions: transactions::Transactions,
 }

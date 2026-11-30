@@ -19,6 +19,13 @@ pub enum RelayFaultPhase {
 #[cfg(feature = "integration")]
 #[derive(Default)]
 struct RelayProbe {
+    readbacks: std::sync::atomic::AtomicU64,
+    target: Mutex<
+        Option<(
+            rss_transactional_messaging::fence::ExecutionBinding,
+            rss_transactional_messaging::message::MessageId,
+        )>,
+    >,
     fault: Mutex<
         Option<(
             RelayFaultPhase,
@@ -28,7 +35,7 @@ struct RelayProbe {
     observed: Mutex<
         Option<(
             Option<rss_transactional_messaging::outbox::OutboxMessage>,
-            Arc<rss_mdm_recovery_observation::RelayEvidence>,
+            Arc<rss_mdm_work_page::relay::Evidence>,
         )>,
     >,
 }
@@ -37,7 +44,9 @@ pub struct Worker {
     relay_probe: RelayProbe,
     read_pool: sqlx::PgPool,
     storage: rss_transactional_messaging::fence::StorageIdentity,
-    readiness: rss_mdm_recovery_observation::Readiness,
+    readiness: rss_mdm_recovery_observation::Readiness<
+        rss_transactional_messaging_postgres::PgOutboxRecovery,
+    >,
     service: Arc<ScriptService>,
     store: rss_mdm_work_page::scheduler::Scheduler,
     outbox: Arc<PgOutboxStore<()>>,
@@ -162,12 +171,12 @@ impl Worker {
     ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
         Vec<(
             rss_transactional_messaging::outbox::OutboxMessage,
-            impl Future<Output = rss_mdm_recovery_observation::RelayAttempt<Error>> + Send + '_,
+            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
         )>,
         rss_transactional_messaging::outbox::OutboxFailure,
     > {
         #[cfg(feature = "integration")]
-        self.inject_phase(RelayFaultPhase::Claim);
+        self.inject_phase(RelayFaultPhase::Claim, binding, None);
         let claims = self
             .outbox
             .claim_partition_heads(binding, limit, crate::transaction::deadline())
@@ -191,7 +200,7 @@ impl Worker {
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         claim: rss_transactional_messaging_postgres::PgOutboxClaim,
-    ) -> rss_mdm_recovery_observation::RelayAttempt<Error> {
+    ) -> rss_mdm_work_page::relay::Attempt<Error> {
         use rss_transactional_messaging::transaction::LocalTxAttempt;
         let message = PgOutboxStore::<()>::message(&claim);
 
@@ -201,7 +210,11 @@ impl Worker {
             .strip_prefix("script.")
             .and_then(|s| Uuid::parse_str(s).ok());
         #[cfg(feature = "integration")]
-        self.inject_phase(RelayFaultPhase::Business);
+        self.inject_phase(
+            RelayFaultPhase::Business,
+            binding,
+            Some(message.message_id()),
+        );
         let business = match id {
             Some(id) => {
                 self.service
@@ -219,7 +232,11 @@ impl Worker {
             |_| false,
             |_| false,
         ) {
-            self.inject_phase(RelayFaultPhase::Settlement);
+            self.inject_phase(
+                RelayFaultPhase::Settlement,
+                binding,
+                Some(message.message_id()),
+            );
         }
         rss_mdm_work_page::relay::settle(
             &self.outbox,
@@ -541,7 +558,7 @@ impl Worker {
     pub fn relay_check(
         &self,
     ) -> Option<(
-        rss_mdm_recovery_observation::RelayCheck<'_>,
+        rss_mdm_work_page::relay::Check<'_>,
         &rss_transactional_messaging_postgres::PgRuntime,
         &rss_transactional_messaging_postgres::PgOutboxStore<()>,
     )> {
@@ -569,12 +586,13 @@ impl Worker {
     ) {
         #[cfg(feature = "integration")]
         if let Err(error) = &outcome {
-            *self.relay_probe.observed.lock().expect("relay probe") = Some((
+            self.capture_relay(
+                binding,
                 error.error().messages().first().cloned(),
                 Arc::new(rss_mdm_recovery_observation::RelayEvidence::Claim(
                     error.clone(),
                 )),
-            ));
+            );
         }
         self.readiness.relay_claim(binding, started, outcome);
     }
@@ -582,16 +600,17 @@ impl Worker {
         &self,
         message: &rss_transactional_messaging::outbox::OutboxMessage,
         started: u128,
-        attempt: &rss_mdm_recovery_observation::RelayAttempt<Error>,
+        attempt: &rss_mdm_work_page::relay::Attempt<Error>,
     ) {
         #[cfg(feature = "integration")]
         {
-            *self.relay_probe.observed.lock().expect("relay probe") = Some((
+            self.capture_relay(
+                message.binding,
                 Some(message.clone()),
                 Arc::new(rss_mdm_recovery_observation::RelayEvidence::Delivery(
                     attempt.diagnostic(|e| failure(e.clone()).kind()),
                 )),
-            ));
+            );
         }
         self.readiness.relay_attempt(
             message,
@@ -604,16 +623,17 @@ impl Worker {
             return;
         };
 
-        let Some(id) = probe
+        let id = probe
             .message
             .id
             .as_str()
             .strip_prefix("script.")
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
-            return;
-        };
+            .and_then(|id| Uuid::parse_str(id).ok());
         rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM mdm_script.runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
+        #[cfg(feature = "integration")]
+        self.relay_probe
+            .readbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -624,11 +644,29 @@ impl Worker {
     pub fn inject_relay_fault(
         &self,
         phase: RelayFaultPhase,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        message: rss_transactional_messaging::message::MessageId,
         fault: rss_transactional_messaging_postgres::PgTransactionFault,
     ) {
+        *self.relay_probe.target.lock().expect("relay probe") = Some((binding, message));
         *self.relay_probe.fault.lock().expect("relay probe") = Some((phase, fault));
     }
-    fn inject_phase(&self, phase: RelayFaultPhase) {
+    fn inject_phase(
+        &self,
+        phase: RelayFaultPhase,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        message: Option<&rss_transactional_messaging::message::MessageId>,
+    ) {
+        if !self
+            .relay_probe
+            .target
+            .lock()
+            .expect("relay probe")
+            .as_ref()
+            .is_some_and(|(b, id)| *b == binding && message.is_none_or(|message| message == id))
+        {
+            return;
+        }
         let mut next = self.relay_probe.fault.lock().expect("relay probe");
         if next
             .as_ref()
@@ -641,11 +679,38 @@ impl Worker {
                 .inject_next_transaction_fault(fault);
         }
     }
+    fn capture_relay(
+        &self,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        message: Option<rss_transactional_messaging::outbox::OutboxMessage>,
+        evidence: Arc<rss_mdm_work_page::relay::Evidence>,
+    ) {
+        if self
+            .relay_probe
+            .target
+            .lock()
+            .expect("relay probe")
+            .as_ref()
+            .is_some_and(|(b, id)| {
+                *b == binding && message.as_ref().is_none_or(|message| &message.id == id)
+            })
+        {
+            let mut observed = self.relay_probe.observed.lock().expect("relay probe");
+            if observed.is_none() {
+                *observed = Some((message, evidence));
+            }
+        }
+    }
+    pub fn relay_readbacks(&self) -> u64 {
+        self.relay_probe
+            .readbacks
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn take_relay_observation(
         &self,
     ) -> Option<(
         Option<rss_transactional_messaging::outbox::OutboxMessage>,
-        Arc<rss_mdm_recovery_observation::RelayEvidence>,
+        Arc<rss_mdm_work_page::relay::Evidence>,
     )> {
         self.relay_probe
             .observed

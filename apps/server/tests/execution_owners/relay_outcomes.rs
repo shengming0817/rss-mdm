@@ -71,6 +71,10 @@ pub(super) async fn ordered_sources(h: &Harness, healthy: Uuid) -> Result<(Strin
     .execute(&mut *baseline)
     .await?;
     baseline.commit().await?;
+    append(h, messages).await?;
+    Ok((poison, successor))
+}
+async fn append(h: &Harness, messages: Vec<PendingMessage<Vec<u8>>>) -> Result<()> {
     let runtime = &h.a.resources.storage.runtime;
     let store = PgOutboxStore::<()>::new(
         runtime.clone(),
@@ -108,7 +112,7 @@ pub(super) async fn ordered_sources(h: &Harness, healthy: Uuid) -> Result<(Strin
         )
         .await
         .into_result()?;
-    Ok((poison, successor))
+    Ok(())
 }
 fn certainty<T, E>(attempt: LocalTxAttempt<T, E>) -> &'static str {
     attempt.fold(
@@ -149,7 +153,12 @@ async fn trigger(h: &Harness, id: Uuid, phase: Phase) -> Result<String> {
         "DROP TRIGGER {name} ON {table}; DROP FUNCTION public.{name}()"
     ))
 }
-async fn observed(h: &Harness) -> Result<(Option<OutboxMessage>, Arc<RelayEvidence>)> {
+async fn observed(
+    h: &Harness,
+) -> Result<(
+    Option<OutboxMessage>,
+    Arc<rss_mdm_work_page::relay::Evidence>,
+)> {
     Ok(tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(observation) = h.a.script_work.take_relay_observation() {
@@ -176,7 +185,7 @@ async fn registered_relay_preserves_each_transaction_seam() -> Result<()> {
         (Phase::Settlement, true, true),
         (Phase::Business, true, false),
     ] {
-        let mut h = Harness::open().await?;
+        let mut h = Harness::open_in("relay_outcomes").await?;
         let announcement = w::TaskClaimRequest::new(
             Uuid::new_v4(),
             vec![w::ExecutorProfile::PowerShell7],
@@ -207,6 +216,8 @@ async fn registered_relay_preserves_each_transaction_seam() -> Result<()> {
         if uncertain {
             h.a.script_work.inject_relay_fault(
                 phase,
+                h.c.execution(),
+                MessageId::parse(&format!("script.{id}"))?,
                 if rollback {
                     Fault::RollbackFailedAfterAck
                 } else {
@@ -318,7 +329,6 @@ async fn registered_relay_preserves_each_transaction_seam() -> Result<()> {
         let (audit, transport) = delivery(&h.c, &h.a).await?;
         h.audit = audit;
         h.delivery = transport;
-        old.close().await?;
         let stack = registered_relay(&h, hint, 1).await?;
         tokio::time::timeout(Duration::from_secs(15), async {
             while dispatched(&h, id).await? != (true, "published".into()) {
@@ -336,6 +346,30 @@ async fn registered_relay_preserves_each_transaction_seam() -> Result<()> {
         .fetch_one(&h.c.operator)
         .await?;
         assert_eq!(after, original);
+        if phase == Phase::Settlement && rollback {
+            let fresh = std::mem::replace(&mut h.a, old);
+            let (audit, transport) = delivery(&h.c, &h.a).await?;
+            h.audit = audit;
+            h.delivery = transport;
+            assert!(matches!(
+                h.a.script_work.health().relay,
+                Some(rss_mdm_recovery_observation::Phase::Failed(_))
+            ));
+            let observer = registered_relay(&h, Arc::new(tokio::sync::Notify::new()), 1).await?;
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while h.a.script_work.health().relay
+                    != Some(rss_mdm_recovery_observation::Phase::Healthy)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            assert!(observer.shutdown().join().await?.is_clean());
+            fresh.close().await?;
+        } else {
+            old.close().await?;
+        }
+
         assert_eq!(
             h.c.audit_count("mdm.business", &id.to_string()).await?,
             facts_before + 1,
@@ -344,4 +378,54 @@ async fn registered_relay_preserves_each_transaction_seam() -> Result<()> {
         h.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: the registered owner resolves the original unknown DeadLetter settlement even when the business id is invalid"]
+async fn registered_relay_resolves_unknown_dead_letter_without_business_receipt() -> Result<()> {
+    let h = Harness::open_in("relay_dead_letter").await?;
+    let id = format!("script.invalid-{}", Uuid::new_v4());
+    append(&h, vec![source(&h, &id, "isolated")?]).await?;
+    h.a.script_work.inject_relay_fault(
+        Phase::Settlement,
+        h.c.execution(),
+        MessageId::parse(&id)?,
+        Fault::CommitUnknownAfterAck,
+    );
+    let stack = registered_relay(&h, Arc::new(tokio::sync::Notify::new()), 1).await?;
+    let (message, evidence) = observed(&h).await?;
+    assert_eq!(message.unwrap().id.as_str(), id);
+    let RelayEvidence::Delivery(attempt) = evidence.as_ref() else {
+        anyhow::bail!("expected source settlement");
+    };
+    assert_eq!(certainty(attempt.business.as_ref()), "not_started");
+    assert_eq!(
+        certainty(attempt.settlement.as_ref().unwrap().as_ref().as_ref()),
+        "commit_unknown"
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while h.a.script_work.health().relay
+            != Some(rss_mdm_recovery_observation::Phase::Failed(
+                rss_reconcile::ErrorKind::Permanent,
+            ))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(h.a.script_work.relay_readbacks() > 0);
+    assert!(
+        h.a.script_work.relay_check().is_none(),
+        "confirmed dead letter no longer occupies the readback queue"
+    );
+    let state: String = sqlx::query_scalar("SELECT status FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2").bind(h.c.tenant.to_string()).bind(id).fetch_one(&h.c.operator).await?;
+    assert_eq!(state, "dead_letter");
+    let business: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mdm_script.runs WHERE tenant_id=$1::uuid")
+            .bind(h.c.tenant.to_string())
+            .fetch_one(&h.c.operator)
+            .await?;
+    assert_eq!(business, 0);
+    assert!(stack.shutdown().join().await?.is_clean());
+    h.close().await
 }

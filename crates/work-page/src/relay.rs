@@ -1,5 +1,15 @@
 //! Mechanical source settlement after the command owner returns its original business attempt.
-use rss_mdm_recovery_observation::RelayAttempt;
+pub type Attempt<E> = rss_mdm_recovery_observation::RelayAttempt<
+    E,
+    rss_transactional_messaging_postgres::PgOutboxRecovery,
+>;
+pub type Check<'a> = rss_mdm_recovery_observation::RelayCheck<
+    'a,
+    rss_transactional_messaging_postgres::PgOutboxRecovery,
+>;
+pub type Evidence = rss_mdm_recovery_observation::RelayEvidence<
+    rss_transactional_messaging_postgres::PgOutboxRecovery,
+>;
 use rss_transactional_messaging::{
     outbox::{OutboxDisposition as D, OutboxRelayStore, OutboxSettlement},
     policy::OperationDeadline,
@@ -14,7 +24,7 @@ pub async fn settle<E>(
     business: LocalTxAttempt<(), E>,
     permanent: impl Fn(&E) -> bool,
     deadline: OperationDeadline,
-) -> RelayAttempt<E> {
+) -> Attempt<E> {
     let no_effect = |e: &E| {
         Some(if permanent(e) {
             D::DeadLetter
@@ -44,7 +54,7 @@ pub async fn settle<E>(
         }
         None => None,
     };
-    RelayAttempt {
+    Attempt {
         business,
         settlement,
         recovery,
@@ -54,15 +64,33 @@ pub async fn settle<E>(
 /// One bounded readback selected by the observation queue, independently of discovery pages.
 /// The business owner supplies its exact id/fingerprint receipt query; no ACL inference is made.
 pub async fn verify(
-    probe: rss_mdm_recovery_observation::RelayCheck<'_>,
+    probe: Check<'_>,
     runtime: &rss_transactional_messaging_postgres::PgRuntime,
     store: &PgOutboxStore<()>,
     receipt: &'static str,
-    id: uuid::Uuid,
+    id: Option<uuid::Uuid>,
 ) {
     use rss_mdm_recovery_observation::RelayEvidence;
     use std::time::Duration;
     let deadline = || OperationDeadline::from_remaining(Duration::from_secs(1));
+    if let Some(RelayEvidence::Delivery(attempt)) = probe.evidence.as_deref()
+        && let Some(recovery) = &attempt.recovery
+        && recovery.disposition() == D::DeadLetter
+    {
+        if matches!(
+            store
+                .resolve_settlement(recovery, deadline())
+                .await
+                .into_result(),
+            Ok(Some(D::DeadLetter))
+        ) {
+            probe.dead_lettered();
+        }
+        return;
+    }
+    let Some(id) = id else {
+        return;
+    };
     let confirmed = runtime
         .local_tx_with_context(
             probe.binding(),
@@ -102,75 +130,40 @@ pub async fn verify(
     if !matches!(confirmed, Ok(true)) {
         return;
     }
-    if let Some(RelayEvidence::Delivery(attempt)) = probe.evidence.as_deref()
-        && let Some(settlement) = &attempt.settlement
-        && settlement.as_ref().as_ref().fold(
-            |_| false,
-            |_| false,
-            |_| false,
-            |_| true,
-            |_| true,
-            |_| false,
-        )
-    {
-        let Some(recovery) = &attempt.recovery else {
-            return;
-        };
-        if !matches!(
-            store
-                .resolve_settlement(recovery, deadline())
-                .await
-                .into_result(),
-            Ok(Some(D::Published))
-        ) {
-            return;
-        }
-    }
+    // This proves the original message's goal, including completion by another durable claim.
+    // It does not assert that an earlier unknown settlement itself committed.
     probe.published();
 }
 
-/// Consume the RSS runtime's whole batch; only confirmed no-effect transient failures retry.
-pub fn runtime_failure<R>(
-    failures: rss_transactional_messaging_runtime::relay::RelayFailures<R>,
-) -> crate::Failure<rss_transactional_messaging_runtime::relay::RelayFailures<R>> {
-    use rss_transactional_messaging::error::MessagingErrorKind as K;
-    use rss_transactional_messaging_runtime::relay::RelayFailureKind as F;
-    let transient = |kind| matches!(kind, K::Transient | K::DeadlineElapsed);
-    let retry = failures
-        .failures()
-        .iter()
-        .all(|failure| match failure.outcome() {
-            F::Preparation(e) => transient(e.kind()),
-            F::Transaction(e) => e.as_attempt().fold(
-                |_| false,
-                |e| transient(e.kind()),
-                |e| transient(e.kind()),
-                |_| false,
-                |_| false,
-                |_| false,
-            ),
-            F::RejectedCommitted(_) | F::Unobserved(_) => false,
-        });
-    for failure in failures.failures() {
-        eprintln!(
-            "relay operation={:?} outcome={:?}",
-            failure.operation(),
-            failure.outcome()
-        );
-        for message in failure.evidence().messages() {
-            eprintln!(
-                "relay tenant={} epoch={} domain={} message={} fingerprint={:?}",
-                message.binding.tenant(),
-                message.binding.epoch().get(),
-                message.domain.as_str(),
-                message.id.as_str(),
-                message.fingerprint
-            );
-        }
-    }
-    if retry {
-        crate::Failure::Retry
-    } else {
-        crate::Failure::Fatal(failures)
+/// One original runtime settlement readback. The observation never grants claim authority.
+pub async fn verify_runtime<T>(
+    state: &std::sync::Mutex<
+        rss_mdm_recovery_observation::Observations<
+            rss_transactional_messaging_postgres::PgOutboxRecovery,
+        >,
+    >,
+    domain: &str,
+    store: &PgOutboxStore<T>,
+) {
+    let Some(probe) = Check::begin(state, domain) else {
+        return;
+    };
+    let Some(Evidence::Runtime(failure)) = probe.evidence.as_deref() else {
+        return;
+    };
+    let Some(recovery) = failure.recovery() else {
+        return;
+    };
+    match store
+        .resolve_settlement(
+            recovery,
+            OperationDeadline::from_remaining(std::time::Duration::from_secs(1)),
+        )
+        .await
+        .into_result()
+    {
+        Ok(Some(D::Published)) => probe.published(),
+        Ok(Some(D::DeadLetter)) => probe.dead_lettered(),
+        _ => {}
     }
 }

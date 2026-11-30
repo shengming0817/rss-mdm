@@ -10,7 +10,7 @@ use std::sync::{
 mod observations;
 mod relay;
 pub use observations::{Attempt, Observations, Scan, Snapshot};
-pub use relay::{RelayAttempt, RelayCheck, RelayEvidence, attempt_kind, outbox_kind};
+pub use relay::{RelayAttempt, RelayCheck, RelayEvidence, attempt_kind, outbox_kind, status};
 mod store;
 pub use store::ObservedStore;
 
@@ -48,15 +48,15 @@ impl Health {
 }
 /// A new process starts an observation window. Overflow remains failed until restart;
 /// successful work never erases failures for another target or scope.
-pub struct Readiness {
+pub struct Readiness<R = ()> {
     domain: String,
     task: OnceLock<TaskStatus>,
     stopping: AtomicBool,
-    rounds: Mutex<Observations>,
+    rounds: Mutex<Observations<R>>,
     relay_enabled: bool,
     inputs_enabled: bool,
 }
-impl Readiness {
+impl<R> Readiness<R> {
     pub fn new(domain: &str, relay: bool, inputs: bool) -> Self {
         Self {
             domain: domain.into(),
@@ -154,14 +154,14 @@ impl Readiness {
     pub fn relay_mark(&self) -> u128 {
         self.rounds.lock().expect("relay observations").relay_mark()
     }
-    pub fn relay_check(&self) -> Option<RelayCheck<'_>> {
+    pub fn relay_check(&self) -> Option<RelayCheck<'_, R>> {
         RelayCheck::begin(&self.rounds, &self.domain)
     }
     pub fn relay_attempt(
         &self,
         message: &rss_transactional_messaging::outbox::OutboxMessage,
         started: u128,
-        attempt: RelayAttempt<ErrorKind>,
+        attempt: RelayAttempt<ErrorKind, R>,
     ) {
         let scope = Scope::new(message.binding.tenant(), &self.domain).expect("owner domain");
         self.rounds

@@ -358,39 +358,50 @@ impl Service {
             self.relay_scopes(store, &cancel),
             self.maintain_scopes(&cancel)
         );
-        result.map_err(rss_runtime::ShutdownError::new)
+        match result {
+            Ok(()) => Ok(()),
+            Err(never) => match never {},
+        }
     }
 
     async fn relay_scopes(
         self: &Arc<Self>,
         store: Arc<PgOutboxStore<Published>>,
         stop: &tokio_util::sync::CancellationToken,
-    ) -> Result<
-        (),
-        rss_transactional_messaging_runtime::relay::RelayFailures<
-            rss_transactional_messaging_postgres::PgOutboxRecovery,
-        >,
-    > {
+    ) -> Result<(), std::convert::Infallible> {
         let idle = Duration::from_millis(500);
-        let result = rss_mdm_work_page::run_fallible(
+        let observations = Arc::new(std::sync::Mutex::new(
+            rss_mdm_recovery_observation::Observations::default(),
+        ));
+        rss_mdm_work_page::run_fallible(
             NonZeroUsize::new(crate::RELAY_CONCURRENCY as usize).unwrap(),
             idle,
             stop,
             &tokio::sync::Notify::new(),
             (
                 |candidate: RelayScope| candidate.id.0,
-                |after: Option<RelayScope>| async move {
-                    self.work_scopes(after.map(|row| row.id))
-                        .await
-                        .map(|rows| {
-                            rows.into_iter()
-                                .map(|(tenant, epoch, probe)| RelayScope {
-                                    id: (tenant, epoch),
-                                    probe,
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .map_err(|_| rss_mdm_work_page::Failure::Retry)
+                |after: Option<RelayScope>| {
+                    let observations = observations.clone();
+                    let store = store.clone();
+                    async move {
+                        rss_mdm_work_page::relay::verify_runtime(
+                            &observations,
+                            DOMAIN,
+                            store.as_ref(),
+                        )
+                        .await;
+                        self.work_scopes(after.map(|row| row.id))
+                            .await
+                            .map(|rows| {
+                                rows.into_iter()
+                                    .map(|(tenant, epoch, probe)| RelayScope {
+                                        id: (tenant, epoch),
+                                        probe,
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .map_err(|_| rss_mdm_work_page::Failure::Retry)
+                    }
                 },
             ),
             |RelayScope {
@@ -398,6 +409,7 @@ impl Service {
                  probe,
              },
              _admission| {
+                let observations = observations.clone();
                 let owner = self.clone();
                 let store = store.clone();
                 let stop = stop.clone();
@@ -414,7 +426,11 @@ impl Service {
                     if stop.is_cancelled() {
                         return Ok(idle);
                     }
-                    let report = relay_once(
+                    let started = observations
+                        .lock()
+                        .expect("relay observations")
+                        .relay_mark();
+                    let result = relay_once(
                         binding,
                         store.as_ref(),
                         &PublisherService(owner),
@@ -422,8 +438,23 @@ impl Service {
                         &Diagnostics,
                         NonZeroUsize::MIN,
                     )
-                    .await
-                    .map_err(rss_mdm_work_page::relay::runtime_failure)?;
+                    .await;
+                    let report = match result {
+                        Ok(report) => report,
+                        Err(failures) => {
+                            let scope = rss_reconcile::Scope::new(binding.tenant(), DOMAIN)
+                                .expect("relay domain");
+                            let retry = observations
+                                .lock()
+                                .expect("relay observations")
+                                .relay_runtime(&scope, binding, started, failures);
+                            return if retry {
+                                Err(rss_mdm_work_page::Failure::Retry)
+                            } else {
+                                Ok(idle)
+                            };
+                        }
+                    };
                     Ok(if report.claimed() > 0 {
                         Duration::ZERO
                     } else {
@@ -433,11 +464,7 @@ impl Service {
             },
             |_| {},
         )
-        .await;
-        if result.is_err() {
-            stop.cancel();
-        }
-        result
+        .await
     }
 
     async fn maintain_scopes(self: &Arc<Self>, stop: &tokio_util::sync::CancellationToken) {

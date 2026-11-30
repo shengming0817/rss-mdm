@@ -97,3 +97,39 @@ fn discovery_health_does_not_invent_a_claim_scan() {
         }
     }
 }
+
+#[test]
+fn relay_reasons_remain_distinct_and_policy_scan_does_not_hide_them() {
+    use rss_mdm_recovery_observation::Phase;
+    for (kind, expected) in [
+        (rss_reconcile::ErrorKind::CommitUnknown, "commit_unknown"),
+        (rss_reconcile::ErrorKind::RollbackFailed, "rollback_failed"),
+        (
+            rss_reconcile::ErrorKind::Transient,
+            "dependency_unavailable",
+        ),
+        (rss_reconcile::ErrorKind::Permanent, "work_rejected"),
+    ] {
+        let mut policy = component(ComponentName::Policy, true);
+        apply_runner(
+            &mut policy,
+            Runner {
+                scan: None,
+                unresolved_attempts: 0,
+                truncated: false,
+                latest_failure: None,
+            },
+            Phase::Failed(rss_reconcile::ErrorKind::Transient),
+        );
+        apply_relay(&mut policy, Phase::Failed(kind));
+        let wire = serde_json::to_value(policy).unwrap();
+        let relay = wire["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "relay")
+            .unwrap();
+        assert_eq!(relay["reason"], expected);
+        assert_eq!(relay["state"], "failed");
+    }
+}

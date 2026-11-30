@@ -137,12 +137,12 @@ impl Relay {
 async fn settle<E>(
     claims: Vec<(
         rss_transactional_messaging::outbox::OutboxMessage,
-        impl Future<Output = rss_mdm_recovery_observation::RelayAttempt<E>>,
+        impl Future<Output = rss_mdm_work_page::relay::Attempt<E>>,
     )>,
     slots: Vec<Slot>,
     observe: impl Fn(
         &rss_transactional_messaging::outbox::OutboxMessage,
-        &rss_mdm_recovery_observation::RelayAttempt<E>,
+        &rss_mdm_work_page::relay::Attempt<E>,
     ),
 ) -> usize {
     let count = claims.len();
