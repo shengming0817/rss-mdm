@@ -149,47 +149,72 @@ impl Publisher<Vec<u8>> for PublisherService {
         }
         let service = self.0.clone();
         let batch_id = input.input.batch_id;
-        let failure = Arc::new(std::sync::Mutex::new(None));
-        let rejected = failure.clone();
+        let mut rejection = None;
         let outcome = self
             .0
             .runtime
-            .local_tx(execution, budget, move |tx| {
-                Box::pin(async move {
-                    tx.with_connection(move |c| {
-                        Box::pin(async move {
-                            deliver_on(execution, &service, c, &input, history, cutoff)
-                                .await
-                                .map_err(|error| {
-                                    *rejected.lock().expect("delivery rejection") = Some(error);
-                                    sqlx::Error::Protocol(
-                                        "telemetry destination not confirmed".into(),
-                                    )
-                                })
+            .local_tx_with_context(
+                execution,
+                budget,
+                (&mut rejection, &service, &input, history),
+                |ctx, tx| {
+                    Box::pin(async move {
+                        tx.with_connection_context(ctx, |(failure, service, input, history), c| {
+                            Box::pin(async move {
+                                deliver_on(execution, service, c, input, history.take(), cutoff)
+                                    .await
+                                    .map_err(|cause| {
+                                        **failure = Some(cause);
+                                        sqlx::Error::Protocol(
+                                            "telemetry destination not confirmed".into(),
+                                        )
+                                    })
+                            })
                         })
+                        .await
                     })
-                    .await
-                })
-            })
+                },
+            )
             .await;
-        let confirmed = outcome.fold(
-            |_| true,
-            |_| false,
-            |_| false,
-            |_| false,
-            |_| false,
-            |_| false,
+        let result = outcome.fold(
+            |_| Some(PublishOutcome::Confirmed(Published(()))),
+            |_| None,
+            |_| {
+                matches!(rejection, Some(DeliveryFailure::PrepareOverloaded)).then(|| {
+                    PublishOutcome::DefinitelyNotPublished(failure(
+                        PublishFailureKind::Transient,
+                        PublishFailureStage::Admission,
+                        PublishFailureReason::ProviderRejected,
+                    ))
+                })
+            },
+            |_| None,
+            |_| None,
+            |_| None,
         );
-        if confirmed {
-            return PublishOutcome::Confirmed(Published(()));
+        if let Some(result) = result {
+            return result;
         }
-        let error = *failure.lock().expect("delivery rejection");
+        let cause = match rejection {
+            Some(DeliveryFailure::Other(error)) => Some(error),
+            _ => None,
+        };
         self.0
-            .observe_delivery_failure(execution, batch_id, error)
+            .observe_delivery_failure(execution, batch_id, cause)
             .await;
         uncertain()
     }
 }
+enum DeliveryFailure {
+    PrepareOverloaded,
+    Other(Error),
+}
+impl<E: Into<Error>> From<E> for DeliveryFailure {
+    fn from(error: E) -> Self {
+        Self::Other(error.into())
+    }
+}
+
 async fn deliver_on(
     execution: rss_transactional_messaging::fence::ExecutionBinding,
     service: &Service,
@@ -197,7 +222,7 @@ async fn deliver_on(
     input: &Accepted,
     history: Option<Batch>,
     cutoff: Deadline,
-) -> Result<(), Error> {
+) -> Result<(), DeliveryFailure> {
     let backend = service.work_backend_on(c, execution.tenant()).await?;
     use sqlx::Row;
     let row = sqlx::query("SELECT input_digest, context_digest, delivery, device, credential, epoch FROM mdm_telemetry.batches WHERE tenant_id = CAST($1 AS uuid) AND id = $2 FOR UPDATE")
@@ -212,16 +237,22 @@ async fn deliver_on(
         || row.try_get::<uuid::Uuid, _>("credential")? != input.credential
         || row.try_get::<uuid::Uuid, _>("epoch")? != input.epoch
     {
-        return Err(Error::Conflict);
+        return Err(Error::Conflict.into());
     }
     if row.try_get::<String, _>("delivery")? == "published" {
         return Ok(());
     }
     if let Some(batch) = history {
         let authorized = Authorized::<Batch>::verify(&BatchAuthority(&batch), batch.clone())?;
-        match backend.write(&authorized, cutoff).await? {
-            Outcome::Accepted(_) | Outcome::Replay(_) => {}
-            Outcome::Unknown => return Err(Error::Unknown),
+        match backend.write(&authorized, cutoff).await {
+            Ok(Outcome::Accepted(_) | Outcome::Replay(_)) => {}
+            Ok(Outcome::Unknown) => return Err(Error::Unknown.into()),
+            Err(rss_timeseries::Error::Overloaded)
+                if matches!(backend.backend, crate::backend::Access::Postgres(_)) =>
+            {
+                return Err(DeliveryFailure::PrepareOverloaded);
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     let current_assets =
