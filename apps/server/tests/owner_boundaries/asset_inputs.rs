@@ -26,7 +26,7 @@ async fn consumer(c: &Context) -> Result<Arc<PgRuntime>> {
     )
     .with_pool_limits(0, 2);
     Ok(Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             pg,
             crate::lifecycle::RuntimeTimer,
             StorageIdentity::new(c.inputs.installation.target, c.inputs.installation.lineage)?,

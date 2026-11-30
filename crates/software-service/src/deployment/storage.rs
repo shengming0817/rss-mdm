@@ -21,16 +21,10 @@ pub async fn bind_command_in(
     )
     .map_err(|_| sqlx::Error::Protocol("command delivery budget".into()))?;
     let outbox = Arc::new(PgOutboxStore::new(runtime, messaging_domain(), budget)?);
-    let callers = rss_device_command_postgres::CallerRoles::new(&[
-        "mdm_command_runtime",
-        "mdm_policy_runtime",
-    ])
-    .map_err(|_| PgError::from(sqlx::Error::Protocol("command caller declaration".into())))?;
     let store = rss_device_command_postgres::PgStore::new(
         tx,
         outbox.writer().clone(),
         clock,
-        &callers,
         supersede_batch,
     )
     .await?;

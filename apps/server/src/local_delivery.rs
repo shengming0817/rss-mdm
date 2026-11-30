@@ -105,7 +105,7 @@ where
             )
             .with_pool_limits(0, CONNECTIONS);
             let runtime = Arc::new(
-                PgRuntime::connect_consumer(pg, crate::lifecycle::RuntimeTimer, binding.storage())
+                PgRuntime::connect(pg, crate::lifecycle::RuntimeTimer, binding.storage())
                     .await
                     .map_err(|_| unavailable())?,
             );
@@ -135,9 +135,7 @@ where
                     .map_err(|_| Error::Malformed)?,
                     LeaseRenewalPolicy::from_ttl(Duration::from_secs(30))
                         .map_err(|_| Error::Malformed)?,
-                    deadline(),
                 )
-                .await
                 .map_err(|_| unavailable())?;
                 Ok(Arc::new(Self {
                     name: lane.name,
