@@ -241,7 +241,16 @@ Identity callback 固定 `/api/v1/identity/oidc/callback`，其它 API 保留后
 
 由数据库管理员创建专用数据库和 `mdm_owner`、`mdm_runtime`、`mdm_api`、`mdm_access` 基础角色。所有产品角色均禁止 SUPERUSER、BYPASSRLS 和高权继承；`mdm_owner` 需要该数据库与 public schema 的 CREATE 权限，但不持有 CREATEROLE。下述角色脚本创建 `da_owner` 后，同样向其授予目标数据库与 public schema 的 CREATE；它仅持有 `rss_da`，不继承 `mdm_owner`。`mdm_api` 是组件 reader 的验证角色，不进入 serve 配置。
 
-再按顺序安装候选目录 deployment/ 中的 `business-roles.sql`、`software-publication-roles.sql`、`identity-roles.sql`、`commands-roles.sql`、`audit-roles.sql`、`webhook-roles.sql`、`device-access-roles.sql`。每个不同的部署登录只创建一次，使用 INHERIT 和私有明文密码文件。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
+再按顺序安装候选目录 deployment/ 中的 `business-roles.sql`、`software-publication-roles.sql`、`identity-roles.sql`、`commands-roles.sql`、`audit-roles.sql`、`webhook-roles.sql`、`device-access-roles.sql`。脚本执行完成后，为下列固定连接角色逐个执行 `ALTER ROLE <固定角色> LOGIN` 和 `GRANT CONNECT ON DATABASE <目标库> TO <固定角色>`。在 psql 中使用 `\password <固定角色>` 设置独立密码，并将同一密码写入该角色配置的私有密码文件。运行配置使用这些凭据建立真实连接。
+
+| 连接用途 | 固定角色 |
+|---|---|
+| 迁移及 Device Access | `mdm_owner`、`da_owner`、`da_access` |
+| 身份及租户 | `mdm_identity_maintenance`、`mdm_identity_runtime`、`mdm_identity_provisioning`、`mdm_tenant_registry` |
+| 主服务及业务 | `mdm_access`、`mdm_runtime`、`mdm_scope_runtime`、`mdm_policy_runtime`、`mdm_resource_runtime`、`mdm_software_runtime` |
+| 内容、遥测、调度与投递 | `mdm_content_runtime`、`mdm_telemetry_runtime`、`mdm_scheduler_runtime`、`mdm_wns_runtime`、`mdm_software_driver`、`mdm_webhook_operator` |
+
+下面四个 NOLOGIN 权限组按实际部署登录授权。对每个不同的新登录执行一次 `CREATE ROLE <实际登录> LOGIN INHERIT`，通过 `\password <实际登录>` 设置其私有密码文件中的密码。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
 
 | 首装配置 | 授予实际登录的权限组 |
 |---|---|
