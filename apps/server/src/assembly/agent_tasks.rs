@@ -445,6 +445,7 @@ impl Tasks for AgentTasks {
         p: &'a DevicePrincipal,
         task: Uuid,
         input: &'a wire::TaskEventRequest,
+        receipt: &'a wire::TaskEventAck,
         audit: &'a RequestAudit,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -469,7 +470,7 @@ impl Tasks for AgentTasks {
                     .map_err(fault),
                 Owner::Software => self
                     .software
-                    .agent_replay_event_in(tx, p, task, input, audit)
+                    .agent_replay_event_in(tx, p, task, input, receipt, audit)
                     .await
                     .map_err(software_fault),
                 Owner::Script => self

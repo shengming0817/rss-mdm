@@ -1,4 +1,5 @@
 //! Software's surviving transaction risks: alias/channel exclusion, durable Unknown, rollout snapshot.
+mod effects;
 mod fixture;
 mod publication;
 mod settlement;
@@ -149,44 +150,39 @@ async fn associated_aliases_admit_exactly_one_effect_across_channels() -> Result
         ));
     }
     assert_eq!(count(&c).await?, 0);
+    let agent_id = Uuid::new_v4();
+    let native_id = Uuid::new_v4();
+    let mut holder = command::seed_transaction(&c).await?;
+    rss_mdm_registration_service::lifecycle::lock_device_in(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        &mut holder,
+        &c.tenant.to_string(),
+        &native.device,
+    )
+    .await?;
+    assert!(matches!(
+        decision(&c, &a, ap, &agent, agent_id, false, None).await?,
+        w::PolicyEventDecision::Pending
+    ));
+    holder.rollback().await?;
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let (left, right) = tokio::join!(
-        decision(
-            &c,
-            &a,
-            ap,
-            &agent,
-            Uuid::new_v4(),
-            false,
-            Some(barrier.clone())
-        ),
-        decision(&c, &a, mp, &native, Uuid::new_v4(), false, Some(barrier))
+        decision(&c, &a, ap, &agent, agent_id, false, Some(barrier.clone())),
+        decision(&c, &a, mp, &native, native_id, false, Some(barrier))
     );
-    // The nonblocking effect fence may reject the competing transaction for retry.
-    // Both candidates were independently admitted above; every other error still fails.
-    for result in [&left, &right] {
-        if let Err(error) = result {
-            assert!(
-                matches!(
-                    error.downcast_ref::<owner::Error>(),
-                    Some(owner::Error::Unavailable(owner::Failure::CommandStorage))
-                ),
-                "unexpected admission failure: {error:?}"
-            );
+    let mut first = 0;
+    for (result, policy, target, id) in [
+        (left, ap, &agent, agent_id),
+        (right, mp, &native, native_id),
+    ] {
+        let value = result?;
+        if matches!(value, w::PolicyEventDecision::Pending) {
+            accept(&c, &a, policy, target, id).await?;
+        } else {
+            first += usize::from(accepted(&value));
         }
     }
-    assert_eq!(
-        [&left, &right]
-            .into_iter()
-            .filter(|v| v.as_ref().is_ok_and(accepted))
-            .count(),
-        1,
-        "exactly one admitted effect: {left:?} {right:?}"
-    );
-    assert_eq!(count(&c).await?, 1);
-    for (p, target) in [(ap, &agent), (mp, &native)] {
-        assert!(!accepted(&accept(&c, &a, p, target, Uuid::new_v4()).await?));
-    }
+    assert!(first <= 1);
     assert_eq!(count(&c).await?, 1);
     let outbox:i64=sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id LIKE 'action.%'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
     assert_eq!(outbox, 1);
@@ -202,6 +198,7 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
     let c = Context::open("software_command_settlement", &[]).await?;
     let execution_binding = c.execution();
     let (agent, native, agent_scope, native_scope, principal) = endpoints(&c).await?;
+    effects::project_pair(&c, &agent, &native, 1).await?;
     let original = software(&c, "editor").await?;
     let alias = software(&c, "editor-alias").await?;
     let (ap, _) = policy(
@@ -333,7 +330,7 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
     })?;
     sqlx::query("UPDATE mdm_policy.policies SET current_version=$3,version_number=2,revision=revision+1,definition=jsonb_set(definition,'{action}',$4) WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(ap).bind(next).bind(action).execute(&mut *changed).await?;
     changed.commit().await?;
-    recover_run(&c, &a, id).await?;
+    recover_run(&c, &a, id, agent.device).await?;
     let recovered:rss_mdm_task_state::RunState=serde_json::from_value(sqlx::query_scalar("SELECT state FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?)?;
     assert_eq!(recovered.execution, rss_mdm_task_state::Execution::Unknown);
     assert_eq!(
@@ -400,7 +397,7 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
             assert!(matches!(outcome, Err(owner::Error::Conflict)));
         }
         if reboot {
-            recover_run(&c, &a, id).await?;
+            recover_run(&c, &a, id, agent.device).await?;
             let competing = Uuid::new_v4();
             let decision = accept(&c, &a, mp, &native, competing).await?;
             assert!(
@@ -431,6 +428,19 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
         assert_eq!(stored_effect.as_deref(), effect);
         assert_eq!(facts().await?, before + added);
     }
+    effects::assert_verified(&c, &a, mp, &native).await?;
+    assert_eq!(count(&c).await?, 1);
+    let native_operations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mdm_software_deployment.operations WHERE tenant_id=$1::uuid",
+    )
+    .bind(c.tenant.to_string())
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(native_operations, 0);
+    effects::project_pair(&c, &agent, &native, 2).await?;
+    assert!(accepted(
+        &decision(&c, &a, mp, &native, Uuid::new_v4(), true, None).await?
+    ));
     Fixture::close(a).await?;
     c.close().await;
     Ok(())
@@ -491,6 +501,7 @@ async fn rollout_snapshot_invalidates_counts_before_opening_next_stage() -> Resu
     // The actual reducer consumes one legal completed original effect.
     verified(&c, &a, &resource, id).await?;
     reduce(&c, &a, p, v).await?;
+    let proof = c.authenticate(&account).await?;
     let verified = serde_json::to_value(
         a.software
             .queries
@@ -680,24 +691,27 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
         confirmed: true,
         parameters: Default::default(),
     };
-    let request = audit(&c);
-    let accepted = owner::Transaction::run(
-        &a.resources.storage.audit,
-        &a.resources.storage.runtime,
-        c.execution(),
-        &request,
-        (&a.software.service, &principal, &input, &request),
-        |(service, p, input, audit), tx| {
-            Box::pin(async move {
-                service
-                    .invoke_self_service_in(tx, p, None, input, audit)
-                    .await
-            })
-        },
-    )
-    .await?;
-    request.finalize(None);
-    let accepted: w::SelfServiceAccepted = serde_json::from_value(accepted)?;
+    let invoke = async |input: &w::SelfServiceInvoke| -> Result<w::SelfServiceAccepted> {
+        let request = audit(&c);
+        let accepted = owner::Transaction::run(
+            &a.resources.storage.audit,
+            &a.resources.storage.runtime,
+            c.execution(),
+            &request,
+            (&a.software.service, &principal, input, &request),
+            |(service, p, input, audit), tx| {
+                Box::pin(async move {
+                    service
+                        .invoke_self_service_in(tx, p, None, input, audit)
+                        .await
+                })
+            },
+        )
+        .await?;
+        request.finalize(None);
+        Ok(serde_json::from_value(accepted)?)
+    };
+    let accepted = invoke(&input).await?;
     assert_eq!(count(&c).await?, 1);
     let invocation: Value = sqlx::query_scalar("SELECT invocation FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(accepted.run_id).fetch_one(&c.operator).await?;
     assert_eq!(invocation["pending_scope"], json!(scope));
@@ -712,47 +726,98 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
             .execute(&c.operator)
             .await?;
         }
-        let claim = w::TaskClaimRequest::new(Uuid::new_v4(), vec![], context())?;
-        let request = audit(&c);
-        request.owned_operation(
-            rss_mdm_audit_integration::operation::OperationOwner::SoftwareAction,
-            accepted.run_id,
-            "agent_claim",
-            AuditIntent::Management,
-        );
-        let offered = owner::Transaction::run(
-            &a.resources.storage.audit,
-            &a.resources.storage.runtime,
-            c.execution(),
-            &request,
-            (
-                &a.software.service,
-                &a.resources.storage.audit,
-                &principal,
-                &claim,
-                &request,
-            ),
-            |(service, store, p, claim, audit), tx| {
-                Box::pin(async move {
-                    if let Some((_, fact, _)) = service
-                        .agent_offer_one_in(tx, p, claim, accepted.run_id, Uuid::new_v4(), audit)
-                        .await?
-                    {
-                        store.append_in(tx, &fact).await?;
-                        Ok(true)
-                    } else {
-                        Ok(false)
-                    }
-                })
-            },
-        )
-        .await?;
-        request.finalize(None);
+        let offered = offer(&c, &a, &principal, accepted.run_id).await?;
         assert_eq!(
             offered, ready,
             "only the current published main Scope may admit the offer"
         );
     }
+    // The initial request verifies installation. A second request admitted without software capability
+    // must settle from that evidence when capability returns, before issuing its own attempt.
+    verified(&c, &a, &resource, accepted.run_id).await?;
+    let capabilities: String = sqlx::query_scalar(
+        "SELECT capabilities FROM mdm_agent.bindings WHERE tenant_id=$1::uuid AND device=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(principal.device().into_uuid())
+    .fetch_one(&c.operator)
+    .await?;
+    let set_capabilities = async |caps: &str| -> Result<()> {
+        let mut tx = command::seed_transaction(&c).await?;
+        sqlx::query(
+            "UPDATE mdm_agent.bindings SET capabilities=$3 WHERE tenant_id=$1::uuid AND device=$2",
+        )
+        .bind(c.tenant.to_string())
+        .bind(principal.device().into_uuid())
+        .bind(caps)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    };
+    set_capabilities(&serde_json::to_string(&[
+        w::Capability::InventoryCollectionV1,
+        w::Capability::TaskExecuteV1,
+        w::Capability::SoftwareMsiUserV1,
+    ])?)
+    .await?;
+    let next = invoke(&w::SelfServiceInvoke {
+        operation_id: Uuid::new_v4(),
+        ..input.clone()
+    })
+    .await?;
+    // A previously accepted request with withdrawn source evidence cannot borrow another Run.
+    let denied = invoke(&w::SelfServiceInvoke {
+        operation_id: Uuid::new_v4(),
+        ..input
+    })
+    .await?;
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query("UPDATE mdm_software_deployment.action_runs SET source_objects='[]' WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(denied.run_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    set_capabilities(&capabilities).await?;
+    assert!(!offer(&c, &a, &principal, denied.run_id).await?);
+    let no_result:bool=sqlx::query_scalar("SELECT result IS NULL FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(denied.run_id).fetch_one(&c.operator).await?;
+    assert!(no_result);
+    assert!(!offer(&c, &a, &principal, next.run_id).await?);
+    let (attempts,source):(i64,Option<Uuid>)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm_agent.task_attempts WHERE tenant_id=r.tenant_id AND run=r.id),(result->>'evidenceRun')::uuid FROM mdm_software_deployment.action_runs r WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(next.run_id).fetch_one(&c.operator).await?;
+    assert_eq!((attempts, source), (0, Some(accepted.run_id)));
+    assert!(!offer(&c, &a, &principal, next.run_id).await?);
+    let request = audit(&c);
+    let status = owner::Transaction::run(
+        &a.resources.storage.audit,
+        &a.resources.storage.runtime,
+        c.execution(),
+        &request,
+        (&a.software.service, &principal, &request),
+        |(service, p, audit), tx| {
+            Box::pin(async move {
+                let actor = format!("self-service:device:{}", p.device());
+                service
+                    .self_service_status_in(tx, p, None, &actor, next.request_id, audit)
+                    .await
+            })
+        },
+    )
+    .await?
+    .expect("accepted self-service request");
+    assert!(matches!(
+        status.state.execution,
+        w::TaskExecution::NotStarted
+    ));
+    assert!(matches!(
+        status.state.cancellation,
+        w::RunCancellation::None
+    ));
+    assert!(status.state.started_at.is_none() && status.attempt_id.is_none());
+    request.finalize(None);
+    assert!(matches!(
+        status.result,
+        Some(w::SelfServiceResult::Software {
+            effect: w::SelfServiceSoftwareEffect::Verified
+        })
+    ));
     Fixture::close(a).await?;
     c.close().await;
     Ok(())

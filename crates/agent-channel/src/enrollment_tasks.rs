@@ -95,6 +95,7 @@ impl Tasks for EnrollmentTasks {
         p: &'a DevicePrincipal,
         task: Uuid,
         input: &'a wire::TaskEventRequest,
+        _receipt: &'a wire::TaskEventAck,
         audit: &'a RequestAudit,
     ) -> Pending<'a, ()> {
         Box::pin(async move {

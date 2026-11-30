@@ -418,6 +418,7 @@ pub(crate) async fn admit_policy_participant(
         .with_connection(|c| {
             Box::pin(async move {
                 crate::deployment::verify_authority(c).await?;
+                crate::deployment::storage_authority::verify_effect_storage(c).await?;
                 let role: String = sqlx::query_scalar("SELECT current_user::text")
                     .fetch_one(&mut *c)
                     .await?;

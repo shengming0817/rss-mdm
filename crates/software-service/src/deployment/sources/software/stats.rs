@@ -272,7 +272,45 @@ impl SoftwareAssignment {
         let tenant = tx.tenant_id().to_string();
         let device = target.device;
         let prefix = format!("software:stage:{}:%", self.stages()[index].scope);
-        let result=tx.with_connection(move|c|Box::pin(async move {sqlx::query_as::<_,(serde_json::Value,Option<serde_json::Value>)>("SELECT state, result FROM mdm_software_deployment.action_runs WHERE tenant_id = CAST($1 AS uuid) AND policy_version = $2 AND device = $3 AND occurrence LIKE $4 ORDER BY created_at DESC, id DESC LIMIT 1").bind(tenant).bind(version).bind(device.into_uuid()).bind(prefix).fetch_optional(c).await})).await?;
+        let stage = self.stages()[index].scope;
+        use crate::deployment::actions::effect::{Effect, EffectQuery, lock_scope_in};
+        let proof_input: Option<sqlx::types::Json<Effect>> = tx.with_connection({
+            let tenant=tenant.clone();
+            move |c| Box::pin(async move {
+                sqlx::query_scalar("SELECT wanted FROM mdm_software_deployment.software_stage_evidence WHERE tenant_id=$1::uuid AND policy_version=$2 AND stage=$3 AND device=$4")
+                .bind(tenant).bind(version).bind(stage).bind(device.into_uuid()).fetch_optional(c).await
+            })
+        }).await?;
+        let verified = if let Some(wanted) = proof_input {
+            let scope = lock_scope_in(&service.source, tx, device)
+                .await?
+                .ok_or(Error::Conflict)?;
+            let proof = EffectQuery {
+                version,
+                stage,
+                device,
+                now,
+                existing: None,
+            }
+            .assess(tx, &scope, wanted.0)
+            .await?
+            .proof();
+            let peer = scope
+                .devices
+                .iter()
+                .find(|id| **id != device)
+                .map(|id| id.into_uuid());
+            let tenant = tenant.clone();
+            tx.with_connection(move |c| Box::pin(async move {
+                sqlx::query("UPDATE mdm_software_deployment.software_stage_evidence SET evidence_run=$5,peer=$6 WHERE tenant_id=$1::uuid AND policy_version=$2 AND stage=$3 AND device=$4 AND (evidence_run,peer) IS DISTINCT FROM ($5,$6)")
+                   .bind(tenant).bind(version).bind(stage).bind(device.into_uuid()).bind(proof).bind(peer).execute(c).await?;
+                Ok(())
+            })).await?;
+            Some(proof.is_some())
+        } else {
+            None
+        };
+        let result=tx.with_connection(move|c|Box::pin(async move {sqlx::query_as::<_,(serde_json::Value,Option<serde_json::Value>)>("SELECT state,result FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND policy_version=$2 AND device=$3 AND occurrence LIKE $4 ORDER BY created_at DESC,id DESC LIMIT 1").bind(tenant).bind(version).bind(device.into_uuid()).bind(prefix).fetch_optional(c).await})).await?;
         let mut waiting_until = None;
         if let Some((state, result)) = result {
             count.reported = u64::from(result.is_some());
@@ -294,6 +332,10 @@ impl SoftwareAssignment {
                 count.waiting_user = 1;
                 waiting_until = lease;
             }
+        }
+        if let Some(verified) = verified {
+            count.verified = u64::from(verified);
+            count.reported = count.reported.max(count.verified);
         }
         count.unsupported_capability = 1;
         if self.channel() == rss_mdm_inventory::Channel::Mdm {

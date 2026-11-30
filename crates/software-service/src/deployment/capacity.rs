@@ -14,7 +14,7 @@ pub async fn active_count_on(
     device: &rss_mdm_agent_wire::DeviceId,
     now: i64,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND device=$2 AND state->>'execution' IN('not_started','running') AND state->>'cancellation'<>'confirmed' AND deadline>$3")
+    sqlx::query_scalar("SELECT count(*) FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND device=$2 AND (result->'evidenceRun') IS NULL AND state->>'execution' IN('not_started','running') AND state->>'cancellation'<>'confirmed' AND deadline>$3")
         .bind(tenant.to_string()).bind(device.into_uuid()).bind(now).fetch_one(c).await
 }
 pub async fn owned_ids_on(

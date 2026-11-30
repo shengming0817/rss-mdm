@@ -108,7 +108,9 @@ impl Transactions {
             .await??;
         let mut complete = true;
         for row in rows {
-            let effect: serde_json::Value = row.try_get("software_effect")?;
+            let sqlx::types::Json(effect): sqlx::types::Json<
+                crate::deployment::actions::effect::Effect,
+            > = row.try_get("software_effect")?;
             let result: serde_json::Value = row.try_get("result")?;
             if result["effect"] != "verified" {
                 return self
@@ -120,7 +122,7 @@ impl Transactions {
                     )
                     .await;
             }
-            if effect["intent"] == "uninstall" {
+            if effect.is_removal() {
                 continue;
             }
             let original: Uuid = row.try_get("id")?;
@@ -230,7 +232,7 @@ impl Transactions {
                     )
                     .await;
             }
-            let effect = crate::deployment::actions::software::effect_key(&software, &steps)?;
+            let effect = crate::deployment::actions::effect::Effect::agent(&software, &steps)?;
             let lifecycle = self.lifecycle.clone();
             let value = registration;
             tx.with_connection(move |c| {
@@ -242,11 +244,19 @@ impl Transactions {
             })
             .await??;
             let now = crate::deployment::storage::now(tx).await?;
+            let Some(scope) =
+                crate::deployment::actions::effect::lock_scope_in(&self.source, tx, registration)
+                    .await?
+            else {
+                return Ok(false);
+            };
             production::queue_run_in(
                 execution,
                 self,
                 tx,
                 production::RunInput {
+                    effect: Some(effect),
+                    association: scope.association,
                     request: None,
                     origin,
                     invocation: None,
@@ -263,7 +273,6 @@ impl Transactions {
                 },
             )
             .await?;
-            crate::deployment::actions::software::persist_effect_in(tx, id, &effect).await?;
             complete = false;
         }
         Ok(complete)

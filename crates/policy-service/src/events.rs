@@ -491,7 +491,7 @@ impl Application {
         members: &MemberOwners,
         tx: &mut PgTransaction<'_>,
         batch: Uuid,
-    ) -> Result<()> {
+    ) -> Result<rss_reconcile_postgres::ProtectedStep<()>> {
         let profile = self.profile();
 
         self.runtime.validate_transaction(tx)?;
@@ -506,7 +506,8 @@ impl Application {
                 batch,
                 None,
             )
-            .await;
+            .await
+            .map(rss_reconcile_postgres::ProtectedStep::Ready);
         };
         let member: Uuid = row.try_get("id")?;
         let id: Uuid = row.try_get("policy")?;
@@ -573,6 +574,12 @@ impl Application {
         } else {
             rejected("policy_changed")
         };
+        if matches!(decision, wire::PolicyEventDecision::Pending) {
+            audit.finalize(None);
+            return Ok(rss_reconcile_postgres::ProtectedStep::Deferred(
+                std::time::Duration::from_millis(50),
+            ));
+        }
         let mut activity = rss_mdm_audit_integration::activity::Activity::new(
             rss_mdm_audit_integration::activity::ActivityKind::Batch,
             rss_mdm_audit_integration::activity::ActivityPhase::Decided,
@@ -627,7 +634,7 @@ impl Application {
             )
             .await?;
         audit.finalize(None);
-        Ok(())
+        Ok(rss_reconcile_postgres::ProtectedStep::Ready(()))
     }
     async fn dispatch_event_in(
         &self,

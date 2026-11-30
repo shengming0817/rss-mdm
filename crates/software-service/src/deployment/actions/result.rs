@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub enum RunResult {
     Software(Software),
     NativeSoftware(NativeSoftware),
+    Satisfied(Satisfaction),
 }
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -40,7 +41,25 @@ pub enum NativeSoftware {
         protocol: String,
     },
 }
+/// An existing Run provided the evidence for this request, which never issued a permit.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(
+    tag = "effect",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Satisfaction {
+    Verified { evidence_run: Uuid },
+}
 impl RunResult {
+    pub fn evidence_run(&self) -> Option<Uuid> {
+        match self {
+            Self::Satisfied(Satisfaction::Verified { evidence_run }) => Some(*evidence_run),
+            _ => None,
+        }
+    }
+
     pub(crate) fn effect(&self) -> Option<&'static str> {
         Some(match self {
             Self::Software(value) => match value.effect {
@@ -49,6 +68,7 @@ impl RunResult {
                 w::SelfServiceSoftwareEffect::WaitingReboot => "waiting_reboot",
                 w::SelfServiceSoftwareEffect::Unknown => "unknown",
             },
+            Self::Satisfied(_) => "verified",
             Self::NativeSoftware(value) => match value {
                 NativeSoftware::NotStarted { .. } => "not_started",
                 NativeSoftware::Verified { .. } => "verified",
@@ -67,6 +87,7 @@ pub struct SummaryResult(Summary);
 enum Summary {
     Software(Software<w::SoftwareTaskResult<DiagnosticsSummary>>),
     NativeSoftware(WithDiagnostics<NativeSoftware>),
+    Satisfied(WithDiagnostics<Satisfaction>),
 }
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 struct WithDiagnostics<T> {

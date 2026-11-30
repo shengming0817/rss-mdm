@@ -51,6 +51,7 @@ pub trait Tasks: Send + Sync {
         p: &'a DevicePrincipal,
         task: Uuid,
         input: &'a wire::TaskEventRequest,
+        receipt: &'a wire::TaskEventAck,
         audit: &'a RequestAudit,
     ) -> Pending<'a, ()>;
     fn event<'a>(
@@ -307,10 +308,13 @@ impl Delivery {
                 )
                 .await?
                 {
-                    s.tasks.replay_event(tx, p, task, input, audit).await?;
+                    let receipt: wire::TaskEventAck = serde_json::from_value(value)
+                        .map_err(|_| Error::Unavailable(Failure::Protocol))?;
+                    s.tasks
+                        .replay_event(tx, p, task, input, &receipt, audit)
+                        .await?;
                     audit.management_result(rss_mdm_audit_integration::ManagementResult::Replayed);
-                    return serde_json::from_value(value)
-                        .map_err(|_| Error::Unavailable(Failure::Protocol));
+                    return Ok(receipt);
                 }
                 let effect = s.tasks.event(tx, p, task, input, audit).await?;
                 let permit = if let Some(expected) = effect.start {

@@ -124,10 +124,13 @@ impl crate::deployment::transactions::Transactions {
                 .await?;
                 let slot = match preparation {
                     crate::deployment::actions::software::Preparation::Ready(slot) => slot,
-                    crate::deployment::actions::software::Preparation::Satisfied => {
+                    crate::deployment::actions::software::Preparation::Satisfied(_) => {
                         return Ok(Decision::NoChange {
                             reason: "software_verified".into(),
                         });
+                    }
+                    crate::deployment::actions::software::Preparation::Contended => {
+                        return Ok(Decision::Pending);
                     }
                     crate::deployment::actions::software::Preparation::NotEligible
                     | crate::deployment::actions::software::Preparation::Waiting(_) => {
@@ -143,6 +146,8 @@ impl crate::deployment::transactions::Transactions {
                     self,
                     tx,
                     production::RunInput {
+                        effect: Some(slot.effect),
+                        association: slot.association,
                         request: None,
                         origin,
                         invocation: None,
@@ -156,8 +161,6 @@ impl crate::deployment::transactions::Transactions {
                     },
                 )
                 .await?;
-                crate::deployment::actions::software::persist_effect_in(tx, request, &slot.effect)
-                    .await?;
                 Ok(Decision::Accepted {
                     operations: vec![Operation::Run { id: request }],
                 })

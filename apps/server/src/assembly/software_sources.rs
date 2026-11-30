@@ -220,6 +220,28 @@ impl Sources for Source {
             .map_err(error)
         })
     }
+    fn confirmed_effect_association<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        device: &'a rss_mdm_agent_wire::DeviceId,
+    ) -> Pending<'a, Option<EffectAssociation>> {
+        use rss_mdm_device_service::planning::{ActivityPair, PlanningObjects};
+        Box::pin(async move {
+            match PlanningObjects::activity_pair_in(c, tenant, device).await? {
+                ActivityPair::Paired(object) => {
+                    let rss_mdm_agent_wire::ObjectRef::Association(id) = object.object else {
+                        return Err(SourceError::Invariant);
+                    };
+                    Ok(Some(EffectAssociation {
+                        id,
+                        version: object.association_version.ok_or(SourceError::Invariant)?,
+                    }))
+                }
+                ActivityPair::Unpaired | ActivityPair::Pending => Ok(None),
+            }
+        })
+    }
     fn effect_devices<'a>(
         &'a self,
         c: &'a mut PgConnection,

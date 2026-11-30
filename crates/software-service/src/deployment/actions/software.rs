@@ -1,4 +1,5 @@
 //! Software-specific admission and task material; shared Run owns delivery and recovery.
+use super::effect::{Assessment, Effect, EffectQuery, lock_scope_in};
 use super::{
     production::{RunInput, queue_run_in},
     storage as db,
@@ -30,6 +31,8 @@ pub(crate) async fn accept_for_device(
         service,
         tx,
         RunInput {
+            effect: Some(slot.effect),
+            association: slot.association,
             request: None,
             origin: rss_mdm_audit_integration::activity::ActivityOrigin::Policy,
             invocation: None,
@@ -43,7 +46,6 @@ pub(crate) async fn accept_for_device(
         },
     )
     .await?;
-    persist_effect_in(tx, id, &slot.effect).await?;
 
     Ok(())
 }
@@ -55,9 +57,10 @@ pub enum Invocation {
 }
 
 pub enum Preparation {
-    Ready(Slot),
-    Satisfied,
+    Ready(Box<Slot>),
+    Satisfied(Uuid),
     Waiting(std::time::Duration),
+    Contended,
     NotEligible,
 }
 
@@ -65,13 +68,105 @@ pub struct Slot {
     pub occurrence: String,
     pub available: i64,
     pub deadline: i64,
-    pub effect: serde_json::Value,
+    pub effect: Effect,
+    pub association: Option<crate::deployment::scope::EffectAssociation>,
     pub steps: Vec<rss_mdm_agent_wire::runtime::SoftwareTaskStep>,
 }
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "one effect-fence decision covers associated endpoints and both software channels"
-)]
+async fn prepare_effect_in(
+    service: &crate::deployment::transactions::Transactions,
+    tx: &mut PgTransaction<'_>,
+    policy: &crate::deployment::sources::software::SoftwareExecutionPolicy,
+    target: &Target,
+    request: Option<Invocation>,
+) -> Result<Option<(Effect, Vec<rss_mdm_agent_wire::runtime::SoftwareTaskStep>)>> {
+    let mut prepared = Vec::new();
+    let effect = if policy.assignment.channel() == rss_mdm_inventory::Channel::Mdm {
+        if !service.inputs.materials.software_distribution.mdm_enabled {
+            return Ok(None);
+        }
+        let crate::deployment::native_software::TargetAdmission::Eligible(
+            crate::deployment::native_software::NativeTarget {
+                target: current,
+                platform: p,
+                architecture: a,
+            },
+        ) = crate::deployment::native_software::target_admission_in(
+            service.inventory.clone(),
+            tx,
+            &target.device,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if current.device != target.device
+            || policy
+                .assignment
+                .admitted_in(&service.admission(), tx, p, a)
+                .await?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let package = policy
+            .assignment
+            .frozen
+            .native
+            .as_ref()
+            .ok_or(Error::Unsupported)?
+            .packages
+            .get(&rss_mdm_policy::SoftwareTarget::new(p, a))
+            .ok_or(Error::Unsupported)?;
+        Effect::native(policy, package)
+    } else {
+        let Some(binding) = crate::deployment::agent_facts::agent_binding_in(
+            tx,
+            service.agent_store.clone(),
+            target.device,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if !matches!(request, Some(Invocation::SelfService(_)))
+            && !policy
+                .assignment
+                .supported_in(&service.admission(), tx, &binding)
+                .await?
+        {
+            return Ok(None);
+        }
+        let Some((platform, architecture)) =
+            db::agent_profile_in(service, tx, target.device).await?
+        else {
+            return Ok(None);
+        };
+        if policy
+            .assignment
+            .admitted_in(&service.admission(), tx, platform, architecture)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let steps = policy
+            .assignment
+            .prepared_in(
+                &service.admission(),
+                tx,
+                platform,
+                architecture,
+                &binding.execution_context,
+            )
+            .await?
+            .ok_or(Error::Forbidden)?;
+        let effect = Effect::agent(policy, &steps)?;
+        prepared = steps;
+        effect
+    };
+    Ok(Some((effect, prepared)))
+}
+
 pub(crate) async fn slot_in(
     service: &crate::deployment::transactions::Transactions,
     tx: &mut PgTransaction<'_>,
@@ -90,162 +185,59 @@ pub(crate) async fn slot_in(
         None if matches!(request, Some(Invocation::SelfService(_))) => 0,
         None => return Ok(Preparation::NotEligible),
     };
-    let mut prepared = Vec::new();
-    let effect = if policy.assignment.channel() == rss_mdm_inventory::Channel::Mdm {
-        if !service.inputs.materials.software_distribution.mdm_enabled {
-            return Ok(Preparation::NotEligible);
-        }
-        let crate::deployment::native_software::TargetAdmission::Eligible(
-            crate::deployment::native_software::NativeTarget {
-                target: current,
-                platform: p,
-                architecture: a,
-            },
-        ) = crate::deployment::native_software::target_admission_in(
-            service.inventory.clone(),
-            tx,
-            &target.device,
-        )
-        .await?
-        else {
-            return Ok(Preparation::NotEligible);
-        };
-        if current.device != target.device
-            || policy
-                .assignment
-                .admitted_in(&service.admission(), tx, p, a)
-                .await?
-                .is_none()
-        {
-            return Ok(Preparation::NotEligible);
-        }
-        let package = policy
-            .assignment
-            .frozen
-            .native
-            .as_ref()
-            .ok_or(Error::Unsupported)?
-            .packages
-            .get(&rss_mdm_policy::SoftwareTarget::new(p, a))
-            .ok_or(Error::Unsupported)?;
-        serde_json::json!({"channel":"mdm","resource":policy.assignment.frozen.resource,"version":policy.assignment.frozen.version,"digest":policy.assignment.frozen.resource_digest,"intent":"install","target":{"kind":"device"},"packages":[package.effect_identity()],"packageVersions":{(package.effect_identity()):package.effect_version()}})
-    } else {
-        let Some(binding) = crate::deployment::agent_facts::agent_binding_in(
-            tx,
-            service.agent_store.clone(),
-            target.device,
-        )
-        .await?
-        else {
-            return Ok(Preparation::NotEligible);
-        };
-        if !matches!(request, Some(Invocation::SelfService(_)))
-            && !policy
-                .assignment
-                .supported_in(&service.admission(), tx, &binding)
-                .await?
-        {
-            return Ok(Preparation::NotEligible);
-        }
-        let Some((platform, architecture)) =
-            db::agent_profile_in(service, tx, target.device).await?
-        else {
-            return Ok(Preparation::NotEligible);
-        };
-        if policy
-            .assignment
-            .admitted_in(&service.admission(), tx, platform, architecture)
-            .await?
-            .is_none()
-        {
-            return Ok(Preparation::NotEligible);
-        }
-        let steps = policy
-            .assignment
-            .prepared_in(
-                &service.admission(),
-                tx,
-                platform,
-                architecture,
-                &binding.execution_context,
-            )
-            .await?
-            .ok_or(Error::Forbidden)?;
-        let effect = effect_key(policy, &steps)?;
-        prepared = steps;
-        effect
+    let Some((effect, prepared)) = prepare_effect_in(service, tx, policy, target, request).await?
+    else {
+        return Ok(Preparation::NotEligible);
     };
-    let source = service.source.clone();
-    let tenant_id = tx.tenant_id();
-    let device = target.device;
-    let devices = tx
-        .with_connection(move |c| {
-            Box::pin(async move { Ok(source.effect_devices(c, tenant_id, &device).await) })
-        })
-        .await??;
-    let ordered: std::collections::BTreeSet<_> = devices.iter().cloned().collect();
-    for endpoint in ordered {
-        let fence = format!("{}:{endpoint}", tx.tenant_id());
-        let locked: bool = tx
-            .with_connection(move |c| {
-                Box::pin(async move {
-                    sqlx::query_scalar(
-                        "SELECT pg_try_advisory_xact_lock(hashtextextended($1,2793))",
-                    )
-                    .bind(fence)
-                    .fetch_one(c)
-                    .await
-                })
-            })
-            .await?;
-        if !locked {
-            return Err(Error::Unavailable(crate::deployment::Failure::CommandStorage).into());
-        }
-    }
-    // The transaction admission fence serializes conflicting effects across associated endpoints.
-    let tenant = tx.tenant_id().to_string();
-    let device = devices;
-
+    let Some(scope) = lock_scope_in(&service.source, tx, target.device).await? else {
+        return Ok(Preparation::Contended);
+    };
+    let device = target.device.into_uuid();
+    let peer = scope
+        .devices
+        .iter()
+        .find(|id| **id != target.device)
+        .map(|id| id.into_uuid());
+    let association = scope.association;
     let version = policy.id;
     let stage_scope = policy
         .assignment
         .stage_scope(stage)
         .ok_or(Error::Malformed)?;
-    let prefix = format!("software:stage:{stage_scope}:%");
-    let key = effect.clone();
-    let (pending, last, satisfied, failures, attempts): (bool, Option<i64>, bool, i64, i64) = tx.with_connection(move |c| Box::pin(async move {
-        // Unresolved effects conflict across intent, version, digest and device generations.
-        // Only the latest precisely ordered completion can satisfy the requested effect;
-        // a later removal, replacement or known failure invalidates earlier success.
-        sqlx::query_as(r#"
-            WITH effects AS (
-                SELECT r.* FROM mdm_software_deployment.action_runs r
-                WHERE r.tenant_id=$1::uuid AND r.device=ANY($3::uuid[]) AND ($7::uuid IS NULL OR r.id<>$7)
-                  AND r.software_effect->'target'=$2::jsonb->'target'
-                  AND (r.software_effect->'resource'=$2::jsonb->'resource' OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(r.software_effect->'packages') a JOIN jsonb_array_elements_text($2::jsonb->'packages') b ON a.value=b.value))
-            )
-            SELECT coalesce(bool_or(state->>'execution' IN ('unknown','waiting_reboot')
-                       OR ((state->>'execution'='running'
-                            OR (state->>'execution'='not_started' AND deadline>$5))
-                           AND state->>'cancellation'<>'confirmed')),false),
-                   max(created_at) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND occurrence LIKE $6),
-                   coalesce((SELECT (software_effect=$2 OR (software_effect->'target'=$2::jsonb->'target' AND software_effect->'intent'=$2::jsonb->'intent' AND $2::jsonb->'packageVersions'<>'{}'::jsonb AND (software_effect->'packageVersions') @> ($2::jsonb->'packageVersions'))) AND result->>'effect'='verified'
-                             FROM effects
-                             WHERE software_effect->'generation'=$2::jsonb->'generation'
-                               AND result->>'effect' IN ('verified','failed')
-                               AND jsonb_typeof(result->'effectObservedAt')='number'
-                             ORDER BY (result->>'effectObservedAt')::bigint DESC,(result->>'effectReceivedAt')::bigint DESC NULLS LAST LIMIT 1),false),
-                   count(*) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND result->>'effect'='failed'),
-                   count(*) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND occurrence LIKE $6)
-            FROM effects
-        "#)
-            .bind(tenant).bind(key).bind(device.iter().map(|id| id.into_uuid()).collect::<Vec<_>>()).bind(version).bind(now).bind(prefix).bind(existing).fetch_one(c).await
-    })).await?;
-    if satisfied && !pending {
-        return Ok(Preparation::Satisfied);
+    let assessment = EffectQuery {
+        version,
+        stage: stage_scope,
+        device: target.device,
+        now,
+        existing,
     }
+    .assess(tx, &scope, effect.clone())
+    .await?;
+    if !policy.assignment.stages().is_empty()
+        && !matches!(request, Some(Invocation::SelfService(_)))
+    {
+        let proof = assessment.proof();
+        let wanted = sqlx::types::Json(effect.clone());
+        let tenant = tx.tenant_id().to_string();
+        let epoch = tx.expected_epoch().get();
+        tx.with_connection(move |c| Box::pin(async move {
+                sqlx::query("INSERT INTO mdm_software_deployment.software_stage_evidence AS e (tenant_id,policy_version,stage,device,evidence_run,expected_epoch,wanted,peer) VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (tenant_id,policy_version,stage,device) DO UPDATE SET evidence_run=excluded.evidence_run,expected_epoch=excluded.expected_epoch,wanted=excluded.wanted,peer=excluded.peer WHERE (e.evidence_run,e.expected_epoch,e.wanted,e.peer) IS DISTINCT FROM (excluded.evidence_run,excluded.expected_epoch,excluded.wanted,excluded.peer)")
+                    .bind(tenant).bind(version).bind(stage_scope).bind(device).bind(proof).bind(epoch).bind(wanted).bind(peer).execute(c).await?;
+            Ok(())
+        })).await?;
+    }
+    let Assessment {
+        pending,
+        last,
+        satisfied,
+        failures,
+        attempts,
+    } = assessment;
     if pending {
         return Ok(Preparation::Waiting(std::time::Duration::from_secs(5)));
+    }
+    if let Some(run) = satisfied {
+        return Ok(Preparation::Satisfied(run));
     }
     if failures >= 3 {
         return Ok(Preparation::NotEligible);
@@ -305,7 +297,7 @@ pub(crate) async fn slot_in(
     let device = target.device;
     let key = occurrence.clone();
     let (exists, active): (bool, i64) = tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND policy_version=$2::uuid AND device=$3 AND occurrence=$4 AND ($6::uuid IS NULL OR id<>$6)), (SELECT count(*) FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND device=$3 AND state->>'execution' IN ('not_started','running') AND state->>'cancellation'<>'confirmed' AND deadline>$5 AND ($6::uuid IS NULL OR id<>$6))")
+        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND policy_version=$2::uuid AND device=$3 AND occurrence=$4 AND ($6::uuid IS NULL OR id<>$6)), (SELECT count(*) FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND device=$3 AND (result->'evidenceRun') IS NULL AND state->>'execution' IN ('not_started','running') AND state->>'cancellation'<>'confirmed' AND deadline>$5 AND ($6::uuid IS NULL OR id<>$6))")
             .bind(tenant).bind(version).bind(device.into_uuid()).bind(key).bind(now).bind(existing).fetch_one(c).await
     })).await?;
     if active >= 128 {
@@ -314,71 +306,22 @@ pub(crate) async fn slot_in(
     if exists {
         return Ok(Preparation::NotEligible);
     }
-    Ok(Preparation::Ready(Slot {
+    Ok(Preparation::Ready(Box::new(Slot {
         occurrence,
         available,
         deadline,
         effect,
+        association,
         steps: prepared,
-    }))
-}
-pub(crate) fn effect_key(
-    policy: &crate::deployment::sources::software::SoftwareExecutionPolicy,
-    steps: &[rss_mdm_agent_wire::runtime::SoftwareTaskStep],
-) -> Result<serde_json::Value> {
-    let root = steps.last().ok_or(Error::Malformed)?;
-    // Installation effects survive logout; Start still binds the complete OS session target.
-    let effect_target = match &root.target {
-        rss_mdm_agent_wire::runtime::SoftwareExecutionTarget::Device => {
-            serde_json::json!({"kind":"device"})
-        }
-        rss_mdm_agent_wire::runtime::SoftwareExecutionTarget::User { identity, .. } => {
-            serde_json::json!({"kind":"user", "identity":identity})
-        }
-    };
-    use rss_mdm_agent_wire::runtime::{SoftwareTaskBehavior as B, SoftwareTaskDetection as D};
-    let versions: std::collections::BTreeMap<String, String> = steps
-        .iter()
-        .filter_map(|step| {
-            let identity = match &step.action.behavior {
-                B::Msi(v) => match &v.detect {
-                    D::MsiProduct { product_code, .. } => {
-                        Uuid::parse_str(product_code.trim_matches(['{', '}']))
-                            .ok()
-                            .map(|id| format!("msi:{id}"))
-                    }
-                    _ => None,
-                },
-                B::Pkg(v) => match &v.detect {
-                    D::PkgReceipt { receipt, .. } => Some(format!("pkg:{receipt}")),
-                    _ => None,
-                },
-                B::Msix(v) => Some(format!(
-                    "msix:{}",
-                    crate::deployment::identity::family(&v.identity.name, &v.identity.publisher)
-                )),
-                _ => None,
-            };
-            identity.map(|id| {
-                (
-                    id,
-                    crate::preparation::evidence::detected_version(&step.action),
-                )
-            })
-        })
-        .collect();
-    let packages: Vec<_> = versions.keys().collect();
-    Ok(
-        serde_json::json!({"packages":packages,"packageVersions":versions,"channel":"agent","resource":policy.assignment.frozen.resource,"version":policy.assignment.frozen.version,"digest":policy.assignment.frozen.resource_digest,"intent":if policy.assignment.intent()==rss_mdm_policy::SoftwareIntent::ExplicitUninstall {"uninstall"} else {"install"},"target":effect_target}),
-    )
+    })))
 }
 pub async fn persist_effect_in(
     tx: &mut PgTransaction<'_>,
     run: Uuid,
-    effect: &serde_json::Value,
+    effect: &Effect,
 ) -> Result<()> {
     let tenant = tx.tenant_id().to_string();
-    let effect = effect.clone();
+    let effect = sqlx::types::Json(effect.clone());
     tx.with_connection(move |c| Box::pin(async move {
         sqlx::query("UPDATE mdm_software_deployment.action_runs SET software_effect=$3 WHERE tenant_id=$1::uuid AND id=$2 AND software_effect IS NULL").bind(tenant).bind(run).bind(effect).execute(c).await?;
         Ok(())

@@ -36,8 +36,16 @@ pub struct Run {
     pub deadline: i64,
     pub state: RunState,
     pub result: Option<super::result::RunResult>,
+    frozen_plan: Option<sqlx::types::Json<[u8; 32]>>,
     pub invocation: Option<crate::deployment::self_service::Invocation>,
     pub source_objects: Vec<crate::deployment::scope::DeviceObject>,
+}
+impl Run {
+    pub(super) fn evidence_run(&self) -> Option<Uuid> {
+        self.result
+            .as_ref()
+            .and_then(super::result::RunResult::evidence_run)
+    }
 }
 pub async fn load_run(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<Run> {
     run_in(tx, id, true).await
@@ -47,7 +55,7 @@ pub async fn read_run(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<Run> {
 }
 async fn run_in(tx: &mut PgTransaction<'_>, id: Uuid, locked: bool) -> Result<Run> {
     let tenant = tx.tenant_id().to_string();
-    let row=tx.with_connection(move|c|Box::pin(async move{if locked {sqlx::query("SELECT id FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2 FOR UPDATE").bind(&tenant).bind(id).fetch_optional(&mut *c).await?;}sqlx::query("SELECT a.retirement, a.origin, a.source_kind, a.policy_version, a.device, a.available_at, a.deadline, a.state, a.result, a.invocation, a.source_objects FROM mdm_software_deployment.action_runs AS a WHERE a.tenant_id = CAST($1 AS uuid) AND a.id = CAST($2 AS uuid)").bind(tenant).bind(id.to_string()).fetch_optional(c).await})).await?.ok_or(Error::Execution(crate::deployment::missing::ExecutionError::MissingTask))?;
+    let row=tx.with_connection(move|c|Box::pin(async move{if locked {sqlx::query("SELECT id FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2 FOR UPDATE").bind(&tenant).bind(id).fetch_optional(&mut *c).await?;}sqlx::query("SELECT a.retirement, a.origin, a.source_kind, a.policy_version, a.device, a.available_at, a.deadline, a.state, a.result, a.software_effect->'plan' AS frozen_plan, a.invocation, a.source_objects FROM mdm_software_deployment.action_runs AS a WHERE a.tenant_id = CAST($1 AS uuid) AND a.id = CAST($2 AS uuid)").bind(tenant).bind(id.to_string()).fetch_optional(c).await})).await?.ok_or(Error::Execution(crate::deployment::missing::ExecutionError::MissingTask))?;
     Ok(Run {
         origin: stored(serde_json::from_value(row.try_get("origin")?))?,
         retirement: row.try_get("retirement")?,
@@ -73,6 +81,7 @@ async fn run_in(tx: &mut PgTransaction<'_>, id: Uuid, locked: bool) -> Result<Ru
             })?,
         },
         source_objects: stored(serde_json::from_value(row.try_get("source_objects")?))?,
+        frozen_plan: row.try_get("frozen_plan")?,
         available_at: row.try_get("available_at")?,
         deadline: row.try_get("deadline")?,
         state: stored(serde_json::from_value(row.try_get("state")?))?,
@@ -135,6 +144,7 @@ pub async fn save_run(
         .await?;
     }
     let terminal = match run.state.execution {
+        _ if run.evidence_run().is_some() => Some("satisfied"),
         rss_mdm_task_state::Execution::Succeeded => Some("succeeded"),
         rss_mdm_task_state::Execution::Failed => Some("failed"),
         _ if run.state.cancellation == rss_mdm_task_state::Cancellation::Confirmed => {
@@ -146,7 +156,10 @@ pub async fn save_run(
     if let (Some(status), Source::Policy { version }) = (terminal, run.source) {
         let old = previous.get("execution").and_then(Value::as_str);
         let cancelled = previous.get("cancellation").and_then(Value::as_str) == Some("confirmed");
-        if old != Some(status) && !(status == "cancelled" && cancelled) {
+        if changed.rows_affected() > 0
+            && old != Some(status)
+            && !(status == "cancelled" && cancelled)
+        {
             use rss_mdm_webhook_service::{events, model::*};
             let event = Event {
                 event_id: events::identity(run.id, &format!("terminal:{status}")),
@@ -550,7 +563,7 @@ impl ScheduledPolicy {
         tx: &mut PgTransaction<'_>,
         target: &Target,
         issue: TaskIssue,
-    ) -> Result<rss_mdm_agent_wire::runtime::TaskPayload> {
+    ) -> Result<Option<rss_mdm_agent_wire::runtime::TaskPayload>> {
         match self {
             Self::Software(v) => {
                 use rss_mdm_agent_wire::runtime as wire;
@@ -581,6 +594,11 @@ impl ScheduledPolicy {
                     .try_into()
                     .map_err(|_| Error::Malformed)?;
                 let run = load_run(tx, issue.run).await?;
+                if run.frozen_plan.as_deref()
+                    != Some(&super::effect::Effect::agent(v, &steps)?.plan)
+                {
+                    return Ok(None);
+                }
                 let authorization = run
                     .invocation
                     .as_ref()
@@ -620,7 +638,7 @@ impl ScheduledPolicy {
                         }
                     },
                 };
-                checked_input(spec.try_into())
+                checked_input(spec.try_into()).map(Some)
             }
         }
     }
