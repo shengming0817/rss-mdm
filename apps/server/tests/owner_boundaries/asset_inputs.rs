@@ -2560,9 +2560,24 @@ async fn local_delivery_source_uncertainty_converges_without_restart() -> Result
         })
         .await?;
         assert_eq!(assets.unresolved_transactions(), vec!["commit_unknown"]);
+        // A normal relay may publish without this consumer's terminal Inbox.
+        // The provider scenario proves that authorization; this fixture isolates the host readback.
         let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
-        sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second',retry_after=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND domain='mdm-assets'")
-            .bind(c.tenant.to_string()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published',projected_group=NULL,lease_token=NULL,lease_until=NULL WHERE tenant_id=$1::uuid AND domain='mdm-assets' AND message_id=$2")
+            .bind(c.tenant.to_string()).bind(message_id.as_str()).execute(&mut *tx).await?;
+        let terminal: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rss_transactional_messaging.inbox WHERE tenant_id=$1::uuid AND message_id=$2 AND consumer_group=$3 AND disposition IS NOT NULL)")
+            .bind(c.tenant.to_string()).bind(message_id.as_str()).bind(asset_inputs::CONSUMER).fetch_one(&mut *tx).await?;
+        assert!(!terminal);
+        tx.commit().await?;
+        assets
+            .verify_one(&tokio_util::sync::CancellationToken::new())
+            .await;
+        assert_eq!(assets.unresolved_transactions(), vec!["commit_unknown"]);
+        assert!(assets.recovery_failed());
+        // Reopen only this fixture message to prove later real local completion clears it.
+        let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',retry_after=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND domain='mdm-assets' AND message_id=$2")
+            .bind(c.tenant.to_string()).bind(message_id.as_str()).execute(&mut *tx).await?;
         sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND consumer_group=$2 AND disposition IS NULL")
             .bind(c.tenant.to_string()).bind(asset_inputs::CONSUMER).execute(&mut *tx).await?;
         tx.commit().await?;

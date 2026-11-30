@@ -91,7 +91,6 @@ pub(crate) struct Delivery<H, V> {
     scopes: &'static str,
     projection: PgLocalProjection<H, rss_mdm_native_protection::Protector>,
     validator: V,
-    writer: rss_transactional_messaging_postgres::PgOutboxWriter,
     #[cfg(test)]
     claim_fault: std::sync::Mutex<Option<rss_transactional_messaging_postgres::PgTransactionFault>>,
 }
@@ -209,7 +208,6 @@ where
                     scopes: lane.scopes,
                     projection,
                     validator,
-                    writer: rss_transactional_messaging_postgres::PgOutboxWriter::new(runtime.clone(), MessagingDomain::parse(lane.domain).expect("constant domain")),
                 }))
             }
             .await;
@@ -392,7 +390,7 @@ where
             PollFailure::storage(stage, error)
         }
     }
-    async fn verify_one(&self, cancel: &tokio_util::sync::CancellationToken) {
+    pub(crate) async fn verify_one(&self, cancel: &tokio_util::sync::CancellationToken) {
         let next = self
             .health
             .observations
@@ -459,14 +457,18 @@ where
         if settled {
             true
         } else if let Some(message) = source {
-            // A later claim may complete the goal even when the original claim or
-            // Retry settlement has no terminal receipt. Preserve the original outcome.
-            read_while_running(
-                cancel,
-                rss_mdm_work_page::relay::published(&self.runtime, &self.writer, message),
+            // Only this projection's exact durable Inbox and source goal can clear uncertainty.
+            matches!(
+                read_while_running(
+                    cancel,
+                    self.projection.resolve_message(
+                        message,
+                        OperationDeadline::from_remaining(Duration::from_secs(1))
+                    ),
+                )
+                .await,
+                Some(Ok(Some(_)))
             )
-            .await
-                == Some(true)
         } else {
             false
         }

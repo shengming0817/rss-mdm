@@ -45,9 +45,7 @@ pub async fn published(
                 OperationDeadline::from_remaining(std::time::Duration::from_secs(1)),
                 (writer, message),
                 |(writer, message), tx| Box::pin(async move {
-                    writer
-                        .is_published(tx, &message.domain, &message.id, message.fingerprint)
-                        .await
+                    writer.is_delivery_published(tx, message).await
                 }),
             )
             .await
@@ -158,10 +156,7 @@ pub async fn verify(
                     if !accepted {
                         return Ok(false);
                     }
-                    store
-                        .writer()
-                        .is_published(tx, &message.domain, &message.id, message.fingerprint)
-                        .await
+                    store.writer().is_delivery_published(tx, message).await
                 })
             },
         )
