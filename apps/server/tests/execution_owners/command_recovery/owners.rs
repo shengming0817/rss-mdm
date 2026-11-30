@@ -119,7 +119,7 @@ impl Page {
             let queued_us = (now() - 60) * 1_000_000;
             let sealed = self.sealed(h, id, &metadata)?;
             let authority = self.authority(proof, id, policy, version, metadata.deadline)?;
-            sqlx::query("INSERT INTO rss_device_command.commands(tenant_id,command_id,device_id,generation,authority_epoch,expected_digest,deadline,queued_at,outbox_domain,outbox_message_id,outbox_fingerprint,status,published_at,terminal_at,version) VALUES($1::uuid,$2,$3,1,1,$4,$9,$10,$5,$2,$4,$6,$10,$7,$8)")
+            sqlx::query("INSERT INTO rss_device_command.commands(tenant_id,command_id,device_id,generation,authority_epoch,expected_digest,deadline,queued_at,outbox_domain,outbox_message_id,outbox_fingerprint,status,dispatched_at,terminal_at,version) VALUES($1::uuid,$2,$3,1,1,$4,$9,$10,$5,$2,$4,$6,$10,$7,$8)")
             .bind(&tenant).bind(id.to_string()).bind(self.command_device).bind([1u8;32].as_slice()).bind(self.owner.domain().as_str())
             .bind(if index==1 {"cancelled"} else {"published"}).bind((index==1).then_some(queued_us + 1)).bind(if index==1 {3_i64} else {2}).bind(deadline_us).bind(queued_us).execute(&mut **tx).await?;
             let software = matches!(self.owner, Owner::Software);
@@ -309,7 +309,7 @@ impl Page {
         let mut tx = command::seed_transaction(&h.c).await?;
         sqlx::query("UPDATE rss_device_command.commands SET command_id=$2,outbox_domain=$4 WHERE tenant_id=$1::uuid AND command_id=$3")
             .bind(&tenant).bind(self.ids[1].to_string()).bind(&alias).bind(self.owner.domain().as_str()).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO rss_device_command.commands SELECT tenant_id,$3,device_id,generation,authority_epoch,expected_digest,deadline,queued_at,outbox_domain,$3,outbox_fingerprint,status,version,published_at,received_at,terminal_at FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2")
+        sqlx::query("INSERT INTO rss_device_command.commands(tenant_id,command_id,device_id,generation,authority_epoch,expected_digest,deadline,queued_at,outbox_domain,outbox_message_id,outbox_fingerprint,status,version,dispatched_at,received_at,terminal_at) SELECT tenant_id,$3,device_id,generation,authority_epoch,expected_digest,deadline,queued_at,outbox_domain,$3,outbox_fingerprint,status,version,dispatched_at,received_at,terminal_at FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2")
             .bind(&tenant).bind(self.ids[1].to_string()).bind(&alias).execute(&mut *tx).await?;
         tx.commit().await?;
         self.assert_rejected(h, worker).await?;

@@ -11,7 +11,6 @@ ALTER TABLE ONLY mdm_software_deployment.action_runs
 ALTER TABLE ONLY mdm_software_deployment.action_runs
     ADD CONSTRAINT action_runs_tenant_id_policy_version_fkey FOREIGN KEY (tenant_id, policy_version) REFERENCES mdm_policy.versions(tenant_id, id);
 
-ALTER TABLE ONLY mdm_software_deployment.action_runs ADD CONSTRAINT action_runs_tenant_id_registration_fkey FOREIGN KEY (tenant_id, device) REFERENCES mdm_access.devices (tenant_id, id);
 
 ALTER TABLE ONLY mdm_software_deployment.operations ADD CONSTRAINT operations_tenant_id_device_fkey FOREIGN KEY (tenant_id, device) REFERENCES mdm_access.command_authorities (tenant_id, device);
 
@@ -82,11 +81,23 @@ COMMIT;
 
 ALTER TABLE mdm_software_deployment.software_stage_stats ADD FOREIGN KEY(tenant_id,version) REFERENCES mdm_policy.versions(tenant_id,id);
 
+ALTER TABLE mdm_software_deployment.software_stage_evidence ADD FOREIGN KEY(tenant_id,policy_version) REFERENCES mdm_policy.versions(tenant_id,id);
+GRANT SELECT,INSERT ON mdm_software_deployment.software_stage_evidence TO mdm_command_runtime,mdm_policy_runtime;
+GRANT UPDATE(evidence_run,expected_epoch,wanted,peer) ON mdm_software_deployment.software_stage_evidence TO mdm_command_runtime,mdm_policy_runtime;
+
 GRANT SELECT,INSERT ON mdm_software_deployment.software_stage_stats TO mdm_command_runtime;
 
 GRANT UPDATE(gate_open,input,cursor,ready,counts,generation,membership_complete) ON mdm_software_deployment.software_stage_stats TO mdm_command_runtime;
 
 GRANT SELECT ON mdm_software_deployment.software_binding_revisions TO mdm_command_runtime;
+
+-- An authority change revokes old proof immediately. The published identity can later confirm new proof.
+CREATE TRIGGER software_stage_association AFTER UPDATE OF version,state ON mdm_devices.associations FOR EACH ROW
+ WHEN ((OLD.version,OLD.state) IS DISTINCT FROM (NEW.version,NEW.state)) EXECUTE FUNCTION mdm_software_deployment.advance_stage_identity();
+CREATE TRIGGER software_stage_membership AFTER INSERT OR UPDATE OF released ON mdm_devices.members FOR EACH ROW
+ EXECUTE FUNCTION mdm_software_deployment.advance_stage_identity();
+CREATE TRIGGER software_stage_identity AFTER INSERT ON mdm_devices.object_changes FOR EACH ROW
+ WHEN (NEW.kind='identity_changed') EXECUTE FUNCTION mdm_software_deployment.advance_stage_identity();
 
 CREATE TRIGGER software_bindings AFTER INSERT OR UPDATE OR DELETE ON mdm_agent.bindings FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_bindings();
 

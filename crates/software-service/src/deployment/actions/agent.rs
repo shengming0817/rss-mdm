@@ -147,6 +147,9 @@ impl SoftwareService {
         let mut offer_activity = None;
         let mut run = db::load_run(tx, id).await?;
         belongs(&run, p)?;
+        if run.evidence_run().is_some() {
+            return Ok(None);
+        }
         let plan = db::load_source(&service.transactions, tx, run.source).await?;
         let previous = run.state.clone();
         run.state.expire(now);
@@ -178,11 +181,11 @@ impl SoftwareService {
         {
             run.state.cancel();
         }
-        super::recovery::audit_recovery(p.binding(), service, tx, &run, &previous).await?;
+        let mut claimed = run.state.clone();
         if run.state.cancellation == Cancellation::None
             && run.available_at <= now
             && allowed
-            && run.state.claim(attempt, now).is_ok()
+            && claimed.claim(attempt, now).is_ok()
         {
             let payload = plan
                 .task(
@@ -197,21 +200,29 @@ impl SoftwareService {
                     },
                 )
                 .await?;
-            run.source.audit(audit);
-            audit.target(&run.id.to_string());
-            let mut activity = super::activity::run(
-                &run,
-                rss_mdm_audit_integration::activity::ActivityPhase::Offered,
-            );
-            if let wire::TaskPayload::Software(spec) = &payload {
-                activity.links.steps = spec
-                    .steps
-                    .iter()
-                    .map(|s| super::activity::step_id(&s.step_id))
-                    .collect();
+            if let Some(payload) = payload {
+                run.state = claimed;
+                run.source.audit(audit);
+                audit.target(&run.id.to_string());
+                let mut activity = super::activity::run(
+                    &run,
+                    rss_mdm_audit_integration::activity::ActivityPhase::Offered,
+                );
+                if let wire::TaskPayload::Software(spec) = &payload {
+                    activity.links.steps = spec
+                        .steps
+                        .iter()
+                        .map(|s| super::activity::step_id(&s.step_id))
+                        .collect();
+                }
+                offer_activity = Some(activity);
+                offer = Some(payload);
+            } else {
+                run.state.cancel();
             }
-            offer_activity = Some(activity);
-            offer = Some(payload);
+        }
+        if offer.is_none() {
+            super::recovery::audit_recovery(p.binding(), service, tx, &run, &previous).await?;
         }
         db::save_run(
             &service.transactions.policy_reader,
@@ -282,6 +293,7 @@ impl SoftwareService {
         p: &DevicePrincipal,
         id: Uuid,
         input: &wire::TaskEventRequest,
+        receipt: &wire::TaskEventAck,
         audit: &RequestAudit,
     ) -> Result<()> {
         let run = db::load_run(tx, id).await?;
@@ -295,10 +307,15 @@ impl SoftwareService {
             .await?;
 
         if matches!(input.event(), wire::TaskEvent::Start) {
+            if run.state.attempt() != Some(input.attempt_id()) {
+                return Err(Error::Conflict.into());
+            }
+            if receipt.cancel_requested() && receipt.permit().is_none() {
+                return Ok(());
+            }
             let now = storage::now(tx).await?;
             if now >= run.deadline
                 || run.state.cancellation != Cancellation::None
-                || run.state.attempt() != Some(input.attempt_id())
                 || run.state.execution != Execution::Running
             {
                 return Err(Error::Conflict.into());
@@ -385,7 +402,6 @@ impl SoftwareService {
                     return Err(Error::Conflict.into());
                 }
 
-                run.state.start(input.attempt_id(), now)?;
                 let expiry = run.deadline;
                 let payload = plan
                     .task(
@@ -400,7 +416,12 @@ impl SoftwareService {
                         },
                     )
                     .await?;
-                permit = Some(payload);
+                if payload.is_some() {
+                    run.state.start(input.attempt_id(), now)?;
+                } else {
+                    run.state.cancel();
+                }
+                permit = payload;
             }
             wire::TaskEvent::Cancelled => {
                 run.state.cancel();
@@ -534,7 +555,12 @@ impl SoftwareService {
         } else {
             fact
         };
-        let mut activity = super::activity::run(&run, super::activity::phase(input.event()));
+        let phase = if matches!(input.event(), wire::TaskEvent::Start) && permit.is_none() {
+            rss_mdm_audit_integration::activity::ActivityPhase::Cancelled
+        } else {
+            super::activity::phase(input.event())
+        };
+        let mut activity = super::activity::run(&run, phase);
         activity.links.request.get_or_insert(input.operation_id());
         activity.reporting = match activity.phase {
             rss_mdm_audit_integration::activity::ActivityPhase::Reporting => {

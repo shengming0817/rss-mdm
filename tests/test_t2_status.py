@@ -22,6 +22,17 @@ def listing(cases):
 
 
 class T2Status(unittest.TestCase):
+    def test_report_ledger_selects_its_actual_seams(self):
+        module = 'device_access.report_retention_ledger'
+        for path in ('apps/da-server/src/reclaim.rs', 'crates/device-access-runtime/schema/standalone-ledger.sql'):
+            self.assertIn(module, affected([path]))
+        fixture = 'crates/device-access-http/tests/report_retention_ledger/cases.rs'
+        self.assertIn(module, affected([fixture]))
+        self.assertNotIn('device_access.foundation', affected([fixture]))
+        for path in ('crates/device-access-http/tests/foundation/platform.rs', 'crates/windows-mdm/src/da.rs'):
+            self.assertIn('device_access.foundation', affected([path]))
+            self.assertNotIn(module, affected([path]))
+
     def test_capacity_proofs_follow_their_product_model_inputs(self):
         for path in ('crates/inventory/src/time_series.rs', 'crates/inventory/src/catalog.rs'):
             with self.subTest(path=path):

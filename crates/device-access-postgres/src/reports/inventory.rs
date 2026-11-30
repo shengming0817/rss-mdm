@@ -2,6 +2,8 @@
 mod delivery;
 mod effect;
 use crate::Error;
+pub use delivery::report as observation_batch;
+pub use effect::asset_facts;
 use rss_observation::{Access, Authority, Batch, JournalReadGrant, ObservationStore as _};
 use rss_observation_postgres::{LocalPages, PgSource, PgStore};
 use rss_projection::{
@@ -22,7 +24,7 @@ use uuid::Uuid;
 
 pub const INSTALL_SQL: &str = include_str!("../../schema/report-inventory.sql");
 pub const MIN_PAGE_BYTES: u32 = Batch::MAX_ENCODED_BYTES;
-pub(super) const GENERATION: &str = "da-report-assets-v1";
+pub const GENERATION: &str = "da-report-assets-v1";
 // Small pages still drain multiple transactions per pass. Larger pages must fit a full pass.
 const MIN_REPORTS_PER_PASS: u32 = 64;
 const PASS: Duration = Duration::from_secs(10);
@@ -364,6 +366,32 @@ impl Worker {
                             eprintln!("da_report_delivery_deferred");
                             break;
                         }
+                    }
+                }
+                // Retirement has a separate transaction and budget so one unavailable retired
+                // stream cannot hold up the intake queue.
+                let close = async {
+                    let close_deadline =
+                        Deadline::at(rss_observation::Clock::now(&self.clock) + PASS);
+                    let mut tx = self.pool.begin().await?;
+                    let millis = close_deadline
+                        .remaining(rss_observation::Clock::now(&self.clock))
+                        .ok_or(sqlx::Error::PoolTimedOut)?
+                        .as_millis();
+                    sqlx::query("SELECT set_config('statement_timeout',$1,true),set_config('lock_timeout',$2,true)")
+                        .bind(millis.clamp(1,i32::MAX as u128).to_string()).bind(millis.clamp(1,2000).to_string())
+                        .execute(&mut *tx).await?;
+                    fence(&mut tx, self.binding).await?;
+                    sqlx::query("SELECT rss_da.retire_drained_report()")
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await
+                };
+                tokio::select! {
+                    biased;
+                    ()=stop.cancelled()=>return Ok(()),
+                    result=tokio::time::timeout(PASS,close)=>{
+                        if !matches!(result,Ok(Ok(()))) { eprintln!("da_report_retirement_deferred tenant={}",self.binding.tenant()); }
                     }
                 }
             }

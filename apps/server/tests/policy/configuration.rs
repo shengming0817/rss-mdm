@@ -311,7 +311,7 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
     foreign["outbox_domain"] = json!("another.owner.v1");
     foreign["status"] = json!("published");
     foreign["queued_at"] = json!(1000000);
-    foreign["published_at"] = json!(1000000);
+    foreign["dispatched_at"] = json!(1000000);
     foreign["deadline"] = json!(2000000);
     foreign["received_at"] = serde_json::Value::Null;
     foreign["terminal_at"] = serde_json::Value::Null;

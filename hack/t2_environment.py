@@ -44,7 +44,7 @@ def prepared(root, modules, binary, command, resources):
             resources.append(dict(kind='roles', identity=environment.project,
                                   action='reused' if had_roles else 'created'))
         if set(profiles(modules)) & {'agent_foundation','da_foundation'}:
-            environment.sql('GRANT rss_tmsg_relay,mdm_audit_owner TO da_owner WITH INHERIT TRUE, SET TRUE;')
+            environment.sql('GRANT rss_tmsg_relay,mdm_audit_owner,mdm_ledger_owner TO da_owner WITH INHERIT TRUE, SET TRUE;')
         system = environment.sql('SELECT system_identifier FROM pg_control_system()')
         installation = dict(audit_mode='plain', instance_id='33333333-3333-4333-8333-333333333333',
                             target=[1] * 16, lineage=[2] * 16)
@@ -63,7 +63,7 @@ def prepared(root, modules, binary, command, resources):
         for role, password in role_passwords.items():
             private(directory / (role + '-password'), password)
         private(directory / 'runtime-password', 'runtime-fixture')
-        for name, value in [('native.key', 17), ('fingerprint.key', 19)]:
+        for name, value in [('native.key', 17), ('fingerprint.key', 19), ('da-audit-ledger.key', 29)]:
             path = directory / name
             if not path.exists():
                 path.write_bytes(bytes([value]) * 32)
@@ -127,7 +127,7 @@ def prepared(root, modules, binary, command, resources):
                 if profile in ('agent_foundation','da_foundation'):
                     environment.sql('ALTER DATABASE ' + name + ' OWNER TO da_owner; GRANT CREATE ON DATABASE ' + name + ' TO mdm_owner; GRANT CREATE ON SCHEMA public TO da_owner;', name)
                     values[profile].update({role: database(name, role) for role in ('da_owner','da_access',
-                        'da_command_runtime','da_policy_runtime','da_scope_runtime','da_inventory_runtime','da_report_projection',
+                        'da_command_runtime','da_policy_runtime','da_scope_runtime','da_inventory_runtime','da_report_projection','da_observation_maintenance',
                         'da_identity_runtime','da_identity_maintenance','da_identity_provisioning','da_runtime')})
                 if profile not in ('recovery', 'agent_foundation', 'da_foundation'):
                     config = directory / (name + '-migrate.json')

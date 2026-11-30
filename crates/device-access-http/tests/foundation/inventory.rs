@@ -251,17 +251,7 @@ async fn exercise(c: &Context, name: &str) -> Result<()> {
             )
             .await?;
         sqlx::query("UPDATE rss_observation.batches SET received_at=received_at-90001 WHERE tenant_id=$1 AND log_position=2").bind(tenant).execute(&admin).await?;
-        let maint = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                c.inputs
-                    .database("da_report_projection")
-                    .options()?
-                    .username("da_observation_maintenance")
-                    .database(name),
-            )
-            .await?;
-        let mut tx = maint.begin().await?;
+        let mut tx = admin.begin().await?;
         sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
             .bind(tenant.to_string())
             .execute(&mut *tx)
@@ -281,7 +271,6 @@ async fn exercise(c: &Context, name: &str) -> Result<()> {
             LookupOutcome::Expired
         ));
         other.close().await;
-        maint.close().await;
         Ok::<_, anyhow::Error>(())
     });
     expired?;

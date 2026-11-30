@@ -2,7 +2,8 @@ use super::*;
 
 async fn accepted(c: &Context) -> Result<bool> {
     let mut tx = c.access.begin().await?;
-    let contracts = rss_mdm_device_access_runtime::installation::access_contracts();
+    let contracts =
+        rss_mdm_device_access_runtime::installation::standalone_access_contracts(c.audit.ledger());
     let result =
         rss_mdm_install_support::access_admission::verify(&mut tx, "da_access", &contracts).await?;
     rss_identity_postgres::verify_platform_subject_admission(
@@ -16,6 +17,19 @@ async fn accepted(c: &Context) -> Result<bool> {
 
 pub async fn verify_and_reject_drift(c: &Context) -> Result<()> {
     anyhow::ensure!(accepted(c).await?, "standalone DA access admission");
+    for statement in [
+        "ALTER TABLE rss_da.devices DISABLE TRIGGER close_reports",
+        "ALTER TABLE rss_da.report_history DISABLE TRIGGER confirm_report",
+        "ALTER TABLE rss_da.report_reclaim_pages DISABLE TRIGGER require_report_reclaim_audit",
+    ] {
+        let mut drift = c.operator.begin().await?;
+        sqlx::query(statement).execute(&mut *drift).await?;
+        anyhow::ensure!(
+            !rss_mdm_device_access_runtime::installation::report_triggers_admitted(&mut drift)
+                .await?
+        );
+        drift.rollback().await?;
+    }
     sqlx::query("GRANT DELETE ON rss_da.signing_keys TO da_access")
         .execute(&c.operator)
         .await?;

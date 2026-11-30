@@ -80,7 +80,8 @@ pub async fn verify(
         }],
     })?;
     let mut connection = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
-    let snapshot = inventory_snapshot(&mut connection, runtime.installation.tenant).await?;
+    let original_snapshot =
+        inventory_snapshot(&mut connection, runtime.installation.tenant).await?;
     let history = credential_history(&mut connection, &expected).await?;
     assert!(history.iter().any(
         |(d, k, state, _, _)| *d == expected.active.device.into_uuid()
@@ -94,19 +95,76 @@ pub async fn verify(
     ));
     let old_vault_epoch = Uuid::new_v4();
     sqlx::query("INSERT INTO rss_da.vault_epochs(tenant_id,incarnation) VALUES($1,$2) ON CONFLICT(tenant_id) DO UPDATE SET incarnation=excluded.incarnation").bind(runtime.installation.tenant).bind(old_vault_epoch).execute(&mut connection).await?;
+    // A missing member anywhere in the tenant prefix invalidates the entire capture.
+    let missing:serde_json::Value=sqlx::query_scalar(
+        "DELETE FROM rss_projection.receipts AS r WHERE (tenant_id,source_id,projection_id,generation,event_id)=
+          (SELECT tenant_id,source_id,projection_id,generation,event_id FROM rss_projection.receipts
+           WHERE tenant_id=$1 AND projection_id='da-inventory' ORDER BY event_id LIMIT 1) RETURNING to_jsonb(r)")
+        .bind(runtime.installation.tenant).fetch_one(&mut connection).await?;
+    connection.close().await?;
+    anyhow::ensure!(matches!(
+        Box::pin(backup::capture(serde_json::from_value(request.clone())?)).await,
+        Err(rss_da_app::Error::Admission)
+    ));
+    let mut connection = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    sqlx::query("INSERT INTO rss_projection.receipts SELECT * FROM jsonb_populate_record(null::rss_projection.receipts,$1)")
+        .bind(&missing).execute(&mut connection).await?;
+    sqlx::query("UPDATE rss_projection.receipts SET fingerprint=set_byte(fingerprint,0,get_byte(fingerprint,0)#1) WHERE tenant_id=$1 AND event_id=$2")
+        .bind(runtime.installation.tenant).bind(missing["event_id"].as_str().unwrap()).execute(&mut connection).await?;
+    connection.close().await?;
+    anyhow::ensure!(matches!(
+        Box::pin(backup::capture(serde_json::from_value(request.clone())?)).await,
+        Err(rss_da_app::Error::Admission)
+    ));
+    let mut connection = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    sqlx::query("UPDATE rss_projection.receipts SET fingerprint=(jsonb_populate_record(null::rss_projection.receipts,$3)).fingerprint WHERE tenant_id=$1 AND event_id=$2")
+        .bind(runtime.installation.tenant).bind(missing["event_id"].as_str().unwrap()).bind(&missing).execute(&mut connection).await?;
     connection.close().await?;
     Box::pin(backup::capture(serde_json::from_value(request.clone())?))
         .await
         .context("capture cold baseline")?;
     // Reconstruct a crash after Complete, before the final local cleanup.
     Journal::open(&material.directory)?.save("backup-operation.json", &Some(operation))?;
-    Box::pin(backup::capture(serde_json::from_value(request)?))
+    Box::pin(backup::capture(serde_json::from_value(request.clone())?))
         .await
         .context("reenter completed capture")?;
     assert_eq!(
         Journal::open(&material.directory)?.load::<Option<Uuid>>("backup-operation.json")?,
         Some(None)
     );
+    let progress: serde_json::Value = Journal::open(&directory)?
+        .load("backup-progress.json")?
+        .unwrap();
+    let manifest = progress["digest"].as_str().unwrap().to_owned();
+
+    let resume_page = Box::pin(super::retention::verify(
+        inputs,
+        &administrator,
+        &runtime,
+        &expected,
+        operation,
+        &manifest,
+    ))
+    .await?;
+    let mut connection = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    let snapshot = inventory_snapshot(&mut connection, runtime.installation.tenant).await?;
+    anyhow::ensure!(snapshot == original_snapshot);
+    let journal_sql = "SELECT expired_through,(SELECT count(*) FROM rss_observation.batches b WHERE b.tenant_id=j.tenant_id AND raw IS NULL) FROM rss_observation.journals j WHERE tenant_id=$1";
+    let journal: (i64, i64) = sqlx::query_as(journal_sql)
+        .bind(runtime.installation.tenant)
+        .fetch_one(&mut connection)
+        .await?;
+    anyhow::ensure!(journal.0 > 0 && journal.1 > 0);
+    connection.close().await?;
+    // Restore the post-release archive, including the journal floor and the full dedup set.
+    let operation = Uuid::new_v4();
+    let directory = inputs.directory.join(format!("da-backup-{operation}"));
+    let mut post_release = request;
+    post_release["operation_id"] = serde_json::json!(operation);
+    post_release["directory"] = serde_json::json!(&directory);
+    Box::pin(backup::capture(serde_json::from_value(post_release)?))
+        .await
+        .context("capture post-release baseline")?;
     let progress: serde_json::Value = Journal::open(&directory)?
         .load("backup-progress.json")?
         .unwrap();
@@ -160,8 +218,15 @@ pub async fn verify(
         (true, false),
         "failure occurs after the restored baseline was verified"
     );
+    let carried: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_da.report_reclaim_approvals")
+        .fetch_one(&mut connection)
+        .await?;
+    assert_eq!(
+        carried, 0,
+        "writer approvals belong only to the source installation's live transactions"
+    );
     let grant: String = sqlx::query_scalar(
-        "SELECT format('GRANT CONNECT ON DATABASE %I TO da_access',current_database())",
+        "SELECT format('GRANT CONNECT ON DATABASE %I TO da_access,da_observation_maintenance',current_database())",
     )
     .fetch_one(&mut connection)
     .await?;
@@ -176,6 +241,10 @@ pub async fn verify(
         ),
         "even an open CONNECT cannot admit an incomplete restore"
     );
+    anyhow::ensure!(matches!(
+        rss_da_app::reclaim::page(serde_json::from_value(resume_page.clone())?).await,
+        Err(rss_da_app::Error::Admission)
+    ));
     let mut other = restore.clone();
     other["operation_id"] = serde_json::json!(Uuid::new_v4());
     assert!(
@@ -216,6 +285,19 @@ pub async fn verify(
     assert_eq!(
         inventory_snapshot(&mut connection, runtime.installation.tenant).await?,
         snapshot
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(journal_sql)
+            .bind(runtime.installation.tenant)
+            .fetch_one(&mut connection)
+            .await?,
+        journal
+    );
+    let resumed = rss_da_app::reclaim::page(serde_json::from_value(resume_page.clone())?).await?;
+    assert_eq!(resumed["page"], 2);
+    assert_eq!(
+        rss_da_app::reclaim::page(serde_json::from_value(resume_page)?).await?,
+        resumed
     );
     let new_epoch: Uuid =
         sqlx::query_scalar("SELECT incarnation FROM rss_da.vault_epochs WHERE tenant_id=$1")
@@ -311,6 +393,31 @@ async fn restored_http(
     assert_eq!(current.task_id, e.pending.request.operation_id);
     // The same leaf and durable receipt cannot authorize delivery from a stale host.
     let mut operator = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    let mut report:da::StatusReport=serde_json::from_value(sqlx::query_scalar::<_,serde_json::Value>(
+        "SELECT document FROM rss_da.report_heads WHERE tenant_id=$1 AND device=$2 AND kind='status'").bind(tenant).bind(e.revoked.device.into_uuid()).fetch_one(&mut operator).await?)?;
+    report.identity.device_id = e.active.device;
+    report.sequence=sqlx::query_scalar("SELECT coalesce(max((receipt->>'sequence')::bigint),0)+1 FROM rss_da.report_heads WHERE tenant_id=$1 AND device=$2 AND kind='status'")
+        .bind(tenant).bind(e.active.device.into_uuid()).fetch_one(&mut operator).await?;
+    sqlx::query("DELETE FROM rss_da.report_budget WHERE tenant_id=$1")
+        .bind(tenant)
+        .execute(&mut operator)
+        .await?;
+    let _: serde_json::Value = material::success(
+        e.active_peer
+            .post(format!("{}/status-reports", e.device_base))
+            .json(&report)
+            .send()
+            .await?,
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(25),async {
+        loop {
+            let projected:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_da.inventory_assets WHERE tenant_id=$1 AND device=$2 AND kind='status' AND sequence=$3)")
+                .bind(tenant).bind(e.active.device.into_uuid()).bind(report.sequence).fetch_one(&mut operator).await?;
+            if projected {return Ok::<_,sqlx::Error>(())}
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await??;
     assert_eq!(sqlx::query("UPDATE rss_transactional_messaging.tenant_epoch SET epoch=epoch+1 WHERE tenant_id=$1 AND epoch=1")
         .bind(tenant).execute(&mut operator).await?.rows_affected(), 1);
     assert_eq!(e.revoked_peer.get(&url).send().await?.status(), 409);

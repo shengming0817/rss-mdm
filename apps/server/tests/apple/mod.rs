@@ -77,6 +77,57 @@ async fn manage(
         .await
         .map_err(|e| anyhow::anyhow!("Apple management: {e:?}"))
 }
+async fn publish_command(c: &Context, a: &Fixture, id: Uuid) -> Result<()> {
+    use rss_device_command::{BatchLimit, CommandId, DeviceId, ExactCommandIds, Scope, Store};
+    let device:Uuid=sqlx::query_scalar("SELECT device_id FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2")
+        .bind(c.tenant.to_string()).bind(id.to_string()).fetch_one(&c.operator).await?;
+    let scope = Scope::new(c.tenant, DeviceId::parse(&device.to_string())?);
+    let id = CommandId::parse(&id.to_string())?;
+    let runtime = a.resources.storage.runtime.clone();
+    let state = runtime
+        .clone()
+        .local_tx(
+            c.execution(),
+            rss_mdm_device_service::control::deadline(),
+            move |tx| {
+                Box::pin(async move {
+                    let (_, store) = crate::assembly::host_storage::bind_command_in(
+                        runtime,
+                        tx,
+                        rss_device_command_postgres::CommandClock::Postgres,
+                        BatchLimit::default(),
+                        rss_mdm_device_service::control::messaging_domain(),
+                    )
+                    .await?;
+                    let batch = [id];
+                    let ids = ExactCommandIds::new(&batch).expect("one command");
+                    Ok::<_, rss_transactional_messaging_postgres::PgError>(
+                        store
+                            .recover_exact(tx, scope, ids)
+                            .await?
+                            .into_iter()
+                            .flatten()
+                            .map(|cmd| cmd.status())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            },
+        )
+        .await
+        .fold(
+            Ok,
+            |e| Err(anyhow::anyhow!("{e:?}")),
+            |e| Err(anyhow::anyhow!("{e:?}")),
+            |e| Err(anyhow::anyhow!("{e:?}")),
+            |e| Err(anyhow::anyhow!("{e:?}")),
+            |e| Err(anyhow::anyhow!("{e:?}")),
+        )?;
+    anyhow::ensure!(
+        state == [rss_device_command::Status::Published],
+        "command after relay: {state:?}"
+    );
+    Ok(())
+}
 #[tokio::test]
 #[ignore = "T2: verified native certificate, real CommandUUID receipt and wrong-user rollback"]
 async fn command_receipt_matches_device_and_user_without_inventing_os_effect() -> Result<()> {
@@ -95,32 +146,85 @@ async fn command_receipt_matches_device_and_user_without_inventing_os_effect() -
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    let operation = Uuid::new_v4();
+    use rss_mdm_device_service::control::device_control::{Action, Input, Kind};
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let task: Task = serde_json::from_value(
-        serde_json::json!({"platform":"macos","request":{"kind":"command","command":{"requestType":"RestartDevice","fields":{}}}}),
-    )?;
-    let input = Create {
-        operation_id: operation,
-        input_version: "device-control-v1".into(),
-        target: NativeTarget::Device,
-        task,
-        deadline: now + 300,
-    };
     let account = c
         .account(&[rss_mdm_authorization_service::Permission::DeviceControl])
         .await?;
     let proof = c.authenticate(&account).await?;
+    // The management API requires authenticated platform observations from a previous exchange.
+    let prior = Create {
+        operation_id: Uuid::new_v4(),
+        input_version: "device-control-v1".into(),
+        target: NativeTarget::Device,
+        task: Kind::Restart.native_shape(rss_mdm_inventory::ReportSource::MdmApple)?,
+        deadline: now + 300,
+    };
     let authority = Authority::DeviceControl {
-        action: rss_mdm_device_service::control::device_control::Kind::Restart,
+        action: Kind::Restart,
         confirmation: false,
-        required: input.task.permissions()?,
+        required: prior.task.permissions()?,
         actor: proof.actor(),
     };
-    support::operation(&c, &n, &key, &input, authority, None).await?;
-    let attempt = support::dispatched(&c, &n, &key, operation).await?;
+    support::operation(&c, &n, &key, &prior, authority, None).await?;
+    let mut tx = command::seed_transaction(&c).await?;
+    support::applicability_evidence(
+        &mut tx,
+        &c,
+        &n,
+        &key,
+        prior.operation_id,
+        Some(true),
+        Some("26.0"),
+    )
+    .await?;
+    sqlx::query("UPDATE rss_device_command.commands SET status='cancelled',terminal_at=published_at,version=version+1 WHERE tenant_id=$1::uuid AND command_id=$2")
+        .bind(c.tenant.to_string()).bind(prior.operation_id.to_string()).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let operation = Uuid::new_v4();
     let a = Fixture::open(&c).await?;
     let d = delivery(&c, &a).await?;
+    let input = Input {
+        operation_id: operation,
+        deadline: now + 300,
+        action: Action::Restart {},
+    };
+    let accepted = a
+        .service
+        .create_control(&proof, &n.device, &input, &c.request(&proof)?)
+        .await?;
+    assert_eq!(accepted.operation_id, operation);
+    assert!(accepted.accepted);
+    let idle = rss_mdm_apple_mdm::protocol::xml(rss_mdm_apple_mdm::protocol::dictionary([
+        ("UDID", native_udid.into()),
+        ("Status", "Idle".into()),
+    ]))?;
+    // Idle may return an independent inventory query. Only this operation is fenced by its relay.
+    manage(&d, &apple, &p, &c, idle).await?;
+    let premature: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(operation)
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(premature, 0);
+    let claims = a
+        .service
+        .claim_relay(c.execution(), std::num::NonZeroUsize::MIN)
+        .await?;
+    assert_eq!(claims.len(), 1);
+    for (_, publish) in claims {
+        publish.await?;
+    }
+    publish_command(&c, &a, operation).await?;
+    let packet = configuration::next_command(&d, &apple, &p, &c, "RestartDevice").await?;
+    let attempt = Uuid::parse_str(
+        packet["CommandUUID"]
+            .as_string()
+            .expect("Restart CommandUUID"),
+    )?;
     let state = || {
         sqlx::query_as::<_,(String,bool,Option<Vec<u8>>)>("SELECT state,accepted,response FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(attempt).fetch_one(&c.operator)
     };

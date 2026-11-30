@@ -26,7 +26,12 @@ pub async fn verify(
 )> {
     // Verify worker and ingress credentials through
     // pg_catalog OIDs so resolving a qualified function name needs no schema grant.
-    for role in ["da_access", "da_identity_runtime", "da_report_projection"] {
+    for role in [
+        "da_access",
+        "da_identity_runtime",
+        "da_report_projection",
+        "da_observation_maintenance",
+    ] {
         let login = c.inputs.database(role).pool().await?;
         let permitted: bool = sqlx::query_scalar(
             "SELECT has_function_privilege(current_user,p.oid,'EXECUTE') FROM pg_proc p
@@ -83,7 +88,7 @@ pub async fn verify(
           "management_tenant":management,"target":c.inputs.installation.target,"lineage":c.inputs.installation.lineage,"epoch":1},
         "database":c.inputs.database("da_access"),"identity_database":c.inputs.database("da_identity_runtime"),"inventory_database":c.inputs.database("da_report_projection"),"projection_batch":2,"projection_page_bytes":rss_mdm_device_access_postgres::reports::inventory::MIN_PAGE_BYTES,
         "browser_ingress":example["browser_ingress"],
-        "audit":{"mode":"plain"},"browser":listener(browser_address,&origin),
+        "audit":c.audit,"browser":listener(browser_address,&origin),
         "registration":{"listener":listener(protocol_address,&trust.origin),"trust_file":trust_file,
           "providers":[{"purpose":"da_device","issuer":trust.issuers[0].digest,
             "origin":format!("https://localhost:{}",m.port),"tls_root_file":m.directory.join("task-trust-ca/ca.pem"),

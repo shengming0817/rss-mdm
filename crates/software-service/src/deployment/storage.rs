@@ -11,13 +11,7 @@ pub async fn bind_command_in(
     tx: &mut PgTransaction<'_>,
     clock: rss_device_command_postgres::CommandClock,
     supersede_batch: rss_device_command::BatchLimit,
-) -> std::result::Result<
-    (
-        Arc<PgOutboxStore<()>>,
-        rss_device_command_postgres::PgStore<()>,
-    ),
-    PgError,
-> {
+) -> std::result::Result<(Arc<PgOutboxStore<()>>, rss_device_command_postgres::PgStore), PgError> {
     runtime.validate_transaction(tx)?;
     let budget = rss_transactional_messaging::policy::DeliveryBudget::new(
         Duration::from_secs(60),
@@ -34,7 +28,7 @@ pub async fn bind_command_in(
     .map_err(|_| PgError::from(sqlx::Error::Protocol("command caller declaration".into())))?;
     let store = rss_device_command_postgres::PgStore::new(
         tx,
-        outbox.clone(),
+        outbox.writer().clone(),
         clock,
         &callers,
         supersede_batch,
@@ -418,6 +412,7 @@ pub(crate) async fn admit_policy_participant(
         .with_connection(|c| {
             Box::pin(async move {
                 crate::deployment::verify_authority(c).await?;
+                crate::deployment::storage_authority::verify_effect_storage(c).await?;
                 let role: String = sqlx::query_scalar("SELECT current_user::text")
                     .fetch_one(&mut *c)
                     .await?;

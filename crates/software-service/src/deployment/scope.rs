@@ -20,6 +20,12 @@ pub struct ScopeResult {
     pub run: Uuid,
     pub revision: i64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectAssociation {
+    pub id: Uuid,
+    pub version: i64,
+}
+
 pub struct RolloutPage {
     pub targets: Vec<rss_mdm_registration_service::device::endpoints::PrimaryRegistration>,
     pub after: Option<rss_mdm_agent_wire::DeviceId>,
@@ -161,6 +167,12 @@ pub trait Sources: Send + Sync {
         channel: Channel,
         device: &'a rss_mdm_agent_wire::DeviceId,
     ) -> Pending<'a, ScopeAdmission>;
+    fn confirmed_effect_association<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        device: &'a rss_mdm_agent_wire::DeviceId,
+    ) -> Pending<'a, Option<EffectAssociation>>;
     fn effect_devices<'a>(
         &'a self,
         c: &'a mut PgConnection,

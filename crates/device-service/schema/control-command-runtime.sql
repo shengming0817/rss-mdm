@@ -6,9 +6,9 @@ REVOKE ALL ON FUNCTION rss_device_command.advance(t uuid, d uuid, g bigint, e bi
 
 GRANT ALL ON FUNCTION rss_device_command.advance(t uuid, d uuid, g bigint, e bigint, ng bigint, ne bigint) TO mdm_command_runtime,mdm_policy_runtime;
 
-REVOKE ALL ON FUNCTION rss_device_command.enqueue(t uuid, d uuid, c text, g bigint, e bigint, digest bytea, expires bigint, at_time bigint, m text, f bytea, domain_name text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rss_device_command.enqueue(t uuid, d uuid, c text, g bigint, e bigint, digest bytea, expires bigint, at_time bigint, m text, f bytea, domain_name text, content bytea) FROM PUBLIC;
 
-GRANT ALL ON FUNCTION rss_device_command.enqueue(t uuid, d uuid, c text, g bigint, e bigint, digest bytea, expires bigint, at_time bigint, m text, f bytea, domain_name text) TO mdm_command_runtime,mdm_policy_runtime;
+GRANT ALL ON FUNCTION rss_device_command.enqueue(t uuid, d uuid, c text, g bigint, e bigint, digest bytea, expires bigint, at_time bigint, m text, f bytea, domain_name text, content bytea) TO mdm_command_runtime,mdm_policy_runtime;
 
 REVOKE ALL ON FUNCTION rss_device_command.initialize(t uuid, d uuid, g bigint, e bigint) FROM PUBLIC;
 
@@ -20,9 +20,12 @@ REVOKE ALL ON FUNCTION rss_device_command.lock_authority(t uuid, d uuid) FROM PU
 
 GRANT ALL ON FUNCTION rss_device_command.lock_authority(t uuid, d uuid) TO mdm_command_runtime,mdm_policy_runtime;
 
-REVOKE ALL ON FUNCTION rss_device_command.save(t uuid, d uuid, c text, v bigint, s text, p bigint, r bigint, done bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION rss_device_command.lock_authority_exclusive(uuid,uuid),rss_device_command.lock_command(uuid,uuid,text)
+    TO mdm_command_runtime,mdm_policy_runtime;
 
-GRANT ALL ON FUNCTION rss_device_command.save(t uuid, d uuid, c text, v bigint, s text, p bigint, r bigint, done bigint) TO mdm_command_runtime,mdm_policy_runtime;
+REVOKE ALL ON FUNCTION rss_device_command.save(t uuid, d uuid, c text, v bigint, s text, p bigint, r bigint, done bigint, issuance uuid) FROM PUBLIC;
+
+GRANT ALL ON FUNCTION rss_device_command.save(t uuid, d uuid, c text, v bigint, s text, p bigint, r bigint, done bigint, issuance uuid) TO mdm_command_runtime,mdm_policy_runtime;
 
 GRANT EXECUTE ON FUNCTION rss_device_command.save_page(uuid, uuid, text[], bigint[], text[], bigint[], bigint[], bigint[]) TO mdm_command_runtime,mdm_policy_runtime;
 

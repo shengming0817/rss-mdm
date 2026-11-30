@@ -407,6 +407,7 @@ pub(crate) fn activity(
     }
     activity.execution = Some(match status {
         dc::Status::Queued => ActivityExecution::Queued,
+        dc::Status::Claimed => ActivityExecution::Unknown,
         dc::Status::Published => ActivityExecution::Published,
         dc::Status::Received => ActivityExecution::Received,
         dc::Status::Applied => ActivityExecution::Applied,

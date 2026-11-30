@@ -402,7 +402,7 @@ impl PolicyWork {
                                                                 tx,
                                                                 batch,
                                                             )
-                                                            .await.map(ProtectedStep::Ready)
+                                                            .await
                                                     }
                                                     Work::PolicyReconcile { .. } => {
                                                         ctx.0

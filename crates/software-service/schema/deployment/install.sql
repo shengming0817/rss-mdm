@@ -46,7 +46,7 @@ CREATE FUNCTION mdm_software_deployment.save_retired_command(p_device uuid, p_ru
  CROSS JOIN LATERAL rss_device_command.lock_authority(o.tenant_id,d.device_id) a
  WHERE o.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid
   AND o.device=p_device AND o.id=p_run AND (r.state<>'active' OR (r.retirement IS NOT NULL AND NOT EXISTS(SELECT 1 FROM mdm_devices.retirement_work w WHERE(w.tenant_id,w.execution)=(o.tenant_id,o.id)) AND NOT EXISTS(SELECT 1 FROM mdm_windows.attempts a WHERE(a.tenant_id,a.operation)=(o.tenant_id,o.id) AND a.phase='execute') AND NOT EXISTS(SELECT 1 FROM mdm_apple.attempts a WHERE(a.tenant_id,a.operation)=(o.tenant_id,o.id) AND a.phase='execute' AND a.state<>'pending')));
- SELECT coalesce((SELECT rss_device_command.save(d.tenant_id,d.device_id,d.command_id,p_previous,'cancelled',d.published_at,d.received_at,p_terminal)
+ SELECT coalesce((SELECT rss_device_command.save(d.tenant_id,d.device_id,d.command_id,p_previous,'cancelled',d.dispatched_at,d.received_at,p_terminal,d.claim_id)
  FROM mdm_software_deployment.operations o
  JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(o.tenant_id,o.id::text)
  JOIN mdm_access.devices r ON(r.tenant_id,r.id)=(o.tenant_id,o.device)
@@ -130,9 +130,16 @@ CREATE TABLE mdm_software_deployment.action_runs (
                                                AND octet_length(occurrence) <= 256)
   , CONSTRAINT action_runs_result_check CHECK (octet_length(CAST(result AS text)) <= 1114112)
   , CONSTRAINT action_runs_state_check CHECK (octet_length(CAST(state AS text)) <= 4096)
+  , effect_association uuid
+  , effect_association_version bigint CHECK (effect_association_version > 0)
+  , CHECK ((effect_association IS NULL) = (effect_association_version IS NULL))
   , software_effect jsonb CHECK (software_effect IS NULL
                               OR (jsonb_typeof(software_effect) = 'object'
-                              AND octet_length(CAST(software_effect AS text)) <= 4096))
+                              AND software_effect ?& ARRAY['resource','version','digest','intent','target','plan','packages','complete','channel']
+                              AND jsonb_typeof(software_effect->'packages') = 'array'
+                              AND jsonb_typeof(software_effect->'complete') = 'boolean'
+                              -- Up to 32 signed steps carry a scoped package identity, version and installation target.
+                              AND octet_length(CAST(software_effect AS text)) <= 131072))
   , invocation_archive jsonb CHECK (invocation_archive IS NULL
                                  OR octet_length(CAST(invocation_archive AS text)) <= 196608)
 );
@@ -345,6 +352,19 @@ CREATE TABLE mdm_software_deployment.software_stats_members (
  PRIMARY KEY(tenant_id,version,stage,device)
 );
 CREATE INDEX software_stats_expirations ON mdm_software_deployment.software_stats_members(tenant_id,version,stage,generation,waiting_until,device) WHERE waiting_until IS NOT NULL;
+-- One desired effect per staged target. The original Run owns any observation.
+CREATE TABLE mdm_software_deployment.software_stage_evidence (
+ tenant_id uuid NOT NULL, policy_version uuid NOT NULL, stage uuid NOT NULL, device uuid NOT NULL,
+ wanted jsonb NOT NULL CHECK(jsonb_typeof(wanted)='object'), peer uuid CHECK(peer<>device),
+ evidence_run uuid, expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
+ PRIMARY KEY(tenant_id,policy_version,stage,device),
+ FOREIGN KEY(tenant_id,evidence_run) REFERENCES mdm_software_deployment.action_runs(tenant_id,id)
+);
+CREATE INDEX software_stage_target ON mdm_software_deployment.software_stage_evidence(tenant_id,device);
+CREATE INDEX software_stage_peer ON mdm_software_deployment.software_stage_evidence(tenant_id,peer) WHERE peer IS NOT NULL;
+ALTER TABLE mdm_software_deployment.software_stage_evidence ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mdm_software_deployment.software_stage_evidence FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON mdm_software_deployment.software_stage_evidence USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 CREATE TABLE mdm_software_deployment.software_result_changes (
  tenant_id uuid NOT NULL,policy uuid NOT NULL,device uuid NOT NULL,revision bigint NOT NULL CHECK(revision>0),
  PRIMARY KEY(tenant_id,policy,device)
@@ -364,13 +384,42 @@ ALTER TABLE mdm_software_deployment.software_binding_changes FORCE ROW LEVEL SEC
 CREATE POLICY tenant ON mdm_software_deployment.software_stats_members USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 CREATE POLICY tenant ON mdm_software_deployment.software_result_changes USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 CREATE POLICY tenant ON mdm_software_deployment.software_binding_changes USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
-CREATE FUNCTION mdm_software_deployment.advance_software_results() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+CREATE FUNCTION mdm_software_deployment.invalidate_stage_member(t uuid,version_id uuid,device_id uuid,epoch bigint) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE p uuid; v bigint;
 BEGIN
- IF TG_OP='UPDATE' AND NEW.state IS NOT DISTINCT FROM OLD.state AND NEW.result IS NOT DISTINCT FROM OLD.result THEN RETURN NEW; END IF;
- INSERT INTO mdm_software_deployment.policy_recovery(tenant_id,policy,stats_revision,expected_epoch) SELECT NEW.tenant_id,policy,1,NEW.expected_epoch FROM mdm_policy.versions WHERE tenant_id=NEW.tenant_id AND id=NEW.policy_version AND frozen->>'kind'='software'
+ INSERT INTO mdm_software_deployment.policy_recovery(tenant_id,policy,stats_revision,expected_epoch) SELECT t,policy,1,epoch FROM mdm_policy.versions WHERE tenant_id=t AND id=version_id AND frozen->>'kind'='software'
  ON CONFLICT(tenant_id,policy) DO UPDATE SET stats_revision=mdm_software_deployment.policy_recovery.stats_revision+1 RETURNING policy,stats_revision INTO p,v;
- IF FOUND THEN INSERT INTO mdm_software_deployment.software_result_changes VALUES(NEW.tenant_id,p,NEW.device,v) ON CONFLICT(tenant_id,policy,device) DO UPDATE SET revision=EXCLUDED.revision; END IF;
+ IF FOUND THEN INSERT INTO mdm_software_deployment.software_result_changes VALUES(t,p,device_id,v) ON CONFLICT(tenant_id,policy,device) DO UPDATE SET revision=EXCLUDED.revision; END IF;
+END;$$;
+CREATE FUNCTION mdm_software_deployment.advance_software_results() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE member record; target record;
+BEGIN
+ member=coalesce(NEW,OLD);
+ -- Each changed endpoint also fences stages observing effects from that endpoint.
+ FOR target IN SELECT member.policy_version AS version,member.device AS device,member.expected_epoch AS epoch
+   UNION SELECT e.policy_version,e.device,e.expected_epoch FROM mdm_software_deployment.software_stage_evidence e
+     WHERE TG_TABLE_NAME='action_runs' AND e.tenant_id=member.tenant_id AND member.device IN (e.device,e.peer)
+   ORDER BY 1,2
+ LOOP
+ PERFORM mdm_software_deployment.invalidate_stage_member(member.tenant_id,target.version,target.device,target.epoch);
+ END LOOP;
+ RETURN member;
+END;$$;
+CREATE FUNCTION mdm_software_deployment.advance_stage_identity() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE target record; affected uuid[]; association_key uuid;
+BEGIN
+ IF TG_TABLE_NAME='object_changes' THEN
+   affected=NEW.old_devices || NEW.new_devices;
+ ELSE
+   IF TG_TABLE_NAME='members' THEN association_key=NEW.association_id; ELSE association_key=NEW.id; END IF;
+   SELECT array_agg(m.device) INTO affected FROM mdm_devices.members m WHERE m.tenant_id=NEW.tenant_id AND m.association_id=association_key;
+ END IF;
+ FOR target IN SELECT DISTINCT e.policy_version,e.device,e.expected_epoch FROM mdm_software_deployment.software_stage_evidence e
+   WHERE e.tenant_id=NEW.tenant_id AND (e.device=ANY(affected) OR e.peer=ANY(affected))
+   ORDER BY 1,2
+ LOOP
+   PERFORM mdm_software_deployment.invalidate_stage_member(NEW.tenant_id,target.policy_version,target.device,target.expected_epoch);
+ END LOOP;
  RETURN NEW;
 END;$$;
 CREATE FUNCTION mdm_software_deployment.advance_software_bindings() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
@@ -383,8 +432,10 @@ BEGIN
  IF d IS NOT NULL THEN INSERT INTO mdm_software_deployment.software_binding_changes VALUES(t,d,v) ON CONFLICT(tenant_id,device) DO UPDATE SET revision=EXCLUDED.revision; END IF;
  RETURN coalesce(NEW,OLD);
 END;$$;
-REVOKE ALL ON FUNCTION mdm_software_deployment.advance_software_results(),mdm_software_deployment.advance_software_bindings() FROM PUBLIC;
-CREATE TRIGGER software_results AFTER INSERT OR UPDATE OF state,result ON mdm_software_deployment.action_runs FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
+REVOKE ALL ON FUNCTION mdm_software_deployment.invalidate_stage_member(uuid,uuid,uuid,bigint),mdm_software_deployment.advance_stage_identity(),mdm_software_deployment.advance_software_results(),mdm_software_deployment.advance_software_bindings() FROM PUBLIC;
+CREATE TRIGGER software_results AFTER INSERT ON mdm_software_deployment.action_runs FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
+CREATE TRIGGER software_result_updates AFTER UPDATE OF state,result ON mdm_software_deployment.action_runs FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state OR NEW.result IS DISTINCT FROM OLD.result) EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
+CREATE TRIGGER stage_evidence_changes AFTER INSERT OR UPDATE OR DELETE ON mdm_software_deployment.software_stage_evidence FOR EACH ROW EXECUTE FUNCTION mdm_software_deployment.advance_software_results();
 
 GRANT UPDATE(request) ON mdm_software_deployment.operations TO mdm_command_runtime;
 

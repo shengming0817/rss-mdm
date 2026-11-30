@@ -28,9 +28,7 @@ impl tracing::field::Visit for Counts {
                 self.eligibility_after_save += 1;
             }
             self.exact += usize::from(sql.contains("WITH ORDINALITY AS requested(id, position)"));
-            self.point += usize::from(sql.contains(
-                "FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2",
-            ));
+            self.point += usize::from(sql.contains("FROM rss_device_command.lock_command("));
         }
     }
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {

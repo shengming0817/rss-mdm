@@ -49,6 +49,36 @@ fn facts(kind: &str, bytes: &[u8]) -> Result<(da::ReportIdentity, i64, AssetFact
         _ => Err(Error::Corrupt),
     }
 }
+/// Validate the same immutable report identity and asset values on replay and cold restore.
+pub fn asset_facts(
+    tenant: TenantId,
+    installation: Uuid,
+    scope: &rss_observation::Scope,
+    batch: &Batch,
+) -> Result<(da::ReportIdentity, i64, AssetFacts, Uuid), Error> {
+    let kind = scope.dataset().as_str();
+    let rss_observation::Body::Snapshot(changes) = batch.body() else {
+        return Err(Error::Corrupt);
+    };
+    let [change] = changes.as_slice() else {
+        return Err(Error::Corrupt);
+    };
+    let (identity, sequence, values) = facts(kind, change.value().ok_or(Error::Corrupt)?)?;
+    let epoch = Uuid::parse_str(scope.registration().as_str()).map_err(|_| Error::Corrupt)?;
+    let device = identity.device_id.into_uuid();
+    let expected =
+        delivery::scope(tenant, installation, device, epoch, kind).map_err(|_| Error::Corrupt)?;
+    if scope != &expected
+        || identity.tenant.to_string() != tenant.to_string()
+        || identity.service_id != installation
+        || sequence as u64 != batch.sequence()
+        || change.key().as_str() != "report"
+        || batch.id().as_str() != sequence.to_string()
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok((identity, sequence, values, epoch))
+}
 impl PgEffect for Assets {
     type Item = EventWith<VerifiedObservation>;
     const ISOLATION: EffectIsolation = EffectIsolation::ReadCommitted;
@@ -85,37 +115,10 @@ impl PgEffect for Assets {
         let scope = record.scope();
         let kind = scope.dataset().as_str().to_owned();
         let batch = record.batch();
-        let rss_observation::Body::Snapshot(changes) = batch.body() else {
-            return Err(rejected(Error::Corrupt));
-        };
-        let [change] = changes.as_slice() else {
-            return Err(rejected(Error::Corrupt));
-        };
-        let (identity, sequence, values) = facts(
-            &kind,
-            change.value().ok_or_else(|| rejected(Error::Corrupt))?,
-        )
-        .map_err(rejected)?;
-        let epoch =
-            Uuid::parse_str(scope.registration().as_str()).map_err(|_| rejected(Error::Corrupt))?;
+        let (identity, sequence, values, epoch) =
+            asset_facts(self.binding.tenant(), self.installation, scope, batch)
+                .map_err(rejected)?;
         let device = identity.device_id.into_uuid();
-        let expected = delivery::scope(
-            self.binding.tenant(),
-            self.installation,
-            device,
-            epoch,
-            &kind,
-        )
-        .map_err(|_| rejected(Error::Corrupt))?;
-        if scope != &expected
-            || identity.tenant.to_string() != self.binding.tenant().to_string()
-            || identity.service_id != self.installation
-            || sequence as u64 != batch.sequence()
-            || change.key().as_str() != "report"
-            || batch.id().as_str() != sequence.to_string()
-        {
-            return Err(rejected(Error::Corrupt));
-        }
         let binding = self.binding;
         let received = batch.observed_at_seconds();
         tx.with_connection(move |c|Box::pin(async move{

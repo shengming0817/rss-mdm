@@ -83,6 +83,11 @@ async fn execute() -> Result<()> {
 
             Ok(())
         }
+        "reclaim-report-history" => {
+            let receipt = rss_da_app::reclaim::page(config::load(path)?).await?;
+            println!("{receipt}");
+            Ok(())
+        }
         "backup-installation" => rss_da_app::backup::capture(config::load(path)?).await,
         "restore-installation" => rss_da_app::backup::restore(config::load(path)?).await,
         _ => Err(Error::Configuration),

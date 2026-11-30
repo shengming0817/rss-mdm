@@ -1,12 +1,10 @@
 use super::*;
 use rss_mdm_device_access_runtime::installation::{Composition, Standalone};
-pub fn units() -> Vec<rss_mdm_install_support::Unit> {
-    rss_mdm_device_access_runtime::installation::standalone_units(false)
-}
 pub fn host(
     inputs: &Inputs,
     tenant: rss_request_context::TenantId,
     management: Uuid,
+    ledger: bool,
 ) -> Result<Standalone> {
     Ok(Standalone {
         product: Composition {
@@ -22,6 +20,6 @@ pub fn host(
                 rss_mdm_authorization_service::tenancy::MANAGEMENT_EPOCH,
             ),
         ],
-        ledger: false,
+        ledger,
     })
 }

@@ -37,6 +37,7 @@ rss-transactional-messaging-postgres.workspace = true
 rss-audit-postgres.workspace = true
 rss-ledger.workspace = true
 rss-ledger-postgres.workspace = true
+rss-observation.workspace = true
 rss-observation-postgres.workspace = true
 rss-projection.workspace = true
 rss-projection-postgres.workspace = true
@@ -56,5 +57,6 @@ zeroize.workspace = true
 thiserror.workspace = true
 time.workspace = true
 sha2.workspace = true
+futures.workspace = true
 [lints]
 workspace = true

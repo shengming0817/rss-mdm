@@ -88,7 +88,8 @@ struct Prepared {
     task: Option<wire::SelfServiceTask>,
     parameters: std::collections::BTreeMap<String, Value>,
     slot: InvocationSlot,
-    effect: Option<Value>,
+    effect: Option<crate::deployment::actions::effect::Effect>,
+    association: Option<crate::deployment::scope::EffectAssociation>,
     execution_target: Option<wire::SoftwareExecutionTarget>,
 }
 async fn prepare_in(
@@ -172,6 +173,15 @@ async fn prepare_in(
                 if deadline <= available {
                     return Ok(None);
                 }
+                let Some(scope) = crate::deployment::actions::effect::lock_scope_in(
+                    &service.transactions.source,
+                    tx,
+                    target.device,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
                 return Ok(Some(Prepared {
                     task: None,
                     parameters: Default::default(),
@@ -180,6 +190,7 @@ async fn prepare_in(
                         available,
                         deadline,
                     },
+                    association: scope.association,
                     effect: None,
                     execution_target: None,
                 }));
@@ -220,6 +231,7 @@ async fn prepare_in(
                     available: slot.available,
                     deadline: slot.deadline,
                 },
+                association: slot.association,
                 effect: Some(slot.effect),
                 execution_target: Some(root.target.clone()),
             }))
@@ -445,6 +457,8 @@ impl SoftwareService {
             &service.transactions,
             tx,
             production::RunInput {
+                effect: prepared.effect,
+                association: prepared.association,
                 request: Some(audit),
                 origin: match input.source {
                     wire::SelfServiceCaller::Human => {
@@ -467,9 +481,6 @@ impl SoftwareService {
             },
         )
         .await?;
-        if let Some(effect) = prepared.effect {
-            crate::deployment::actions::software::persist_effect_in(tx, id, &effect).await?;
-        }
         let response = json(&wire::SelfServiceAccepted {
             request_id: input.operation_id,
             run_id: id,
@@ -584,6 +595,11 @@ impl SoftwareService {
                     }
                 };
                 Some(wire::SelfServiceResult::Software { effect })
+            }
+            (_, Some(crate::deployment::actions::result::RunResult::Satisfied(_))) => {
+                Some(wire::SelfServiceResult::Software {
+                    effect: wire::SelfServiceSoftwareEffect::Verified,
+                })
             }
             _ => None,
         };
@@ -723,6 +739,12 @@ pub(crate) async fn advance_waiting_in(
         let tenant = tx.tenant_id().to_string();
         let (missing, created): (bool, i64) = tx.with_connection(move |c| Box::pin(async move { sqlx::query_as("SELECT software_effect IS NULL,created_at FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(tenant).bind(id).fetch_one(c).await })).await?;
         if missing {
+            if !plan
+                .authorized_run_in(&service.transactions, tx, run, now)
+                .await?
+            {
+                return Ok(false);
+            }
             let Some(binding) = crate::deployment::agent_facts::agent_binding_in(
                 tx,
                 service.transactions.agent_store.clone(),
@@ -747,29 +769,41 @@ pub(crate) async fn advance_waiting_in(
             else {
                 return Err(Error::Malformed.into());
             };
-            let crate::deployment::actions::software::Preparation::Ready(slot) =
-                crate::deployment::actions::software::slot_in(
-                    &service.transactions,
-                    tx,
-                    software,
-                    &run.target,
-                    Some(
-                        crate::deployment::actions::software::Invocation::SelfService(*request_id),
-                    ),
-                    created,
-                    Some(run.id),
-                )
-                .await?
-            else {
-                return Ok(false);
-            };
-            let root = slot.steps.last().ok_or(Error::Malformed)?;
-            run.invocation
-                .as_mut()
-                .ok_or(Error::Malformed)?
-                .execution_target = Some(root.target.clone());
-            crate::deployment::actions::software::persist_effect_in(tx, run.id, &slot.effect)
-                .await?;
+            use crate::deployment::actions::software::Preparation;
+            match crate::deployment::actions::software::slot_in(
+                &service.transactions,
+                tx,
+                software,
+                &run.target,
+                Some(crate::deployment::actions::software::Invocation::SelfService(*request_id)),
+                created,
+                Some(run.id),
+            )
+            .await?
+            {
+                Preparation::Ready(slot) => {
+                    let root = slot.steps.last().ok_or(Error::Malformed)?;
+                    run.invocation
+                        .as_mut()
+                        .ok_or(Error::Malformed)?
+                        .execution_target = Some(root.target.clone());
+                    crate::deployment::actions::software::persist_effect_in(
+                        tx,
+                        run.id,
+                        &slot.effect,
+                    )
+                    .await?;
+                }
+                Preparation::Satisfied(original) => {
+                    use crate::deployment::actions::result::{RunResult, Satisfaction};
+                    run.result = Some(RunResult::Satisfied(Satisfaction::Verified {
+                        evidence_run: original,
+                    }));
+                }
+                Preparation::Contended | Preparation::Waiting(_) | Preparation::NotEligible => {
+                    return Ok(false);
+                }
+            }
         }
     }
     let invocation = run.invocation.as_ref().ok_or(Error::Malformed)?;
@@ -778,7 +812,10 @@ pub(crate) async fn advance_waiting_in(
     let id = run.id;
     let tenant = tx.tenant_id().to_string();
     tx.with_connection(move|c|Box::pin(async move {sqlx::query("UPDATE mdm_software_deployment.action_runs SET invocation=$3,source_objects=$4 WHERE tenant_id=$1::uuid AND id=$2").bind(tenant).bind(id).bind(document).bind(evidence).execute(c).await?;Ok(())})).await?;
-    Ok(true)
+    Ok(!matches!(
+        run.result,
+        Some(crate::deployment::actions::result::RunResult::Satisfied(_))
+    ))
 }
 
 fn required_activity_user<'de, D: serde::Deserializer<'de>>(

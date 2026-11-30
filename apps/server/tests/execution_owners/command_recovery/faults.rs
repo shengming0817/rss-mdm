@@ -22,10 +22,10 @@ async fn interrupt(h: &Harness, device: DeviceId, commit_competitor: bool) -> Re
         }
         if commit_competitor {
             competing.commit().await?;
-            // save_page fenced the stale command version. The next claim must re-read the page.
+            // save_page reports a concurrent version change as SQLSTATE 40001. The next claim re-reads the page.
             assert_eq!(
                 apply.await.unwrap_err().kind(),
-                rss_reconcile::ErrorKind::Fenced
+                rss_reconcile::ErrorKind::Transient
             );
         } else {
             token.cancel();

@@ -89,7 +89,7 @@ pub struct Dependencies {
     pub audit_store: Arc<rss_mdm_audit_integration::AuditStore>,
     pub runtime: Arc<PgRuntime>,
     pub outbox: Arc<PgOutboxStore<()>>,
-    pub store: rss_device_command_postgres::PgStore<()>,
+    pub store: rss_device_command_postgres::PgStore,
     pub reconcile: rss_mdm_work_page::scheduler::Scheduler,
     pub reconcile_messaging: rss_reconcile_postgres::PgMessagingStore,
     pub probe: rss_transactional_messaging::fence::ExecutionBinding,

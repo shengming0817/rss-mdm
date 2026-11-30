@@ -23,9 +23,10 @@ async fn idle(
     apple: &Arc<rss_mdm_apple_channel::Apple>,
     p: &rss_mdm_registration_service::DevicePrincipal,
     c: &Context,
+    udid: &str,
 ) -> Result<plist::Dictionary> {
     let mut dict = plist::Dictionary::new();
-    dict.insert("UDID".into(), p.device().to_string().into());
+    dict.insert("UDID".into(), udid.into());
     dict.insert("Status".into(), "Idle".into());
     let bytes = plist_send(d, apple, p, c, dict).await?;
     Ok(if bytes.is_empty() {
@@ -85,15 +86,22 @@ async fn seed_catalog(c: &Context) -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
-async fn next_command(
+pub(super) async fn next_command(
     d: &rss_mdm_apple_channel::delivery::Delivery,
     apple: &Arc<rss_mdm_apple_channel::Apple>,
     p: &rss_mdm_registration_service::DevicePrincipal,
     c: &Context,
     wanted: &str,
 ) -> Result<plist::Dictionary> {
+    let udid: String = sqlx::query_scalar(
+        "SELECT udid FROM mdm_apple.devices WHERE tenant_id=$1::uuid AND device=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(p.device().into_uuid())
+    .fetch_one(&c.operator)
+    .await?;
     let mut profiles = Vec::new();
-    let mut packet = idle(d, apple, p, c).await?;
+    let mut packet = idle(d, apple, p, c, &udid).await?;
     for _ in 0..12 {
         let command = packet
             .get("Command")
@@ -119,7 +127,7 @@ async fn next_command(
             .unwrap()
             .to_owned();
         let mut response = plist::Dictionary::new();
-        response.insert("UDID".into(), p.device().to_string().into());
+        response.insert("UDID".into(), udid.as_str().into());
         response.insert("Status".into(), "Acknowledged".into());
         response.insert("CommandUUID".into(), id.into());
         match kind {
@@ -175,7 +183,7 @@ async fn next_command(
         }
         let bytes = plist_send(d, apple, p, c, response).await?;
         packet = if bytes.is_empty() {
-            idle(d, apple, p, c).await?
+            idle(d, apple, p, c, &udid).await?
         } else {
             rss_mdm_apple_mdm::protocol::decode(&bytes)?
         };
