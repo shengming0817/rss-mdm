@@ -228,30 +228,7 @@ async fn fresh(
         "origin":"https://mdm.example.test","listen":address,"trusted_gateway":"127.0.0.1"
     });
     if logins[2] == "deployment_receiver" {
-        let scope_password = root.join("scope-input");
-        let asset_password = root.join("asset-input");
-        installation_input["database"]["scope_group"]["password_file"] = json!(scope_password);
-        installation_input["database"]["asset_input"]["password_file"] = json!(asset_password);
-        for bad in [
-            "short",
-            "md50123456789abcdef0123456789abcdef",
-            "SCRAM-SHA-256$4096:YWJj$YWJj:YWJj",
-        ] {
-            private(&scope_password, bad)?;
-            private(&asset_password, bad)?;
-            ensure!(matches!(
-                Box::pin(install(serde_json::from_value(installation_input.clone())?)).await,
-                Err(crate::installation::Error::Input)
-            ));
-            ensure!(!root.join("installation/installation.json").exists());
-        }
-        private(&scope_password, "Valid-terminal-role-password")?;
-        private(&asset_password, "Conflicting-terminal-role-password")?;
-        ensure!(matches!(
-            Box::pin(install(serde_json::from_value(installation_input.clone())?)).await,
-            Err(crate::installation::Error::Conflict)
-        ));
-        private(&asset_password, "Valid-terminal-role-password")?;
+        deployment_logins::supply_shared_password(root, &mut installation_input).await?;
     }
     private(
         &root.join("install.json"),

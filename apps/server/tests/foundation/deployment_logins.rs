@@ -84,6 +84,38 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn supply_shared_password(
+    root: &Path,
+    installation_input: &mut Value,
+) -> Result<()> {
+    use crate::installation::install::install;
+    let scope_password = root.join("scope-input");
+    let asset_password = root.join("asset-input");
+    installation_input["database"]["scope_group"]["password_file"] = json!(scope_password);
+    installation_input["database"]["asset_input"]["password_file"] = json!(asset_password);
+    for bad in [
+        "short",
+        "md50123456789abcdef0123456789abcdef",
+        "SCRAM-SHA-256$4096:YWJj$YWJj:YWJj",
+    ] {
+        private(&scope_password, bad)?;
+        private(&asset_password, bad)?;
+        ensure!(matches!(
+            Box::pin(install(serde_json::from_value(installation_input.clone())?)).await,
+            Err(crate::installation::Error::Input)
+        ));
+        ensure!(!root.join("installation/installation.json").exists());
+    }
+    private(&scope_password, "Valid-terminal-role-password")?;
+    private(&asset_password, "Conflicting-terminal-role-password")?;
+    ensure!(matches!(
+        Box::pin(install(serde_json::from_value(installation_input.clone())?)).await,
+        Err(crate::installation::Error::Conflict)
+    ));
+    private(&asset_password, "Valid-terminal-role-password")?;
+    Ok(())
+}
+
 pub(super) async fn verify_credentials(runtime: &Value, logins: [&str; 4]) -> Result<()> {
     use sqlx::Connection;
     let config: crate::config::Config = serde_json::from_value(runtime.clone())?;
