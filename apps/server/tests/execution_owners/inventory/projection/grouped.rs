@@ -208,87 +208,128 @@ async fn transaction_us(h: &Harness, pool: &PgPool, (name, lsn): (String, String
 #[tokio::test]
 #[ignore = "T2: ordered field UPSERTs have bounded statement counts for fixed report pages"]
 async fn field_group_cost() -> Result<()> {
-    measure(&[
+    for (fields, arrays, text, groups) in [
         (1, 0, 1, 1),
         (16, 0, 1, 1),
         (16, 8, 1, 1),
         (129, 0, 1, 2),
         (17, 0, 65536, 2),
         (4, 0, 17 * 65536, 3),
-    ])
-    .await
+    ] {
+        measure(
+            Load {
+                fields,
+                arrays,
+                text,
+            },
+            groups,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "T2: bound retained array inputs independently of their short SQL version bindings"]
 async fn array_group_cost() -> Result<()> {
-    measure(&[(17, 17, 65536, 2)]).await
+    measure(
+        Load {
+            fields: 17,
+            arrays: 17,
+            text: 65536,
+        },
+        2,
+    )
+    .await
 }
 
-async fn measure(cases: &[(usize, usize, usize, i64)]) -> Result<()> {
-    for &(fields, arrays, text, groups) in cases {
-        let load = Load {
-            fields,
-            arrays,
-            text,
-        };
-        let (h, pool) = open().await?;
-        let page = prepare(&h, &pool, load, false).await?;
-        let token = CancellationToken::new();
-        let control = page.control(&token);
-        let store = rss_projection_postgres::PgStore::new(pool.clone(), &control).await?;
-        let worker = page
-            .worker(&h, &store, GenerationStart::beginning(), &control)
+async fn array_set(pool: &PgPool, tenant: &str, arrays: usize) -> Result<(i64, String)> {
+    let versions:Vec<(String,String,String,i64)>=sqlx::query_as("SELECT field,version,definition_digest,item_count FROM mdm.array_versions WHERE tenant_id=$1::uuid ORDER BY field,version").bind(tenant).fetch_all(pool).await?;
+    assert!(
+        versions
+            .iter()
+            .all(|(_, version, digest, count)| version.len() == 64
+                && digest.len() == 64
+                && *count == 1)
+    );
+    assert_eq!(versions.len(), arrays + 2 * arrays.min(2));
+    use sha2::{Digest, Sha256};
+    let version_set = format!("{:x}", Sha256::digest(serde_json::to_vec(&versions)?));
+    let items: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mdm.array_items WHERE tenant_id=$1::uuid")
+            .bind(tenant)
+            .fetch_one(pool)
             .await?;
-        let timing = observe_transaction(&h).await?;
-        let before = counters(&pool).await?;
-        let timer = tokio::time::Instant::now();
-        let result = rss_projection::run_batched(&*page.source, &worker, &control, limit()?)
-            .await
-            .into_result()?;
-        let page_us = timer.elapsed().as_micros();
-        let tx_us = transaction_us(&h, &pool, timing).await?;
-        let mut counts = counters(&pool).await?;
-        for (group, n) in &mut counts {
-            *n -= before.get(group).copied().unwrap_or(0);
-        }
-        let tenant = h.c.tenant.to_string();
-        let (touched,xids):(i64,i64)=sqlx::query_as("SELECT count(*),count(DISTINCT writer_xid) FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND kind='inventory'").bind(&tenant).fetch_one(&h.c.operator).await?;
-        // Reconstruct the encoded PG parameter volume from the actual rows and statement count.
-        // This workload has the same coordinate lengths in every report, and every field updates.
-        let (fixed,per_rows):(i64,i64)=sqlx::query_as("SELECT max(17*4+6*20+2*16+2*8+octet_length(i.journal)+octet_length(i.generation)+octet_length(i.scope)+octet_length(i.coverage)+octet_length(i.batch_id)+octet_length(i.source)+octet_length(i.epoch))::bigint,
-            sum(6*4+8+octet_length(i.field)+octet_length(i.field_scope)+octet_length(i.state)+coalesce(octet_length(i.value),0)+coalesce(octet_length(i.value_version),0))::bigint
-            FROM mdm.inventory_history h CROSS JOIN LATERAL jsonb_populate_record(NULL::mdm.inventory,h.document) i WHERE h.tenant_id=$1::uuid AND h.document IS NOT NULL")
-            .bind(&tenant).fetch_one(&h.c.operator).await?;
-        let bind_bytes = fixed * counts["field_upsert"] + per_rows;
-        let versions:Vec<(String,String,String,i64)>=sqlx::query_as("SELECT field,version,definition_digest,item_count FROM mdm.array_versions WHERE tenant_id=$1::uuid ORDER BY field,version").bind(&tenant).fetch_all(&h.c.operator).await?;
-        assert!(
-            versions
-                .iter()
-                .all(|(_, version, digest, count)| version.len() == 64
-                    && digest.len() == 64
-                    && *count == 1)
-        );
-        assert_eq!(versions.len(), arrays + 2 * arrays.min(2));
-        use sha2::{Digest, Sha256};
-        let version_set = format!("{:x}", Sha256::digest(serde_json::to_vec(&versions)?));
-        let items: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM mdm.array_items WHERE tenant_id=$1::uuid")
-                .bind(&tenant)
-                .fetch_one(&h.c.operator)
-                .await?;
-        assert_eq!(items, versions.len() as i64);
-        eprintln!(
-            "inventory_field_cost fields={fields} arrays={arrays} scalar_bytes={text} applicable={} touched={touched} xids={xids} array_items={items} version_set={version_set} bind_bytes={bind_bytes} tx_us={tx_us} page_us={page_us} statements={counts:?}",
-            result.applied
-        );
-        assert_eq!((result.applied, touched, xids), (3, 3 * fields as i64, 1));
-        assert_eq!(counts["field_upsert"], 3 * groups);
-        assert_eq!(counts["resolver"], 3);
-        pool.close().await;
-        h.close().await?;
+    assert_eq!(items, versions.len() as i64);
+    Ok((items, version_set))
+}
+
+struct PageCost {
+    applied: u64,
+    tx_us: i64,
+    page_us: u128,
+    counts: BTreeMap<&'static str, i64>,
+}
+
+async fn project_page(h: &Harness, pool: &PgPool, page: &Page) -> Result<PageCost> {
+    let token = CancellationToken::new();
+    let control = page.control(&token);
+    let store = rss_projection_postgres::PgStore::new(pool.clone(), &control).await?;
+    let worker = page
+        .worker(h, &store, GenerationStart::beginning(), &control)
+        .await?;
+    let timing = observe_transaction(h).await?;
+    let before = counters(pool).await?;
+    let timer = rss_observation::Clock::now(&page.clock);
+    let result = rss_projection::run_batched(&*page.source, &worker, &control, limit()?)
+        .await
+        .into_result()?;
+    let page_us = (rss_observation::Clock::now(&page.clock) - timer).as_micros();
+    let tx_us = transaction_us(h, pool, timing).await?;
+    let mut counts = counters(pool).await?;
+    for (group, n) in &mut counts {
+        *n -= before.get(group).copied().unwrap_or(0);
     }
-    Ok(())
+    Ok(PageCost {
+        applied: result.applied,
+        tx_us,
+        page_us,
+        counts,
+    })
+}
+
+async fn measure(load: Load, groups: i64) -> Result<()> {
+    let Load {
+        fields,
+        arrays,
+        text,
+    } = load;
+    let (h, pool) = open().await?;
+    let page = prepare(&h, &pool, load, false).await?;
+    let PageCost {
+        applied,
+        tx_us,
+        page_us,
+        counts,
+    } = project_page(&h, &pool, &page).await?;
+    let tenant = h.c.tenant.to_string();
+    let (touched,xids):(i64,i64)=sqlx::query_as("SELECT count(*),count(DISTINCT writer_xid) FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND kind='inventory'").bind(&tenant).fetch_one(&h.c.operator).await?;
+    // Reconstruct the encoded PG parameter volume from the actual rows and statement count.
+    // This workload has the same coordinate lengths in every report, and every field updates.
+    let (fixed,per_rows):(i64,i64)=sqlx::query_as("SELECT max(17*4+6*20+2*16+2*8+octet_length(i.journal)+octet_length(i.generation)+octet_length(i.scope)+octet_length(i.coverage)+octet_length(i.batch_id)+octet_length(i.source)+octet_length(i.epoch))::bigint,
+        sum(6*4+8+octet_length(i.field)+octet_length(i.field_scope)+octet_length(i.state)+coalesce(octet_length(i.value),0)+coalesce(octet_length(i.value_version),0))::bigint
+        FROM mdm.inventory_history h CROSS JOIN LATERAL jsonb_populate_record(NULL::mdm.inventory,h.document) i WHERE h.tenant_id=$1::uuid AND h.document IS NOT NULL")
+        .bind(&tenant).fetch_one(&h.c.operator).await?;
+    let bind_bytes = fixed * counts["field_upsert"] + per_rows;
+    let (items, version_set) = array_set(&h.c.operator, &tenant, arrays).await?;
+    eprintln!(
+        "inventory_field_cost fields={fields} arrays={arrays} scalar_bytes={text} applicable={applied} touched={touched} xids={xids} array_items={items} version_set={version_set} bind_bytes={bind_bytes} tx_us={tx_us} page_us={page_us} statements={counts:?}"
+    );
+    assert_eq!((applied, touched, xids), (3, 3 * fields as i64, 1));
+    assert_eq!(counts["field_upsert"], 3 * groups);
+    assert_eq!(counts["resolver"], 3);
+    pool.close().await;
+    h.close().await
 }
 #[tokio::test]
 #[ignore = "T2: a later reclaimed reference rolls back the first report's arrays and all field events"]
@@ -394,9 +435,16 @@ async fn mixed_sequences_and_absence() -> Result<()> {
             .applied,
         1
     );
-    let rows:Vec<(String,String,Option<String>,Option<String>,String)>=sqlx::query_as("SELECT field,state,last_known,last_known_version,batch_id FROM mdm.inventory WHERE tenant_id=$1::uuid ORDER BY field").bind(&tenant).fetch_all(&h.c.operator).await?;
+    #[derive(sqlx::FromRow)]
+    struct CurrentField {
+        state: String,
+        last_known: Option<String>,
+        last_known_version: Option<String>,
+        batch_id: String,
+    }
+    let rows = sqlx::query_as::<_,CurrentField>("SELECT state,last_known,last_known_version,batch_id FROM mdm.inventory WHERE tenant_id=$1::uuid ORDER BY field").bind(&tenant).fetch_all(&h.c.operator).await?;
     assert_eq!(
-        rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+        rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(),
         [
             "known",
             "known",
@@ -408,8 +456,12 @@ async fn mixed_sequences_and_absence() -> Result<()> {
             "known"
         ]
     );
-    assert!(rows[1].3.is_some() && rows[2].2.is_some() && rows[4].2.is_some());
-    assert_eq!(rows[0].4, page.reports[0].id().as_str());
+    assert!(
+        rows[1].last_known_version.is_some()
+            && rows[2].last_known.is_some()
+            && rows[4].last_known.is_some()
+    );
+    assert_eq!(rows[0].batch_id, page.reports[0].id().as_str());
     let versions:Vec<(String,i64)>=sqlx::query_as("SELECT field,count(*) FROM mdm.array_versions WHERE tenant_id=$1::uuid GROUP BY field ORDER BY field").bind(&tenant).fetch_all(&h.c.operator).await?;
     assert_eq!(
         versions,
@@ -418,8 +470,8 @@ async fn mixed_sequences_and_absence() -> Result<()> {
             ("custom.group.f0001".into(), 2)
         ]
     );
-    assert_eq!(rows[4].4, page.reports[2].id().as_str());
-    assert_eq!(rows[7].4, page.reports[0].id().as_str());
+    assert_eq!(rows[4].batch_id, page.reports[2].id().as_str());
+    assert_eq!(rows[7].batch_id, page.reports[0].id().as_str());
     assert_eq!(
         rss_projection::run_batched(&*page.source, &worker, &control, limit()?)
             .await

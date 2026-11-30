@@ -98,7 +98,10 @@ pub(super) async fn exercise(
         // future frees its place while the active writer is still blocked on the stream.
         let mut queued = Box::pin(store.write(&batch, cutoff));
         if one_waiter {
-            tokio::select! {biased; r=&mut queued => anyhow::bail!("expected queued write, got {r:?}"), ()=std::future::ready(())=>{} }
+            ensure!(
+                futures::poll!(queued.as_mut()).is_pending(),
+                "expected queued write"
+            );
         }
         ensure!(matches!(
             store.write(&batch, cutoff).await,
@@ -107,7 +110,10 @@ pub(super) async fn exercise(
         drop(queued);
         let mut replacement = Box::pin(store.write(&batch, cutoff));
         if one_waiter {
-            tokio::select! {biased; r=&mut replacement => anyhow::bail!("waiter was not returned: {r:?}"), ()=std::future::ready(())=>{} }
+            ensure!(
+                futures::poll!(replacement.as_mut()).is_pending(),
+                "waiter was not returned"
+            );
         }
         eprintln!("prepare_probe begin admission {tenant}");
         let id = upload.more(service, 30).await?;
@@ -127,22 +133,33 @@ pub(super) async fn exercise(
     let (_, added) = receipt(&db, tenant, id).await?.context("retry receipt")?;
     ensure!(added > 0 && samples(&db, tenant).await? == initial_count + i64::from(added));
     if one_waiter {
-        eprintln!("prepare_probe begin confirm {tenant}");
-        store.inject_next_fault(rss_timeseries_postgres::Fault::CommitAckLost);
-        let id = upload.more(service, 40).await?;
-        let fingerprint = attempt(admin, tenant, id, "unknown").await?;
-        eprintln!("prepare_probe end confirm {tenant}");
-        let original = receipt(&db, tenant, id)
-            .await?
-            .context("committed history before unknown ACK")?;
-        ensure!(original.1 > 0);
-        upload.published(service, id).await?;
-        ensure!(attempt(admin, tenant, id, "published").await? == fingerprint);
-        ensure!(receipt(&db, tenant, id).await? == Some(original.clone()));
-        ensure!(
-            samples(&db, tenant).await? == initial_count + i64::from(added) + i64::from(original.1)
-        );
+        lost_ack(&store, upload, service, tenant, admin, &db).await?;
     }
     db.close().await;
+    Ok(())
+}
+
+async fn lost_ack(
+    store: &rss_timeseries_postgres::PgStore<SystemClock>,
+    upload: &data::Upload,
+    service: &Arc<rss_mdm_telemetry_service::Service>,
+    tenant: Uuid,
+    admin: &PgPool,
+    db: &PgPool,
+) -> Result<()> {
+    let before = samples(db, tenant).await?;
+    eprintln!("prepare_probe begin confirm {tenant}");
+    store.inject_next_fault(rss_timeseries_postgres::Fault::CommitAckLost);
+    let id = upload.more(service, 40).await?;
+    let fingerprint = attempt(admin, tenant, id, "unknown").await?;
+    eprintln!("prepare_probe end confirm {tenant}");
+    let original = receipt(db, tenant, id)
+        .await?
+        .context("committed history before unknown ACK")?;
+    ensure!(original.1 > 0);
+    upload.published(service, id).await?;
+    ensure!(attempt(admin, tenant, id, "published").await? == fingerprint);
+    ensure!(receipt(db, tenant, id).await? == Some(original.clone()));
+    ensure!(samples(db, tenant).await? == before + i64::from(original.1));
     Ok(())
 }
