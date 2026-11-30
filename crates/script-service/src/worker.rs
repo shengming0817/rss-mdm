@@ -641,15 +641,15 @@ impl Worker {
 impl Worker {
     /// Use only with a fixture-owned runtime and a single admitted relay slot.
     /// The probe arms the next real transaction immediately at the selected owner seam.
-    pub fn inject_relay_fault(
+    pub fn probe_relay_attempt(
         &self,
         phase: RelayFaultPhase,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         message: rss_transactional_messaging::message::MessageId,
-        fault: rss_transactional_messaging_postgres::PgTransactionFault,
+        fault: Option<rss_transactional_messaging_postgres::PgTransactionFault>,
     ) {
         *self.relay_probe.target.lock().expect("relay probe") = Some((binding, message));
-        *self.relay_probe.fault.lock().expect("relay probe") = Some((phase, fault));
+        *self.relay_probe.fault.lock().expect("relay probe") = fault.map(|fault| (phase, fault));
     }
     fn inject_phase(
         &self,

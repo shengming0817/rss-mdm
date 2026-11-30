@@ -75,6 +75,14 @@ impl Snapshot {
     }
 }
 
+pub(crate) struct RelayCandidate<R> {
+    pub scope: Scope,
+    pub epoch: i64,
+    pub message: OutboxMessage,
+    pub sequence: u128,
+    pub evidence: Option<Arc<RelayEvidence<R>>>,
+}
+
 /// One bounded table per owner. Lost failure identities remain unresolved until restart.
 pub struct Observations<R = ()> {
     failures: HashMap<Key, Failure<R>>,
@@ -99,16 +107,7 @@ impl<R> Observations<R> {
         self.sequence = self.sequence.saturating_add(1);
         self.sequence
     }
-    pub(crate) fn next_relay_check(
-        &mut self,
-        domain: &str,
-    ) -> Option<(
-        Scope,
-        i64,
-        OutboxMessage,
-        u128,
-        Option<Arc<RelayEvidence<R>>>,
-    )> {
+    pub(crate) fn next_relay_check(&mut self, domain: &str) -> Option<RelayCandidate<R>> {
         let (scope, epoch, message, failure) = self
             .failures
             .iter_mut()
@@ -123,13 +122,13 @@ impl<R> Observations<R> {
             .min_by_key(|(_, _, _, f)| f.check_order)?;
         self.sequence = self.sequence.saturating_add(1);
         failure.check_order = self.sequence;
-        Some((
-            scope.clone(),
-            *epoch,
-            message.clone(),
-            failure.sequence,
-            failure.relay.clone(),
-        ))
+        Some(RelayCandidate {
+            scope: scope.clone(),
+            epoch: *epoch,
+            message: message.clone(),
+            sequence: failure.sequence,
+            evidence: failure.relay.clone(),
+        })
     }
     fn relay_record(
         &mut self,
@@ -523,9 +522,15 @@ mod tests {
         for id in ["first", "second"] {
             record(&mut state, &message(id), ErrorKind::Transient);
         }
-        let (_, _, first, seq, _) = state.next_relay_check("jobs").unwrap();
+        let RelayCandidate {
+            message: first,
+            sequence: seq,
+            ..
+        } = state.next_relay_check("jobs").unwrap();
         assert_eq!(first.id.as_str(), "first");
-        let (_, _, second, _, _) = state.next_relay_check("jobs").unwrap();
+        let RelayCandidate {
+            message: second, ..
+        } = state.next_relay_check("jobs").unwrap();
         assert_eq!(second.id.as_str(), "second");
         // Both original messages have had a turn. A stream of new failures
         // and repeat reports for the second must leave the first at the head.
@@ -534,14 +539,24 @@ mod tests {
             record(&mut state, &new, ErrorKind::Transient);
             record(&mut state, &second, ErrorKind::Transient);
         }
-        let (_, _, oldest, _, _) = state.next_relay_check("jobs").unwrap();
+        let RelayCandidate {
+            message: oldest, ..
+        } = state.next_relay_check("jobs").unwrap();
         assert_eq!(oldest.id.as_str(), "first");
-        let (_, _, next_original, next, _) = state.next_relay_check("jobs").unwrap();
+        let RelayCandidate {
+            message: next_original,
+            sequence: next,
+            ..
+        } = state.next_relay_check("jobs").unwrap();
         assert_eq!(next_original.id.as_str(), "second");
         // Later reports must also keep their place relative to new arrivals.
         for new_id in ["new-a", "new-b", "new-c"] {
             record(&mut state, &first, ErrorKind::Transient);
-            let (_, _, checked, watermark, _) = state.next_relay_check("jobs").unwrap();
+            let RelayCandidate {
+                message: checked,
+                sequence: watermark,
+                ..
+            } = state.next_relay_check("jobs").unwrap();
             assert_eq!(checked.id.as_str(), new_id);
             state.confirm_publication(scope.clone(), 1, checked, watermark);
         }
@@ -552,7 +567,11 @@ mod tests {
             state.snapshot().relay.unwrap().failure,
             Some(ErrorKind::CommitUnknown)
         );
-        let (_, _, remaining, seq, _) = state.next_relay_check("jobs").unwrap();
+        let RelayCandidate {
+            message: remaining,
+            sequence: seq,
+            ..
+        } = state.next_relay_check("jobs").unwrap();
         state.confirm_publication(scope, 1, remaining, seq);
         assert_eq!(state.snapshot().relay.unwrap().failure, None);
     }

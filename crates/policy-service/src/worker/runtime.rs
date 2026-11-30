@@ -788,6 +788,18 @@ impl PolicyWork {
         .fetch_all(&self.read_pool)
         .await
         .map_err(|_| Error::Unavailable(Failure::PolicyStorage));
+        self.service
+            .automation_observation
+            .lock()
+            .expect("automation observation")
+            .relay_round(
+                crate::worker::jobs::domain(self.profile()),
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|e| reconcile_error(e.clone()).kind()),
+                self.service.clock.unix_seconds().ok(),
+            );
         result
     }
     pub async fn claim_relay(

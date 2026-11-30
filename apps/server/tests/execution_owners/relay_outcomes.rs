@@ -213,18 +213,16 @@ async fn registered_relay_preserves_each_transaction_seam() -> Result<()> {
         } else {
             None
         };
-        if uncertain {
-            h.a.script_work.inject_relay_fault(
-                phase,
-                h.c.execution(),
-                MessageId::parse(&format!("script.{id}"))?,
-                if rollback {
-                    Fault::RollbackFailedAfterAck
-                } else {
-                    Fault::CommitUnknownAfterAck
-                },
-            );
-        }
+        h.a.script_work.probe_relay_attempt(
+            phase,
+            h.c.execution(),
+            MessageId::parse(&format!("script.{id}"))?,
+            uncertain.then_some(if rollback {
+                Fault::RollbackFailedAfterAck
+            } else {
+                Fault::CommitUnknownAfterAck
+            }),
+        );
         let hint = Arc::new(tokio::sync::Notify::new());
         // Only one admitted slot and one source exist until its exact fault is observed.
         // Discovery uses the raw pool; no competing provider transaction can steal this injection.
@@ -385,12 +383,23 @@ async fn registered_relay_preserves_each_transaction_seam() -> Result<()> {
 async fn registered_relay_resolves_unknown_dead_letter_without_business_receipt() -> Result<()> {
     let h = Harness::open_in("relay_dead_letter").await?;
     let id = format!("script.invalid-{}", Uuid::new_v4());
-    append(&h, vec![source(&h, &id, "isolated")?]).await?;
-    h.a.script_work.inject_relay_fault(
+    // Discovery is owned by real business runs. Its source stays behind the invalid
+    // ordered head so this binding remains discoverable after the head dead-letters.
+    let (_, version) = h.policy("dead-letter-anchor").await?;
+    let anchor = h.run(version, "dead-letter-anchor", now() + 300).await?;
+    append(
+        &h,
+        vec![
+            source(&h, &id, "isolated")?,
+            source(&h, &format!("script.{anchor}"), "isolated")?,
+        ],
+    )
+    .await?;
+    h.a.script_work.probe_relay_attempt(
         Phase::Settlement,
         h.c.execution(),
         MessageId::parse(&id)?,
-        Fault::CommitUnknownAfterAck,
+        Some(Fault::CommitUnknownAfterAck),
     );
     let stack = registered_relay(&h, Arc::new(tokio::sync::Notify::new()), 1).await?;
     let (message, evidence) = observed(&h).await?;
@@ -425,7 +434,8 @@ async fn registered_relay_resolves_unknown_dead_letter_without_business_receipt(
             .bind(h.c.tenant.to_string())
             .fetch_one(&h.c.operator)
             .await?;
-    assert_eq!(business, 0);
+    assert_eq!(business, 1, "only the preexisting discovery anchor remains");
+    assert_eq!(dispatched(&h, anchor).await?.1, "pending");
     assert!(stack.shutdown().join().await?.is_clean());
     h.close().await
 }

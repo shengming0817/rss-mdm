@@ -320,7 +320,7 @@ where
                             binding,
                             message,
                             business,
-                            recovery,
+                            recovery: Box::new(recovery),
                             cleanup,
                         },
                         self.name,

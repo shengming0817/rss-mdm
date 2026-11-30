@@ -13,7 +13,7 @@ pub(super) enum Evidence {
         binding: ExecutionBinding,
         message: MessageId,
         business: LocalTxAttempt<(), Option<FailureClass>>,
-        recovery: PgProjectionRecovery,
+        recovery: Box<PgProjectionRecovery>,
         cleanup: Option<LocalTxFailure<OutboxFailure>>,
     },
     Source {
@@ -38,14 +38,22 @@ impl Evidence {
                 binding,
                 stage,
                 failure,
-            } => {
-                tracing::error!(event="mdm_projection_failure", worker, tenant=%binding.tenant(), epoch=binding.epoch().get(), stage, outcome=?failure.attempt(), "original projection source transaction");
-                for message in failure.attempt().error().messages() {
-                    tracing::error!(event="mdm_projection_failure", worker, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=?message.fingerprint, outcome=?failure.attempt(), "original projection source message");
-                }
-            }
+            } => log_source(worker, *binding, stage, failure),
         }
     }
+}
+fn log_source(worker: &str, binding: ExecutionBinding, stage: &str, failure: &PgOutboxFailure) {
+    tracing::error!(event="mdm_projection_failure", worker, tenant=%binding.tenant(), epoch=binding.epoch().get(), stage, outcome=?failure.attempt(), "original projection source transaction");
+    for message in failure.attempt().error().messages() {
+        log_source_message(worker, message, failure.attempt());
+    }
+}
+fn log_source_message(
+    worker: &str,
+    message: &rss_transactional_messaging::outbox::OutboxMessage,
+    outcome: &LocalTxFailure<OutboxFailure>,
+) {
+    tracing::error!(event="mdm_projection_failure", worker, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=?message.fingerprint, ?outcome, "original projection source message");
 }
 #[derive(Default)]
 pub(super) struct Observations {

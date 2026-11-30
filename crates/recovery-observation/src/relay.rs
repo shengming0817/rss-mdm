@@ -26,7 +26,13 @@ pub struct RelayCheck<'a, R = ()> {
 }
 impl<'a, R> RelayCheck<'a, R> {
     pub fn begin(state: &'a Mutex<Observations<R>>, domain: &str) -> Option<Self> {
-        let (scope, epoch, message, sequence, evidence) = state
+        let crate::observations::RelayCandidate {
+            scope,
+            epoch,
+            message,
+            sequence,
+            evidence,
+        } = state
             .lock()
             .expect("relay observations")
             .next_relay_check(domain)?;
