@@ -53,18 +53,6 @@ GRANT SELECT,INSERT ON mdm_telemetry.batches TO mdm_telemetry_runtime;
 GRANT UPDATE(delivery,current_assets) ON mdm_telemetry.batches TO mdm_telemetry_runtime;
 GRANT SELECT,INSERT,UPDATE ON mdm_telemetry.rate_windows TO mdm_telemetry_runtime;
 
--- Device receipts and tenant diagnostics observe the same durable end of automatic delivery.
--- Only a pending observation becomes blocked. A destination's unknown or published outcome wins.
-CREATE VIEW mdm_telemetry.batch_receipts WITH (security_invoker=true) AS
- SELECT b.tenant_id,b.id,b.device,b.input_digest,b.received_at,b.first_observed,b.last_observed,
-        b.fields,b.quality,b.delivery<>'published' AS unpublished,
-        CASE WHEN o.message_id IS NULL THEN b.delivery ELSE 'blocked' END AS delivery
- FROM mdm_telemetry.batches b
- LEFT JOIN rss_transactional_messaging.outbox o
-   ON b.delivery='pending' AND o.tenant_id=b.tenant_id AND o.domain='mdm-telemetry'
-  AND o.message_id=b.id::text AND o.status IN ('dead_letter','resolved');
-GRANT SELECT ON mdm_telemetry.batch_receipts TO mdm_telemetry_runtime;
-
 -- Confirmed progress of the catalog projection; definitions remain owned by Inventory/RSS.
 CREATE TABLE mdm_telemetry.definition_progress (
  tenant_id uuid NOT NULL, field text NOT NULL, version bigint NOT NULL CHECK(version>=0), digest bytea CHECK(octet_length(digest)=32), retired_through bigint NOT NULL DEFAULT 0 CHECK(retired_through>=0 AND retired_through<=version),
