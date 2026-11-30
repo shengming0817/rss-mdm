@@ -1,4 +1,4 @@
-//! The real HTTP boundary must withhold sensitive content when durable audit fails.
+//! Audit installation, durable writes and protected HTTP responses on PostgreSQL.
 use crate::authority_t2_support::*;
 use anyhow::Result;
 use axum::{Extension, Json, extract::State};
@@ -7,6 +7,35 @@ use rss_mdm_authorization_service::{Permission, context::AuthorizedPrincipal};
 use rss_mdm_http_contract::{Operation, catalog, module::Route, routing::get};
 use std::sync::Arc;
 use tower::ServiceExt;
+
+#[tokio::test]
+#[ignore = "T2: the MDM installer checks live Audit structure on reentry"]
+async fn installer_rejects_a_missing_audit_index() -> Result<()> {
+    let inputs = Inputs::load()?;
+    let owner = inputs.options("audit_installation", "mdm_owner")?;
+    let admin = inputs.pool("audit_installation", "postgres").await?;
+    let installation = inputs.installation();
+    let index: String = sqlx::query_scalar(
+        "SELECT pg_get_indexdef('rss_audit.records_tenant_ledger_sequence_uidx'::regclass)",
+    )
+    .fetch_one(&admin)
+    .await?;
+    sqlx::query("DROP INDEX rss_audit.records_tenant_ledger_sequence_uidx")
+        .execute(&admin)
+        .await?;
+    let rejected = crate::migration::migrate(&owner, &installation).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(index.as_str()))
+        .execute(&admin)
+        .await?;
+    let error = rejected.expect_err("installation accepted a missing Audit index");
+    assert_eq!(
+        (error.unit(), error.phase()),
+        ("audit-v1", "storage structure rejected")
+    );
+    crate::migration::migrate(&owner, &installation).await?;
+    admin.close().await;
+    Ok(())
+}
 
 const CONTENT: &str = "foundation-sensitive-content";
 async fn content(

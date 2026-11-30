@@ -139,8 +139,16 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
         .context("create Windows software operation")?;
     let mut tx = command::seed_transaction(&c).await?;
     // Start at the Windows channel's authenticated receipt boundary and exercise the real effect reader.
-    sqlx::query("UPDATE rss_device_command.commands SET status='received',dispatched_at=queued_at,received_at=queued_at,version=3 WHERE tenant_id=$1::uuid AND command_id=$2 AND status='queued'")
-        .bind(c.tenant.to_string()).bind(id.to_string()).execute(&mut *tx).await?;
+    let received = sqlx::query(
+        "UPDATE rss_device_command.commands
+         SET status='received',dispatched_at=queued_at,received_at=queued_at,version=version+2
+         WHERE tenant_id=$1::uuid AND command_id=$2 AND status='queued' AND version=1",
+    )
+    .bind(c.tenant.to_string())
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(received.rows_affected(), 1);
     let device = native.device;
     let credential: Uuid = sqlx::query_scalar(
         "SELECT id FROM mdm_access.credentials WHERE tenant_id=$1::uuid AND device=$2",
