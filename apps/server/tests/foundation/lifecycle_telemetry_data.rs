@@ -10,7 +10,7 @@ use rss_request_context::TenantId;
 use sha2::{Digest, Sha256};
 
 pub(super) struct Upload {
-    principal: rss_mdm_registration_service::DevicePrincipal,
+    pub(super) principal: rss_mdm_registration_service::DevicePrincipal,
     input: wire::TelemetryUpload,
     history: Value,
     cursor: String,
@@ -270,7 +270,7 @@ impl Upload {
             sample,
         })
     }
-    pub(super) async fn more(&self, service: &Arc<Service>, offset: u64) -> Result<Uuid> {
+    pub(super) fn next_input(&self, offset: u64) -> wire::TelemetryUpload {
         let mut upload = self.input.clone();
         upload.batch_id = Uuid::new_v4();
         for point in &mut upload.observations {
@@ -278,14 +278,25 @@ impl Upload {
             point.sequence += offset;
             point.observed_at += 100 * offset as i64;
         }
-        let receipt = service
+        upload
+    }
+    pub(super) async fn submit(
+        &self,
+        service: &Arc<Service>,
+        input: &wire::TelemetryUpload,
+    ) -> Result<wire::TelemetryReceipt> {
+        Ok(service
             .receive(
                 &self.principal,
-                &upload,
-                serde_json::to_vec(&upload)?.len(),
+                input,
+                serde_json::to_vec(input)?.len(),
                 crate::authority_t2_support::telemetry_intake(self.principal.binding()),
             )
-            .await?;
+            .await?)
+    }
+    pub(super) async fn more(&self, service: &Arc<Service>, offset: u64) -> Result<Uuid> {
+        let upload = self.next_input(offset);
+        let receipt = self.submit(service, &upload).await?;
         ensure!(!receipt.replayed && matches!(receipt.delivery, wire::TelemetryDelivery::Pending));
         Ok(upload.batch_id)
     }

@@ -88,7 +88,7 @@ pub(crate) async fn receive_on(
         ))
         .execute(&mut *c)
         .await?;
-    if let Some(row) = sqlx::query("SELECT device, input_digest, received_at, delivery FROM mdm_telemetry.batches WHERE tenant_id = CAST($1 AS uuid) AND id = $2")
+    if let Some(row) = sqlx::query(concat!(include_str!("batch_receipts.sql"), "SELECT device, input_digest, received_at, delivery FROM batch_receipts WHERE tenant_id = CAST($1 AS uuid) AND id = $2"))
         .bind(principal.binding().tenant().to_string()).bind(input.batch_id).fetch_optional(&mut *c).await? {
         if row.try_get::<uuid::Uuid, _>("device").and_then(|id| rss_mdm_agent_wire::DeviceId::try_from(id).map_err(|e| sqlx::Error::Decode(Box::new(e))))? != *principal.device()
             || row.try_get::<Vec<u8>,_>("input_digest")? != digest { return Err(Error::Conflict); }
@@ -325,7 +325,7 @@ pub(crate) async fn status_on(
     )
     .await
     .map_err(|_| Error::Denied)?;
-    let row = sqlx::query("SELECT received_at, delivery FROM mdm_telemetry.batches WHERE tenant_id = CAST($1 AS uuid) AND id = $2 AND device = $3")
+    let row = sqlx::query(concat!(include_str!("batch_receipts.sql"), "SELECT received_at, delivery FROM batch_receipts WHERE tenant_id = CAST($1 AS uuid) AND id = $2 AND device = $3"))
         .bind(principal.binding().tenant().to_string()).bind(batch).bind(principal.device().into_uuid()).fetch_optional(c).await?.ok_or(Error::NotFound)?;
     Ok(TelemetryReceipt {
         batch_id: batch,

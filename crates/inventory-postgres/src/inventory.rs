@@ -1,5 +1,5 @@
 use rss_mdm_inventory as model;
-use rss_observation::Body;
+mod fields;
 use rss_observation_postgres::PgSource;
 use rss_projection::{DefinitionIdentity, EventWith, Phase, Position, ProjectionScope};
 use rss_projection_postgres::{PgEffect, PgEffectOutcome, PgOperationError, PgTransaction};
@@ -129,48 +129,34 @@ impl<C: rss_observation::Clock> PgEffect for Inventory<C> {
         let coverage = serde_json::to_string(record.batch().coverage())
             .map_err(|error| rejected(event.position(), error))?;
         let tenant_id = projection.source().tenant();
-        let tenant = tenant_id.to_string();
-        let journal = projection.source().source().to_owned();
-        let generation = projection.generation().to_owned();
-        let batch = record.batch().id().as_str().to_owned();
-        let observed = record.batch().observed_at_seconds();
-        let received = i64::try_from(record.received_at())
-            .map_err(|error| rejected(event.position(), error))?;
-        let agent_report = source == model::Source::AgentBuiltin;
-        let sequence = i64::try_from(record.batch().sequence())
-            .map_err(|error| rejected(event.position(), error))?;
-        let fields: Vec<_> = expected.fields().map(|f| f.key).collect();
         let body = progress
             .body()
             .map_err(|e| rejected(event.position(), e))?
             .ok_or_else(|| rejected(event.position(), rss_projection::ErrorKind::SourceContract))?;
-        let registration =
-            rss_mdm_agent_wire::DeviceId::parse(record.scope().registration().as_str())
-                .map_err(|error| rejected(event.position(), error))?;
-        let source = record.scope().source().as_str().to_owned();
-        let epoch = record.scope().epoch().as_str().to_owned();
-        tx.with_connection(move |conn| Box::pin(async move {
-            let mut changes=body.changes().to_vec();
-            if matches!(body,Body::Snapshot(_)) {
-                for field in &fields {
-                    if !changes.iter().any(|c|c.key().as_str()==field.as_str()) {changes.push(rss_observation::Change::delete(rss_observation::Id::new(field.as_str()).expect("validated field")));}
-                }
-            }
-            for change in &changes {
-                let field=model::FieldKey::parse(change.key().as_str()).expect("validated field");
-                let received = if agent_report { progress.fields().get(&field).and_then(|attempt| attempt.received_at).unwrap_or(received) } else { received };
-                let field_scope=expected.field_scope(field).expect("validated field").canonical().map_err(|_|sqlx::Error::Protocol("invalid field scope".into()))?;
-                let outcome=change.value().map(|v|model::CollectedValue::decode(expected.field(field).expect("validated field"),v).expect("validated collected outcome"));
-                let mut array=None;
-                let (state,value)=match &outcome {Some(model::CollectedValue::Value(v))=>{let definition=expected.field(field).expect("validated field");let canonical=definition.canonical_value(v.clone()).map_err(|_|sqlx::Error::Protocol("invalid asset value".into()))?;
-                    if let model::Scalar::Array(values)=&canonical {array=Some(crate::arrays::prepare(definition,values).map_err(crate::arrays::storage_error)?);("known",None)}
-                    else {("known",Some(serde_json::to_string(&canonical).expect("scalar encoding"))) }},Some(model::CollectedValue::Unknown { reason })=>(match reason { model::UnknownReason::UnorderedConflict=>"unknown_conflict", model::UnknownReason::Incomplete=>"unknown_incomplete", model::UnknownReason::NativeStatus=>"unknown_native", model::UnknownReason::EvidenceLimit=>"unknown_limit" },None),Some(model::CollectedValue::Null)=>("null",None),Some(model::CollectedValue::Deleted)=>("deleted",None),Some(model::CollectedValue::Unsupported)=>("unsupported",None),None=>("deleted",None)};
-                let changed=sqlx::query("INSERT INTO mdm.inventory(tenant_id,journal,generation,scope,coverage,field,value,batch_id,observed_at,received_at,state,last_known,last_known_batch,last_known_observed,last_known_received,registration,source,epoch,collection_sequence,field_scope,value_version,last_known_version) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$7,CASE WHEN $11='known' THEN $8 END,CASE WHEN $11='known' THEN $9 END,CASE WHEN $11='known' THEN $10 END,$12,$13,$14,$15,$16,$17,$17) ON CONFLICT(tenant_id,journal,generation,scope,field,field_scope) DO UPDATE SET coverage=excluded.coverage,collection_sequence=excluded.collection_sequence,value=excluded.value,value_version=excluded.value_version,state=excluded.state,batch_id=excluded.batch_id,observed_at=excluded.observed_at,received_at=excluded.received_at,last_known=CASE WHEN excluded.state='known' THEN excluded.value ELSE mdm.inventory.last_known END,last_known_version=CASE WHEN excluded.state='known' THEN excluded.value_version ELSE mdm.inventory.last_known_version END,last_known_batch=CASE WHEN excluded.state='known' THEN excluded.batch_id ELSE mdm.inventory.last_known_batch END,last_known_observed=CASE WHEN excluded.state='known' THEN excluded.observed_at ELSE mdm.inventory.last_known_observed END,last_known_received=CASE WHEN excluded.state='known' THEN excluded.received_at ELSE mdm.inventory.last_known_received END WHERE mdm.inventory.collection_sequence<=excluded.collection_sequence")
-                    .bind(&tenant).bind(&journal).bind(&generation).bind(&scope).bind(&coverage).bind(change.key().as_str()).bind(value).bind(&batch).bind(observed).bind(received).bind(state).bind(registration.into_uuid()).bind(&source).bind(&epoch).bind(sequence).bind(&field_scope).bind(array.as_ref().map(|a|&a.metadata.version)).execute(&mut *conn).await?.rows_affected();
-                if changed>0 && let Some(array)=array {crate::arrays::store(conn,tenant_id,&array).await.map_err(crate::arrays::storage_error)?;}
-            }
-            Ok(())
-        })).await?;
+        let report = fields::Report {
+            tenant: tenant_id,
+            journal: projection.source().source().to_owned(),
+            generation: projection.generation().to_owned(),
+            scope,
+            coverage,
+            batch: record.batch().id().as_str().to_owned(),
+            observed: record.batch().observed_at_seconds(),
+            received: i64::try_from(record.received_at())
+                .map_err(|e| rejected(event.position(), e))?,
+            registration: rss_mdm_agent_wire::DeviceId::parse(
+                record.scope().registration().as_str(),
+            )
+            .map_err(|e| rejected(event.position(), e))?
+            .into_uuid(),
+            source,
+            epoch: record.scope().epoch().as_str().to_owned(),
+            sequence: i64::try_from(record.batch().sequence())
+                .map_err(|e| rejected(event.position(), e))?,
+        };
+        tx.with_connection(move |conn| {
+            Box::pin(async move { report.write(conn, &progress, &body).await })
+        })
+        .await?;
         Ok(PgEffectOutcome::Applied)
     }
 }

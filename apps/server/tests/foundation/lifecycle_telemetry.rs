@@ -2,9 +2,25 @@
 use super::*;
 #[path = "lifecycle_telemetry_data.rs"]
 mod data;
+#[path = "lifecycle_telemetry_preparation.rs"]
+mod preparation;
 #[path = "lifecycle_telemetry_recovery.rs"]
 mod recovery;
 use crate::installation::{configure, install, providers::telemetry, runtime_files};
+
+async fn expire_retry_window(admin: &sqlx::PgPool, tenant: Uuid, batch: Uuid) -> Result<()> {
+    let mut tx = admin.begin().await?;
+    sqlx::query("SELECT set_config('rss.storage_target',encode(s.target,'hex'),true),set_config('rss.storage_lineage',encode(s.lineage,'hex'),true),set_config('rss.tenant_id',e.tenant_id::text,true),set_config('rss.execution_epoch',e.epoch::text,true) FROM rss_transactional_messaging.storage_lineage s CROSS JOIN rss_transactional_messaging.tenant_epoch e WHERE s.singleton AND e.tenant_id=$1")
+        .bind(tenant).fetch_one(&mut *tx).await?;
+    let advanced = sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second',retry_after=clock_timestamp() WHERE tenant_id=$1 AND domain='mdm-telemetry' AND message_id=$2")
+        .bind(tenant).bind(batch.to_string()).execute(&mut *tx).await?.rows_affected();
+    ensure!(
+        advanced == 1,
+        "expire the original batch under the installed storage fence"
+    );
+    tx.commit().await?;
+    Ok(())
+}
 
 async fn resources(
     root: &Path,
@@ -52,11 +68,22 @@ async fn resources(
             config["cursor_key_file"] = json!(key);
             config["backend"] = json!({"kind":kind,"database":db,"prepare":crate::telemetry::PrepareCapacity::installation(),"chunk_micros":86400000000u64});
         }
+        if kind == "timescale_shared" {
+            config["connections"] = json!(2);
+            config["backend"]["prepare"]["max_prepare_batches"] = json!(1);
+            config["backend"]["prepare"]["max_prepare_waiters"] = json!(0);
+        }
         let request = json!({"operationId":Uuid::new_v4(),"directory":root.join(kind),"configuration":config,
             "administrator":administrator,"owner":format!("metrics_owner_{kind}"),"partitions":[],"clickhouse":ch});
         if kind == "click_house" {
             check_clickhouse_installation(&request, &writer_password, &password).await?;
         } else {
+            let mut missing_waiters = request.clone();
+            missing_waiters["configuration"]["backend"]["prepare"]
+                .as_object_mut()
+                .unwrap()
+                .remove("max_prepare_waiters");
+            ensure!(serde_json::from_value::<telemetry::Request>(missing_waiters).is_err());
             let mut too_small = request.clone();
             let minimum = rss_timeseries_postgres::Limits::MIN_PREPARE_BYTES;
             too_small["configuration"]["backend"]["prepare"]["max_prepare_bytes"] =
@@ -82,7 +109,7 @@ async fn verify_control_window(request: &Value) -> Result<()> {
     .fetch_one(&pool)
     .await?;
     ensure!(
-        installed == (5, 16),
+        installed == (1, 16),
         "unexpected ClickHouse control installation {installed:?}"
     );
     pool.close().await;
@@ -121,19 +148,7 @@ async fn check_clickhouse_installation(
         ),
         "same-name incorrect index passed admission"
     );
-    let config: crate::telemetry::Config =
-        serde_json::from_value(request["configuration"].clone())?;
-    let pool = config.runtime_pool().await?;
-    let installed: (i32, i32) = sqlx::query_as(
-        "SELECT version,max_pending_batches FROM rss_ts_ch.installation WHERE singleton",
-    )
-    .fetch_one(&pool)
-    .await?;
-    ensure!(
-        installed == (5, 16),
-        "unexpected ClickHouse control installation {installed:?}"
-    );
-    pool.close().await;
+    verify_control_window(request).await?;
     recovery::admin_sql(request, "ALTER TABLE rss_ts_ch.raw DROP INDEX raw_revision").await?;
     ensure!(
         telemetry::prepare(serde_json::from_value(request.clone())?)
@@ -277,8 +292,17 @@ pub(super) async fn exercise(
             matches!(error,crate::installation::Error::MinimumCapacity{field:key,minimum:n} if key==format!("backend.prepare.{field}") && n==minimum)
         );
     }
-    for resource in &resources {
-        let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":resource["configuration"]}});
+    let mut plain_request: Value = serde_json::from_slice(&std::fs::read(
+        root.join("installation/telemetry-request.json"),
+    )?)?;
+    let default_pg = &mut plain_request["configuration"];
+    default_pg["backend"]["prepare"]["max_prepare_batches"] = json!(1);
+    default_pg["backend"]["prepare"]["max_prepare_waiters"] = json!(0);
+    default_pg["connections"] = json!(2);
+    for settings in std::iter::once(&plain_request["configuration"])
+        .chain(resources.iter().map(|r| &r["configuration"]))
+    {
+        let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":settings}});
         let receipt = configure::run(serde_json::from_value(request)?).await?;
         ensure!(receipt.deployment_required);
         runtime = maintenance::desired(root, first.host_id)?;
@@ -421,16 +445,7 @@ pub(super) async fn exercise(
         .more(service, 2)
         .await
         .context("intake before retry expiry")?;
-    let mut tx = admin.begin().await?;
-    sqlx::query("SELECT set_config('rss.storage_target',encode(s.target,'hex'),true),set_config('rss.storage_lineage',encode(s.lineage,'hex'),true),set_config('rss.tenant_id',e.tenant_id::text,true),set_config('rss.execution_epoch',e.epoch::text,true) FROM rss_transactional_messaging.storage_lineage s CROSS JOIN rss_transactional_messaging.tenant_epoch e WHERE s.singleton AND e.tenant_id=$1")
-        .bind(b).fetch_one(&mut *tx).await?;
-    let advanced = sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second',retry_after=clock_timestamp() WHERE tenant_id=$1 AND domain='mdm-telemetry' AND message_id=$2")
-        .bind(b).bind(expired.to_string()).execute(&mut *tx).await?.rows_affected();
-    ensure!(
-        advanced == 1,
-        "expire the original batch under the installed storage fence"
-    );
-    tx.commit().await?;
+    expire_retry_window(&admin, b, expired).await?;
     tokio::time::timeout(Duration::from_secs(45),async {
         loop{
             let status:String=sqlx::query_scalar("SELECT status FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND message_id=$2").bind(b).bind(expired.to_string()).fetch_one(&admin).await?;
@@ -635,6 +650,15 @@ pub(super) async fn exercise(
     shared_data
         .retention_health(&mut shared, &retention_admin, "complete", None)
         .await?;
+    Box::pin(preparation::exercise(
+        &restarted,
+        &shared_data,
+        t,
+        &resources[1],
+        &retention_admin,
+        false,
+    ))
+    .await?;
     retention_admin.close().await;
     // The backend client has its own task, as it would outside the running host.
     let clickhouse = resources[0].clone();
@@ -683,6 +707,7 @@ pub(super) async fn exercise(
     cfg["resource_id"] = json!(Uuid::new_v4());
     let backend = &mut cfg["backend"];
     backend["kind"] = json!("timescale_dedicated");
+    backend["prepare"]["max_prepare_waiters"] = json!(1);
     backend["database"]["name"] = json!("dedicated_metrics");
     backend["database"]["user"] = json!("metrics_dedicated");
     backend["maintenance"] = backend["database"].clone();
@@ -691,9 +716,13 @@ pub(super) async fn exercise(
     backend["tenant"] = json!(dedicated_tenant);
     backend["resolutions"] = json!([60000000]);
     dedicated["administrator"]["name"] = json!("dedicated_metrics");
-    telemetry::prepare(serde_json::from_value(dedicated.clone())?).await?;
+    telemetry::prepare(serde_json::from_value(dedicated.clone())?)
+        .await
+        .context("install dedicated Timescale")?;
     let config_request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":dedicated["configuration"]}});
-    configure::run(serde_json::from_value(config_request)?).await?;
+    configure::run(serde_json::from_value(config_request)?)
+        .await
+        .context("configure dedicated host resource")?;
     runtime = maintenance::desired(root, first.host_id)?;
     let running = Box::pin(maintenance::Running::open(&runtime)).await?;
     runtime_files::observe_installation(serde_json::from_value(source.clone())?).await?;
@@ -718,6 +747,29 @@ pub(super) async fn exercise(
     .await?;
     data.replay(running.telemetry.get().unwrap(), &mut dedicated_browser)
         .await?;
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(primary.options()?)
+        .await?;
+    Box::pin(preparation::exercise(
+        &running,
+        &pg_data,
+        plain,
+        &plain_request,
+        &admin,
+        false,
+    ))
+    .await?;
+    Box::pin(preparation::exercise(
+        &running,
+        &data,
+        dedicated_tenant,
+        &dedicated,
+        &admin,
+        true,
+    ))
+    .await?;
+    admin.close().await;
     running.close().await?;
     Ok(())
 }

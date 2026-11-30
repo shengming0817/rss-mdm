@@ -80,6 +80,7 @@ pub enum Storage {
 #[serde(deny_unknown_fields)]
 pub struct PrepareCapacity {
     pub max_prepare_batches: u32,
+    pub max_prepare_waiters: u32,
     pub max_prepare_bytes: u32,
 }
 impl PrepareCapacity {
@@ -87,6 +88,7 @@ impl PrepareCapacity {
         let batches = rss_mdm_telemetry_service::RELAY_CONCURRENCY;
         Self {
             max_prepare_batches: batches,
+            max_prepare_waiters: 2,
             max_prepare_bytes: batches
                 .checked_mul(rss_timeseries_postgres::Limits::MIN_PREPARE_BYTES)
                 .expect("standard relay memory budget"),
@@ -311,7 +313,7 @@ impl Config {
             | Storage::TimescaleDedicated { prepare, .. } => {
                 let (max_prepare_batches, max_prepare_bytes) = prepare.limits()?;
                 let limits = rss_timeseries_postgres::Limits {
-                    max_prepare_waiters: max_prepare_batches.get(),
+                    max_prepare_waiters: prepare.max_prepare_waiters,
                     max_prepare_batches,
                     max_prepare_bytes,
                     max_points: limits.max_points,
@@ -467,6 +469,15 @@ pub(crate) async fn open(
                 continue;
             }
         };
+        #[cfg(test)]
+        if let Backend::Postgres(store) = backend.as_ref() {
+            let _ = INSTALLED_STORES.try_with(|stores| {
+                stores
+                    .lock()
+                    .unwrap()
+                    .insert(configuration.resource_id, Arc::downgrade(store))
+            });
+        }
         acquire(Resource(backend.clone()));
         resources.push(rss_mdm_telemetry_service::backend::Resource {
             installation: configuration.resource_id,
@@ -500,6 +511,19 @@ pub(crate) async fn open(
 tokio::task_local! {
     /// Lets the installed-host T2 exercise the exact mounted ingress with its authenticated device.
     pub(crate) static INSTALLED_SERVICE: Arc<std::sync::OnceLock<Arc<Service>>>;
+}
+#[cfg(test)]
+pub(crate) type InstalledStores = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            uuid::Uuid,
+            std::sync::Weak<rss_timeseries_postgres::PgStore<SystemClock>>,
+        >,
+    >,
+>;
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static INSTALLED_STORES: InstalledStores;
 }
 pub(crate) struct Resource(pub Arc<Backend>);
 impl rss_runtime::ManagedResource for Resource {
