@@ -731,7 +731,27 @@ async fn verify_access_recovery(
         c, agent, binding, protection, &runtime, &audit, &original, at,
     )
     .await?;
-    let disabled_credential = disabled_credential.settlement_only();
+    let disabled_credential = Arc::new(disabled_credential.settlement_only());
+    let prepared = crate::command_runtime_t2_support::Prepared::open(c, |_| {}).await?;
+    let paused_credentials = recovery::tasks::worker::Worker::new(
+        prepared.storage.discovery_pool.clone(),
+        c.execution().storage(),
+        StorageProfile::Da,
+        disabled_credential.clone(),
+        prepared.storage.reconcile.clone(),
+        prepared.storage.worker_budget.clone(),
+    )?;
+    assert!(paused_credentials.relay_page(None).await?.is_empty());
+    assert_eq!(paused_credentials.health().relay, None);
+    // This original pending run still exists, and its old coordinates settle below.
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND message_id=$2 AND status='pending'",
+    )
+    .bind(binding.tenant)
+    .bind(format!("credential.{disabled_id}"))
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(pending, 1);
     assert_eq!(
         recover_credential(c, &runtime, &audit, &disabled_credential, disabled_id)
             .await?
@@ -768,7 +788,16 @@ async fn verify_access_recovery(
     .await?;
     setup.commit().await?;
     let context: w::SoftwareExecutionContext = serde_json::from_value(context)?;
-    let service = service.settlement_only();
+    let service = Arc::new(service.settlement_only());
+    let paused_access = execution::worker::Worker::new(
+        prepared.storage.discovery_pool.clone(),
+        c.execution().storage(),
+        service.clone(),
+        prepared.storage.reconcile.clone(),
+        prepared.storage.worker_budget.clone(),
+    )?;
+    assert!(paused_access.relay_page(None).await?.is_empty());
+    assert_eq!(paused_access.health().relay, None);
     let disabled = recover(c, &runtime, &audit, &service, task.task_id).await?;
     assert_eq!(disabled.execution, Execution::Running);
     assert_eq!(disabled.cancellation, Cancellation::Requested);
@@ -854,6 +883,9 @@ async fn verify_access_recovery(
     ))
     .await
     .context("retire the RSS credential run using its frozen DA authority")?;
+    drop(paused_access);
+    drop(paused_credentials);
+    prepared.close().await?;
     drop(disabled_credential);
     drop(service);
     drop(credential);

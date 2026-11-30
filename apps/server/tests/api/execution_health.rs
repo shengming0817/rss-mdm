@@ -32,6 +32,17 @@ fn recovery_reports_each_phase_and_keeps_other_owner_success_separate() {
         recovery_component(ComponentName::ScriptExecution, &failed).readiness,
         Readiness::Ready
     ));
+    let mut paused = healthy;
+    paused.relay = None; // DA keeps recovery while new dispatch is disabled.
+    let paused = recovery_component(ComponentName::DeviceAccessExecution, &paused);
+    assert!(matches!(paused.readiness, Readiness::Ready));
+    assert_eq!(
+        serde_json::to_value(paused).unwrap()["phases"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

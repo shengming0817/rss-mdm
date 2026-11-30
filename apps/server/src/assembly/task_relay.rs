@@ -156,10 +156,10 @@ async fn settle<E>(
                 let _slot = slot;
                 let attempt = claim.await;
                 observe(&message, &attempt);
+                usize::from(rss_mdm_work_page::relay::progressed(&attempt))
             }
         });
-    futures::future::join_all(work).await;
-    count
+    futures::future::join_all(work).await.into_iter().sum()
 }
 
 // The owners retain their concrete error types, epoch validation and scope health.
@@ -315,6 +315,61 @@ pub(crate) fn registration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_batches_back_off_and_mixed_batches_count_only_confirmed_progress() {
+        use rss_transactional_messaging::{
+            message::*, outbox::OutboxMessage, transaction::LocalTxAttempt as A,
+        };
+        for healthy in [false, true] {
+            let capacity = Capacity::commands(NonZeroUsize::new(4).unwrap());
+            let tenant = Uuid::new_v4();
+            let stop = CancellationToken::new();
+            let slots = capacity.acquire("test", tenant, &stop).await.unwrap();
+            let binding = ExecutionBinding::new(
+                StorageIdentity::new([1; 16], [2; 16]).unwrap(),
+                rss_request_context::TenantId::parse(&tenant.to_string()).unwrap(),
+                Epoch::new(1).unwrap(),
+            );
+            let claims = [false, healthy]
+                .into_iter()
+                .enumerate()
+                .map(|(i, committed)| {
+                    let message = OutboxMessage {
+                        binding,
+                        domain: MessagingDomain::parse("jobs").unwrap(),
+                        id: MessageId::parse(&format!("message-{i}")).unwrap(),
+                        fingerprint: MessageFingerprint::from_bytes([i as u8; 32]),
+                        partition: None,
+                    };
+                    (
+                        message,
+                        std::future::ready(rss_mdm_work_page::relay::Attempt {
+                            business: if committed {
+                                A::committed(())
+                            } else if i == 0 {
+                                A::commit_unknown(())
+                            } else {
+                                A::rolled_back(())
+                            },
+                            settlement: (committed || i == 1).then(|| Arc::new(A::committed(()))),
+                            recovery: None,
+                        }),
+                    )
+                })
+                .collect();
+            let observed = std::cell::Cell::new(0);
+            assert_eq!(
+                settle(claims, slots, |_, _| observed.set(observed.get() + 1)).await,
+                usize::from(healthy)
+            );
+            assert_eq!(observed.get(), 2);
+            assert_eq!(
+                capacity.acquire("test", tenant, &stop).await.unwrap().len(),
+                2
+            );
+        }
+    }
+
     #[tokio::test]
     async fn da_credentials_can_acquire_the_third_tenant_slot() {
         use rss_mdm_install_support::StorageProfile::{Da, Mdm};

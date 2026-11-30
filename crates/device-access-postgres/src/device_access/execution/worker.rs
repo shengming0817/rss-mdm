@@ -45,7 +45,7 @@ impl Worker {
         );
         let readiness = rss_mdm_recovery_observation::Readiness::new(
             "mdm.registration.device-access.v1",
-            true,
+            service.accepts_new_work(),
             false,
         );
         Ok(Self {
@@ -471,6 +471,10 @@ impl Worker {
         &self,
         after: Option<(Uuid, i64)>,
     ) -> std::result::Result<Vec<(Uuid, i64)>, Error> {
+        // The settlement owner remains active; this deployment admits no new dispatch.
+        if !self.service.accepts_new_work() {
+            return Ok(Vec::new());
+        }
         let result = sqlx::query_as(
             "SELECT tenant_id,expected_epoch FROM rss_da.access_runs_work_relay_scopes($1,$2)",
         )

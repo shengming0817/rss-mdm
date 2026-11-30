@@ -52,7 +52,7 @@ impl Worker {
                 rss_mdm_install_support::StorageProfile::Mdm => "mdm.recovery.credentials.v1",
                 rss_mdm_install_support::StorageProfile::Da => "da.recovery.credentials.v1",
             },
-            true,
+            service.accepts_new_work(),
             false,
         );
         Ok(Self {
@@ -593,6 +593,10 @@ impl Worker {
         &self,
         after: Option<(Uuid, i64)>,
     ) -> std::result::Result<Vec<(Uuid, i64)>, Error> {
+        // The settlement owner remains active; this deployment admits no new dispatch.
+        if !self.service.accepts_new_work() {
+            return Ok(Vec::new());
+        }
         let result = sqlx::query_as(match self.service.profile() {rss_mdm_install_support::StorageProfile::Mdm=>"SELECT tenant_id,expected_epoch FROM mdm_recovery_tasks.runs_work_relay_scopes($1,$2)",rss_mdm_install_support::StorageProfile::Da=>"SELECT tenant_id,expected_epoch FROM rss_da.credential_runs_work_relay_scopes($1,$2)"})
             .bind(after.map(|x|x.0)).bind(after.map(|x|x.1)).fetch_all(&self.read_pool).await.map_err(|_| Error::Unavailable);
         self.record_relay_health(&result);
