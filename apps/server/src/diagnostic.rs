@@ -17,7 +17,9 @@ pub fn install_diagnostics() -> Result<(), ProcessError> {
             meta.is_event()
                 && matches!(
                     meta.target(),
-                    "rss_axum::server" | "rss_mdm_app::http_scope" | "rss_mdm_app::storage_diagnostic"
+                    "rss_axum::server"
+                        | "rss_mdm_app::http_scope"
+                        | "rss_mdm_app::storage_diagnostic"
                 )
         }))
         .with(

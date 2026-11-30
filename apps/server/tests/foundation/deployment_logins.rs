@@ -184,21 +184,23 @@ pub(super) async fn exercise(
         "presentation":{"name":"Installed group","description":""},"criteria":null,"assetContext":"endpoint"}});
     for _ in 0..2 {
         // Fresh-tenant initialization can still hold the group graph lock after readiness.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let (status, receipt) = business
-                .call(Method::POST, &path, Some(change.clone()), Some(operation))
-                .await?;
-            if status == 503 && tokio::time::Instant::now() < deadline {
+        let (status, receipt) = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let response = business
+                    .call(Method::POST, &path, Some(change.clone()), Some(operation))
+                    .await?;
+                if response.0 != 503 {
+                    return Ok::<_, anyhow::Error>(response);
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
             }
-            ensure!(
-                (200..300).contains(&status),
-                "group mutation: {status} {receipt}"
-            );
-            break;
-        }
+        })
+        .await
+        .context("group mutation remained unavailable")??;
+        ensure!(
+            (200..300).contains(&status),
+            "group mutation: {status} {receipt}"
+        );
     }
     let key = "custom.installation.ready";
     let field = FieldDefinition {
