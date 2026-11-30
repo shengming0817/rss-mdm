@@ -59,7 +59,7 @@ pub const MAX_REPORT_FIELDS: usize = 4096;
 pub const SCHEMA_MANIFEST: &str = include_str!("../schema/runtime/agent-v1.schema-manifest.json");
 /// SHA-256 of the ordered schema payloads named by [`SCHEMA_MANIFEST`].
 pub const SCHEMA_FINGERPRINT: &str =
-    "f62c4f5587da65f81ca4d69193d9ed0f053eff6ddd9d8cc269444a66af2cc297";
+    "c8437373bc1e87bc8293e7582751e6f9a1746d7cb071af25eecacc5295c8adcf";
 
 /// Closed validation failure without retaining input values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
