@@ -223,15 +223,25 @@ async fn field_group_cost() -> Result<()> {
             FROM mdm.inventory_history h CROSS JOIN LATERAL jsonb_populate_record(NULL::mdm.inventory,h.document) i WHERE h.tenant_id=$1::uuid AND h.document IS NOT NULL")
             .bind(&tenant).fetch_one(&h.c.operator).await?;
         let bind_bytes = fixed * counts["field_upsert"] + per_rows;
-        let versions:Vec<(String,String,i64)>=sqlx::query_as("SELECT field,definition_digest,item_count FROM mdm.array_versions WHERE tenant_id=$1::uuid").bind(&tenant).fetch_all(&h.c.operator).await?;
+        let versions:Vec<(String,String,String,i64)>=sqlx::query_as("SELECT field,version,definition_digest,item_count FROM mdm.array_versions WHERE tenant_id=$1::uuid ORDER BY field,version").bind(&tenant).fetch_all(&h.c.operator).await?;
         assert!(
             versions
                 .iter()
-                .all(|(_, digest, count)| digest.len() == 64 && *count == 1)
+                .all(|(_, version, digest, count)| version.len() == 64
+                    && digest.len() == 64
+                    && *count == 1)
         );
         assert_eq!(versions.len(), arrays + 2 * arrays.min(2));
+        use sha2::{Digest, Sha256};
+        let version_set = format!("{:x}", Sha256::digest(serde_json::to_vec(&versions)?));
+        let items: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM mdm.array_items WHERE tenant_id=$1::uuid")
+                .bind(&tenant)
+                .fetch_one(&h.c.operator)
+                .await?;
+        assert_eq!(items, versions.len() as i64);
         eprintln!(
-            "inventory_field_cost fields={fields} arrays={arrays} scalar_bytes={text} applicable={} touched={touched} xids={xids} bind_bytes={bind_bytes} tx_us={tx_us} page_us={page_us} statements={counts:?}",
+            "inventory_field_cost fields={fields} arrays={arrays} scalar_bytes={text} applicable={} touched={touched} xids={xids} array_items={items} version_set={version_set} bind_bytes={bind_bytes} tx_us={tx_us} page_us={page_us} statements={counts:?}",
             result.applied
         );
         assert_eq!((result.applied, touched, xids), (3, 3 * fields as i64, 1));
@@ -349,9 +359,54 @@ async fn mixed_sequences_and_absence() -> Result<()> {
         ordered,
         [5, 1, 2, 3, 4, 6, 7].map(|i| format!("custom.group.f{i:04}"))
     );
-    let changes:Vec<String>=sqlx::query_scalar("SELECT unnest(c.fields) FROM mdm.inventory_history h JOIN mdm.asset_changes c USING(tenant_id,revision) WHERE h.tenant_id=$1::uuid AND h.field='custom.group.f0006' AND h.document->>'batch_id'=$2").bind(&tenant).bind(page.reports[2].id().as_str()).fetch_all(&h.c.operator).await?;
+    let changes:Vec<String>=sqlx::query_scalar("SELECT c.fields FROM mdm.inventory_history h JOIN mdm.asset_changes c USING(tenant_id,revision) WHERE h.tenant_id=$1::uuid AND h.field='custom.group.f0006' AND h.document->>'batch_id'=$2").bind(&tenant).bind(page.reports[2].id().as_str()).fetch_one(&h.c.operator).await?;
     assert!(changes.is_empty());
     assert_eq!(progress(&h.c).await?, (Some(3), 3, 8));
+    let definition = Load {
+        fields: 8,
+        arrays: 2,
+        text: 1,
+    }
+    .definition()?;
+    let end = now();
+    let empty = inv::CollectionProgress::reported(definition, &Body::Snapshot(Vec::new()), end)?;
+    let mut tx = command::seed_transaction(&h.c).await?;
+    let batch = pg::seal_collection_in(
+        &mut tx,
+        pg::CollectionCompletion {
+            trusted: true,
+            scope: &page.stream.0,
+            run: &Uuid::new_v4().to_string(),
+            sequence: 100,
+            observed_at: end,
+            progress: &empty,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let verified = VerifiedBatch::verify(&page.stream, page.stream.0.clone(), batch)?;
+    let deadline = rss_request_context::Deadline::at(
+        rss_observation::Clock::now(&page.clock) + Duration::from_secs(5),
+    );
+    assert!(
+        page.observation
+            .receive(&verified, deadline)
+            .await?
+            .record()
+            .decision()
+            .outcome()
+            .is_applicable()
+    );
+    assert_eq!(
+        rss_projection::run_batched(&*page.source, &worker, &control, next())
+            .await
+            .into_result()?
+            .applied,
+        1
+    );
+    let (deleted,retained):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE state='deleted'),count(*) FILTER(WHERE last_known_version IS NOT NULL) FROM mdm.inventory WHERE tenant_id=$1::uuid")
+        .bind(&tenant).fetch_one(&h.c.operator).await?;
+    assert_eq!((deleted, retained), (8, 2));
     pool.close().await;
     h.close().await
 }
