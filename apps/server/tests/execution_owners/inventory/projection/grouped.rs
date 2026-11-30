@@ -19,7 +19,14 @@ impl Load {
             .map(|i| {
                 let value_type = if i < self.arrays {
                     inv::ValueType::Array {
-                        items: Box::new(inv::ValueType::Integer),
+                        items: Box::new(if self.text == 65536 {
+                            inv::ValueType::String {
+                                max_length: 65536,
+                                allow_empty: false,
+                            }
+                        } else {
+                            inv::ValueType::Integer
+                        }),
                         max_items: 8,
                     }
                 } else {
@@ -77,11 +84,12 @@ impl Load {
             })
             .map(|(i, f)| {
                 let known = if i < self.arrays {
-                    inv::Scalar::Array(vec![inv::Scalar::Integer(if i < 2 {
-                        report as i64
+                    let value = if i < 2 { report } else { 0 };
+                    inv::Scalar::Array(vec![if self.text == 65536 {
+                        inv::Scalar::String(value.to_string().repeat(65536))
                     } else {
-                        0
-                    })])
+                        inv::Scalar::Integer(value as i64)
+                    }])
                 } else if self.large_field(i) {
                     inv::Scalar::Object(
                         (0..self.text / 65536)
@@ -200,14 +208,25 @@ async fn transaction_us(h: &Harness, pool: &PgPool, (name, lsn): (String, String
 #[tokio::test]
 #[ignore = "T2: ordered field UPSERTs have bounded statement counts for fixed report pages"]
 async fn field_group_cost() -> Result<()> {
-    for (fields, arrays, text, groups) in [
+    measure(&[
         (1, 0, 1, 1),
         (16, 0, 1, 1),
         (16, 8, 1, 1),
         (129, 0, 1, 2),
         (17, 0, 65536, 2),
         (4, 0, 17 * 65536, 3),
-    ] {
+    ])
+    .await
+}
+
+#[tokio::test]
+#[ignore = "T2: bound retained array inputs independently of their short SQL version bindings"]
+async fn array_group_cost() -> Result<()> {
+    measure(&[(17, 17, 65536, 2)]).await
+}
+
+async fn measure(cases: &[(usize, usize, usize, i64)]) -> Result<()> {
+    for &(fields, arrays, text, groups) in cases {
         let load = Load {
             fields,
             arrays,

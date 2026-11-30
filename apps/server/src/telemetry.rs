@@ -88,7 +88,7 @@ impl PrepareCapacity {
         let batches = rss_mdm_telemetry_service::RELAY_CONCURRENCY;
         Self {
             max_prepare_batches: batches,
-            max_prepare_waiters: batches,
+            max_prepare_waiters: 2,
             max_prepare_bytes: batches
                 .checked_mul(rss_timeseries_postgres::Limits::MIN_PREPARE_BYTES)
                 .expect("standard relay memory budget"),
