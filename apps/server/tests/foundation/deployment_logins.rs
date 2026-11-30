@@ -49,6 +49,49 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn verify_credentials(runtime: &Value, logins: [&str; 4]) -> Result<()> {
+    use sqlx::Connection;
+    let config: crate::config::Config = serde_json::from_value(runtime.clone())?;
+    let resources = [
+        &config.business_databases.inventory,
+        &config.command_database,
+        &config.scope_group_database,
+        &config.asset_input_database,
+    ];
+    let grants = [
+        "mdm_inventory_runtime",
+        "mdm_command_runtime",
+        "mdm_scope_group_consumer",
+        "mdm_asset_ingress_consumer",
+    ];
+    for (slot, db) in resources.iter().enumerate() {
+        ensure!(
+            db.user == logins[slot],
+            "installed login for {}",
+            grants[slot]
+        );
+        let mut c = sqlx::PgConnection::connect_with(&db.options()?).await?;
+        let (user, isolation, capabilities): (String, String, Vec<bool>) = sqlx::query_as(
+            "SELECT session_user::text, current_setting('transaction_isolation'), ARRAY(SELECT pg_has_role(current_user, role, 'USAGE') FROM unnest($1::text[]) role)")
+            .bind(grants.as_slice()).fetch_one(&mut c).await?;
+        ensure!(user == db.user && isolation == "read committed");
+        for (other, login) in logins.iter().enumerate() {
+            ensure!(
+                capabilities[other] == (*login == db.user),
+                "default grants for {}",
+                grants[slot]
+            );
+            ensure!(
+                (db.password_file == resources[other].password_file) == (*login == db.user),
+                "credential location for {}",
+                grants[slot]
+            );
+        }
+        c.close().await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) -> Result<()> {
     use rss_device_command::{BatchLimit, Coordinate, DeviceId, Scope, Store};
     use rss_transactional_messaging::policy::OperationDeadline;

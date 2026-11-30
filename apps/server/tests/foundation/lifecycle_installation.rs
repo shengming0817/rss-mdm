@@ -235,6 +235,15 @@ async fn fresh(
     assert_eq!(input.external_calls.apns.per_credential.get(), 8);
     assert_eq!(input.external_calls.wns.per_credential.get(), 3);
     assert_eq!(input.external_calls.publication.per_source.get(), 8);
+    for name in ["mdm_api", "mdm_group_runtime", "pg_deployment", " "] {
+        let mut invalid = installation_input.clone();
+        invalid["database"]["command"]["user"] = json!(name);
+        ensure!(matches!(
+            Box::pin(install(serde_json::from_value(invalid)?)).await,
+            Err(crate::installation::Error::Input)
+        ));
+        ensure!(!root.join("installation/installation.json").exists());
+    }
     let mut invalid_capacity = installation_input.clone();
     invalid_capacity["external_calls"]["apns"] = json!({"total":2,"per_credential":3});
     ensure!(matches!(
@@ -257,6 +266,8 @@ async fn fresh(
     let first = Box::pin(install(input))
         .await
         .context("initialize fresh installation")?;
+    deployment_logins::verify_credentials(&maintenance::desired(root, first.host_id)?, logins)
+        .await?;
     let public: Value = serde_json::from_slice(&std::fs::read(
         root.join("gateway")
             .join(first.host_id.simple().to_string())

@@ -30,17 +30,31 @@ pub async fn verify_and_reject_drift(c: &Context) -> Result<()> {
         );
         drift.rollback().await?;
     }
-    sqlx::query("GRANT DELETE ON rss_da.signing_keys TO da_access")
-        .execute(&c.operator)
+    let mut drift = c.operator.begin().await?;
+    sqlx::query("CREATE POLICY unbounded_test ON rss_da.signing_keys USING (true)")
+        .execute(&mut *drift)
         .await?;
-    let drift = accepted(c).await;
-    sqlx::query("REVOKE DELETE ON rss_da.signing_keys FROM da_access")
-        .execute(&c.operator)
+    sqlx::query("SET LOCAL ROLE da_access")
+        .execute(&mut *drift)
         .await?;
+    let contracts =
+        rss_mdm_device_access_runtime::installation::standalone_access_contracts(c.audit.ledger());
     anyhow::ensure!(
-        !drift?,
-        "unexpected key deletion privilege must fail admission"
+        !rss_mdm_install_support::access_admission::verify(&mut drift, "da_access", &contracts)
+            .await?,
+        "extra permissive policy must fail admission"
     );
+    drift.rollback().await?;
+    let mut keys = c.access.begin().await?;
+    let denied = sqlx::query("DELETE FROM rss_da.signing_keys WHERE false")
+        .execute(&mut *keys)
+        .await
+        .unwrap_err();
+    anyhow::ensure!(
+        denied.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"),
+        "default signing key permissions"
+    );
+    keys.rollback().await?;
     let mut tx = c.access.begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
         .bind(Uuid::new_v4().to_string())

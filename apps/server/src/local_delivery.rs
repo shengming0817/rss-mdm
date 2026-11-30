@@ -314,7 +314,14 @@ where
                                 .bind(after.map(|key| key.1))
                                 .fetch_all(&lane.read_pool)
                                 .await
-                                .map_err(|_| eprintln!("{} discovery failed", lane.name))
+                                .map_err(|error| {
+                                    let code = error.as_database_error().and_then(|e| e.code());
+                                    tracing::error!(
+                                        lane = lane.name,
+                                        sqlstate = code.as_deref(),
+                                        "projection discovery failed"
+                                    );
+                                })
                         }
                     },
                 ),

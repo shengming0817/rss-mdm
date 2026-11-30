@@ -71,12 +71,15 @@ impl DatabaseInput {
         );
         for (_, login) in self.grants() {
             let user = login.user.as_str();
-            if user.is_empty()
+            if user.trim().is_empty()
                 || user.len() > 63
                 || user.contains('\0')
                 || FIXED_LOGINS.contains(&user)
                 || user == self.administrator.user
-                || self.grants().iter().any(|(role, _)| user == *role)
+                || user.starts_with("pg_")
+                || user == "public"
+                || user == "none"
+                || super::postgres::reserved_role(user)
             {
                 return Err(Error::Input);
             }
@@ -410,6 +413,7 @@ fn coordinates(input: &Input, saved: &Saved) -> Installation {
 /// Resume the original installation. Host activation is separately observed by the deployment owner.
 /// Passwords are delivered through owner-only journal files, never the serialized receipt or logs.
 pub async fn install(input: Input) -> Result<Receipt> {
+    let credentials = input.database.password_inputs()?;
     let journal = admit_installation(&input)?;
     if journal
         .load::<Option<Uuid>>("backup-operation.json")?
@@ -455,7 +459,7 @@ pub async fn install(input: Input) -> Result<Receipt> {
         first,
     )?;
     let mut database_passwords = Vec::new();
-    for (user, source) in input.database.password_inputs()? {
+    for (user, source) in credentials {
         database_passwords.push(password(
             &journal,
             &database_password_name(user),
