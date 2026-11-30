@@ -178,8 +178,16 @@ async fn command_receipt_matches_device_and_user_without_inventing_os_effect() -
         Some("26.0"),
     )
     .await?;
-    sqlx::query("UPDATE rss_device_command.commands SET status='cancelled',terminal_at=dispatched_at,version=version+1 WHERE tenant_id=$1::uuid AND command_id=$2")
-        .bind(c.tenant.to_string()).bind(prior.operation_id.to_string()).execute(&mut *tx).await?;
+    let cancelled = sqlx::query(
+        "UPDATE rss_device_command.commands
+         SET status='cancelled',terminal_at=dispatched_at,version=version+1
+         WHERE tenant_id=$1::uuid AND command_id=$2 AND status='published'",
+    )
+    .bind(c.tenant.to_string())
+    .bind(prior.operation_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(cancelled.rows_affected(), 1);
     tx.commit().await?;
 
     let operation = Uuid::new_v4();

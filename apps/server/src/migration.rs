@@ -282,45 +282,50 @@ async fn verify_installation(
     installation: &Installation,
     instance: rss_identity_core::InstanceId,
 ) -> Result<()> {
-    async fn verify(
+    async fn verify_bindings(
         conn: &mut PgConnection,
         installation: &Installation,
-        instance: rss_identity_core::InstanceId,
     ) -> std::result::Result<(), sqlx::Error> {
-        let mut tx = conn.begin().await?;
         let storage: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
             "SELECT target,lineage FROM rss_transactional_messaging.storage_lineage",
         )
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *conn)
         .await?;
         if storage != [(installation.target.to_vec(), installation.lineage.to_vec())] {
             return Err(sqlx::Error::Protocol("storage binding mismatch".into()));
         }
-        verify_identity(&mut tx, installation).await?;
+        verify_identity(conn, installation).await?;
         sqlx::query("SELECT set_config('rss.tenant_id',management_tenant_id::text,true) FROM public.mdm_installation WHERE singleton")
-            .execute(&mut *tx).await?;
+            .execute(&mut *conn).await?;
         let management_valid: bool = sqlx::query_scalar("SELECT count(*)=1 AND coalesce(bool_and(t.initial_epoch=1 AND t.used AND NOT t.deleted AND t.revision=1 AND e.epoch=1),false) FROM public.mdm_installation i JOIN public.mdm_tenants t ON t.tenant_id=i.management_tenant_id JOIN rss_transactional_messaging.tenant_epoch e USING(tenant_id)")
-            .fetch_one(&mut *tx).await?;
+            .fetch_one(conn).await?;
         if !management_valid {
             return Err(sqlx::Error::Protocol(
                 "management tenant binding mismatch".into(),
             ));
         }
-        rss_audit_postgres::validate_structure(&mut tx)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "Audit installation structure rejected");
-                sqlx::Error::Protocol("Audit installation structure".into())
-            })?;
-        verify_identity_storage(&mut tx, instance).await?;
-        tx.rollback().await
+        Ok(())
     }
-    verify(conn, installation, instance).await.map_err(|_| {
+    let installation_error = |_| {
         MigrationError::at(
             "installation",
             "instance, storage binding or runtime profiles differ",
         )
-    })
+    };
+    let mut tx = conn.begin().await.map_err(installation_error)?;
+    verify_bindings(&mut tx, installation)
+        .await
+        .map_err(installation_error)?;
+    rss_audit_postgres::validate_structure(&mut tx)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Audit installation structure rejected");
+            MigrationError::at("audit-v1", "storage structure rejected")
+        })?;
+    verify_identity_storage(&mut tx, instance)
+        .await
+        .map_err(installation_error)?;
+    tx.rollback().await.map_err(installation_error)
 }
 
 #[cfg(test)]
