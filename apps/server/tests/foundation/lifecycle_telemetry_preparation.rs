@@ -20,8 +20,8 @@ async fn attempt(admin: &PgPool, tenant: Uuid, id: Uuid, state: &str) -> Result<
             let row:Option<(String,Vec<u8>,i32)>=sqlx::query_as(
                 "SELECT b.delivery,o.fingerprint,o.retry_count FROM mdm_telemetry.batches b
                  JOIN rss_transactional_messaging.outbox o ON o.tenant_id=b.tenant_id AND o.message_id=b.id::text
-                 WHERE b.tenant_id=$1 AND b.id=$2 AND o.domain='mdm-telemetry'")
-                .bind(tenant).bind(id).fetch_optional(admin).await?;
+                 WHERE b.tenant_id=$1 AND b.id=$2 AND o.domain='mdm-telemetry' AND ($3<>'published' OR o.status='published')")
+                .bind(tenant).bind(id).bind(state).fetch_optional(admin).await?;
             if let Some((delivery,fingerprint,retries))=row && retries>0 && delivery==state {
                 return Ok::<_,anyhow::Error>(fingerprint)
             }
@@ -121,6 +121,9 @@ pub(super) async fn exercise(
         eprintln!("prepare_probe end admission {tenant}");
         ensure!(receipt(&db, tenant, id).await?.is_none());
         ensure!(samples(&db, tenant).await? == initial_count);
+        if one_waiter {
+            expire_overloaded(upload, service, tenant, admin, &db).await?;
+        }
         drop(replacement);
         lock.rollback().await?;
         Ok::<_, anyhow::Error>((id, fingerprint))
@@ -136,6 +139,51 @@ pub(super) async fn exercise(
         lost_ack(&store, upload, service, tenant, admin, &db).await?;
     }
     db.close().await;
+    Ok(())
+}
+
+async fn expire_overloaded(
+    upload: &data::Upload,
+    service: &Arc<rss_mdm_telemetry_service::Service>,
+    tenant: Uuid,
+    admin: &PgPool,
+    db: &PgPool,
+) -> Result<()> {
+    use rss_mdm_agent_wire::runtime::TelemetryDelivery::{Blocked, Pending};
+    let input = upload.next_input(60);
+    let id = input.batch_id;
+    let received = upload.submit(service, &input).await?;
+    ensure!(received.delivery == Pending && !received.replayed);
+    let fingerprint = attempt(admin, tenant, id, "pending").await?;
+    // Advance this row's retry clock. The installed relay still owns the dead-letter settlement.
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second',retry_after=clock_timestamp() WHERE tenant_id=$1 AND domain='mdm-telemetry' AND message_id=$2")
+        .bind(tenant).bind(id.to_string()).execute(admin).await?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while service.status(&upload.principal, id).await?.delivery != Blocked {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("expired automatic retry did not reach blocked receipt")??;
+    let settled:bool=sqlx::query_scalar("SELECT status='dead_letter' AND fingerprint=$3 FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND domain='mdm-telemetry' AND message_id=$2")
+        .bind(tenant).bind(id.to_string()).bind(fingerprint).fetch_one(admin).await?;
+    let replay = upload.submit(service, &input).await?;
+    ensure!(
+        settled
+            && replay.replayed
+            && replay.delivery == Blocked
+            && replay.received_at == received.received_at
+    );
+    ensure!(receipt(db, tenant, id).await?.is_none());
+    let cutoff = rss_request_context::Clock::now(&SystemClock) + Duration::from_secs(10);
+    ensure!(
+        service
+            .diagnostics(upload.principal.binding(), cutoff)
+            .await?
+            .blocked
+            > 0
+    );
     Ok(())
 }
 

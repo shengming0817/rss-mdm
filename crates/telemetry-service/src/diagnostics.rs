@@ -39,7 +39,7 @@ impl Service {
             tx.with_connection(move|c|Box::pin(async move {
                 let mut counts=[0u64;4];
                 for (index,state) in ["pending","unknown","blocked"].into_iter().enumerate() {
-                    let value:i64=sqlx::query_scalar("SELECT count(*) FROM(SELECT 1 FROM mdm_telemetry.batches WHERE tenant_id=$1::uuid AND delivery=$2 LIMIT 4097) q")
+                    let value:i64=sqlx::query_scalar("SELECT count(*) FROM(SELECT 1 FROM mdm_telemetry.batch_receipts WHERE tenant_id=$1::uuid AND unpublished AND delivery=$2 LIMIT 4097) q")
                         .bind(tenant.to_string()).bind(state).fetch_one(&mut *c).await?;
                     counts[index]=value as u64;
                 }

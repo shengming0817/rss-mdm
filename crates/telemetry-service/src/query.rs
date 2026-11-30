@@ -287,7 +287,7 @@ async fn read_on(
         }));
     }
     if let ReadKind::Health = kind {
-        let mut rows=sqlx::query("SELECT id,received_at,first_observed,last_observed,delivery,quality->$3 AS quality FROM mdm_telemetry.batches WHERE tenant_id=$1::uuid AND device=$2 AND $3=ANY(fields) AND received_at>=$4 AND received_at<$5 ORDER BY received_at DESC,id DESC LIMIT $6")
+        let mut rows=sqlx::query("SELECT id,received_at,first_observed,last_observed,delivery,quality->$3 AS quality FROM mdm_telemetry.batch_receipts WHERE tenant_id=$1::uuid AND device=$2 AND $3=ANY(fields) AND received_at>=$4 AND received_at<$5 ORDER BY received_at DESC,id DESC LIMIT $6")
             .bind(proof.binding().tenant().to_string()).bind(input.device.into_uuid()).bind(&input.field).bind(input.start_micros).bind(input.end_micros).bind(i64::from(input.max_points.get())+1).fetch_all(&mut *c).await?;
         let batches_truncated = rows.len() > input.max_points.get() as usize;
         rows.truncate(input.max_points.get() as usize);

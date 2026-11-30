@@ -359,7 +359,7 @@ CA 联合备份的每个 authority 提供 purpose、issuer、configuration_file�
 
 遥测批次回执区分产品已接收、目的端已准入和结果未知；当前资产投影、历史可见性和聚合窗口进度分别查询。`published` 不表示当前资产已经更新，也不表示指定汇总窗口已完成。结果未知时使用原 batch ID 和原始内容查询或重放；同 ID 不同内容会冲突。凭据或策略变化阻止新输入，已经原子接收的内容继续按封存上下文结清。
 
-在宿主的结构化日志中筛选 `event=telemetry_publish_failure`。PG 系列准备容量已满且本地事务已回滚时，日志为 `stage=admission`、`reason=provider_rejected`、`ambiguous=false`，首次交付的批次保持待交付并按原身份重试。目的端提交确认丢失时，日志为 `stage=confirm`、`reason=transport_unavailable`、`ambiguous=true`。
+在宿主的结构化日志中筛选 `event=telemetry_publish_failure`。PG 系列准备容量已满且本地事务已回滚时，日志为 `stage=admission`、`reason=provider_rejected`、`ambiguous=false`，首次交付的批次保持待交付并按原身份重试。自动重试窗口到期后，RSS 将原 Outbox 行交给死信恢复。此前待交付的批次在设备回执、重放和租户诊断中显示为受阻，先前结果未知的批次保留未知。未确认发布的批次继续占用设备积压额度，运维可按原身份核对和恢复。目的端提交确认丢失时，日志为 `stage=confirm`、`reason=transport_unavailable`、`ambiguous=true`。
 
 ready 状态同时检查遥测 worker 和实际后端。诊断提供待交付、未知、受阻和维护积压数量；设备字段健康 API 提供采样质量计数、保留维护时间及阻塞原因。自动维护固定每个精确历史序列的策略版本和操作身份，按有界步骤推进 cutoff 与裁剪；已经接收的批次未结清时暂不推进。维护结果未知继续原身份，缺失和失败不补零。手动重算、删除恢复及流关闭通过同一 RSS 维护接口执行，调用时重新检查设备 Scope 和敏感字段权限。
 

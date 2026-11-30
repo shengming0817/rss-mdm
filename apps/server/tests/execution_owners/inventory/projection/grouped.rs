@@ -387,6 +387,55 @@ async fn grouped_page_reclaim() -> Result<()> {
     pool.close().await;
     h.close().await
 }
+#[derive(sqlx::FromRow)]
+struct FieldEvidence {
+    state: String,
+    current: Value,
+    last_known: Value,
+}
+
+async fn field_evidence(h: &Harness) -> Result<Vec<FieldEvidence>> {
+    Ok(sqlx::query_as("SELECT state,
+        jsonb_build_array(value,value_version,batch_id,observed_at,received_at) AS current,
+        jsonb_build_array(last_known,last_known_version,last_known_batch,last_known_observed,last_known_received) AS last_known
+        FROM mdm.inventory WHERE tenant_id=$1::uuid ORDER BY field")
+        .bind(h.c.tenant.to_string()).fetch_all(&h.c.operator).await?)
+}
+
+fn check_delta_evidence(rows: &[FieldEvidence], baseline: &[FieldEvidence], page: &Page) {
+    assert_eq!(
+        rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(),
+        [
+            "known",
+            "known",
+            "null",
+            "deleted",
+            "unknown_incomplete",
+            "unsupported",
+            "known",
+            "known"
+        ]
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let report = if i == 0 || i == 7 {
+            &page.reports[0]
+        } else {
+            &page.reports[2]
+        };
+        assert_eq!(row.current[2], report.id().as_str());
+        assert_eq!(row.current[3], report.observed_at_seconds());
+        assert_eq!(row.current[4], report.observed_at_seconds());
+        let known = if i == 1 || i == 6 {
+            &row.current
+        } else {
+            &baseline[i].current
+        };
+        assert_eq!(&row.last_known, known);
+    }
+    assert_ne!(rows[1].current[1], baseline[1].current[1]);
+    assert_eq!(rows[6].current[0], baseline[6].current[0]);
+}
+
 #[tokio::test]
 #[ignore = "T2: an applicable report updates only eligible fields and preserves ordered history and last-known evidence"]
 async fn mixed_sequences_and_absence() -> Result<()> {
@@ -422,6 +471,12 @@ async fn mixed_sequences_and_absence() -> Result<()> {
             .applied,
         1
     );
+    let baseline = field_evidence(&h).await?;
+    assert!(
+        baseline
+            .iter()
+            .all(|row| row.state == "known" && row.last_known == row.current)
+    );
     let tenant = h.c.tenant.to_string();
     // Stage one newer field independently so the already applicable report reaches the SQL guard.
     let mut tx = command::seed_transaction(&h.c).await?;
@@ -435,33 +490,7 @@ async fn mixed_sequences_and_absence() -> Result<()> {
             .applied,
         1
     );
-    #[derive(sqlx::FromRow)]
-    struct CurrentField {
-        state: String,
-        last_known: Option<String>,
-        last_known_version: Option<String>,
-        batch_id: String,
-    }
-    let rows = sqlx::query_as::<_,CurrentField>("SELECT state,last_known,last_known_version,batch_id FROM mdm.inventory WHERE tenant_id=$1::uuid ORDER BY field").bind(&tenant).fetch_all(&h.c.operator).await?;
-    assert_eq!(
-        rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(),
-        [
-            "known",
-            "known",
-            "null",
-            "deleted",
-            "unknown_incomplete",
-            "unsupported",
-            "known",
-            "known"
-        ]
-    );
-    assert!(
-        rows[1].last_known_version.is_some()
-            && rows[2].last_known.is_some()
-            && rows[4].last_known.is_some()
-    );
-    assert_eq!(rows[0].batch_id, page.reports[0].id().as_str());
+    check_delta_evidence(&field_evidence(&h).await?, &baseline, &page);
     let versions:Vec<(String,i64)>=sqlx::query_as("SELECT field,count(*) FROM mdm.array_versions WHERE tenant_id=$1::uuid GROUP BY field ORDER BY field").bind(&tenant).fetch_all(&h.c.operator).await?;
     assert_eq!(
         versions,
@@ -470,8 +499,6 @@ async fn mixed_sequences_and_absence() -> Result<()> {
             ("custom.group.f0001".into(), 2)
         ]
     );
-    assert_eq!(rows[4].batch_id, page.reports[2].id().as_str());
-    assert_eq!(rows[7].batch_id, page.reports[0].id().as_str());
     assert_eq!(
         rss_projection::run_batched(&*page.source, &worker, &control, limit()?)
             .await
@@ -493,6 +520,7 @@ async fn mixed_sequences_and_absence() -> Result<()> {
         text: 1,
     }
     .definition()?;
+    let before_empty = field_evidence(&h).await?;
     let end = now();
     let empty = inv::CollectionProgress::reported(definition, &Body::Snapshot(Vec::new()), end)?;
     let mut tx = command::seed_transaction(&h.c).await?;
@@ -509,6 +537,7 @@ async fn mixed_sequences_and_absence() -> Result<()> {
     )
     .await?;
     tx.commit().await?;
+    let empty_batch = batch.id().as_str().to_owned();
     let verified = VerifiedBatch::verify(&page.stream, page.stream.0.clone(), batch)?;
     let deadline = rss_request_context::Deadline::at(
         rss_observation::Clock::now(&page.clock) + Duration::from_secs(5),
@@ -529,9 +558,14 @@ async fn mixed_sequences_and_absence() -> Result<()> {
             .applied,
         1
     );
-    let (deleted,retained):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE state='deleted'),count(*) FILTER(WHERE last_known_version IS NOT NULL) FROM mdm.inventory WHERE tenant_id=$1::uuid")
-        .bind(&tenant).fetch_one(&h.c.operator).await?;
-    assert_eq!((deleted, retained), (8, 2));
+    let after_empty = field_evidence(&h).await?;
+    assert_eq!(after_empty.len(), 8);
+    for (after, before) in after_empty.iter().zip(before_empty) {
+        assert_eq!(after.state, "deleted");
+        assert_eq!(after.current[2], empty_batch);
+        assert_eq!(after.current[3], end);
+        assert_eq!(after.last_known, before.last_known);
+    }
     pool.close().await;
     h.close().await
 }
