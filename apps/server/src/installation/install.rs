@@ -14,7 +14,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) const ROLES: &[&str] = &[
+const FIXED_LOGINS: &[&str] = &[
     "da_owner",
     "da_access",
     "mdm_owner",
@@ -22,8 +22,6 @@ pub(super) const ROLES: &[&str] = &[
     "mdm_identity_runtime",
     "mdm_access",
     "mdm_runtime",
-    "mdm_command_runtime",
-    "mdm_inventory_runtime",
     "mdm_scope_runtime",
     "mdm_policy_runtime",
     "mdm_resource_runtime",
@@ -34,17 +32,73 @@ pub(super) const ROLES: &[&str] = &[
     "mdm_wns_runtime",
     "mdm_software_driver",
     "mdm_webhook_operator",
-    "mdm_scope_group_consumer",
-    "mdm_asset_ingress_consumer",
     "mdm_tenant_registry",
     "mdm_identity_provisioning",
 ];
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    pub user: String,
+    pub password_file: Option<PathBuf>,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseInput {
     /// Cluster bootstrap login is confined to the deployment operator.
     pub administrator: crate::config::Database,
     pub name: String,
+    pub inventory: Login,
+    pub command: Login,
+    pub scope_group: Login,
+    pub asset_input: Login,
+
+}
+impl DatabaseInput {
+    // Installation grants only. Messaging domains and consumer groups are bound by the product.
+    pub(super) fn grants(&self) -> [(&str, &Login); 4] {
+        [
+            ("mdm_inventory_runtime", &self.inventory),
+            ("mdm_command_runtime", &self.command),
+            ("mdm_scope_group_consumer", &self.scope_group),
+            ("mdm_asset_ingress_consumer", &self.asset_input),
+        ]
+    }
+
+    pub(super) fn password_inputs(&self) -> Result<std::collections::BTreeMap<&str, Option<&Path>>> {
+        let mut inputs = std::collections::BTreeMap::from_iter(
+            FIXED_LOGINS.iter().map(|&role| (role, None::<&Path>)),
+        );
+        for (_, login) in self.grants() {
+            let user = login.user.as_str();
+            if user.is_empty() || user.len() > 63 || user.contains('\0')
+                || FIXED_LOGINS.contains(&user) || user == self.administrator.user
+                || self.grants().iter().any(|(role, _)| user == *role)
+            {
+                return Err(Error::Input);
+            }
+            let source = inputs.entry(user).or_default();
+            if let Some(path) = login.password_file.as_deref() {
+                if let Some(previous) = *source
+                    && path != previous
+                    && crate::config::secret(path).map_err(invalid)?.as_str()
+                        != crate::config::secret(previous).map_err(invalid)?.as_str()
+                {
+                    return Err(Error::Conflict);
+                }
+                *source = Some(path);
+            }
+        }
+        Ok(inputs)
+    }
+}
+
+fn database_password_name(user: &str) -> String {
+    if FIXED_LOGINS.contains(&user) {
+        format!("database-{user}.password")
+    } else {
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(user);
+        format!("database-login-{key}.password")
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -247,7 +301,7 @@ impl Input {
         Ok(())
     }
     pub(super) fn database(&self, role: &str) -> Result<crate::config::Database> {
-        if !ROLES.contains(&role) {
+        if !FIXED_LOGINS.contains(&role) && !self.database.grants().iter().any(|(_, login)| login.user == role) {
             return Err(Error::Input);
         }
         Ok(crate::config::Database {
@@ -255,7 +309,7 @@ impl Input {
             port: self.database.administrator.port,
             name: self.database.name.clone(),
             user: role.into(),
-            password_file: self.directory.join(format!("database-{role}.password")),
+            password_file: self.directory.join(database_password_name(role)),
             ca_file: self.database.administrator.ca_file.clone(),
         })
     }
@@ -391,11 +445,11 @@ pub async fn install(input: Input) -> Result<Receipt> {
         first,
     )?;
     let mut database_passwords = Vec::new();
-    for role in ROLES {
+    for (user, source) in input.database.password_inputs()? {
         database_passwords.push(password(
             &journal,
-            &format!("database-{role}.password"),
-            None,
+            &database_password_name(user),
+            source,
             first,
         )?);
     }
@@ -663,13 +717,13 @@ fn runtime(
         "agent_pki":{"mode":"disabled"},"device_pki":[],"native_protocols":{},"native_protection":{"active_file":journal.path("native.key")?,"historical_files":[],"fingerprint_file":journal.path("native-fingerprint.key")?},
         "audit":audit,"audit_query":{"max_rows":1024,"max_bytes":8388608,"recovery_rows":64,"recovery_bytes":4194304,"recovery_seconds":10},"listen":input.listen,"product_origin":input.origin,"trusted_gateway":input.trusted_gateway,
         "identity":{"runtime":crate::identity::policy::RuntimePolicy::installation(),"instance_id":saved.receipt.instance_id,"management_tenant":management.to_string(),"database":input.database("mdm_identity_runtime")?,"oidc":null},
-        "access_database":input.database("mdm_access")?,"runtime_database":input.database("mdm_runtime")?,"command_database":input.database("mdm_command_runtime")?,
+        "access_database":input.database("mdm_access")?,"runtime_database":input.database("mdm_runtime")?,"command_database":input.database(&input.database.command.user)?,
         "storage_binding":{"target":saved.target,"lineage":saved.lineage,"epoch":1},
         "telemetry":[],
-        "business_databases":{"inventory":input.database("mdm_inventory_runtime")?,"scope":input.database("mdm_scope_runtime")?,"policy":input.database("mdm_policy_runtime")?,"resource":input.database("mdm_resource_runtime")?,"software":input.database("mdm_software_runtime")?,"content":input.database("mdm_content_runtime")?,"telemetry":input.database("mdm_telemetry_runtime")?,"scheduler":input.database("mdm_scheduler_runtime")?,"wns":input.database("mdm_wns_runtime")?},
+        "business_databases":{"inventory":input.database(&input.database.inventory.user)?,"scope":input.database("mdm_scope_runtime")?,"policy":input.database("mdm_policy_runtime")?,"resource":input.database("mdm_resource_runtime")?,"software":input.database("mdm_software_runtime")?,"content":input.database("mdm_content_runtime")?,"telemetry":input.database("mdm_telemetry_runtime")?,"scheduler":input.database("mdm_scheduler_runtime")?,"wns":input.database("mdm_wns_runtime")?},
         "publication":{"database":input.database("mdm_software_driver")?,"sources":[]},
         "tenant_administration":{"registry_database":input.database("mdm_tenant_registry")?,"provisioning_database":input.database("mdm_identity_provisioning")?,"fingerprint_key_file":journal.path("operation.key")?},
-        "scope_group_database":input.database("mdm_scope_group_consumer")?,"asset_input_database":input.database("mdm_asset_ingress_consumer")?,"webhooks":{"networks":[],"recovery_database":input.database("mdm_webhook_operator")?},"content":null,"recovery_credentials":null
+        "scope_group_database":input.database(&input.database.scope_group.user)?,"asset_input_database":input.database(&input.database.asset_input.user)?,"webhooks":{"networks":[],"recovery_database":input.database("mdm_webhook_operator")?},"content":null,"recovery_credentials":null
     }))
 }
 

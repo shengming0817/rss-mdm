@@ -2,7 +2,7 @@
 //! ref: PostgreSQL CREATE ROLE/CREATE DATABASE; sqlx 0.9.0 src/sql_str.rs.
 use super::{
     Error, Result,
-    install::{Input, ROLES},
+    install::Input,
 };
 use sqlx::Connection;
 use std::collections::BTreeMap;
@@ -47,9 +47,9 @@ async fn prepare_inner(input: &Input, instance: uuid::Uuid) -> Result<()> {
     let admin = &input.database.administrator;
     let tag = format!("rss-mdm-installation:{instance}");
     let mut passwords = BTreeMap::new();
-    for role in ROLES {
+    for (role, _) in input.database.password_inputs()? {
         passwords.insert(
-            *role,
+            role,
             crate::config::secret(&input.database(role)?.password_file)
                 .map_err(|_| Error::Corrupt)?,
         );
@@ -134,11 +134,24 @@ async fn prepare_roles(input: &Input, tag: &str, secrets: &str) -> Result<()> {
                 .await
                 .map_err(|_| Error::Storage)?;
         }
+        // These roles are new installation-owned logins. CREATE and all grants share the
+        // reservation transaction, so an existing unrelated role is never adopted or altered.
+        let grants: BTreeMap<_, _> = input.database.grants().into_iter()
+            .map(|(role, login)| (role, login.user.as_str())).collect();
+        sqlx::query("SELECT set_config('rss.installation.grants',$1,true)")
+            .bind(serde_json::to_string(&grants).map_err(|_| Error::Input)?)
+            .execute(&mut *tx).await.map_err(|_| Error::Storage)?;
         sqlx::raw_sql(r#"GRANT rss_tmsg_relay TO da_owner;
 DO $profiles$
-DECLARE role_name text; secret text;
+DECLARE role_name text; secret text; entry record;
 BEGIN
  EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC',current_database());
+ FOR role_name IN SELECT DISTINCT value FROM jsonb_each_text(current_setting('rss.installation.grants')::jsonb) LOOP
+  EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION',role_name);
+ END LOOP;
+ FOR entry IN SELECT key,value FROM jsonb_each_text(current_setting('rss.installation.grants')::jsonb) LOOP
+  EXECUTE format('GRANT %I TO %I',entry.key,entry.value);
+ END LOOP;
  FOR role_name,secret IN SELECT key,value FROM jsonb_each_text(current_setting('rss.installation.roles')::jsonb) LOOP
   EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L',role_name,secret);
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I',current_database(),role_name);
