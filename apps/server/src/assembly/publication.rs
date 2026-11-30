@@ -102,7 +102,7 @@ pub(crate) async fn open_sources(
     )
     .with_pool_limits(0, crate::background::AUXILIARY_CONNECTIONS);
     let runtime = Arc::new(
-        PgRuntime::connect_producer(pg, crate::lifecycle::RuntimeTimer, binding.storage())
+        PgRuntime::connect(pg, crate::lifecycle::RuntimeTimer, binding.storage())
             .await
             .map_err(|_| Error::Unavailable(Failure::Database))?,
     );

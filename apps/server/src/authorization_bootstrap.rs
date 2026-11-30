@@ -25,14 +25,6 @@ pub struct Initialize {
 }
 impl Initialize {
     fn validate(&self) -> Result<(), Error> {
-        if self.database.user
-            != match self.profile {
-                rss_mdm_install_support::StorageProfile::Mdm => "mdm_access",
-                rss_mdm_install_support::StorageProfile::Da => "da_access",
-            }
-        {
-            return Err(Error::Configuration(ConfigIssue::AccessDatabase));
-        }
         if self.operation_id.is_nil() {
             return Err(Error::Malformed);
         }
@@ -41,10 +33,7 @@ impl Initialize {
         self.user
             .validate(&self.user.tenant_id, &self.user.instance_id)?;
         let invalid = || Error::Configuration(ConfigIssue::IdentityConfiguration);
-        if self.identity_database.user != "mdm_identity_runtime"
-            || self.identity_database.host != self.database.host
-            || self.identity_database.port != self.database.port
-            || self.identity_database.name != self.database.name
+        if !self.identity_database.same_database(&self.database)
             || self.installation.instance_id != self.user.instance_id
         {
             return Err(invalid());

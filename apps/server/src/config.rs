@@ -52,6 +52,10 @@ pub struct Database {
     pub ca_file: PathBuf,
 }
 impl Database {
+    pub(crate) fn same_database(&self, other: &Self) -> bool {
+        self.host == other.host && self.port == other.port && self.name == other.name
+    }
+
     pub fn options(&self) -> Result<PgConnectOptions, Error> {
         if self.host.is_empty() || self.name.is_empty() || self.user.is_empty() || self.port == 0 {
             return Err(Error::Configuration(ConfigIssue::DatabaseAddress));
@@ -253,14 +257,7 @@ impl Config {
         if self.listen.ip().is_unspecified() || self.trusted_gateway.is_unspecified() {
             return Err(Error::Configuration(ConfigIssue::Listen));
         }
-        if self.access_database.user != "mdm_access" {
-            return Err(Error::Configuration(ConfigIssue::AccessDatabase));
-        }
-        if self.runtime_database.user != "mdm_runtime"
-            || self.runtime_database.host != self.access_database.host
-            || self.runtime_database.port != self.access_database.port
-            || self.runtime_database.name != self.access_database.name
-        {
+        if !self.runtime_database.same_database(&self.access_database) {
             return Err(Error::Configuration(ConfigIssue::RuntimeDatabase));
         }
         let product = https_url(&self.product_origin)
@@ -274,11 +271,7 @@ impl Config {
         if instance.to_string() != self.identity.instance_id {
             return Err(Error::Configuration(ConfigIssue::Instance));
         }
-        if self.identity.database.user != "mdm_identity_runtime"
-            || self.identity.database.host != self.access_database.host
-            || self.identity.database.port != self.access_database.port
-            || self.identity.database.name != self.access_database.name
-        {
+        if !self.identity.database.same_database(&self.access_database) {
             return Err(Error::Configuration(ConfigIssue::IdentityDatabase));
         }
         self.native_protector()?;
@@ -287,18 +280,21 @@ impl Config {
         if tenant.is_nil() || tenant.to_string() != self.identity.management_tenant {
             return Err(Error::Configuration(ConfigIssue::Tenant));
         }
-        if self.command_database.user != "mdm_command_runtime"
-            || self.command_database.host != self.access_database.host
-            || self.command_database.port != self.access_database.port
-            || self.command_database.name != self.access_database.name
+        if [
+            &self.command_database,
+            &self.scope_group_database,
+            &self.asset_input_database,
+        ]
+        .iter()
+        .any(|db| !db.same_database(&self.access_database))
         {
             return Err(Error::Configuration(ConfigIssue::CommandStorage));
         }
         self.business_databases.validate(&self.access_database)?;
-        if self.publication.database.user != "mdm_software_driver"
-            || self.publication.database.host != self.access_database.host
-            || self.publication.database.port != self.access_database.port
-            || self.publication.database.name != self.access_database.name
+        if !self
+            .publication
+            .database
+            .same_database(&self.access_database)
             || self.publication.sources.len() > 16
         {
             return Err(Error::Configuration(ConfigIssue::Publication));

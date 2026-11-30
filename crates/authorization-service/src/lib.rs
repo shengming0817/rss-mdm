@@ -44,14 +44,14 @@ pub const fn relations_sql(profile: rss_mdm_install_support::StorageProfile) -> 
 pub mod baseline;
 pub mod initialization;
 
-/// This capability's closed privileges in the shared access connection.
+/// Schema objects and policies used by the shared access connection.
 pub const ACCESS_CONTRACT: &str =
     crate::storage_profile::sql(rss_mdm_install_support::StorageProfile::Mdm).access_contract;
 
 pub mod entra;
 
 mod storage_authority;
-pub use storage_authority::{verify_authority, verify_authority_for_host};
+pub use storage_authority::verify_authority;
 
 pub mod native;
 

@@ -67,14 +67,9 @@ pub(crate) async fn claim_use(
     Ok(())
 }
 
-/// These installation-owned read relations augment the closed access-role union.
-pub(crate) const ACCESS_CONTRACT: &str = r#"{"tables":[],"functions":[{"name":"public.claim_tenant_use","search_path":"search_path=pg_catalog, pg_temp"}],"external_relations":["public.mdm_migrations","public.mdm_installation","public.mdm_tenants","rss_transactional_messaging.tenant_epoch"],"verified_schemas":[]}"#;
+/// Installation relations and the tenant-use function required by the host.
+pub(crate) const ACCESS_CONTRACT: &str = r#"{"tables":[],"functions":[{"name":"public.claim_tenant_use","search_path":"search_path=pg_catalog, pg_temp"}],"external_relations":["public.mdm_migrations","public.mdm_installation","public.mdm_tenants","rss_transactional_messaging.tenant_epoch"]}"#;
 pub(crate) async fn verify_read_profile(conn: &mut PgConnection) -> std::result::Result<(), Error> {
-    let valid: bool = sqlx::query_scalar("SELECT has_schema_privilege(current_user,'public','USAGE') AND has_schema_privilege(current_user,'rss_transactional_messaging','USAGE') AND bool_and(has_table_privilege(current_user,r,'SELECT') AND NOT has_table_privilege(current_user,r,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND NOT has_any_column_privilege(current_user,r,'INSERT,UPDATE,REFERENCES')) FROM unnest(ARRAY['public.mdm_installation','public.mdm_tenants','rss_transactional_messaging.tenant_epoch']) r")
-        .fetch_one(&mut *conn).await.map_err(|_| Error::Unavailable(Failure::AccessAdmission))?;
-    if !valid {
-        return Err(Error::Unavailable(Failure::AccessAdmission));
-    }
     // Pin the complete function, not merely its name or SECURITY DEFINER flag.
     let body = include_str!("../../../schema/installation.sql")
         .split("$tenant_use$")

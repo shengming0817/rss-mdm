@@ -36,6 +36,5 @@
   ],
   "external_relations": [
     "mdm_software_deployment.action_runs"
-  ],
-  "verified_schemas": []
+  ]
 }

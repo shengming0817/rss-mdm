@@ -72,7 +72,6 @@ impl ScopeBinding {
         let profile = self.profile();
 
         self.validate_in(tx)?;
-        self.admit_group_changes_in(tx, true).await?;
         let tenant = tx.tenant_id().to_string();
         let event = event.to_owned();
         tx.with_connection(move |c| {
@@ -100,7 +99,6 @@ impl ScopeBinding {
         let profile = self.profile();
 
         self.validate_in(tx)?;
-        self.admit_group_changes_in(tx, false).await?;
         let tenant = tx.tenant_id().to_string();
         let row = tx
             .with_connection(move |c| {
@@ -149,7 +147,6 @@ impl ScopeBinding {
         let profile = self.profile();
 
         self.validate_in(tx)?;
-        self.admit_group_changes_in(tx, false).await?;
         let tenant = tx.tenant_id().to_string();
         let event = page.event.clone();
         let cursor = page.scopes.last().copied();
@@ -181,33 +178,7 @@ pub const fn group_reference_facts_sql(
     storage_profile::sql(profile).group_reference_facts
 }
 
-impl ScopeBinding {
-    async fn admit_group_changes_in(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        append: bool,
-    ) -> Result<(), BindingError> {
-        let profile = self.profile();
-        let valid = tx
-            .with_connection(move |c| {
-                Box::pin(async move {
-                    sqlx::query_scalar::<_, bool>(
-                        crate::storage_profile::sql(profile).group_change_admission,
-                    )
-                    .bind(append)
-                    .fetch_one(c)
-                    .await
-                })
-            })
-            .await?;
-        if !valid {
-            return Err(BindingError::Storage(
-                sqlx::Error::Protocol("Scope change capability rejected".into()).into(),
-            ));
-        }
-        Ok(())
-    }
-}
+impl ScopeBinding {}
 
 /// Current Scope schema.
 pub const fn install_sql(profile: rss_mdm_install_support::StorageProfile) -> &'static str {

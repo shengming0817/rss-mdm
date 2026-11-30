@@ -32,7 +32,7 @@ impl GroupSources {
             runtime
                 .local_tx(binding, deadline, |tx| {
                     Box::pin(async move {
-                        crate::admission::verify_sources(tx).await?;
+                        crate::admission::verify(tx).await?;
                         Ok(Ok(()))
                     })
                 })

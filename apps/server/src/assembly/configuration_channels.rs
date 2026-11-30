@@ -122,18 +122,12 @@ fn windows_frame(
 impl Channels for ConfigurationChannels {
     fn verify_access<'a>(&'a self, c: &'a mut PgConnection) -> Pending<'a, ()> {
         Box::pin(async move {
-            let policy: bool = sqlx::query_scalar("SELECT current_user='mdm_policy_runtime'")
-                .fetch_one(&mut *c)
+            rss_mdm_apple_channel::flow_store::verify_policy_access_on(c)
                 .await
                 .map_err(|_| Error::Unavailable(Failure::Database))?;
-            if policy {
-                rss_mdm_apple_channel::flow_store::verify_policy_access_on(c)
-                    .await
-                    .map_err(|_| Error::Unavailable(Failure::Database))?;
-                rss_mdm_recovery_credentials::native::storage::verify_policy_access_on(c)
-                    .await
-                    .map_err(|_| Error::Unavailable(Failure::Database))?;
-            }
+            rss_mdm_recovery_credentials::native::storage::verify_policy_access_on(c)
+                .await
+                .map_err(|_| Error::Unavailable(Failure::Database))?;
             Ok(())
         })
     }

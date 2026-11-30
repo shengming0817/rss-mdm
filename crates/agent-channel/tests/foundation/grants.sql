@@ -47,8 +47,8 @@ GRANT ALL ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(p_pa
 GRANT ALL ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(p_partitions jsonb) TO da_command_runtime;
 REVOKE ALL ON FUNCTION rss_transactional_messaging.read_dr(p_operation uuid, p_digest bytea) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rss_transactional_messaging.read_outbox_frame(data bytea, pos integer, tag integer) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid, p_seq bigint, p_token uuid, p_lease_us bigint, p_disposition text, p_dr uuid) FROM PUBLIC;
-GRANT ALL ON FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid, p_seq bigint, p_token uuid, p_lease_us bigint, p_disposition text, p_dr uuid) TO da_command_runtime;
+REVOKE ALL ON FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid, p_seq bigint, p_token uuid, p_lease_us bigint, p_disposition text, p_dr uuid, p_group text) FROM PUBLIC;
+GRANT ALL ON FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid, p_seq bigint, p_token uuid, p_lease_us bigint, p_disposition text, p_dr uuid, p_group text) TO da_command_runtime;
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE rss_transactional_messaging.inbox TO da_command_runtime;
 GRANT SELECT ON TABLE rss_transactional_messaging.outbox TO da_policy_runtime;
 GRANT SELECT ON TABLE rss_transactional_messaging.outbox TO da_command_runtime;
@@ -77,5 +77,4 @@ GRANT EXECUTE ON FUNCTION
  rss_reconcile.mark_applied(uuid,text,text,uuid,bigint,bigint)
  TO da_command_runtime,da_inventory_runtime,da_scope_runtime,da_policy_runtime;
 GRANT SELECT,INSERT ON mdm.collection_definitions,mdm.collection_results,mdm.device_hardware_evidence TO da_access,da_command_runtime;
-GRANT EXECUTE ON FUNCTION rss_transactional_messaging.consumer_scope_domain(),rss_transactional_messaging.consumer_inbox_allowed(uuid,text,text),rss_transactional_messaging.projection_scope_matches(text,text) TO da_access;
 COMMIT;

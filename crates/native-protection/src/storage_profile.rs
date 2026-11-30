@@ -27,14 +27,11 @@ GRANT SELECT,INSERT ON "###, $table, " TO ", $command, ",", $policy, r###";
 GRANT USAGE ON SCHEMA "###, $schema, " TO ", $command, ",", $policy, r###";
 "###),
                 admission: concat!(r###"SELECT c.relkind='r' AND c.relrowsecurity AND c.relforcerowsecurity
- AND current_user IN('"###, $policy, "','", $command, r###"') AND session_user=current_user
- AND c.relowner<>(SELECT oid FROM pg_roles WHERE rolname=current_user)
- AND has_schema_privilege(current_user,c.relnamespace,'USAGE')
- AND has_table_privilege(current_user,c.oid,'SELECT') AND has_table_privilege(current_user,c.oid,'INSERT')
- AND NOT has_table_privilege(current_user,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
- AND NOT has_any_column_privilege(current_user,c.oid,'UPDATE,REFERENCES')
- AND NOT EXISTS(SELECT FROM pg_roles WHERE rolname=current_user AND(rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))
- AND NOT EXISTS(SELECT FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=current_user))
+ AND row_security_active(c.oid)
+ AND NOT EXISTS(SELECT FROM pg_roles r WHERE pg_has_role(session_user,r.oid,'SET')
+   AND (pg_has_role(r.oid,c.relowner,'USAGE') OR r.rolsuper OR r.rolbypassrls
+    OR has_table_privilege(r.oid,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    OR has_any_column_privilege(r.oid,c.oid,'UPDATE,REFERENCES')))
  AND(SELECT count(*) FROM pg_policy WHERE polrelid=c.oid)=1
  AND EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]
  AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'

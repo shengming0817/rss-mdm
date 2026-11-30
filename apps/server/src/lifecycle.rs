@@ -204,13 +204,13 @@ pub async fn serve(
 let application_clock:Arc<dyn crate::clock::Clock>=Arc::new(crate::clock::SystemClock);
 let cursor_key=crate::cursor_keys::load(&source_runtime,probe).await.map_err(assembly_error)?;
 let wns_receipts = if compiled.config.native_protocols.windows.is_some() {
-    Some(crate::owner_storage::OwnerRuntime::open(crate::owner_storage::Messaging::Producer(&compiled.config.business_databases.wns),probe,crate::background::WNS_RECEIPT_CONNECTIONS,audit_store.clone(),"wns-receipts-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?.audit)
+    Some(crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.wns,probe,crate::background::WNS_RECEIPT_CONNECTIONS,audit_store.clone(),"wns-receipts-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?.audit)
 } else { None };
-let inventory_owner=crate::owner_storage::OwnerRuntime::open(crate::owner_storage::Messaging::Producer(&compiled.config.business_databases.inventory),probe,compiled.background.inventory_connections,audit_store.clone(),"inventory-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
-let scope_owner=crate::owner_storage::OwnerRuntime::open(crate::owner_storage::Messaging::Producer(&compiled.config.business_databases.scope),probe,compiled.background.scope_connections,audit_store.clone(),"scope-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
-let policy_owner=crate::owner_storage::OwnerRuntime::open(crate::owner_storage::Messaging::Runtime(&compiled.config.business_databases.policy),probe,compiled.background.policy_connections,audit_store.clone(),"policy-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
-let resource_owner=crate::owner_storage::OwnerRuntime::open(crate::owner_storage::Messaging::Producer(&compiled.config.business_databases.resource),probe,2,audit_store.clone(),"resource-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
-let software_owner=crate::owner_storage::OwnerRuntime::open(crate::owner_storage::Messaging::Producer(&compiled.config.business_databases.software),probe,2,audit_store.clone(),"software-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
+let inventory_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.inventory,probe,compiled.background.inventory_connections,audit_store.clone(),"inventory-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
+let scope_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.scope,probe,compiled.background.scope_connections,audit_store.clone(),"scope-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
+let policy_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.policy,probe,compiled.background.policy_connections,audit_store.clone(),"policy-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
+let resource_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.resource,probe,2,audit_store.clone(),"resource-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
+let software_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.software,probe,2,audit_store.clone(),"software-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
 let policy_application=crate::assembly::policy::application(&compiled.background,&policy_owner,probe,&cursor_key,application_clock.clone(),protection.clone(),content.clone()).await.map_err(assembly_error)?;
 let publications=crate::assembly::publication::open(access.archive_pool(),&compiled.config.publication,&compiled.config.storage_binding,&software_owner,probe,&cursor_key,application_clock.clone(),content.clone(),|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
 let resource_catalog=crate::assembly::resource::catalog(resource_owner.audit.clone(),resource_owner.runtime.clone(),probe,application_clock.clone(),cursor_key.clone()).await.map_err(assembly_error)?;
@@ -232,7 +232,7 @@ let asset_input_health=Arc::new(crate::local_delivery::Health::default());
                         let users=Arc::new(rss_mdm_device_service::personnel::QualifiedUsers {
                             authority:identity.authority.clone(), platform:serde_json::to_value(platform).map_err(|_|assembly_error(crate::Error::Configuration(crate::ConfigIssue::DeviceAccess)))?,
                         });
-let inventory_services=crate::assembly::inventory::Services::new(runtime.clone(),access.archive_pool(),&inventory_owner,probe,&cursor_key,application_clock.clone(),users.clone()).await.map_err(assembly_error)?;
+let inventory_services=crate::assembly::inventory::Services::new(runtime.clone(),access.archive_pool(),&inventory_owner,probe,&cursor_key,application_clock.clone(),users.clone()).await.map_err(|e|ProcessError::at("startup.inventory",e))?;
                         if let Some(da)=&da {
                         if let Some(pki)=&da.pki {startup.stage_task_with_token(crate::device_pki::registration("da-device-pki-maintenance",pki.clone()));}
                         if let Some(listener)=crate::assembly::device_access::listener(&compiled.config,compiled.http,&identity,da).await.map_err(assembly_error)? {startup.stage_task_with_token(listener.critical());}
@@ -246,7 +246,7 @@ let inventory_services=crate::assembly::inventory::Services::new(runtime.clone()
                         audit_store.validate_tenant(probe.tenant(), &audit_control).await.map_err(|error|ProcessError::at("startup.audit",error.into()))?;
 
 let content_access=if let Some(content)=&content {
-let content_owner=crate::owner_storage::OwnerRuntime::open(crate::owner_storage::Messaging::Producer(&compiled.config.business_databases.content),probe,2,audit_store.clone(),"content-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
+let content_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.content,probe,2,audit_store.clone(),"content-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
 Some(crate::assembly::content::access(&content_owner,&identity,access.authorization_store(),content.clone(),application_clock.clone()).await.map_err(assembly_error)?)
 }else{None};
                         let config = &compiled.config;
@@ -259,7 +259,7 @@ Some(crate::assembly::content::access(&content_owner,&identity,access.authorizat
                             |resource| startup.stage_resource(resource),
                         )
                         .await
-                        .map_err(assembly_error)?;
+                        .map_err(|e|ProcessError::at("startup.command_storage",e))?;
                         let channels = Arc::new(crate::channel_status::Channels::new(config,protection.clone()));
                         let providers =
                             crate::device_pki::prepare(&config.device_pki, &channels).map_err(assembly_error)?;
@@ -481,7 +481,7 @@ Some(crate::assembly::content::access(&content_owner,&identity,access.authorizat
                         .await
                         .map_err(assembly_error)?;
                         let telemetry = if !compiled.config.telemetry.is_empty() {
-let telemetry_owner=crate::owner_storage::OwnerRuntime::open(crate::owner_storage::Messaging::Producer(&compiled.config.business_databases.telemetry),probe,compiled.background.telemetry_control_connections,audit_store.clone(),"telemetry-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
+let telemetry_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.telemetry,probe,compiled.background.telemetry_control_connections,audit_store.clone(),"telemetry-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
 let dependencies=rss_mdm_telemetry_service::PolicyDependencies {
  protection: protection.clone(),
  agent_facts: Arc::new(crate::assembly::agent_facts::AgentFacts),
@@ -548,9 +548,7 @@ clock: Arc::new(crate::lifecycle::RuntimeTimer),
                         );
                         let scope_delivery = crate::local_delivery::Delivery::open(
                             &compiled.config, commands.discovery_pool.clone(),protection.clone(), scope_group_health.clone(),
-                            crate::local_delivery::Lane { database: &compiled.config.scope_group_database,
-                                role: "mdm_scope_group_consumer", domain: rss_mdm_scope_service::group_changes::DOMAIN,
-                                consumer: rss_mdm_scope_service::group_changes::CONSUMER, name: "scope-group-delivery",scopes:"SELECT * FROM mdm_group.delivery_scopes($1,$2)" },
+                            crate::local_delivery::Lane::scope_group(&compiled.config),
                             |runtime, binding, messaging| (rss_mdm_scope_service::group_changes::Receiver::new(
                                 rss_mdm_install_support::StorageProfile::Mdm, runtime, messaging),
                                 rss_mdm_scope_service::group_changes::Validator { storage:binding.storage() }),
@@ -558,9 +556,7 @@ clock: Arc::new(crate::lifecycle::RuntimeTimer),
                         startup.stage_resource(DynManagedResource::new_box(crate::local_delivery::Resource(scope_delivery.clone())));
                         let asset_delivery = crate::local_delivery::Delivery::open(
                             &compiled.config, commands.discovery_pool.clone(),protection.clone(), asset_input_health.clone(),
-                            crate::local_delivery::Lane { database: &compiled.config.asset_input_database,
-                                role: "mdm_asset_ingress_consumer", domain: crate::asset_inputs::DOMAIN,
-                                consumer: crate::asset_inputs::CONSUMER, name: "asset-input-delivery",scopes:"SELECT * FROM mdm_devices.asset_delivery_scopes($1,$2)" },
+                            crate::local_delivery::Lane::asset_input(&compiled.config),
                             |_, binding, messaging| (crate::asset_inputs::Receiver { messaging }, crate::asset_inputs::Validator { storage:binding.storage() }),
                         ).await.map_err(|e| ProcessError::at("startup.asset_input_delivery", e))?;
                         startup.stage_resource(DynManagedResource::new_box(crate::local_delivery::Resource(asset_delivery.clone())));

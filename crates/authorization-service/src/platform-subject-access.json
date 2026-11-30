@@ -14,6 +14,5 @@
       "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],
-  "external_relations": [],
-  "verified_schemas": []
+  "external_relations": []
 }

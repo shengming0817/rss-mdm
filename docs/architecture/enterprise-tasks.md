@@ -45,7 +45,7 @@ Scope 是目标计算的唯一 owner。成员三值结果与定义版本决定�
 
 Content 持有内容流及其锁、permit 与截止时间；Agent 通道持有 Offer、Start permit 签名、领取、事件去重、取消分页与内容交付资格。各业务 owner 持有自己的命令提交、准入与结果归档。事务消息、后台 claim/lease 和协议状态机复用现有设施。Agent 与 MDM 共享关联身份和管理查询，各自保留状态机；不引入 Agent 推送、SSH 或远程终端。
 
-通道交付借入宿主现有的 `mdm_command_runtime` 与同一 PostgreSQL 事务，业务参与端口只接收原事务或原连接。通道通过自身定义的业务参与端口调用具体 owner，也不新增池、角色或统一交付框架。Registration 是注册身份的唯一权威；原业务 command/outbox/audit 原子性、当前来源授权、fencing、提交未知和回滚失败均保持。
+通道交付借入宿主配置的命令连接和发起操作的 PostgreSQL 事务，业务参与端口只接收原事务或原连接。通道通过自身定义的业务参与端口调用具体 owner，也不新增池、角色或统一交付框架。Registration 是注册身份的唯一权威；原业务 command/outbox/audit 原子性、当前来源授权、fencing、提交未知和回滚失败均保持。
 
 Agent 的原始 Offer/permit 是唯一已交付材料，不另存 execution material；历史读取只解码并核对任务身份，当前下载、启动和事件仍重验当前授权。绑定的原始能力公告单源存储，缺失表示 Unknown。Windows 持有会话、attempt/item/frame、能力查询与逐字节重放；Apple 持有命令、DDM publication、资产交付、用户通道和 APNs。业务查询可读取通道事实，协议写入仅由所属通道完成。当前安装直接建立最终 owner 结构，不提供旧结构兼容层。
 

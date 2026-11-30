@@ -3,57 +3,36 @@
     {
       "schema": "mdm_devices",
       "table": "control_operations",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "control_requests",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "control_recovery",
-      "read_write": false,
-      "read_only": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "unmanage_runs",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "unmanage_receipts",
-      "read_write": false,
-      "read_only": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "unmanage_policy_recovery",
-      "read_write": false,
-      "read_only": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_devices",
       "table": "control_source_dispatch",
-      "read_write": false,
-      "read_only": false,
-      "updates": [],
       "delete_policy": null
     }
   ],
@@ -87,6 +66,5 @@
       "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],
-  "external_relations": [],
-  "verified_schemas": []
+  "external_relations": []
 }

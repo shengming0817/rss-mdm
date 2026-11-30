@@ -180,45 +180,27 @@ struct Installed {
     address: SocketAddr,
     gateway: maintenance::Gateway,
 }
-async fn fresh(root: &Path, administrator: &crate::config::Database) -> Result<Installed> {
-    use crate::installation::install::{Input, install};
+const SPLIT: [&str; 4] = [
+    "PUBLIC",
+    "installation_command",
+    "installation_scope",
+    "installation_asset",
+];
 
-    let pg_root = administrator
-        .ca_file
-        .parent()
-        .context("PG input directory")?;
+#[path = "deployment_logins.rs"]
+mod deployment_logins;
 
-    private(&root.join("administrator-password"), FIRST_PASSWORD)?;
-    private(&root.join("platform-password"), PLATFORM_PASSWORD)?;
-    let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = reservation.local_addr()?;
-    let gateway = maintenance::Gateway::open(
-        address,
-        &pg_root.join("server.crt"),
-        &pg_root.join("server.key"),
-    )
-    .await?;
-    // Deserialize the same current input contract used by the ordinary install command.
-    let installation_input = json!({
-        "directory":root.join("installation"),
-        "deployment":{"directory":root.join("runtime"),"gateway_directory":root.join("gateway"),"probe_address":gateway.address.to_string(),
-            "probe_addresses":{"https://mdm.example.test:8443":gateway.address.to_string()},
-            "certificate_file":pg_root.join("server.crt"),"private_key_file":pg_root.join("server.key"),
-            "trust_file":administrator.ca_file,"content_volume":root.join("content")},
-        "database":{"name":"mdm_installation_proof","administrator":administrator},
-        "request_slots":32,"buffered_body_bytes":134217728,
-        "external_calls":{"apns":{"total":8},"wns":{"total":8,"per_credential":3},"ade":8,"publication":{"total":8}},"device_concurrency":8,"planning_concurrency":8,"organization_name":"First organization","platform_login":"platform","administrator_login":"administrator",
-        "platform_password_file":root.join("platform-password"),"administrator_password_file":root.join("administrator-password"),
-        "origin":"https://mdm.example.test","listen":address,"trusted_gateway":"127.0.0.1"
-    });
-    private(
-        &root.join("install.json"),
-        serde_json::to_vec(&installation_input)?,
-    )?;
-    let input: Input = crate::config::load(&root.join("install.json"))?;
-    assert_eq!(input.external_calls.apns.per_credential.get(), 8);
-    assert_eq!(input.external_calls.wns.per_credential.get(), 3);
-    assert_eq!(input.external_calls.publication.per_source.get(), 8);
+async fn verify_rejected_inputs(root: &Path, installation_input: &Value) -> Result<()> {
+    use crate::installation::install::install;
+    for name in ["mdm_api", "mdm_group_runtime", "pg_deployment", " "] {
+        let mut invalid = installation_input.clone();
+        invalid["database"]["command"]["user"] = json!(name);
+        ensure!(matches!(
+            Box::pin(install(serde_json::from_value(invalid)?)).await,
+            Err(crate::installation::Error::Input)
+        ));
+        ensure!(!root.join("installation/installation.json").exists());
+    }
     let mut invalid_capacity = installation_input.clone();
     invalid_capacity["external_calls"]["apns"] = json!({"total":2,"per_credential":3});
     ensure!(matches!(
@@ -238,9 +220,63 @@ async fn fresh(root: &Path, administrator: &crate::config::Database) -> Result<I
         !root.join("installation/installation.json").exists(),
         "an invalid pool budget cannot bind the installation"
     );
+    Ok(())
+}
+
+async fn fresh(
+    root: &Path,
+    administrator: &crate::config::Database,
+    logins: [&str; 4],
+) -> Result<Installed> {
+    use crate::installation::install::{Input, install};
+
+    let pg_root = administrator
+        .ca_file
+        .parent()
+        .context("PG input directory")?;
+
+    private(&root.join("administrator-password"), FIRST_PASSWORD)?;
+    private(&root.join("platform-password"), PLATFORM_PASSWORD)?;
+    let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = reservation.local_addr()?;
+    let gateway = maintenance::Gateway::open(
+        address,
+        &pg_root.join("server.crt"),
+        &pg_root.join("server.key"),
+    )
+    .await?;
+    // Deserialize the same current input contract used by the ordinary install command.
+    let mut installation_input = json!({
+        "directory":root.join("installation"),
+        "deployment":{"directory":root.join("runtime"),"gateway_directory":root.join("gateway"),"probe_address":gateway.address.to_string(),
+            "probe_addresses":{"https://mdm.example.test:8443":gateway.address.to_string()},
+            "certificate_file":pg_root.join("server.crt"),"private_key_file":pg_root.join("server.key"),
+            "trust_file":administrator.ca_file,"content_volume":root.join("content")},
+        "database":{"name":"mdm_installation_proof","administrator":administrator,
+            "inventory":{"user":logins[0]},"command":{"user":logins[1]},
+            "scope_group":{"user":logins[2]},"asset_input":{"user":logins[3]}},
+        "request_slots":32,"buffered_body_bytes":134217728,
+        "external_calls":{"apns":{"total":8},"wns":{"total":8,"per_credential":3},"ade":8,"publication":{"total":8}},"device_concurrency":8,"planning_concurrency":8,"organization_name":"First organization","platform_login":"platform","administrator_login":"administrator",
+        "platform_password_file":root.join("platform-password"),"administrator_password_file":root.join("administrator-password"),
+        "origin":"https://mdm.example.test","listen":address,"trusted_gateway":"127.0.0.1"
+    });
+    if logins[2] == "deployment_receiver" {
+        deployment_logins::supply_shared_password(root, &mut installation_input).await?;
+    }
+    private(
+        &root.join("install.json"),
+        serde_json::to_vec(&installation_input)?,
+    )?;
+    let input: Input = crate::config::load(&root.join("install.json"))?;
+    assert_eq!(input.external_calls.apns.per_credential.get(), 8);
+    assert_eq!(input.external_calls.wns.per_credential.get(), 3);
+    assert_eq!(input.external_calls.publication.per_source.get(), 8);
+    verify_rejected_inputs(root, &installation_input).await?;
     let first = Box::pin(install(input))
         .await
         .context("initialize fresh installation")?;
+    deployment_logins::verify_credentials(&maintenance::desired(root, first.host_id)?, logins)
+        .await?;
     let public: Value = serde_json::from_slice(&std::fs::read(
         root.join("gateway")
             .join(first.host_id.simple().to_string())
@@ -275,7 +311,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         management,
         address,
         gateway,
-    } = fresh(&root, &administrator).await?;
+    } = fresh(&root, &administrator, SPLIT).await?;
     let management = management.as_str();
     let runtime_path = root.join("installation/runtime.json");
     let runtime_before = std::fs::read(&runtime_path)?;
@@ -316,6 +352,8 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         let mut business = Browser::new(address)?;
         business.login(&first.tenant_id.to_string(), "administrator", FIRST_PASSWORD).await?;
         business.defaults(&first.tenant_id.to_string()).await?;
+        deployment_logins::exercise(&mut business, first.tenant_id, &operator, None).await?;
+        deployment_logins::verify_command(serde_json::from_slice(&runtime_before)?, first.tenant_id).await?;
         let (status, before) = business.call(Method::GET, "/readyz", None, None).await?;
         ensure!(matches!(status, 200 | 503) && before["observation"].is_object(), "original process observation unavailable: {status}: {before}");
         let operation = Uuid::new_v4();
@@ -375,7 +413,7 @@ pub(in crate::foundation_t2) async fn shared_telemetry() -> Result<()> {
     let admin = inputs.database("shared_telemetry", "postgres");
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let installed = Box::pin(fresh(&root, &admin)).await?;
+    let installed = Box::pin(fresh(&root, &admin, SPLIT)).await?;
     let original = maintenance::desired(&root, installed.first.host_id)?;
     let running = maintenance::Running::open(&original).await?;
     crate::installation::runtime_files::observe_installation(serde_json::from_value(

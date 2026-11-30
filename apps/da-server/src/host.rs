@@ -144,7 +144,7 @@ pub async fn runtime(db: &Database, i: &Installation) -> Result<Arc<PgRuntime>> 
     )
     .with_pool_limits(0, 4);
 
-    PgRuntime::connect_producer(pg, Timer, binding)
+    PgRuntime::connect(pg, Timer, binding)
         .await
         .map(Arc::new)
         .map_err(|_| Error::Storage)

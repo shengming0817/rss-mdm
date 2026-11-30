@@ -531,7 +531,7 @@ pub(crate) async fn open_runtime(
     connections: u32,
 ) -> Result<Arc<PgRuntime>, Error> {
     let (pg, binding) = runtime_inputs(database, target, lineage)?;
-    PgRuntime::connect_producer(
+    PgRuntime::connect(
         pg.with_pool_limits(0, connections),
         crate::lifecycle::RuntimeTimer,
         binding,

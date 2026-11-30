@@ -26,7 +26,7 @@ async fn consumer(c: &Context) -> Result<Arc<PgRuntime>> {
     )
     .with_pool_limits(0, 2);
     Ok(Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             pg,
             crate::lifecycle::RuntimeTimer,
             StorageIdentity::new(c.inputs.installation.target, c.inputs.installation.lineage)?,
@@ -324,14 +324,7 @@ async fn projection_lanes(
         c.database.archive_pool(),
         protection.clone(),
         Arc::default(),
-        local_delivery::Lane {
-            database: &config.asset_input_database,
-            role: "mdm_asset_ingress_consumer",
-            domain: asset_inputs::DOMAIN,
-            consumer: asset_inputs::CONSUMER,
-            name: "asset-input-test",
-            scopes: "SELECT * FROM mdm_devices.asset_delivery_scopes($1,$2)",
-        },
+        local_delivery::Lane::asset_input(config),
         |_, binding, messaging| {
             (
                 asset_inputs::Receiver { messaging },
@@ -347,14 +340,7 @@ async fn projection_lanes(
         c.database.archive_pool(),
         protection,
         Arc::default(),
-        local_delivery::Lane {
-            database: &config.scope_group_database,
-            role: "mdm_scope_group_consumer",
-            domain: rss_mdm_scope_service::group_changes::DOMAIN,
-            consumer: rss_mdm_scope_service::group_changes::CONSUMER,
-            name: "group-input-test",
-            scopes: "SELECT * FROM mdm_group.delivery_scopes($1,$2)",
-        },
+        local_delivery::Lane::scope_group(config),
         |runtime, binding, messaging| {
             (
                 rss_mdm_scope_service::group_changes::Receiver::new(

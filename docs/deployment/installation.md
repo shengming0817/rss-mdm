@@ -47,6 +47,10 @@ done
 for name in database-password platform-password administrator-password; do openssl rand -hex 24 > "$name"; done
 ```
 
+首次安装时，`database.inventory`、`database.command`、`database.scope_group` 和 `database.asset_input` 分别配置 Inventory/Group 写入、命令、Scope 接收 Group 事件以及资产输入接收连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。四个连接使用同一产品数据库，Identity、Access 和其他独立服务沿用各自的凭据。
+
+Compose 部署通过 `MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置这四个名称。默认使用四个独立账号。需要共用时，把对应变量设为相同名称。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
+
 候选归档通过 `docker load -i server.oci.tar`、`docker load -i installer.oci.tar` 和 `docker load -i identity-ui.image.tar` 导入。按 candidate.json 的固定镜像选择设置环境；Compose 使用当前 Docker context，无宿主 socket 路径准备：
 
 ```sh
@@ -237,7 +241,25 @@ Identity callback 固定 `/api/v1/identity/oidc/callback`，其它 API 保留后
 
 由数据库管理员创建专用数据库和 `mdm_owner`、`mdm_runtime`、`mdm_api`、`mdm_access` 基础角色。所有产品角色均禁止 SUPERUSER、BYPASSRLS 和高权继承；`mdm_owner` 需要该数据库与 public schema 的 CREATE 权限，但不持有 CREATEROLE。下述角色脚本创建 `da_owner` 后，同样向其授予目标数据库与 public schema 的 CREATE；它仅持有 `rss_da`，不继承 `mdm_owner`。`mdm_api` 是组件 reader 的验证角色，不进入 serve 配置。
 
-再按顺序安装候选目录 deployment/ 中的 `business-roles.sql`、`software-publication-roles.sql`、`identity-roles.sql`、`commands-roles.sql`、`audit-roles.sql`、`webhook-roles.sql`、`device-access-roles.sql`。脚本创建的 NOLOGIN profile 保持为权限角色；仅对实际配置的连接角色启用 LOGIN 并设置独立秘密，不额外授予继承权限。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
+再按顺序安装候选目录 deployment/ 中的 `business-roles.sql`、`software-publication-roles.sql`、`identity-roles.sql`、`commands-roles.sql`、`audit-roles.sql`、`webhook-roles.sql`、`device-access-roles.sql`。脚本执行完成后，为下列固定连接角色逐个执行 `ALTER ROLE <固定角色> LOGIN` 和 `GRANT CONNECT ON DATABASE <目标库> TO <固定角色>`。在 psql 中使用 `\password <固定角色>` 设置独立密码，并将同一密码写入该角色配置的私有密码文件。运行配置使用这些凭据建立真实连接。
+
+| 连接用途 | 固定角色 |
+|---|---|
+| 迁移及 Device Access | `mdm_owner`、`da_owner`、`da_access` |
+| 身份及租户 | `mdm_identity_maintenance`、`mdm_identity_runtime`、`mdm_identity_provisioning`、`mdm_tenant_registry` |
+| 主服务及业务 | `mdm_access`、`mdm_runtime`、`mdm_scope_runtime`、`mdm_policy_runtime`、`mdm_resource_runtime`、`mdm_software_runtime` |
+| 内容、遥测、调度与投递 | `mdm_content_runtime`、`mdm_telemetry_runtime`、`mdm_scheduler_runtime`、`mdm_wns_runtime`、`mdm_software_driver`、`mdm_webhook_operator` |
+
+下面四个 NOLOGIN 权限组按实际部署登录授权。对每个不同的新登录执行一次 `CREATE ROLE <实际登录> LOGIN INHERIT`，通过 `\password <实际登录>` 设置其私有密码文件中的密码。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
+
+| 首装配置 | 授予实际登录的权限组 |
+|---|---|
+| `database.inventory` | `mdm_inventory_runtime` |
+| `database.command` | `mdm_command_runtime` |
+| `database.scope_group` | `mdm_scope_group_consumer` |
+| `database.asset_input` | `mdm_asset_ingress_consumer` |
+
+对每一行执行 `GRANT <权限组> TO <实际登录> WITH INHERIT TRUE`。同一登录承接多行时逐项授权。为每个登录执行 `GRANT CONNECT ON DATABASE <目标库> TO <实际登录>` 和 `ALTER ROLE <实际登录> SET default_transaction_isolation TO 'read committed'`。将占位符替换为正确引用的 PostgreSQL 标识符。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
 
 Audit 与 Ledger 的组件 SQL 分别由 `mdm_audit_owner`、`mdm_ledger_owner` 安装，两个 owner 均为 NOLOGIN、NOSUPERUSER、NOBYPASSRLS。管理员须对目标数据库执行 `audit-roles.sql` 中的 CREATE 授权。实际业务运行角色只取得组件表 SELECT 和固定追加函数 EXECUTE；业务状态、操作回执与最终审计共同提交。Plain 默认安装不创建 Ledger schema，显式 Ledger 才安装和授予其能力。
 
@@ -369,9 +391,7 @@ docker compose exec -T gateway nginx -s reload -c /run/gateway/nginx.conf
 
 启用新入口后，租户管理员新建的安装文件包含当前地址；原文件及已接纳任务保留原 URL。更换域名时，运维根据仍有效的安装材料、离线设备和未完成任务安排旧入口的可达窗口。所有已知入口失联时，管理员可从管理端下载该租户最近签发的连接配置。文件包含可达入口时，可在设备通过受保护的离线导入恢复；不得重建注册、密钥、缓存或未决操作。程序更新保留这些状态。Windows/Apple 原生注册 URL 继续由各自原生配置持有，Agent 连接配置不改变其换址机制。
 
-Group、Scope、查询、合规与剩余任务共享容量为 2 的调度池，Group→Scope 和资产事实投影各使用独立的 4 连接池。每条投影通道支持最多 3 个并发队首，同租户最多 2 个，预留 1 条连接续租。App 负责关闭这些池。运行配置必须提供 `scope_group_database`，登录角色为 `mdm_scope_group_consumer`，指向同一产品数据库。部署时为该实际连接角色启用 LOGIN 并设置独立秘密，再执行迁移；安装只授予固定 Group domain / Scope consumer group 的 RSS 消费能力和 Scope 接收状态写权限，不授予 Group 生产者权限。资产/对象事实投影配置 `asset_input_database` 与独立登录角色 `mdm_asset_ingress_consumer`。
-该角色仅具备固定 `mdm-assets` domain / `mdm-asset-inputs` consumer 的 RSS 消费权限与 Reconcile runtime 权限，
-不具备资产或各业务 owner 表写权限，也不具备消息生产权限；原子登记的固定输入目标由产品代码绑定。
+Group、Scope、查询、合规与剩余任务共享容量为 2 的调度池，Group→Scope 和资产事实投影各使用独立的 4 连接池。每条投影通道支持最多 3 个并发队首，同租户最多 2 个，预留 1 条连接续租。App 负责关闭这些池。运行配置中的 `scope_group_database` 和 `asset_input_database` 指向同一产品库，使用首次安装指定的登录名和秘密。两条通道分别绑定自己的消息域、消费者组和接收逻辑。
 投影池的租户绑定跟随当前 host，恢复使用既有 native protector。Scope 的 `mdm.scopes` worker 独立注册、监视和关闭，复用原业务 runtime 与共享调度池，不另建数据库连接池。
 
 资源、Scope 与执行使用当前全新安装结构。产品配置中的 `storage_binding` 持有 target/lineage/epoch，`business_databases` 持有具名 owner 的独立数据库身份，`publication` 持有发布数据库与 sources，`command_database` 持有共享命令 runtime 数据库连接；具体字段以[配置示例](../../fixtures/mdm-config.example.json)为准。旧 `flow`、综合 `management` 和混合 `tasks` 配置不再接受。`content.storage` 显式选择 `volume` 或启用版本控制的 HTTPS `s3`（[S3 配置示例](../../fixtures/mdm-content-s3.example.json)）；PostgreSQL 持有内容控制状态，`content` 配置共享内容仓，任务签名由当前租户的签名 owner 读取；脚本执行要求内容与有效私钥齐备，软件入库/启用不需要任务私钥，原生协议的 `management` 公开 origin 配置保持独立。本版本按全新安装交付，安装清单只持有当前完整 schema。

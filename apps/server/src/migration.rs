@@ -143,29 +143,14 @@ async fn grant_local_consumer(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     name: &'static str,
 ) -> Result<()> {
-    let (role, domain, consumer) = match name {
-        "scope-group-changes-v1" => (
-            "mdm_scope_group_consumer",
-            rss_mdm_scope_service::group_changes::DOMAIN,
-            rss_mdm_scope_service::group_changes::CONSUMER,
-        ),
-        "asset-inputs-v1" => (
-            "mdm_asset_ingress_consumer",
-            crate::asset_inputs::DOMAIN,
-            crate::asset_inputs::CONSUMER,
-        ),
+    let role = match name {
+        "scope-group-changes-v1" => "mdm_scope_group_consumer",
+        "asset-inputs-v1" => "mdm_asset_ingress_consumer",
         _ => return Ok(()),
     };
-    rss_transactional_messaging_postgres::grant_local_projection(
-        tx,
-        role,
-        &rss_transactional_messaging::message::MessagingDomain::parse(domain)
-            .expect("constant domain"),
-        &rss_transactional_messaging::inbox::ConsumerGroup::parse(consumer)
-            .expect("constant consumer"),
-    )
-    .await
-    .map_err(|_| MigrationError::at(name, "local consumer grant"))
+    rss_transactional_messaging_postgres::grant_consumer(tx, role)
+        .await
+        .map_err(|_| MigrationError::at(name, "local consumer grant"))
 }
 
 /// The product receipt is immutable to runtime roles; it is not a live schema snapshot.
@@ -296,8 +281,6 @@ async fn verify_profiles(
             .execute(&mut *conn)
             .await?;
     }
-    // mdm_access deliberately has no role memberships. Its source-admission profile is
-    // checked by database::admission using an actual access-role connection at startup.
     Ok(())
 }
 async fn verify_installation(
@@ -329,6 +312,12 @@ async fn verify_installation(
                 "management tenant binding mismatch".into(),
             ));
         }
+        rss_audit_postgres::validate_structure(&mut tx)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "Audit installation structure rejected");
+                sqlx::Error::Protocol("Audit installation structure".into())
+            })?;
         verify_profiles(&mut tx, instance).await?;
         tx.rollback().await
     }

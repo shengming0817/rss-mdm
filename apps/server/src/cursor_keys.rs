@@ -1,7 +1,8 @@
 //! Host-owned shared cursor material, injected into business services.
 use crate::{Error, Failure};
 use rss_transactional_messaging_postgres::PgRuntime;
-pub(crate) const ACCESS_CONTRACT: &str = r#"{"tables":[],"functions":[],"external_relations":["public.mdm_cursor_keys"],"verified_schemas":[]}"#;
+pub(crate) const ACCESS_CONTRACT: &str =
+    r#"{"tables":[],"functions":[],"external_relations":["public.mdm_cursor_keys"]}"#;
 
 pub(crate) async fn verify(connection: &mut sqlx::PgConnection) -> Result<(), Error> {
     let valid: bool = sqlx::query_scalar(include_str!("cursor-keys-admission.sql"))

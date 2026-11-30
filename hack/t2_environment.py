@@ -86,7 +86,7 @@ def prepared(root, modules, binary, command, resources):
         values = {}
         try:
             for profile in profiles(modules):
-                if profile in ('installation', 'shared_telemetry'):
+                if profile in ('installation', 'installation_shared', 'installation_partial', 'shared_telemetry'):
                     # The installer owns cluster roles as well as databases; an already
                     # migrated shared foundation cannot prove a fresh installation.
                     fresh = Environment(root, group=profile.replace('_','-')+'-t2')

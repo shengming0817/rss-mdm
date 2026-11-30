@@ -23,8 +23,6 @@ pub(crate) struct Statements {
     pub relations: &'static str,
     pub delivery_admission: &'static str,
     pub authority_admission: &'static str,
-    pub update_columns: &'static str,
-    pub allowed_tables: &'static str,
     pub object_manifest: &'static str,
     pub access_contract: &'static str,
 }
@@ -82,19 +80,8 @@ WHERE p.oid IS NULL OR l.lanname<>e.language OR p.prorettype<>to_regtype(e.resul
  WHERE a.grantee=0 OR (a.grantee<>p.proowner AND (a.is_grantable OR a.privilege_type<>'EXECUTE' OR NOT pg_get_userbyid(a.grantee)=ANY(e.roles))))
 ORDER BY e.signature LIMIT 1
 "###),
-                update_columns: concat!("('", $bindings, r###"','execution_context'),
-('"###, $task_polls, r###"','cancellation_after'),
-('"###, $bindings, r###"','announcement'),
-('"###, $task_attempts, r###"','permit'),
-('"###, $task_polls, "','offer_after_at'),('", $task_polls, r###"','offer_after_id')
-"###),
-                allowed_tables: concat!("('", $task_attempts, r###"',true,true,false),
-('"###, $task_polls, r###"',true,true,false),
-('"###, $task_receipts, r###"',true,true,false),
-('"###, $bindings, r###"',true,false,false)
-"###),
                 object_manifest: concat!(r###"{"tables":[""###, $bindings, r###"",""###, $task_attempts, r###"",""###, $task_polls, r###"",""###, $task_receipts, r###""],"functions":[""###, $pending_task_signatures, r###""],"views":[]}"###),
-                access_contract: concat!(r###"{"tables":[{"###, $contract_table_23, r###","read_write":true,"updates":[],"delete_policy":null},{"###, $contract_table_24, r###","read_write":false,"updates":[],"delete_policy":null},{"###, $contract_table_25, r###","read_write":false,"updates":[],"delete_policy":null},{"###, $contract_table_26, r###","read_write":false,"updates":[],"delete_policy":null}],"functions":[{"name":""###, $pending_task_signatures, r###"","search_path":"search_path=pg_catalog"}],"external_relations":[],"verified_schemas":[]}"###),
+                access_contract: concat!(r###"{"tables":[{"###, $contract_table_23, r###","delete_policy":null},{"###, $contract_table_24, r###","delete_policy":null},{"###, $contract_table_25, r###","delete_policy":null},{"###, $contract_table_26, r###","delete_policy":null}],"functions":[{"name":""###, $pending_task_signatures, r###"","search_path":"search_path=pg_catalog"}],"external_relations":[]}"###),
             };
         }
     };

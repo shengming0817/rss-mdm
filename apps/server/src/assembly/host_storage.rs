@@ -1,34 +1,5 @@
-//! Exact union of privileges required by the shared host transaction role.
+//! Storage and tenant-isolation contracts for the host transaction.
 use rss_transactional_messaging_postgres::PgTransaction;
-fn contract() -> String {
-    let mut sql = include_str!("command-admission.sql").to_owned();
-    sql = sql.replace(
-        "{agent_update_columns}",
-        rss_mdm_agent_channel::update_columns_sql(rss_mdm_install_support::StorageProfile::Mdm),
-    );
-    sql = sql.replace(
-        "{agent_allowed_tables}",
-        rss_mdm_agent_channel::allowed_tables_sql(rss_mdm_install_support::StorageProfile::Mdm),
-    );
-    sql = sql.replace(
-        "{windows_update_columns}",
-        rss_mdm_windows_channel::UPDATE_COLUMNS,
-    );
-    sql = sql.replace(
-        "{windows_allowed_tables}",
-        rss_mdm_windows_channel::ALLOWED_TABLES,
-    );
-    sql = sql.replace(
-        "{apple_update_columns}",
-        rss_mdm_apple_channel::UPDATE_COLUMNS,
-    );
-    sql = sql.replace(
-        "{apple_allowed_tables}",
-        rss_mdm_apple_channel::ALLOWED_TABLES,
-    );
-    sql = sql.replace("{apple_read_columns}", rss_mdm_apple_channel::READ_COLUMNS);
-    sql
-}
 pub(super) async fn admit(
     tx: &mut PgTransaction<'_>,
 ) -> std::result::Result<(), rss_transactional_messaging_postgres::PgError> {
@@ -51,10 +22,9 @@ pub(super) async fn admit(
             rss_mdm_device_service::control::verify_authority(c)
                 .await
                 .inspect_err(|e| eprintln!("command authority admission: {e}"))?;
-            rss_mdm_authorization_service::verify_authority_for_host(
+            rss_mdm_authorization_service::verify_authority(
                 rss_mdm_install_support::StorageProfile::Mdm,
                 c,
-                &["da_access"],
             )
             .await
             .inspect_err(|e| eprintln!("command authorization admission: {e}"))?;
@@ -73,7 +43,7 @@ pub(super) async fn admit(
     let (allowed, rejected_sources) = tx
         .with_connection(|c| {
             Box::pin(async move {
-                sqlx::query_as::<_, (bool, Option<String>)>(sqlx::AssertSqlSafe(contract()))
+                sqlx::query_as::<_, (bool, Option<String>)>(include_str!("command-admission.sql"))
                     .fetch_one(c)
                     .await
                     .inspect_err(|e| eprintln!("command catalog admission: {e}"))
@@ -169,9 +139,7 @@ impl Storage {
                         })
                     })
                     .await?;
-                    admit(tx).await.map_err(|_| {
-                        PgError::from(sqlx::Error::Protocol("command admission".into()))
-                    })?;
+                    admit(tx).await?;
                     Ok(())
                 })
             })
@@ -263,16 +231,10 @@ pub async fn bind_command_in(
     )
     .map_err(|_| sqlx::Error::Protocol("command delivery budget".into()))?;
     let outbox = Arc::new(PgOutboxStore::new(runtime, domain, budget)?);
-    let callers = rss_device_command_postgres::CallerRoles::new(&[
-        "mdm_command_runtime",
-        "mdm_policy_runtime",
-    ])
-    .map_err(|_| PgError::from(sqlx::Error::Protocol("command caller declaration".into())))?;
     let store = rss_device_command_postgres::PgStore::new(
         tx,
         outbox.writer().clone(),
         clock,
-        &callers,
         supersede_batch,
     )
     .await?;
