@@ -299,7 +299,7 @@ pub enum TelemetryDelivery {
     Published,
     /// A destination outcome is uncertain.
     Unknown,
-    /// Current authorization prevents further delivery.
+    /// Delivery is blocked by a rejection or the end of automatic retries.
     Blocked,
 }
 

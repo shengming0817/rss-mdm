@@ -11,6 +11,7 @@ use rss_projection::{
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
+mod grouped;
 mod history;
 mod settlement;
 
@@ -63,14 +64,6 @@ async fn sealed(
 }
 impl Page {
     async fn prepare(h: &Harness, pool: &PgPool) -> Result<Self> {
-        let clock = rt::Clock::new(
-            crate::clock::monotonic(),
-            h.a.resources.config.inventory_runtime.compile()?,
-        );
-        let deadline = rss_request_context::Deadline::at(
-            rss_observation::Clock::now(&clock) + Duration::from_secs(90),
-        );
-        let observation = Arc::new(Store::new(pool.clone(), clock.clone(), deadline).await?);
         let mut reports = Vec::new();
         let mut stream = None;
         for (i, value) in [Some(true), None, Some(false), Some(true)]
@@ -85,7 +78,23 @@ impl Page {
             assert_eq!(authority.0, scope);
             reports.push(batch);
         }
-        let stream = stream.unwrap();
+        Self::from_reports(h, pool, stream.unwrap(), reports).await
+    }
+    async fn from_reports(
+        h: &Harness,
+        pool: &PgPool,
+        stream: Stream,
+        reports: Vec<rss_observation::Batch>,
+    ) -> Result<Self> {
+        let clock = rt::Clock::new(
+            crate::clock::monotonic(),
+            h.a.resources.config.inventory_runtime.compile()?,
+        );
+        let deadline = rss_request_context::Deadline::at(
+            rss_observation::Clock::now(&clock) + Duration::from_secs(90),
+        );
+        let observation = Arc::new(Store::new(pool.clone(), clock.clone(), deadline).await?);
+
         observation
             .activate(
                 &LifecycleGrant::verify(&stream, stream.0.clone())?,
@@ -190,6 +199,8 @@ async fn reset(h: &Harness) -> Result<i64> {
     Ok(revision)
 }
 
+// Count prepared top-level statements on this one connection. SQLx transaction control and
+// trigger-internal statements are outside this view. Writer XIDs establish the commit count.
 async fn counters(pool: &PgPool) -> Result<BTreeMap<&'static str, i64>> {
     let mut totals = BTreeMap::new();
     for (sql, n) in sqlx::query_as::<_, (String, i64)>(
@@ -198,11 +209,16 @@ async fn counters(pool: &PgPool) -> Result<BTreeMap<&'static str, i64>> {
     .fetch_all(pool)
     .await?
     {
+        if sql.starts_with("INSERT INTO mdm.inventory") {
+            *totals.entry("field_upsert").or_default() += n;
+        }
         let group = if sql.contains("rss_observation.journals") {
             "source"
         } else if sql.contains("rss_observation.batches") {
             "resolver"
-        } else if sql.contains("rss_projection.") {
+        } else if sql.contains("rss_projection.")
+            || sql.contains("current_setting('transaction_isolation')")
+        {
             "projection"
         } else if sql.contains("mdm.")
             || sql.contains("rss_transactional_messaging.check_execution()")

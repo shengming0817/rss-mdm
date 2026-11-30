@@ -2,12 +2,30 @@
 from contextlib import contextmanager
 import json
 import os
+import re
 import socket
 from pathlib import Path
 import time
 import uuid
 
 from dev_environment import Environment, private, run
+
+
+def verify_output(stderr):
+    """Correlate each formal relay attempt with the diagnostics emitted before its retry."""
+    from verification_result import require
+    windows = re.findall(r'^prepare_probe begin (admission|confirm) ([0-9a-f-]+)\n(.*?)'
+                         r'^prepare_probe end \1 \2$', stderr, re.MULTILINE | re.DOTALL)
+    admitted, uncertain = set(), set()
+    for stage, tenant, body in windows:
+        expected = dict(event='telemetry_publish_failure', stage=stage,
+                        reason='provider_rejected' if stage == 'admission' else 'transport_unavailable',
+                        ambiguous=stage == 'confirm')
+        events = [json.loads(line) for line in body.splitlines() if line.startswith('{')]
+        require(expected in events, f'missing {stage} relay observation for {tenant}')
+        (admitted if stage == 'admission' else uncertain).add(tenant)
+    require(len(windows) == 4 and len(admitted) == 3 and len(uncertain) == 1 and uncertain <= admitted,
+            'three installed PG providers and one lost acknowledgement must emit relay diagnostics')
 
 
 @contextmanager

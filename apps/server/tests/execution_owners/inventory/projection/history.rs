@@ -221,7 +221,7 @@ async fn baseline(
         last_report: last.id().as_str().into(),
     })
 }
-async fn released_page(h: &Harness, page: &Page) -> Result<()> {
+pub(super) async fn released_page(h: &Harness, page: &Page) -> Result<()> {
     let token = CancellationToken::new();
     let control = page.control(&token);
     let after = reset(h).await?;

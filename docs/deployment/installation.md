@@ -547,7 +547,7 @@ Native 保护轮换重加密运行凭据及 Apple 的 ADE、账户开通、设�
 
 ## 安装遥测存储
 
-PostgreSQL、Timescale shared 和 dedicated 资源的 `backend.prepare` 必填。`max_prepare_batches` 是每个物理 store 的并发批数（至少 1），`max_prepare_bytes` 是准备编码和 SQL 参数的总字节数（至少为所选候选的 `Limits::MIN_PREPARE_BYTES`，本候选 64 位环境为 17,813,504 字节）。标准安装为两个并发批次准备两倍最低字节。查询输出上限由 `limits.max_bytes` 单独控制。
+PostgreSQL、Timescale shared 和 dedicated 资源的 `backend.prepare` 必填。`max_prepare_batches` 是每个物理 store 的并发批数（至少 1），`max_prepare_bytes` 是准备编码和 SQL 参数的总字节数（至少为所选候选的 `Limits::MIN_PREPARE_BYTES`，本候选 64 位环境为 17,813,504 字节）。必填的 `max_prepare_waiters` 限制每个进程内已打开的 store 可排队的批次数，同一 store 的租户共享该额度。设为 0 时有容量即可写入，需要排队则立即拒绝；容量恢复后，投递器按原批次身份重试。标准安装允许两个并发批次、两个等待者，准备字节为最低值的两倍。查询输出上限由 `limits.max_bytes` 单独控制。
 
 遥测为显式可选配置。先以部署管理员执行 `prepare-telemetry --config /absolute/private-request.json`，再通过 `configure-host` 的 `telemetry` 变更启用。请求结构由 `installation::providers::telemetry::Request` 持有，运行结构由 `telemetry::Config` 持有；安装请求、操作 UUID、私有安装目录与回执一起保管。重复执行使用原请求，变更同一 UUID 的内容会冲突。
 

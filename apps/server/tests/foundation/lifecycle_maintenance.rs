@@ -125,6 +125,7 @@ impl Gateway {
     }
 }
 pub(super) struct Running {
+    pub(super) stores: crate::telemetry::InstalledStores,
     pub(super) admission: Arc<std::sync::OnceLock<rss_runtime::AdmissionGate>>,
     pub(super) telemetry: Arc<std::sync::OnceLock<Arc<rss_mdm_telemetry_service::Service>>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -146,24 +147,29 @@ impl Running {
         let config: crate::config::Config = serde_json::from_value(runtime.clone())?;
         let address = config.listen;
         let (stop, stopped) = tokio::sync::oneshot::channel();
+        let stores = crate::telemetry::InstalledStores::default();
         let telemetry = Arc::new(std::sync::OnceLock::new());
         let admission = Arc::new(std::sync::OnceLock::new());
         let task = tokio::spawn(crate::lifecycle::INSTALLED_ADMISSION.scope(
             admission.clone(),
             crate::telemetry::INSTALLED_SERVICE.scope(
                 telemetry.clone(),
-                Box::pin(crate::serve(
-                    config,
-                    async move {
-                        stopped
-                            .await
-                            .map_err(|_| std::io::Error::other("test shutdown"))
-                    },
-                    Arc::new(crate::Monotonic(std::time::Instant::now)),
-                )),
+                crate::telemetry::INSTALLED_STORES.scope(
+                    stores.clone(),
+                    Box::pin(crate::serve(
+                        config,
+                        async move {
+                            stopped
+                                .await
+                                .map_err(|_| std::io::Error::other("test shutdown"))
+                        },
+                        Arc::new(crate::Monotonic(std::time::Instant::now)),
+                    )),
+                ),
             ),
         ));
         let mut running = Self {
+            stores,
             admission,
             telemetry,
             stop: Some(stop),

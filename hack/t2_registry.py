@@ -308,7 +308,7 @@ MODULES = {
                 'crates/inventory-postgres/migrations/install.sql',
                 'apps/server/tests/foundation/recovery.rs')),
     'telemetry.shared_installation': dict(
-        prefix='foundation_t2::shared_telemetry_on_a_running_installation', profiles=('shared_telemetry',),
+        prefix='foundation_t2::shared_telemetry_on_a_running_installation', output_verifier='t2_telemetry', profiles=('shared_telemetry',),
         inputs=('crates/work-page/*', 'apps/server/tests/foundation/mod.rs','apps/server/tests/foundation/lifecycle*.rs',
                 'apps/server/tests/support/authority*.rs','apps/server/tests/task_trust/support.rs',
                 'apps/server/src/installation/*','apps/server/src/telemetry.rs','crates/telemetry-service/*',

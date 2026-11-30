@@ -20,7 +20,7 @@
         },
         {
           "const": "blocked",
-          "description": "Current authorization prevents further delivery.",
+          "description": "Delivery is blocked by a rejection or the end of automatic retries.",
           "type": "string"
         }
       ]
