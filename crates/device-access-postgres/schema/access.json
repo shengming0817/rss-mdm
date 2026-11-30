@@ -3,245 +3,122 @@
     {
       "schema": "rss_da",
       "table": "account_events",
-      "read_write": true,
-      "read_only": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "access_runs",
-      "read_write": false,
-      "read_only": true,
-      "updates": ["state","result","da_journal"],
       "update_policy": "da_targetisnotnull",
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "agent_delivery",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "agent_installation",
-        "agent_device",
-        "enabled",
-        "revision"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "bindings",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "account",
-        "document",
-        "generation",
-        "instance",
-        "principal",
-        "revision",
-        "state"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "brokers",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "document",
-        "expires_at",
-        "phase",
-        "sealed"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "ceremonies",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "consumed"
-      ],
       "delete_policy": "expires_at<clock_timestamp"
     },
     {
       "schema": "rss_da",
       "table": "deployment_evidence",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "document",
-        "fingerprint",
-        "mandatory",
-        "payload",
-        "received_at",
-        "sequence",
-        "signature"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "lifecycles",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "operations",
-      "read_write": true,
-      "read_only": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "psso_challenges",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "consumed"
-      ],
       "delete_policy": "tenant"
     },
     {
       "schema": "rss_da",
       "table": "psso_password_attempts",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "state"
-      ],
       "delete_policy": "expires_at<floorextractepochfromclock_timestamp::bigint-86400"
     },
     {
       "schema": "rss_da",
       "table": "psso_password_providers",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "fingerprint",
-        "revision"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "psso_sources",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "document",
-        "parent",
-        "revoked",
-        "signing_kid",
-        "version"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "psso_tokens",
-      "read_write": true,
-      "read_only": false,
-      "updates": [],
       "delete_policy": "tenant"
     },
     {
       "schema": "rss_da",
       "table": "relying_parties",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "report_budget",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "bytes",
-        "minute",
-        "reports"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "report_heads",
-      "read_write": true,
-      "read_only": false,
-      "updates": [
-        "document",
-        "integrity",
-        "registration_epoch",
-        "stream_revision",
-        "receipt"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "report_history",
-      "read_write": true,
-      "read_only": false,
-      "updates": [],
       "delete_policy": "notdelivery_pending"
     },
     {
       "schema": "rss_da",
       "table": "results",
-      "read_write": true,
-      "read_only": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "subject_denials",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "subject_owners",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "subject_versions",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "subjects",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "windows_sources",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     }
   ],
@@ -291,6 +168,5 @@
       "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],
-  "external_relations": [],
-  "verified_schemas": []
+  "external_relations": []
 }

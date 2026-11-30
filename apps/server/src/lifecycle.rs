@@ -549,7 +549,7 @@ clock: Arc::new(crate::lifecycle::RuntimeTimer),
                         let scope_delivery = crate::local_delivery::Delivery::open(
                             &compiled.config, commands.discovery_pool.clone(),protection.clone(), scope_group_health.clone(),
                             crate::local_delivery::Lane { database: &compiled.config.scope_group_database,
-                                role: "mdm_scope_group_consumer", domain: rss_mdm_scope_service::group_changes::DOMAIN,
+                                domain: rss_mdm_scope_service::group_changes::DOMAIN,
                                 consumer: rss_mdm_scope_service::group_changes::CONSUMER, name: "scope-group-delivery",scopes:"SELECT * FROM mdm_group.delivery_scopes($1,$2)" },
                             |runtime, binding, messaging| (rss_mdm_scope_service::group_changes::Receiver::new(
                                 rss_mdm_install_support::StorageProfile::Mdm, runtime, messaging),
@@ -559,7 +559,7 @@ clock: Arc::new(crate::lifecycle::RuntimeTimer),
                         let asset_delivery = crate::local_delivery::Delivery::open(
                             &compiled.config, commands.discovery_pool.clone(),protection.clone(), asset_input_health.clone(),
                             crate::local_delivery::Lane { database: &compiled.config.asset_input_database,
-                                role: "mdm_asset_ingress_consumer", domain: crate::asset_inputs::DOMAIN,
+                                domain: crate::asset_inputs::DOMAIN,
                                 consumer: crate::asset_inputs::CONSUMER, name: "asset-input-delivery",scopes:"SELECT * FROM mdm_devices.asset_delivery_scopes($1,$2)" },
                             |_, binding, messaging| (crate::asset_inputs::Receiver { messaging }, crate::asset_inputs::Validator { storage:binding.storage() }),
                         ).await.map_err(|e| ProcessError::at("startup.asset_input_delivery", e))?;

@@ -3,37 +3,26 @@
     {
       "schema": "mdm_script",
       "table": "runs",
-      "read_write": false,
-      "updates": [],
-      "delete_policy": null,
-      "read_only": true
+      "delete_policy": null
     },
     {
       "schema": "mdm_script",
       "table": "receipts",
-      "read_write": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_script",
       "table": "output_chunks",
-      "read_write": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_script",
       "table": "agent_admission",
-      "read_write": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_script",
       "table": "policy_recovery",
-      "read_write": false,
-      "updates": [],
       "delete_policy": null
     }
   ],
@@ -55,6 +44,5 @@
       "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],
-  "external_relations": [],
-  "verified_schemas": []
+  "external_relations": []
 }

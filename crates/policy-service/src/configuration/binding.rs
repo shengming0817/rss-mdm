@@ -51,13 +51,7 @@ impl Transactions {
                         .with_connection(|c| {
                             Box::pin(async move {
                                 super::verify_authority(c).await?;
-                                let policy: bool =
-                                    sqlx::query_scalar("SELECT current_user='mdm_policy_runtime'")
-                                        .fetch_one(&mut *c)
-                                        .await?;
-                                if policy {
-                                    super::source_changes::verify_storage(c).await?;
-                                }
+                                super::source_changes::verify_storage(c).await?;
                                 sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
                                     .fetch_one(c)
                                     .await

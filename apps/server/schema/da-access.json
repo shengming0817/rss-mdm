@@ -38,8 +38,5 @@
     "mdm_access.user_groups",
     "mdm_access.api_keys",
     "mdm_access.api_network_policy"
-  ],
-  "verified_schemas": [
-    "identity_authority"
   ]
 }

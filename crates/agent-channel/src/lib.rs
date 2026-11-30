@@ -651,16 +651,6 @@ impl contract::BodyDecoder for ReportDecoder {
     }
 }
 
-/// This owner's exact privileges in the shared host transaction role.
-pub const fn update_columns_sql(profile: rss_mdm_install_support::StorageProfile) -> &'static str {
-    storage_profile::sql(profile).update_columns
-}
-
-/// This owner's exact privileges in the shared host transaction role.
-pub const fn allowed_tables_sql(profile: rss_mdm_install_support::StorageProfile) -> &'static str {
-    storage_profile::sql(profile).allowed_tables
-}
-
 /// Structural contract for this owner's durable delivery facts; App verifies the complete role.
 pub async fn verify_delivery(
     profile: rss_mdm_install_support::StorageProfile,

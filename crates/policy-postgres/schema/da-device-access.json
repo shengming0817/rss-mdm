@@ -3,23 +3,11 @@
     {
       "schema": "rss_da",
       "table": "policies",
-      "read_write": true,
-      "updates": [
-        "revision",
-        "current_version",
-        "version_number",
-        "state",
-        "definition",
-        "author",
-        "updated_at"
-      ],
       "delete_policy": null
     },
     {
       "schema": "rss_da",
       "table": "policy_versions",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     }
   ],
@@ -46,6 +34,5 @@
     "rss_da.policy_schedule_scan",
     "rss_da.policy_event_batches",
     "rss_da.policy_event_members"
-  ],
-  "verified_schemas": []
+  ]
 }

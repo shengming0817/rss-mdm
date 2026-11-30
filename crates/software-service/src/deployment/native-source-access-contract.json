@@ -12,6 +12,5 @@
     "mdm_resource.immutable",
     "mdm_software.sources",
     "mdm_software.versions"
-  ],
-  "verified_schemas": []
+  ]
 }

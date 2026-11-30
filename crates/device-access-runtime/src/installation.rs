@@ -371,7 +371,7 @@ pub async fn verify_standalone_access(
 /// Effective contracts for a standalone DA business login.
 pub fn standalone_access_contracts(ledger: bool) -> Vec<&'static str> {
     let mut contracts = access_contracts();
-    contracts.push(r#"{"tables":[],"functions":[{"name":"rss_da.reclaim_report_page","search_path":"search_path=pg_catalog, pg_temp","security_definer":true}],"external_relations":["public.da_restore_operation"],"verified_schemas":[]}"#);
+    contracts.push(r#"{"tables":[],"functions":[{"name":"rss_da.reclaim_report_page","search_path":"search_path=pg_catalog, pg_temp","security_definer":true}],"external_relations":["public.da_restore_operation"]}"#);
     if ledger {
         contracts.push(rss_mdm_audit_integration::LEDGER_ACCESS_CONTRACT);
     }

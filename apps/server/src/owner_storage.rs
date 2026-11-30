@@ -41,21 +41,18 @@ pub(crate) struct Databases {
 }
 impl Databases {
     pub(crate) fn validate(&self, base: &crate::config::Database) -> Result<(), Error> {
-        for (database, role) in [
-            (&self.inventory, "mdm_inventory_runtime"),
-            (&self.scope, "mdm_scope_runtime"),
-            (&self.policy, "mdm_policy_runtime"),
-            (&self.resource, "mdm_resource_runtime"),
-            (&self.software, "mdm_software_runtime"),
-            (&self.content, "mdm_content_runtime"),
-            (&self.telemetry, "mdm_telemetry_runtime"),
-            (&self.scheduler, "mdm_scheduler_runtime"),
-            (&self.wns, "mdm_wns_runtime"),
+        for database in [
+            &self.inventory,
+            &self.scope,
+            &self.policy,
+            &self.resource,
+            &self.software,
+            &self.content,
+            &self.telemetry,
+            &self.scheduler,
+            &self.wns,
         ] {
-            if database.user != role
-                || database.host != base.host
-                || database.port != base.port
-                || database.name != base.name
+            if !database.same_database(base)
             {
                 return Err(Error::Configuration(ConfigIssue::BusinessDatabase));
             }
@@ -100,36 +97,6 @@ impl OwnerRuntime {
                 .on_runtime(runtime.clone(), binding, &budget.control())
                 .await?,
         );
-        runtime
-            .local_tx(binding, crate::identity::deadline(), |tx| {
-                Box::pin(async move {
-                    tx.with_connection(|c| {
-                        Box::pin(async move {
-                            if !sqlx::query_scalar::<_, bool>(include_str!(
-                                "../schema/installation-reader-admission.sql"
-                            ))
-                            .fetch_one(c)
-                            .await?
-                            {
-                                return Err(sqlx::Error::Protocol(
-                                    "installation reader admission rejected".into(),
-                                ));
-                            }
-                            Ok(())
-                        })
-                    })
-                    .await
-                })
-            })
-            .await
-            .fold(
-                Ok,
-                |_| Err(Error::Unavailable(Failure::AccessAdmission)),
-                |_| Err(Error::Unavailable(Failure::AccessAdmission)),
-                |_| Err(Error::RollbackFailed),
-                |_| Err(Error::CommitUnknown),
-                |_| Err(Error::Unavailable(Failure::AccessAdmission)),
-            )?;
         Ok(Self { runtime, audit })
     }
 }

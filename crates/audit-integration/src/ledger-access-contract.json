@@ -13,6 +13,5 @@
   "external_relations": [
     "rss_ledger.heads",
     "rss_ledger.entries"
-  ],
-  "verified_schemas": []
+  ]
 }

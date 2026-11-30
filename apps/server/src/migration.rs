@@ -314,6 +314,10 @@ async fn verify_installation(
                 "management tenant binding mismatch".into(),
             ));
         }
+        rss_audit_postgres::validate_structure(&mut tx).await.map_err(|error| {
+            tracing::error!(%error, "Audit installation structure rejected");
+            sqlx::Error::Protocol("Audit installation structure".into())
+        })?;
         verify_profiles(&mut tx, instance).await?;
         tx.rollback().await
     }

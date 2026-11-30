@@ -65,7 +65,7 @@ pub(crate) async fn verify_sources(tx: &mut PgTransaction<'_>) -> Result<(), PgE
     let accepted = tx
         .with_connection(|c| {
             Box::pin(async move {
-                sqlx::query_scalar::<_, bool>(include_str!("source-admission.sql"))
+                sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
                     .fetch_one(c)
                     .await
             })

@@ -3,241 +3,133 @@
     {
       "schema": "mdm_access",
       "table": "enrollment_certificates",
-      "read_write": true,
-      "updates": [
-        "server_nonce"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_access",
       "table": "enrollment_intents",
-      "read_write": true,
-      "updates": [
-        "signing_attempt",
-        "profile",
-        "issuer"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_access",
       "table": "management_messages",
-      "read_write": true,
-      "updates": [],
       "delete_policy": "existsselect1frommdm_access.management_sessionsswheres.tenant_id=management_messages.tenant_idands.device=management_messages.deviceands.protocol_epoch=management_messages.protocol_epochands.session_id=management_messages.session_idands.expires_at<clock_timestamp"
     },
     {
       "schema": "mdm_access",
       "table": "management_sessions",
-      "read_write": true,
-      "updates": [
-        "state",
-        "last_message",
-        "nonce",
-        "client_authenticated",
-        "run_id"
-      ],
       "delete_policy": "expires_at<clock_timestamp"
     },
     {
       "schema": "mdm_windows",
       "table": "collections",
-      "read_write": true,
-      "updates": [
-        "channel_state",
-        "template_state"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "renewals",
-      "read_write": true,
-      "updates": [
-        "activated_at"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "push_channels",
-      "read_write": true,
-      "updates": [
-        "revision",
-        "configuration",
-        "uri",
-        "digest",
-        "attempt_until",
-        "next_push",
-        "lease_id",
-        "lease_until",
-        "settled_id",
-        "material_revision",
-        "failures",
-        "status",
-        "outcome"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "push_queries",
-      "read_write": true,
-      "updates": [],
       "delete_policy": "existsselect1frommdm_access.management_sessionsswheres.tenant_id=push_queries.tenant_idands.device=push_queries.deviceands.protocol_epoch=push_queries.protocol_epochands.session_id=push_queries.session::textands.expires_at<clock_timestamp"
     },
     {
       "schema": "mdm_windows",
       "table": "unenrollment_receipts",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "linked_enrollments",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "renewal_intents",
-      "read_write": true,
-      "updates": [
-        "signing_attempt",
-        "profile"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "trust_deliveries",
-      "read_write": true,
-      "updates": [
-        "results",
-        "confirmed"
-      ],
       "delete_policy": "existsselect1frommdm_access.management_sessionsswheres.tenant_id=trust_deliveries.tenant_idands.device=trust_deliveries.deviceands.protocol_epoch=trust_deliveries.protocol_epochands.session_id=trust_deliveries.session::textands.expires_at<clock_timestamp"
     },
     {
       "schema": "mdm_windows",
       "table": "entra_consents",
-      "read_write": true,
-      "updates": [
-        "request_id",
-        "request_digest"
-      ],
       "delete_policy": "expires_at<clock_timestamp"
     },
     {
       "schema": "mdm_windows",
       "table": "entra_admissions",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "entra_web_flows",
-      "read_write": true,
-      "updates": [
-        "accepted"
-      ],
       "delete_policy": "expires_at<clock_timestamp"
     },
     {
       "schema": "mdm_wns",
       "table": "provider_throttles",
-      "read_write": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_wns",
       "table": "heads",
-      "read_write": true,
-      "updates": [
-        "revision"
-      ],
       "delete_policy": null,
       "insert_policy": "current_user::text='mdm_owner'::textorrevision=0anddesired_revisionisnull"
     },
     {
       "schema": "mdm_wns",
       "table": "versions",
-      "read_write": true,
-      "updates": [
-        "revoked"
-      ],
       "delete_policy": null,
       "insert_policy": "current_user::text='mdm_owner'::textorqualified_atisnullandattempted_atisnullandfailure_reasonisnullandnotselectedandnotrevoked"
     },
     {
       "schema": "mdm_wns",
       "table": "revocations",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "attempts",
-      "read_write": false,
-      "updates": [],
-      "delete_policy": null,
-      "read_only": true
+      "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "attempt_items",
-      "read_write": false,
-      "updates": [],
-      "delete_policy": null,
-      "read_only": true
+      "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "attempt_frames",
-      "read_write": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "capabilities",
-      "read_write": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "capability_queries",
-      "read_write": false,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "native_commands",
-      "read_write": false,
-      "read_only": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_windows",
       "table": "enrollment_configuration",
-      "read_write": true,
-      "updates": [
-        "provider_id",
-        "poll",
-        "lifetime",
-        "entra_provider",
-        "entra_token",
-        "entra_callbacks"
-      ],
       "delete_policy": null
     }
   ],
@@ -266,6 +158,5 @@
       "search_path": "search_path=pg_catalog"
     }
   ],
-  "external_relations": [],
-  "verified_schemas": []
+  "external_relations": []
 }

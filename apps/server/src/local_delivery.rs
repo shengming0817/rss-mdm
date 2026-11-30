@@ -38,7 +38,6 @@ impl Health {
 }
 pub(crate) struct Lane<'a> {
     pub database: &'a crate::config::Database,
-    pub role: &'static str,
     pub domain: &'static str,
     pub consumer: &'static str,
     pub name: &'static str,
@@ -88,9 +87,6 @@ where
     ) -> futures::future::BoxFuture<'a, Result<Arc<Self>, Error>> {
         Box::pin(async move {
             let db = lane.database;
-            if db.user != lane.role {
-                return Err(Error::Malformed);
-            }
             let binding = config.management_binding()?;
             let pg = PgConfig::new(
                 &db.host,

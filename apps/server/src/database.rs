@@ -127,7 +127,9 @@ impl Database {
 }
 
 pub(crate) fn db(error: sqlx::Error) -> Error {
-    let _ = error;
+    if let Some(code) = error.as_database_error().and_then(|cause| cause.code()) {
+        tracing::warn!(sqlstate = %code, "MDM database operation failed");
+    }
     Error::Unavailable(Failure::Database)
 }
 
@@ -148,7 +150,7 @@ fn access_contracts(audit: &crate::config::AuditConfig) -> Vec<&'static str> {
         rss_mdm_registration_service::ACCESS_CONTRACT,
         rss_mdm_software_service::agent_packages::ACCESS_CONTRACT,
         rss_mdm_software_service::source_snapshots::ACCESS_CONTRACT,
-        r#"{"tables":[],"functions":[],"external_relations":["mdm_initialization.baselines"],"verified_schemas":[]}"#,
+        r#"{"tables":[],"functions":[],"external_relations":["mdm_initialization.baselines"]}"#,
         rss_mdm_device_service::control::ACCESS_CONTRACT,
         rss_mdm_software_service::deployment::ACCESS_CONTRACT,
         rss_mdm_registration_service::enrollment::tasks::ACCESS_CONTRACT,
@@ -190,10 +192,10 @@ async fn verify_runtime_storage(connection: &mut sqlx::PgConnection) -> Result<(
     crate::migration::verify_runtime_installation(connection)
         .await
         .map_err(storage_admission_error)?;
-    rss_mdm_authorization_service::verify_authority_for_host(
+    rss_mdm_authorization_service::verify_authority(
         rss_mdm_install_support::StorageProfile::Mdm,
         connection,
-        &["da_access"],
+
     )
     .await
     .map_err(storage_admission_error)?;

@@ -43,10 +43,10 @@ impl Service {
             eprintln!("tenant administration admission rejected: {stage}");
             Error::Configuration(ConfigIssue::IdentityConfiguration)
         };
-        if options.registry_database.user != "mdm_tenant_registry"
-            || options.provisioning_database.user != "mdm_identity_provisioning"
+        if !options.registry_database.same_database(&config.access_database)
+            || !options.provisioning_database.same_database(&config.access_database)
         {
-            return Err(invalid("configuration"));
+            return Err(invalid("database coordinates"));
         }
         let key = config::read(&options.fingerprint_key_file, 128, true)?;
         if key.len() != 32 {
@@ -97,15 +97,10 @@ impl Service {
             let mut connection = pool.acquire().await.map_err(|_| invalid("registry acquire"))?;
             migration::verify_current_manifest(&mut connection).await.map_err(|_| invalid("manifest"))?;
             migration::verify_identity(&mut connection, &installation).await.map_err(|_| invalid("installation"))?;
-            let safe: bool = sqlx::query_scalar("SELECT current_user=session_user AND current_user='mdm_tenant_registry' AND NOT rolsuper AND NOT rolbypassrls AND NOT rolcreaterole AND NOT rolcreatedb AND NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid) AND has_function_privilege(current_user,'public.create_new_tenant(uuid,bigint,text,text)','EXECUTE') AND (SELECT count(*)=2 AND bool_and(NOT has_function_privilege(current_user,p.oid,'EXECUTE')) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE (n.nspname,p.proname) IN (('mdm','seed_tenant_catalog'),('mdm_access','seed_tenant_settings'))) FROM pg_roles WHERE rolname=current_user")
-                .fetch_one(&mut *connection).await.map_err(|_| invalid("role query"))?;
-            if !safe { return Err(invalid("registry role")); }
-            let bounded: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND c.relkind IN ('r','p','v','m','f') AND n.nspname||'.'||c.relname NOT IN ('public.mdm_tenants','public.mdm_tenant_operations') AND (has_table_privilege(current_user,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(current_user,c.oid,'INSERT,UPDATE,REFERENCES')))")
-                .fetch_one(&mut *connection).await.map_err(|_| invalid("capabilities query"))?;
             let body = include_str!("../../../schema/tenant-administration.sql").split("$create$").nth(1).expect("create function body");
             let exact: bool = sqlx::query_scalar("SELECT count(*)=1 AND coalesce(bool_and(p.prosecdef AND p.proowner='mdm_owner'::regrole AND p.prosrc=$1 AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp'] AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 OR a.is_grantable OR pg_get_userbyid(a.grantee) NOT IN ('mdm_owner','mdm_tenant_registry'))),false) FROM pg_proc p WHERE p.oid='public.create_new_tenant(uuid,bigint,text,text)'::regprocedure")
                 .bind(body).fetch_one(&mut *connection).await.map_err(|_| invalid("creation function query"))?;
-            if !bounded || !exact { return Err(invalid("registry capabilities")); }
+            if !exact { return Err(invalid("registry capabilities")); }
             drop(connection);
             let budget = AuditBudget::new(Duration::from_secs(5));
             let audit = AuditStore::new(pool.clone(), config.audit.integrity()?, source_runtime.clone(), installation.execution(management, rss_mdm_authorization_service::tenancy::MANAGEMENT_EPOCH).map_err(|_| invalid("execution"))?, &budget.control()).await.map_err(|_| invalid("audit"))?;

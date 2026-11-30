@@ -64,7 +64,6 @@ pub enum ConfigIssue {
     BusinessDatabase,
     Publication,
     Listen,
-    AccessDatabase,
     RuntimeDatabase,
     DatabaseAddress,
     DatabasePassword,

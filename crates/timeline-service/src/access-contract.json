@@ -3,24 +3,16 @@
     {
       "schema": "mdm_timeline",
       "table": "facts",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     },
     {
       "schema": "mdm_timeline",
       "table": "activity_streams",
-      "read_write": true,
-      "updates": [
-        "revision"
-      ],
       "delete_policy": null
     },
     {
       "schema": "mdm_timeline",
       "table": "activity_entries",
-      "read_write": true,
-      "updates": [],
       "delete_policy": null
     }
   ],
@@ -45,6 +37,5 @@
     "mdm_recovery_tasks.requests",
     "rss_da.access_runs",
     "rss_da.credential_runs"
-  ],
-  "verified_schemas": []
+  ]
 }

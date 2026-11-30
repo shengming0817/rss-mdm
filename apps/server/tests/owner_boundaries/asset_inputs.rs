@@ -326,7 +326,6 @@ async fn projection_lanes(
         Arc::default(),
         local_delivery::Lane {
             database: &config.asset_input_database,
-            role: "mdm_asset_ingress_consumer",
             domain: asset_inputs::DOMAIN,
             consumer: asset_inputs::CONSUMER,
             name: "asset-input-test",
@@ -349,7 +348,6 @@ async fn projection_lanes(
         Arc::default(),
         local_delivery::Lane {
             database: &config.scope_group_database,
-            role: "mdm_scope_group_consumer",
             domain: rss_mdm_scope_service::group_changes::DOMAIN,
             consumer: rss_mdm_scope_service::group_changes::CONSUMER,
             name: "group-input-test",

@@ -4,6 +4,5 @@
   "external_relations": [
     "rss_da.installation_binding", "rss_da.installation_units", "rss_da.authorization_installation",
     "mdm.asset_epochs", "mdm.asset_changes", "mdm.inventory_history", "mdm.inventory"
-  ],
-  "verified_schemas": ["identity_authority"]
+  ]
 }
