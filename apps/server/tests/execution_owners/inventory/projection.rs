@@ -199,6 +199,8 @@ async fn reset(h: &Harness) -> Result<i64> {
     Ok(revision)
 }
 
+// Count prepared top-level statements on this one connection. SQLx transaction control and
+// trigger-internal statements are outside this view. Writer XIDs establish the commit count.
 async fn counters(pool: &PgPool) -> Result<BTreeMap<&'static str, i64>> {
     let mut totals = BTreeMap::new();
     for (sql, n) in sqlx::query_as::<_, (String, i64)>(
@@ -214,7 +216,9 @@ async fn counters(pool: &PgPool) -> Result<BTreeMap<&'static str, i64>> {
             "source"
         } else if sql.contains("rss_observation.batches") {
             "resolver"
-        } else if sql.contains("rss_projection.") {
+        } else if sql.contains("rss_projection.")
+            || sql.contains("current_setting('transaction_isolation')")
+        {
             "projection"
         } else if sql.contains("mdm.")
             || sql.contains("rss_transactional_messaging.check_execution()")

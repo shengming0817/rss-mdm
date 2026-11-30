@@ -718,6 +718,16 @@ pub(super) async fn exercise(
     let config_request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":dedicated["configuration"]}});
     configure::run(serde_json::from_value(config_request)?).await?;
     runtime = maintenance::desired(root, first.host_id)?;
+    let mut plain_request: Value = serde_json::from_slice(&std::fs::read(
+        root.join("installation/telemetry-request.json"),
+    )?)?;
+    let default_pg = &mut plain_request["configuration"];
+    default_pg["backend"]["prepare"]["max_prepare_batches"] = json!(1);
+    default_pg["backend"]["prepare"]["max_prepare_waiters"] = json!(0);
+    default_pg["connections"] = json!(3);
+    let config_request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":default_pg}});
+    configure::run(serde_json::from_value(config_request)?).await?;
+    runtime = maintenance::desired(root, first.host_id)?;
     let running = Box::pin(maintenance::Running::open(&runtime)).await?;
     runtime_files::observe_installation(serde_json::from_value(source.clone())?).await?;
     attach(
@@ -745,6 +755,15 @@ pub(super) async fn exercise(
         .max_connections(2)
         .connect_with(primary.options()?)
         .await?;
+    Box::pin(preparation::exercise(
+        &running,
+        &pg_data,
+        plain,
+        &plain_request,
+        &admin,
+        false,
+    ))
+    .await?;
     Box::pin(preparation::exercise(
         &running,
         &data,

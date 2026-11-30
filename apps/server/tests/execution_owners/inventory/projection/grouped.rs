@@ -11,6 +11,9 @@ struct Load {
 }
 
 impl Load {
+    fn large_field(self, index: usize) -> bool {
+        self.text > 65536 && index == 1
+    }
     fn definition(self) -> Result<inv::CollectionDefinition> {
         let fields = (0..self.fields)
             .map(|i| {
@@ -20,9 +23,18 @@ impl Load {
                         max_items: 8,
                     }
                 } else {
-                    inv::ValueType::String {
+                    let string = inv::ValueType::String {
                         max_length: 65536,
                         allow_empty: false,
+                    };
+                    if self.large_field(i) {
+                        inv::ValueType::Object {
+                            properties: (0..self.text / 65536)
+                                .map(|n| (format!("p{n}"), string.clone()))
+                                .collect(),
+                        }
+                    } else {
+                        string
                     }
                 };
                 Ok(inv::CollectionField {
@@ -70,8 +82,14 @@ impl Load {
                     } else {
                         0
                     })])
+                } else if self.large_field(i) {
+                    inv::Scalar::Object(
+                        (0..self.text / 65536)
+                            .map(|n| (format!("p{n}"), inv::Scalar::String("m".repeat(65536))))
+                            .collect(),
+                    )
                 } else {
-                    inv::Scalar::String("m".repeat(self.text))
+                    inv::Scalar::String("m".repeat(if self.text > 65536 { 1 } else { self.text }))
                 };
                 let value = match (partial, report, i) {
                     (true, 2, 4) => inv::CollectedValue::Unknown {
@@ -188,6 +206,7 @@ async fn field_group_cost() -> Result<()> {
         (16, 8, 1, 1),
         (129, 0, 1, 2),
         (17, 0, 65536, 2),
+        (4, 0, 17 * 65536, 3),
     ] {
         let load = Load {
             fields,
@@ -260,13 +279,48 @@ async fn grouped_page_reclaim() -> Result<()> {
         &h,
         &pool,
         Load {
-            fields: 8,
+            fields: 129,
             arrays: 2,
             text: 1,
         },
         true,
     )
     .await?;
+    let token = CancellationToken::new();
+    let control = page.control(&token);
+    let store = rss_projection_postgres::PgStore::new(pool.clone(), &control).await?;
+    let worker = page
+        .worker(&h, &store, GenerationStart::beginning(), &control)
+        .await?;
+    // A sequence keeps evidence across rollback, only after the first group and its array writes.
+    let name = format!("t2_group_abort_{}", Uuid::new_v4().simple());
+    let tenant = h.c.tenant.to_string();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SEQUENCE public.{name};
+        CREATE FUNCTION public.{name}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$BEGIN
+        IF (SELECT count(*) FROM mdm.inventory WHERE tenant_id=NEW.tenant_id)=128
+            AND (SELECT count(*) FROM mdm.array_items WHERE tenant_id=NEW.tenant_id)=2 THEN
+            PERFORM nextval('public.{name}'); END IF;
+        RAISE EXCEPTION 'second field group interrupted'; END$$;
+        CREATE TRIGGER {name} BEFORE INSERT ON mdm.inventory FOR EACH ROW
+        WHEN (NEW.tenant_id='{tenant}' AND NEW.field='custom.group.f0128') EXECUTE FUNCTION public.{name}()")))
+        .execute(&h.c.operator).await?;
+    assert!(
+        rss_projection::run_batched(&*page.source, &worker, &control, limit()?)
+            .await
+            .into_result()
+            .is_err()
+    );
+    let witnessed: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT is_called FROM public.{name}"
+    )))
+    .fetch_one(&h.c.operator)
+    .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TRIGGER {name} ON mdm.inventory; DROP FUNCTION public.{name}(); DROP SEQUENCE public.{name}")))
+        .execute(&h.c.operator).await?;
+    assert!(witnessed);
+    assert_eq!(progress(&h.c).await?, (None, 0, 0));
+    let before:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm.array_versions WHERE tenant_id=$1::uuid),(SELECT count(*) FROM mdm.array_items WHERE tenant_id=$1::uuid),(SELECT count(*) FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND kind='inventory'),(SELECT count(*) FROM mdm.inventory_history WHERE tenant_id=$1::uuid)").bind(&tenant).fetch_one(&h.c.operator).await?;
+    assert_eq!(before, (0, 0, 0, 0));
     history::released_page(&h, &page).await?;
     let residues:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm.array_versions WHERE tenant_id=$1::uuid),(SELECT count(*) FROM mdm.array_items WHERE tenant_id=$1::uuid),(SELECT count(*) FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND kind='inventory'),(SELECT count(*) FROM mdm.inventory_history WHERE tenant_id=$1::uuid)").bind(h.c.tenant.to_string()).fetch_one(&h.c.operator).await?;
     assert_eq!(residues, (0, 0, 0, 0));

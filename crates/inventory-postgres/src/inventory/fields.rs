@@ -9,6 +9,7 @@ use sqlx::{PgConnection, postgres::PgBindIterExt};
 use std::collections::HashSet;
 
 const ROWS: usize = 128;
+// Ordinary groups share this budget. A validated scalar exceeding it occupies one statement.
 const BYTES: usize = 1024 * 1024;
 
 pub(super) struct Report {

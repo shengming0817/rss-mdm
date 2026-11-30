@@ -109,8 +109,10 @@ pub(super) async fn exercise(
         if one_waiter {
             tokio::select! {biased; r=&mut replacement => anyhow::bail!("waiter was not returned: {r:?}"), ()=std::future::ready(())=>{} }
         }
+        eprintln!("prepare_probe begin admission {tenant}");
         let id = upload.more(service, 30).await?;
         let fingerprint = attempt(admin, tenant, id, "pending").await?;
+        eprintln!("prepare_probe end admission {tenant}");
         ensure!(receipt(&db, tenant, id).await?.is_none());
         ensure!(samples(&db, tenant).await? == initial_count);
         drop(replacement);
@@ -125,9 +127,11 @@ pub(super) async fn exercise(
     let (_, added) = receipt(&db, tenant, id).await?.context("retry receipt")?;
     ensure!(added > 0 && samples(&db, tenant).await? == initial_count + i64::from(added));
     if one_waiter {
+        eprintln!("prepare_probe begin confirm {tenant}");
         store.inject_next_fault(rss_timeseries_postgres::Fault::CommitAckLost);
         let id = upload.more(service, 40).await?;
         let fingerprint = attempt(admin, tenant, id, "unknown").await?;
+        eprintln!("prepare_probe end confirm {tenant}");
         let original = receipt(&db, tenant, id)
             .await?
             .context("committed history before unknown ACK")?;
