@@ -2,6 +2,8 @@
 use super::*;
 #[path = "lifecycle_telemetry_data.rs"]
 mod data;
+#[path = "lifecycle_telemetry_preparation.rs"]
+mod preparation;
 #[path = "lifecycle_telemetry_recovery.rs"]
 mod recovery;
 use crate::installation::{configure, install, providers::telemetry, runtime_files};
@@ -52,11 +54,22 @@ async fn resources(
             config["cursor_key_file"] = json!(key);
             config["backend"] = json!({"kind":kind,"database":db,"prepare":crate::telemetry::PrepareCapacity::installation(),"chunk_micros":86400000000u64});
         }
+        if kind == "timescale_shared" {
+            config["connections"] = json!(3);
+            config["backend"]["prepare"]["max_prepare_batches"] = json!(1);
+            config["backend"]["prepare"]["max_prepare_waiters"] = json!(0);
+        }
         let request = json!({"operationId":Uuid::new_v4(),"directory":root.join(kind),"configuration":config,
             "administrator":administrator,"owner":format!("metrics_owner_{kind}"),"partitions":[],"clickhouse":ch});
         if kind == "click_house" {
             check_clickhouse_installation(&request, &writer_password, &password).await?;
         } else {
+            let mut missing_waiters = request.clone();
+            missing_waiters["configuration"]["backend"]["prepare"]
+                .as_object_mut()
+                .unwrap()
+                .remove("max_prepare_waiters");
+            ensure!(serde_json::from_value::<telemetry::Request>(missing_waiters).is_err());
             let mut too_small = request.clone();
             let minimum = rss_timeseries_postgres::Limits::MIN_PREPARE_BYTES;
             too_small["configuration"]["backend"]["prepare"]["max_prepare_bytes"] =
@@ -635,6 +648,15 @@ pub(super) async fn exercise(
     shared_data
         .retention_health(&mut shared, &retention_admin, "complete", None)
         .await?;
+    Box::pin(preparation::exercise(
+        &restarted,
+        &shared_data,
+        t,
+        &resources[1],
+        &retention_admin,
+        false,
+    ))
+    .await?;
     retention_admin.close().await;
     // The backend client has its own task, as it would outside the running host.
     let clickhouse = resources[0].clone();
@@ -683,6 +705,7 @@ pub(super) async fn exercise(
     cfg["resource_id"] = json!(Uuid::new_v4());
     let backend = &mut cfg["backend"];
     backend["kind"] = json!("timescale_dedicated");
+    backend["prepare"]["max_prepare_waiters"] = json!(1);
     backend["database"]["name"] = json!("dedicated_metrics");
     backend["database"]["user"] = json!("metrics_dedicated");
     backend["maintenance"] = backend["database"].clone();
@@ -718,6 +741,20 @@ pub(super) async fn exercise(
     .await?;
     data.replay(running.telemetry.get().unwrap(), &mut dedicated_browser)
         .await?;
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(primary.options()?)
+        .await?;
+    Box::pin(preparation::exercise(
+        &running,
+        &data,
+        dedicated_tenant,
+        &dedicated,
+        &admin,
+        true,
+    ))
+    .await?;
+    admin.close().await;
     running.close().await?;
     Ok(())
 }

@@ -1,7 +1,7 @@
 use crate::arrays;
 use rss_mdm_inventory::{
-    CollectedValue, CollectionDefinition, CollectionField, CollectionProgress, FieldKey, Scalar,
-    Source, UnknownReason, ValueType,
+    CollectedValue, CollectionField, CollectionProgress, FieldKey, Scalar, Source, UnknownReason,
+    ValueType,
 };
 use rss_observation::Body;
 use rss_request_context::TenantId;
@@ -28,25 +28,21 @@ pub(super) struct Report {
 
 /// Explicit changes first, then absent snapshot fields, both in their original order.
 fn changes<'a>(
-    definition: &'a CollectionDefinition,
+    bindings: impl Iterator<Item = &'a CollectionField> + Clone + 'a,
     body: &'a Body,
 ) -> impl Iterator<Item = (&'a CollectionField, Option<&'a [u8]>)> {
-    let bindings = definition.bindings();
-    let explicit = body.changes().iter().map(|change| {
-        let key = change.key().as_str();
-        let i = bindings
-            .binary_search_by(|b| b.definition.key.as_str().cmp(key))
-            .expect("validated collection change");
-        (&bindings[i], change.value())
+    let mut remaining = bindings.clone();
+    let explicit = body.changes().iter().map(move |change| {
+        let binding = remaining
+            .find(|b| b.definition.key.as_str() == change.key().as_str())
+            .expect("validated ordered collection change");
+        (binding, change.value())
     });
     let mut present = body.changes().iter().peekable();
-    let missing = bindings
-        .iter()
-        .take(if matches!(body, Body::Snapshot(_)) {
-            bindings.len()
-        } else {
-            0
-        })
+    let missing = matches!(body, Body::Snapshot(_))
+        .then_some(bindings)
+        .into_iter()
+        .flatten()
         .filter(move |b| {
             present
                 .next_if(|c| c.key().as_str() == b.definition.key.as_str())
@@ -155,7 +151,7 @@ impl Report {
         let mut rows = Vec::with_capacity(ROWS);
         let mut bound = fixed;
         let mut array_bytes = 0;
-        for (field, bytes) in changes(progress.definition(), body) {
+        for (field, bytes) in changes(progress.definition().bindings().iter(), body) {
             // Only versions go over the wire here. Limit the input retained for array preparation
             // separately, before preparing the next array. A large single field still makes progress.
             let input = if matches!(field.definition.value_type, ValueType::Array { .. }) {
@@ -214,6 +210,9 @@ impl Report {
             .bind(rows.iter().map(FieldRow::version).bind_iter())
             .fetch_all(&mut *conn)
             .await?;
+        if rows.iter().all(|row| row.array.is_none()) {
+            return Ok(());
+        }
         let updated: HashSet<_> = updated.iter().map(String::as_str).collect();
         for row in rows {
             if let Some(array) = &row.array
@@ -225,5 +224,89 @@ impl Report {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rss_mdm_inventory::{CollectionScope, FieldDefinition, Platform, Sensitivity};
+    use rss_observation::{Change, Id};
+    use std::cell::Cell;
+
+    #[test]
+    fn snapshot_completion_visits_each_ordered_input_at_most_twice() {
+        for count in [1, 16, 128, 4096] {
+            let fields: Vec<_> = (0..count)
+                .map(|i| CollectionField {
+                    scope: CollectionScope::Device,
+                    definition: FieldDefinition {
+                        key: FieldKey::parse(&format!("custom.group.f{i:04}")).unwrap(),
+                        version: 1,
+                        value_type: ValueType::Boolean,
+                        nullable: false,
+                        manual: false,
+                        sources: [(Source::AgentBuiltin, 0)].into(),
+                        platforms: [Platform::Windows].into(),
+                        sensitivity: Sensitivity::Standard,
+                        unit: None,
+                        searchable: false,
+                        item_key: None,
+                        time_series: None,
+                    },
+                })
+                .collect();
+            for stride in [1, 7, count + 1] {
+                let present: Vec<_> = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| (i + 1) % stride == 0)
+                    .map(|(_, f)| {
+                        Change::upsert(Id::new(f.definition.key.as_str()).unwrap(), vec![1])
+                    })
+                    .collect();
+                for body in [
+                    Body::Snapshot(present.clone()),
+                    Body::Partial(present.clone()),
+                    Body::Delta {
+                        baseline: Id::new("baseline").unwrap(),
+                        previous: 1,
+                        changes: present.clone(),
+                    },
+                ] {
+                    let visits = Cell::new(0);
+                    let actual: Vec<_> = changes(
+                        fields.iter().inspect(|_| visits.set(visits.get() + 1)),
+                        &body,
+                    )
+                    .map(|(f, v)| (f.definition.key, v.is_some()))
+                    .collect();
+                    let mut expected: Vec<_> = fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| (i + 1) % stride == 0)
+                        .map(|(_, f)| (f.definition.key, true))
+                        .collect();
+                    if matches!(body, Body::Snapshot(_)) {
+                        expected.extend(
+                            fields
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| (i + 1) % stride != 0)
+                                .map(|(_, f)| (f.definition.key, false)),
+                        );
+                    }
+                    assert_eq!(actual, expected);
+                    assert!(visits.get() <= 2 * count);
+                    if matches!(body, Body::Snapshot(_)) {
+                        eprintln!(
+                            "snapshot_lookup fields={count} explicit={} binding_visits={}",
+                            present.len(),
+                            visits.get()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

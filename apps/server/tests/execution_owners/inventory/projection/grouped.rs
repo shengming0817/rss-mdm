@@ -1,0 +1,357 @@
+use super::*;
+use rss_mdm_inventory as inv;
+use rss_mdm_inventory_postgres as pg;
+use rss_observation::{Body, Change, Id};
+
+#[derive(Clone, Copy)]
+struct Load {
+    fields: usize,
+    arrays: usize,
+    text: usize,
+}
+
+impl Load {
+    fn definition(self) -> Result<inv::CollectionDefinition> {
+        let fields = (0..self.fields)
+            .map(|i| {
+                let value_type = if i < self.arrays {
+                    inv::ValueType::Array {
+                        items: Box::new(inv::ValueType::Integer),
+                        max_items: 8,
+                    }
+                } else {
+                    inv::ValueType::String {
+                        max_length: 65536,
+                        allow_empty: false,
+                    }
+                };
+                Ok(inv::CollectionField {
+                    scope: inv::CollectionScope::Device,
+                    definition: inv::FieldDefinition {
+                        key: inv::FieldKey::parse(&format!("custom.group.f{i:04}"))?,
+                        version: 1,
+                        value_type,
+                        nullable: true,
+                        manual: false,
+                        sources: [(inv::Source::AgentBuiltin, 0)].into(),
+                        platforms: [inv::Platform::Windows].into(),
+                        sensitivity: inv::Sensitivity::Standard,
+                        unit: None,
+                        searchable: false,
+                        item_key: None,
+                        time_series: None,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(inv::CollectionDefinition::new(
+            "field-group",
+            1,
+            inv::Source::AgentBuiltin,
+            fields,
+        )?)
+    }
+    fn body(
+        self,
+        definition: &inv::CollectionDefinition,
+        report: usize,
+        partial: bool,
+    ) -> Result<Body> {
+        let changes = definition
+            .fields()
+            .enumerate()
+            .filter(|(i, _)| {
+                !partial || report < 2 || (report == 2 && *i < 7) || (report == 3 && *i == 5)
+            })
+            .map(|(i, f)| {
+                let known = if i < self.arrays {
+                    inv::Scalar::Array(vec![inv::Scalar::Integer(if i < 2 {
+                        report as i64
+                    } else {
+                        0
+                    })])
+                } else {
+                    inv::Scalar::String("m".repeat(self.text))
+                };
+                let value = match (partial, report, i) {
+                    (true, 2, 4) => inv::CollectedValue::Unknown {
+                        reason: inv::UnknownReason::Incomplete,
+                    },
+                    (true, 2, 2) => inv::CollectedValue::Null,
+                    (true, 2, 3) => inv::CollectedValue::Deleted,
+                    (true, 2, 5) => inv::CollectedValue::Unsupported,
+                    _ => inv::CollectedValue::Value(known),
+                };
+                Ok(Change::upsert(Id::new(f.key.as_str())?, value.encode(f)?))
+            })
+            .collect::<Result<_>>()?;
+        Ok(match (partial, report) {
+            (true, 2) => Body::Delta {
+                baseline: Id::new("baseline")?,
+                previous: 2,
+                changes,
+            },
+            (true, 3) => Body::Snapshot(changes),
+            _ => Body::Snapshot(changes),
+        })
+    }
+}
+async fn prepare(h: &Harness, pool: &PgPool, load: Load, partial: bool) -> Result<Page> {
+    let definition = load.definition()?;
+    let scope = rss_mdm_registration_service::device::scope_dataset(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        h.c.tenant,
+        h.p.device(),
+        definition.source().as_str(),
+        Uuid::new_v4(),
+        definition.dataset(),
+    )?;
+    let mut tx = command::seed_transaction(&h.c).await?;
+    for f in definition.fields() {
+        anyhow::ensure!(pg::publish_field_in(&mut tx, h.c.tenant, 0, f).await?);
+    }
+    pg::register_collection_in(&mut tx, h.c.tenant, &definition).await?;
+    let mut reports = Vec::new();
+    let start = now() - 8;
+    for report in 0..4 {
+        let time = start + report as i64;
+        let progress = inv::CollectionProgress::reported(
+            definition.clone(),
+            &load.body(&definition, report, partial)?,
+            time,
+        )?;
+        reports.push(
+            pg::seal_collection_in(
+                &mut tx,
+                pg::CollectionCompletion {
+                    trusted: true,
+                    scope: &scope,
+                    run: &Uuid::new_v4().to_string(),
+                    sequence: report as u64 + 1,
+                    observed_at: time,
+                    progress: &progress,
+                },
+            )
+            .await?,
+        );
+    }
+    tx.commit().await?;
+    Page::from_reports(h, pool, Stream(scope), reports).await
+}
+async fn open() -> Result<(Harness, PgPool)> {
+    let h = Harness::open_in("inventory_capacity").await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(h.c.inputs.options(&h.c.profile, "mdm_runtime")?)
+        .await?;
+    Ok((h, pool))
+}
+// The disposable PG fixture supplies the BEGIN time on the measured connection and the
+// actual commit record timestamp from WAL. Neither measurement adds a business round trip.
+async fn observe_transaction(h: &Harness) -> Result<(String, String)> {
+    let tenant = h.c.tenant.to_string();
+    let name = format!("t2_field_clock_{}", Uuid::new_v4().simple());
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_walinspect")
+        .execute(&h.c.operator)
+        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION public.{name}() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+        PERFORM set_config('t2.field_tx_start',transaction_timestamp()::text,false); RETURN NEW; END$$;
+        CREATE TRIGGER {name} AFTER UPDATE OF position ON rss_projection.checkpoints FOR EACH ROW
+        WHEN (NEW.tenant_id='{tenant}') EXECUTE FUNCTION public.{name}()")))
+        .execute(&h.c.operator).await?;
+    let lsn = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+        .fetch_one(&h.c.operator)
+        .await?;
+    Ok((name, lsn))
+}
+async fn transaction_us(h: &Harness, pool: &PgPool, (name, lsn): (String, String)) -> Result<i64> {
+    let start: String = sqlx::query_scalar("SELECT current_setting('t2.field_tx_start')")
+        .fetch_one(pool)
+        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON rss_projection.checkpoints; DROP FUNCTION public.{name}()"
+    )))
+    .execute(&h.c.operator)
+    .await?;
+    Ok(sqlx::query_scalar("SELECT (extract(epoch FROM (split_part(w.description,';',1)::timestamptz - $1::text::timestamptz))*1000000)::bigint
+        FROM pg_get_wal_records_info($2::text::pg_lsn, pg_current_wal_flush_lsn()) w
+        JOIN rss_projection.checkpoints c ON c.xmin=w.xid
+        WHERE c.tenant_id=$3::uuid AND c.projection_id='inventory' AND w.resource_manager='Transaction' AND w.record_type='COMMIT'")
+        .bind(start).bind(lsn).bind(h.c.tenant.to_string()).fetch_one(&h.c.operator).await?)
+}
+#[tokio::test]
+#[ignore = "T2: ordered field UPSERTs have bounded statement counts for fixed report pages"]
+async fn field_group_cost() -> Result<()> {
+    for (fields, arrays, text, groups) in [
+        (1, 0, 1, 1),
+        (16, 0, 1, 1),
+        (16, 8, 1, 1),
+        (129, 0, 1, 2),
+        (17, 0, 65536, 2),
+    ] {
+        let load = Load {
+            fields,
+            arrays,
+            text,
+        };
+        let (h, pool) = open().await?;
+        let page = prepare(&h, &pool, load, false).await?;
+        let token = CancellationToken::new();
+        let control = page.control(&token);
+        let store = rss_projection_postgres::PgStore::new(pool.clone(), &control).await?;
+        let worker = page
+            .worker(&h, &store, GenerationStart::beginning(), &control)
+            .await?;
+        let timing = observe_transaction(&h).await?;
+        let before = counters(&pool).await?;
+        let timer = tokio::time::Instant::now();
+        let result = rss_projection::run_batched(&*page.source, &worker, &control, limit()?)
+            .await
+            .into_result()?;
+        let page_us = timer.elapsed().as_micros();
+        let tx_us = transaction_us(&h, &pool, timing).await?;
+        let mut counts = counters(&pool).await?;
+        for (group, n) in &mut counts {
+            *n -= before.get(group).copied().unwrap_or(0);
+        }
+        let tenant = h.c.tenant.to_string();
+        let (touched,xids):(i64,i64)=sqlx::query_as("SELECT count(*),count(DISTINCT writer_xid) FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND kind='inventory'").bind(&tenant).fetch_one(&h.c.operator).await?;
+        // Reconstruct the encoded PG parameter volume from the actual rows and statement count.
+        // This workload has the same coordinate lengths in every report, and every field updates.
+        let (fixed,per_rows):(i64,i64)=sqlx::query_as("SELECT max(17*4+6*20+2*16+2*8+octet_length(i.journal)+octet_length(i.generation)+octet_length(i.scope)+octet_length(i.coverage)+octet_length(i.batch_id)+octet_length(i.source)+octet_length(i.epoch))::bigint,
+            sum(6*4+8+octet_length(i.field)+octet_length(i.field_scope)+octet_length(i.state)+coalesce(octet_length(i.value),0)+coalesce(octet_length(i.value_version),0))::bigint
+            FROM mdm.inventory_history h CROSS JOIN LATERAL jsonb_populate_record(NULL::mdm.inventory,h.document) i WHERE h.tenant_id=$1::uuid AND h.document IS NOT NULL")
+            .bind(&tenant).fetch_one(&h.c.operator).await?;
+        let bind_bytes = fixed * counts["field_upsert"] + per_rows;
+        let versions:Vec<(String,String,i64)>=sqlx::query_as("SELECT field,definition_digest,item_count FROM mdm.array_versions WHERE tenant_id=$1::uuid").bind(&tenant).fetch_all(&h.c.operator).await?;
+        assert!(
+            versions
+                .iter()
+                .all(|(_, digest, count)| digest.len() == 64 && *count == 1)
+        );
+        assert_eq!(versions.len(), arrays + 2 * arrays.min(2));
+        eprintln!(
+            "inventory_field_cost fields={fields} arrays={arrays} scalar_bytes={text} applicable={} touched={touched} xids={xids} bind_bytes={bind_bytes} tx_us={tx_us} page_us={page_us} statements={counts:?}",
+            result.applied
+        );
+        assert_eq!((result.applied, touched, xids), (3, 3 * fields as i64, 1));
+        assert_eq!(counts["field_upsert"], 3 * groups);
+        assert_eq!(counts["resolver"], 3);
+        pool.close().await;
+        h.close().await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+#[ignore = "T2: a later reclaimed reference rolls back the first report's arrays and all field events"]
+async fn grouped_page_reclaim() -> Result<()> {
+    let (h, pool) = open().await?;
+    let page = prepare(
+        &h,
+        &pool,
+        Load {
+            fields: 8,
+            arrays: 2,
+            text: 1,
+        },
+        true,
+    )
+    .await?;
+    history::released_page(&h, &page).await?;
+    let residues:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM mdm.array_versions WHERE tenant_id=$1::uuid),(SELECT count(*) FROM mdm.array_items WHERE tenant_id=$1::uuid),(SELECT count(*) FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND kind='inventory'),(SELECT count(*) FROM mdm.inventory_history WHERE tenant_id=$1::uuid)").bind(h.c.tenant.to_string()).fetch_one(&h.c.operator).await?;
+    assert_eq!(residues, (0, 0, 0, 0));
+    pool.close().await;
+    h.close().await
+}
+#[tokio::test]
+#[ignore = "T2: an applicable report updates only eligible fields and preserves ordered history and last-known evidence"]
+async fn mixed_sequences_and_absence() -> Result<()> {
+    let (h, pool) = open().await?;
+    let page = prepare(
+        &h,
+        &pool,
+        Load {
+            fields: 8,
+            arrays: 2,
+            text: 1,
+        },
+        true,
+    )
+    .await?;
+    let token = CancellationToken::new();
+    let control = page.control(&token);
+    let store = rss_projection_postgres::PgStore::new(pool.clone(), &control).await?;
+    let worker = page
+        .worker(&h, &store, GenerationStart::beginning(), &control)
+        .await?;
+    let next = || {
+        RunLimit::new(
+            PageBudget::new(1, rss_projection::Event::MAX_PAYLOAD_BYTES).unwrap(),
+            1,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        rss_projection::run_batched(&*page.source, &worker, &control, next())
+            .await
+            .into_result()?
+            .applied,
+        1
+    );
+    let tenant = h.c.tenant.to_string();
+    // Stage one newer field independently so the already applicable report reaches the SQL guard.
+    let mut tx = command::seed_transaction(&h.c).await?;
+    let staged=sqlx::query("UPDATE mdm.inventory SET collection_sequence=99 WHERE tenant_id=$1::uuid AND field='custom.group.f0000'").bind(&tenant).execute(&mut *tx).await?;
+    assert_eq!(staged.rows_affected(), 1);
+    tx.commit().await?;
+    assert_eq!(
+        rss_projection::run_batched(&*page.source, &worker, &control, next())
+            .await
+            .into_result()?
+            .applied,
+        1
+    );
+    let rows:Vec<(String,String,Option<String>,Option<String>,String)>=sqlx::query_as("SELECT field,state,last_known,last_known_version,batch_id FROM mdm.inventory WHERE tenant_id=$1::uuid ORDER BY field").bind(&tenant).fetch_all(&h.c.operator).await?;
+    assert_eq!(
+        rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+        [
+            "known",
+            "known",
+            "null",
+            "deleted",
+            "unknown_incomplete",
+            "unsupported",
+            "known",
+            "known"
+        ]
+    );
+    assert!(rows[1].3.is_some() && rows[2].2.is_some() && rows[4].2.is_some());
+    assert_eq!(rows[0].4, page.reports[0].id().as_str());
+    let versions:Vec<(String,i64)>=sqlx::query_as("SELECT field,count(*) FROM mdm.array_versions WHERE tenant_id=$1::uuid GROUP BY field ORDER BY field").bind(&tenant).fetch_all(&h.c.operator).await?;
+    assert_eq!(
+        versions,
+        vec![
+            ("custom.group.f0000".into(), 1),
+            ("custom.group.f0001".into(), 2)
+        ]
+    );
+    assert_eq!(rows[4].4, page.reports[2].id().as_str());
+    assert_eq!(rows[7].4, page.reports[0].id().as_str());
+    assert_eq!(
+        rss_projection::run_batched(&*page.source, &worker, &control, limit()?)
+            .await
+            .into_result()?
+            .applied,
+        1
+    );
+    let ordered:Vec<String>=sqlx::query_scalar("SELECT field FROM mdm.inventory_history WHERE tenant_id=$1::uuid AND document->>'batch_id'=$2 ORDER BY revision").bind(&tenant).bind(page.reports[3].id().as_str()).fetch_all(&h.c.operator).await?;
+    assert_eq!(
+        ordered,
+        [5, 1, 2, 3, 4, 6, 7].map(|i| format!("custom.group.f{i:04}"))
+    );
+    let changes:Vec<String>=sqlx::query_scalar("SELECT unnest(c.fields) FROM mdm.inventory_history h JOIN mdm.asset_changes c USING(tenant_id,revision) WHERE h.tenant_id=$1::uuid AND h.field='custom.group.f0006' AND h.document->>'batch_id'=$2").bind(&tenant).bind(page.reports[2].id().as_str()).fetch_all(&h.c.operator).await?;
+    assert!(changes.is_empty());
+    assert_eq!(progress(&h.c).await?, (Some(3), 3, 8));
+    pool.close().await;
+    h.close().await
+}
