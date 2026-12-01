@@ -35,7 +35,13 @@ pub(super) async fn check_dispatch(c: &Context, a: &Fixture, id: Uuid) -> Result
                         rss_reconcile::ErrorKind::CommitUnknown,
                     )
                 };
-            assert_eq!(executor.project_batch(c.execution(), vec![()]).await?, 0);
+            assert_eq!(
+                executor
+                    .project_batch(c.execution(), vec![()])
+                    .await?
+                    .completed,
+                0
+            );
             assert_eq!(
                 executor.health().relay,
                 Some(rss_mdm_recovery_observation::Phase::Failed(kind))
@@ -46,7 +52,13 @@ pub(super) async fn check_dispatch(c: &Context, a: &Fixture, id: Uuid) -> Result
                 before
             );
             command::check_projection_receipt(c, &source, group, false).await?;
-            assert_eq!(executor.project_batch(c.execution(), vec![()]).await?, 0);
+            assert_eq!(
+                executor
+                    .project_batch(c.execution(), vec![()])
+                    .await?
+                    .completed,
+                0
+            );
             command::expire_projection_leases(c, &source, group).await
         },
     )
@@ -68,7 +80,13 @@ async fn check_committed_on_restart(
     let restarted = reopen(c).await?;
     let owner = &restarted.software.service;
     owner.inject_projection_fault(PgTransactionFault::CommitUnknownAfterAck)?;
-    assert_eq!(owner.project_batch(c.execution(), vec![()]).await?, 0);
+    assert_eq!(
+        owner
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        0
+    );
     assert_eq!(
         owner.health().relay,
         Some(Phase::Failed(rss_reconcile::ErrorKind::CommitUnknown))
@@ -82,7 +100,10 @@ async fn check_committed_on_restart(
         id,
         before,
         [owner.health().relay, service.health().relay],
-        service.project_batch(c.execution(), vec![()]).await?,
+        service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
     )
     .await?;
     restarted.close().await

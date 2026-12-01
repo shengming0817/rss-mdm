@@ -21,6 +21,18 @@ impl<R> ProjectionAttempt<R> {
     pub fn committed(&self) -> bool {
         self.business.as_ref().into_result().is_ok()
     }
+    pub(crate) fn deferred(&self) -> bool {
+        use rss_transactional_messaging::transaction::FailureClass;
+        self.cleanup.is_none()
+            && self.business.as_ref().fold(
+                |_| false,
+                |_| false,
+                |cause| *cause == Some(FailureClass::Transient),
+                |_| false,
+                |_| false,
+                |_| false,
+            )
+    }
     pub(crate) fn rejected(&self) -> bool {
         matches!(
             self.business.as_ref().into_result(),

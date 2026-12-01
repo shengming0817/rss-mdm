@@ -9,7 +9,7 @@ use rss_transactional_messaging::{
     fence::ExecutionBinding,
     inbox::ConsumerGroup,
     message::{MessageFingerprint, MessageId, MessagingDomain},
-    outbox::{OutboxFailure, OutboxMessage},
+    outbox::{OutboxFailure, OutboxMessage, OutboxScanProgress},
     policy::{DeliveryBudget, LeaseRenewalPolicy, OperationDeadline},
     transaction::{
         EnvelopeValidationFailure, IngressChallenge, IngressValidator, LocalTxAttempt,
@@ -26,6 +26,12 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+#[derive(Default)]
+pub struct BatchProgress {
+    pub completed: usize,
+    pub scan: OutboxScanProgress,
+}
 
 pub enum Recovery {
     Consumer(PgProjectionRecovery),
@@ -119,9 +125,9 @@ impl<T: dispatch::Owner> Projection<T> {
         health: &Health,
         binding: ExecutionBinding,
         mut slots: Vec<S>,
-    ) -> Result<usize, BatchFailure> {
+    ) -> Result<BatchProgress, BatchFailure> {
         let Some(limit) = NonZeroUsize::new(slots.len()) else {
-            return Ok(0);
+            return Ok(BatchProgress::default());
         };
         let ingress = Ingress {
             binding,
@@ -147,6 +153,7 @@ impl<T: dispatch::Owner> Projection<T> {
         if let Some(upper) = batch.size_hint().1 {
             slots.truncate(upper);
         }
+        let scan = batch.scan_progress();
         let mut progressed = 0;
         while let Some(item) = batch.next().await {
             drop(slots.pop().expect("claimed head has an execution slot"));
@@ -193,7 +200,10 @@ impl<T: dispatch::Owner> Projection<T> {
             health.isolated_source(binding, &self.domain, id, started, original.as_ref());
             progressed += 1;
         }
-        Ok(progressed)
+        Ok(BatchProgress {
+            completed: progressed,
+            scan,
+        })
     }
 
     pub async fn verify(&self, probe: RelayCheck<'_, Recovery>) {
@@ -263,7 +273,16 @@ impl<T: dispatch::Owner> Projection<T> {
                     probe.published();
                 }
             }
-            None => {}
+            None => {
+                if matches!(
+                    self.engine
+                        .source_isolated(&probe.message, deadline())
+                        .await,
+                    Ok(true)
+                ) {
+                    probe.dead_lettered();
+                }
+            }
         }
     }
 }
@@ -300,8 +319,8 @@ async fn publication_receipt<T: dispatch::Owner>(
         return Ok(true);
     };
     let scope = owner.native_scope(tx, id).await?;
-    let id =
-        rss_device_command::CommandId::parse(&id.to_string()).map_err(|_| dispatch::invariant())?;
+    let id = rss_device_command::CommandId::parse(&id.to_string())
+        .map_err(|_| PgError::EffectInvariant)?;
     Ok(owner.store().load(tx, scope, &id).await?.is_some_and(|cmd| {
         cmd.record().dispatched_at.is_some() &&
         matches!(&cmd.record().delivery, rss_device_command::Delivery::Outbox(d)

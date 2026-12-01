@@ -30,6 +30,7 @@ async fn queued(
             .service
             .project_batch(c.execution(), vec![(); 4])
             .await?
+            .completed
             > 0
     );
     limit_run(c, id, lifetime).await?;
@@ -71,6 +72,7 @@ async fn prepare(
             .service
             .project_batch(c.execution(), vec![(); 4])
             .await?
+            .completed
             > 0
     );
     forbidden(&fixture, id, &token).await?;

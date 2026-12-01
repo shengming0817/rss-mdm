@@ -167,7 +167,13 @@ async fn command_receipt_matches_device_and_user_without_inventing_os_effect() -
     .fetch_one(&c.operator)
     .await?;
     assert_eq!(premature, 0);
-    assert_eq!(a.service.project_batch(c.execution(), vec![()]).await?, 1);
+    assert_eq!(
+        a.service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
     let status: String = sqlx::query_scalar(
         "SELECT status FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2",
     )

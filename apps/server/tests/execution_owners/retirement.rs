@@ -152,6 +152,44 @@ async fn certificate(h: &Harness) -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+#[ignore = "T2: accepted retirement queues and offers its own authorized Software cleanup"]
+async fn retiring_endpoint_can_claim_its_exact_software_removal() -> Result<()> {
+    let h = Harness::with_capabilities("shared", &[w::Capability::SoftwareMsiSystemV1]).await?;
+    let device = *h.p.device();
+    super::super::software_t2::seed_retirement_installation(&h.c, device, h.scope).await?;
+    let retirement = accept(&h, &h.object).await?;
+    let mut run = None;
+    for _ in 0..4 {
+        Box::pin(step(&h, retirement)).await?;
+        run = sqlx::query_scalar::<_,Uuid>("SELECT id FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND device=$2 AND retirement=$3")
+            .bind(h.c.tenant.to_string()).bind(device.into_uuid()).bind(retirement).fetch_optional(&h.c.operator).await?;
+        if run.is_some() {
+            break;
+        }
+    }
+    let run = run.ok_or_else(|| anyhow::anyhow!("retirement did not enqueue its cleanup"))?;
+    assert_eq!(
+        h.a.software
+            .service
+            .project_batch(h.c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    command::check_projection_receipt(
+        &h.c,
+        &format!("action.{run}"),
+        "mdm.software-deployment.dispatch",
+        true,
+    )
+    .await?;
+    let offer = h.claim().await?;
+    assert_eq!(offer.payload.task_id(), run);
+    assert!(matches!(offer.payload, w::TaskPayload::Software(_)));
+    h.close().await
+}
+
+#[tokio::test]
 #[ignore = "T2: cleanup cancels both owners and waits for Running and Unknown evidence before unenrollment"]
 async fn cleanup_waits_for_script_and_agent_collection() -> Result<()> {
     let mut h = Box::pin(Harness::open()).await?;
@@ -291,6 +329,7 @@ async fn cleanup_waits_for_script_and_agent_collection() -> Result<()> {
         h.a.service
             .project_batch(h.c.execution(), vec![(); 2])
             .await?
+            .completed
             > 0
     );
     let offer = h.claim().await?;

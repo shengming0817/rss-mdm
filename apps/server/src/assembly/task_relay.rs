@@ -13,6 +13,19 @@ use uuid::Uuid;
 type Key = (Uuid, i64);
 const IDLE: Duration = Duration::from_secs(5);
 
+fn scan_delay(
+    completed: usize,
+    scan: rss_transactional_messaging::outbox::OutboxScanProgress,
+) -> Duration {
+    use rss_transactional_messaging::outbox::OutboxScanProgress::*;
+    match scan {
+        Continue => Duration::ZERO,
+        RetryLater => Duration::from_millis(100),
+        Complete if completed > 0 => Duration::ZERO,
+        Complete => IDLE,
+    }
+}
+
 pub(super) struct Relay {
     capacity: Arc<Capacity>,
     storage: StorageIdentity,
@@ -50,7 +63,7 @@ impl Relay {
         P: Future<Output = Result<Vec<Key>, E>>,
         B: Future<
                 Output = Result<
-                    usize,
+                    Duration,
                     Arc<
                         rss_transactional_messaging::transaction::LocalTxFailure<
                             rss_transactional_messaging::outbox::OutboxFailure,
@@ -104,25 +117,22 @@ impl Relay {
                     if relay.stop.is_cancelled() {
                         return Ok(IDLE);
                     }
-                    batch(binding, slots)
-                        .await
-                        .map(|count| if count > 0 { Duration::ZERO } else { IDLE })
-                        .or_else(|failure| {
-                            use rss_transactional_messaging::error::MessagingErrorKind as K;
-                            let retry = failure.as_attempt().fold(
-                                |_| false,
-                                |e| matches!(e.kind(), K::Transient | K::DeadlineElapsed),
-                                |e| matches!(e.kind(), K::Transient | K::DeadlineElapsed),
-                                |_| false,
-                                |_| false,
-                                |_| false,
-                            );
-                            if retry {
-                                Err(rss_mdm_work_page::Failure::Retry)
-                            } else {
-                                Ok(IDLE)
-                            }
-                        })
+                    batch(binding, slots).await.or_else(|failure| {
+                        use rss_transactional_messaging::error::MessagingErrorKind as K;
+                        let retry = failure.as_attempt().fold(
+                            |_| false,
+                            |e| matches!(e.kind(), K::Transient | K::DeadlineElapsed),
+                            |e| matches!(e.kind(), K::Transient | K::DeadlineElapsed),
+                            |_| false,
+                            |_| false,
+                            |_| false,
+                        );
+                        if retry {
+                            Err(rss_mdm_work_page::Failure::Retry)
+                        } else {
+                            Ok(IDLE)
+                        }
+                    })
                 }
             },
             |_| {},
@@ -164,7 +174,10 @@ async fn settle<E>(
 
 macro_rules! batch {
     (projection, $owner:ident, $binding:ident, $slots:ident) => {
-        $owner.project_batch($binding, $slots).await
+        $owner
+            .project_batch($binding, $slots)
+            .await
+            .map(|progress| scan_delay(progress.completed, progress.scan))
     };
     (relay, $owner:ident, $binding:ident, $slots:ident) => {{
         let started = $owner.relay_mark();
@@ -180,10 +193,14 @@ macro_rules! batch {
                 return Err(error);
             }
         };
-        Ok(settle(claims, $slots, |message, attempt| {
+        let completed = settle(claims, $slots, |message, attempt| {
             $owner.observe_relay(message, started, attempt)
         })
-        .await)
+        .await;
+        Ok(scan_delay(
+            completed,
+            rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
+        ))
     }};
 }
 // The owners retain their concrete error types, epoch validation and scope health.
@@ -213,7 +230,7 @@ macro_rules! owner {
                         let stop = stop.clone();
                         async move {
                             if stop.is_cancelled() {
-                                return Ok(0);
+                                return Ok(IDLE);
                             }
                             batch!($mode, owner, binding, slots)
                         }
@@ -332,6 +349,15 @@ pub(crate) fn registration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_projection_rescans_only_when_the_provider_advanced() {
+        use rss_transactional_messaging::outbox::OutboxScanProgress::*;
+        assert_eq!(scan_delay(0, Continue), Duration::ZERO);
+        assert_eq!(scan_delay(0, Complete), IDLE);
+        assert!((Duration::ZERO..IDLE).contains(&scan_delay(0, RetryLater)));
+        assert!(!scan_delay(0, RetryLater).is_zero());
+    }
+
     #[tokio::test]
     async fn failed_batches_back_off_and_mixed_batches_count_only_confirmed_progress() {
         use rss_transactional_messaging::{
@@ -429,7 +455,7 @@ mod tests {
                     Ok::<_, std::io::Error>(Vec::new())
                 }
             },
-            |_, _| std::future::ready(Ok(0)),
+            |_, _| std::future::ready(Ok(IDLE)),
         );
         tokio::pin!(work);
         tokio::select! { () = &mut work => panic!("relay exited"), () = scanned.notified() => {} }

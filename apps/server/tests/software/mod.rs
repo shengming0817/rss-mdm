@@ -35,6 +35,47 @@ async fn reopen(c: &Context) -> Result<Fixture> {
     })
     .await
 }
+/// A verified catalog installation on the retiring registration is the cleanup owner's input.
+pub(in crate::assembly) async fn seed_retirement_installation(
+    c: &Context,
+    device: rss_mdm_agent_wire::DeviceId,
+    scope: Uuid,
+) -> Result<()> {
+    let a = Fixture::open(c).await?;
+    let resource = software_definition(
+        c,
+        "retirement-fixture",
+        rss_mdm_resource::SoftwareExport::Disabled,
+        "Acme.RetirementFixture",
+        |spec| {
+            spec["behavior"]["uninstall"] = spec["behavior"]["install"].clone();
+        },
+    )
+    .await?;
+    let (policy, _) = policy(
+        c,
+        &resource,
+        scope,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![stage(scope)],
+    )
+    .await?;
+    let run = Uuid::new_v4();
+    assert!(accepted(
+        &accept(c, &a, policy, &owner::Target { device }, run).await?
+    ));
+    assert_eq!(
+        a.software
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    verified(c, &a, &resource, run).await?;
+    a.close().await
+}
+
 fn accepted(decision: &w::PolicyEventDecision) -> bool {
     matches!(decision,w::PolicyEventDecision::Accepted{operations} if !operations.is_empty())
 }
@@ -720,7 +761,8 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
         a.software
             .service
             .project_batch(c.execution(), vec![()])
-            .await?,
+            .await?
+            .completed,
         1
     );
     command::check_projection_receipt(

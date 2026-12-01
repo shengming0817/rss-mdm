@@ -6,7 +6,7 @@ use rss_mdm_audit_integration::{
 };
 use rss_mdm_command_projection::{
     self as projection,
-    dispatch::{Decision, Envelope, Owner, command_matches, invariant},
+    dispatch::{Decision, Envelope, Owner, command_matches},
     gate::{Dispatch, Gate},
 };
 use rss_transactional_messaging::{
@@ -48,7 +48,8 @@ impl Owner for transactions::Transactions {
         tx: &mut PgTransaction<'_>,
         device: Uuid,
     ) -> std::result::Result<bool, PgError> {
-        let device = rss_mdm_agent_wire::DeviceId::try_from(device).map_err(|_| invariant())?;
+        let device =
+            rss_mdm_agent_wire::DeviceId::try_from(device).map_err(|_| PgError::EffectInvariant)?;
         actions::run_recovery::try_lock_device(tx, &device)
             .await
             .map_err(storage_error)
@@ -88,7 +89,7 @@ impl Owner for transactions::Transactions {
                     return Ok(Decision::Reject(RejectKind::Permanent));
                 }
                 if command.status() != dc::Status::Queued {
-                    return Err(invariant());
+                    return Err(PgError::EffectInvariant);
                 }
                 let authorization = storage::authority_decision(
                     &self.source,
@@ -165,7 +166,7 @@ impl SoftwareService {
         &self,
         binding: ExecutionBinding,
         slots: Vec<S>,
-    ) -> std::result::Result<usize, projection::BatchFailure> {
+    ) -> std::result::Result<projection::BatchProgress, projection::BatchFailure> {
         self.projection.batch(&self.readiness, binding, slots).await
     }
     pub async fn verify_relay(&self) {

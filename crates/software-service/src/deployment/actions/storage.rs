@@ -352,58 +352,65 @@ impl ScheduledPolicy {
         target: &Target,
         now: i64,
     ) -> Result<bool> {
-        {
-            let Self::Software(v) = self;
-            let tenant = tx.tenant_id().to_string();
-            let device = target.device;
-            if !tx
-                .with_connection(move |c| {
-                    Box::pin(async move {
-                        Ok(rss_mdm_registration_service::lifecycle::work_allowed_in(
-                            rss_mdm_install_support::StorageProfile::Mdm,
-                            c,
-                            &tenant,
-                            &device,
-                        )
-                        .await)
-                    })
+        let tenant = tx.tenant_id().to_string();
+        let device = target.device;
+        if !tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    Ok(rss_mdm_registration_service::lifecycle::work_allowed_in(
+                        rss_mdm_install_support::StorageProfile::Mdm,
+                        c,
+                        &tenant,
+                        &device,
+                    )
+                    .await)
                 })
-                .await??
-            {
-                return Ok(false);
-            }
-            let profile = if v.assignment.channel() == rss_mdm_inventory::Channel::Mdm {
-                match crate::deployment::native_software::target_admission_in(
-                    service.inventory.clone(),
-                    tx,
-                    &target.device,
-                )
-                .await?
-                {
-                    crate::deployment::native_software::TargetAdmission::Eligible(v) => {
-                        Some((v.platform, v.architecture))
-                    }
-                    crate::deployment::native_software::TargetAdmission::ProjectionPending(_)
-                    | crate::deployment::native_software::TargetAdmission::Rejected(_) => None,
-                }
-            } else {
-                agent_profile_in(service, tx, target.device).await?
-            };
-            let Some((platform, architecture)) = profile else {
-                return Ok(false);
-            };
-            return v
-                .assignment
-                .authorized_run_in(
-                    &service.admission(),
-                    tx,
-                    &target.device,
-                    platform,
-                    architecture,
-                    now,
-                )
-                .await;
+            })
+            .await??
+        {
+            return Ok(false);
         }
+        self.profile_admits_run_in(service, tx, target, now).await
+    }
+
+    async fn profile_admits_run_in(
+        &self,
+        service: &crate::deployment::transactions::Transactions,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+        now: i64,
+    ) -> Result<bool> {
+        let Self::Software(v) = self;
+        let profile = if v.assignment.channel() == rss_mdm_inventory::Channel::Mdm {
+            match crate::deployment::native_software::target_admission_in(
+                service.inventory.clone(),
+                tx,
+                &target.device,
+            )
+            .await?
+            {
+                crate::deployment::native_software::TargetAdmission::Eligible(v) => {
+                    Some((v.platform, v.architecture))
+                }
+                crate::deployment::native_software::TargetAdmission::ProjectionPending(_)
+                | crate::deployment::native_software::TargetAdmission::Rejected(_) => None,
+            }
+        } else {
+            agent_profile_in(service, tx, target.device).await?
+        };
+        let Some((platform, architecture)) = profile else {
+            return Ok(false);
+        };
+        v.assignment
+            .authorized_run_in(
+                &service.admission(),
+                tx,
+                &target.device,
+                platform,
+                architecture,
+                now,
+            )
+            .await
     }
     pub(crate) async fn authorized_run_in(
         &self,
@@ -426,7 +433,9 @@ impl ScheduledPolicy {
             {
                 return Ok(false);
             }
-            return self.run_admission_in(service, tx, &run.target, now).await;
+            return self
+                .profile_admits_run_in(service, tx, &run.target, now)
+                .await;
         }
         if run.state.started_at.is_none() {
             let channel = if matches!(self, Self::Software(v) if v.assignment.channel()==rss_mdm_inventory::Channel::Mdm)

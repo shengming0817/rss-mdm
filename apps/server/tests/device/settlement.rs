@@ -116,7 +116,13 @@ async fn check_projection(c: &Context, fixture: &Fixture, id: Uuid) -> Result<()
                 } else {
                     (&standby.service, rss_reconcile::ErrorKind::CommitUnknown)
                 };
-            assert_eq!(executor.project_batch(c.execution(), vec![()]).await?, 0);
+            assert_eq!(
+                executor
+                    .project_batch(c.execution(), vec![()])
+                    .await?
+                    .completed,
+                0
+            );
             assert_eq!(
                 executor.health().relay,
                 Some(rss_mdm_recovery_observation::Phase::Failed(kind))
@@ -127,7 +133,13 @@ async fn check_projection(c: &Context, fixture: &Fixture, id: Uuid) -> Result<()
                 before
             );
             command::check_projection_receipt(c, &source, group, false).await?;
-            assert_eq!(executor.project_batch(c.execution(), vec![()]).await?, 0);
+            assert_eq!(
+                executor
+                    .project_batch(c.execution(), vec![()])
+                    .await?
+                    .completed,
+                0
+            );
             command::expire_projection_leases(c, &source, group).await
         },
     )
@@ -150,7 +162,11 @@ async fn check_committed_on_restart(
         .service
         .inject_projection_fault(PgTransactionFault::CommitUnknownAfterAck)?;
     assert_eq!(
-        fresh.service.project_batch(c.execution(), vec![()]).await?,
+        fresh
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
         0
     );
     assert_eq!(
@@ -168,7 +184,10 @@ async fn check_committed_on_restart(
         id,
         before,
         [fresh.service.health().relay, service.health().relay],
-        service.project_batch(c.execution(), vec![()]).await?,
+        service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
     )
     .await?;
     fresh.close().await
@@ -237,7 +256,8 @@ async fn independent_dispatches(c: &Context, fixture: &Fixture) -> Result<()> {
         fixture
             .service
             .project_batch(c.execution(), vec![()])
-            .await?,
+            .await?
+            .completed,
         1
     );
     command::check_projection_receipt(
@@ -247,6 +267,143 @@ async fn independent_dispatches(c: &Context, fixture: &Fixture) -> Result<()> {
         true,
     )
     .await
+}
+
+async fn busy_then_isolated_by_another_host(c: &Context) -> Result<()> {
+    use rss_mdm_authorization_service::Permission;
+    use rss_mdm_device_service::control::device_control::Action;
+    use rss_mdm_recovery_observation::Phase;
+
+    let first = Fixture::open(c).await?;
+    let second = Fixture::open(c).await?;
+    let device = windows_control_device(c).await?;
+    let account = c.account(&[Permission::DeviceControl]).await?;
+    let proof = c.authenticate(&account).await?;
+    let id = Uuid::new_v4();
+    let source = format!("dispatch.{id}");
+    let group = "mdm.device-control.dispatch";
+    first
+        .service
+        .create_control(
+            &proof,
+            &device,
+            &Input {
+                operation_id: id,
+                deadline: time::OffsetDateTime::now_utc().unix_timestamp() + 300,
+                action: Action::Restart {},
+            },
+            &c.request(&proof)?,
+        )
+        .await?;
+    let mut occupied = command::seed_transaction(c).await?;
+    rss_mdm_registration_service::lifecycle::lock_device_in(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        &mut occupied,
+        &c.tenant.to_string(),
+        &device,
+    )
+    .await?;
+    let deferred = first.service.project_batch(c.execution(), vec![()]).await?;
+    assert_eq!(
+        (deferred.completed, first.service.health().relay),
+        (0, Some(Phase::Healthy))
+    );
+    assert_eq!(native_state(c, id).await?, ("queued".into(), false));
+    occupied.rollback().await?;
+
+    verify_inconsistent_gate(c, &first, id, &source).await?;
+    verify_source_takeover(c, &first, &second, id, &source, group).await?;
+    first.close().await?;
+    second.close().await
+}
+
+async fn retry_ready(c: &Context, source: &str) -> Result<()> {
+    let mut tx = command::seed_transaction(c).await?;
+    let retried = sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=clock_timestamp() WHERE tenant_id=$1::uuid AND message_id=$2 AND status='pending' AND retry_count>0")
+        .bind(c.tenant.to_string()).bind(source).execute(&mut *tx).await?;
+    assert_eq!(retried.rows_affected(), 1);
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn verify_inconsistent_gate(
+    c: &Context,
+    fixture: &Fixture,
+    id: Uuid,
+    source: &str,
+) -> Result<()> {
+    let gate = async |accepted: bool| -> Result<()> {
+        let mut tx = command::seed_transaction(c).await?;
+        sqlx::query("UPDATE mdm_devices.control_operations SET gateway_accepted=$3 WHERE tenant_id=$1::uuid AND id=$2")
+            .bind(c.tenant.to_string()).bind(id).bind(accepted).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    };
+    retry_ready(c, source).await?;
+    gate(true).await?;
+    assert_eq!(
+        fixture
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        0
+    );
+    assert_eq!(
+        fixture.service.health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Failed(
+            rss_reconcile::ErrorKind::Invariant
+        ))
+    );
+    gate(false).await?;
+    retry_ready(c, source).await
+}
+
+async fn verify_source_takeover(
+    c: &Context,
+    first: &Fixture,
+    second: &Fixture,
+    id: Uuid,
+    source: &str,
+    group: &str,
+) -> Result<()> {
+    use rss_mdm_recovery_observation::Phase;
+    first
+        .service
+        .inject_projection_fault(PgTransactionFault::CommitPending)?;
+    assert_eq!(
+        first
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        0
+    );
+    first.service.verify_relay().await;
+    assert_eq!(
+        first.service.health().relay,
+        Some(Phase::Failed(rss_reconcile::ErrorKind::CommitUnknown))
+    );
+    command::expire_projection_leases(c, source, group).await?;
+    let mut tx = command::seed_transaction(c).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp() WHERE tenant_id=$1::uuid AND message_id=$2")
+      .bind(c.tenant.to_string()).bind(source).execute(&mut *tx).await?;
+    tx.commit().await?;
+    assert_eq!(
+        second
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    first.service.verify_relay().await;
+    assert_eq!(
+        first.service.health().relay,
+        Some(Phase::Failed(rss_reconcile::ErrorKind::Permanent))
+    );
+    assert_eq!(native_state(c, id).await?, ("queued".into(), false));
+    Ok(())
 }
 
 #[tokio::test]
@@ -267,7 +424,8 @@ async fn device_creation_settles_with_its_audit_and_receipt() -> Result<()> {
     let checked = async {
         check_create(&c, &fixture, &proof, &device, &input).await?;
         check_projection(&c, &fixture, input.operation_id).await?;
-        independent_dispatches(&c, &fixture).await
+        independent_dispatches(&c, &fixture).await?;
+        busy_then_isolated_by_another_host(&c).await
     }
     .await;
     fixture.close().await?;

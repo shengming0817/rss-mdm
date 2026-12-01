@@ -133,6 +133,7 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
             .service
             .project_batch(c.execution(), vec![(); 4])
             .await?
+            .completed
             > 0
     );
     recover_run(&c, &a, id, native.device)
@@ -143,6 +144,7 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
             .service
             .project_batch(c.execution(), vec![(); 4])
             .await?
+            .completed
             > 0
     );
     let mut tx = command::seed_transaction(&c).await?;

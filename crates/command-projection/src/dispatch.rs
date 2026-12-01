@@ -68,14 +68,6 @@ pub fn command_matches(command: &dc::Command, envelope: &Envelope) -> bool {
             && expected.fingerprint == MessageFingerprint::of(envelope))
 }
 
-pub fn invariant() -> PgError {
-    rss_transactional_messaging::error::MessagingError::new(
-        rss_transactional_messaging::error::MessagingErrorKind::Invariant,
-        std::io::Error::other("command projection owner receipt is inconsistent"),
-    )
-    .into()
-}
-
 impl<T: Owner> Effect<T> {
     async fn source(
         &self,
@@ -87,11 +79,7 @@ impl<T: Owner> Effect<T> {
         let device = gate.device(tx, id).await?;
         // Ledger may already be held. Yield a contended endpoint before taking the owner row.
         if !self.owner.try_lock_device(tx, device).await? {
-            return Err(rss_transactional_messaging::error::MessagingError::new(
-                rss_transactional_messaging::error::MessagingErrorKind::Transient,
-                std::io::Error::other("device is busy"),
-            )
-            .into());
+            return Err(PgError::ResourceBusy);
         }
         gate.source(tx, id, MessageFingerprint::of(message), device)
             .await
@@ -127,35 +115,28 @@ impl<T: Owner> Effect<T> {
                 "action"
             }
         };
-        let accepted = async {
-            self.owner.audit().prepare_in(tx, &audit, &[]).await?;
-            match self.source(gate, tx, id, message).await? {
-                Source::Accepted => return Err(invariant()),
-                Source::FingerprintMismatch => {
-                    return Ok(TerminalDisposition::Rejected(RejectKind::Invariant));
-                }
-                Source::Pending => {}
+        // RSS owns this transaction. The batch reports its canonical settlement after the ACK.
+        audit.finalize(None);
+
+        self.owner.audit().prepare_in(tx, &audit, &[]).await?;
+        match self.source(gate, tx, id, message).await? {
+            Source::Accepted => return Err(PgError::EffectInvariant),
+            Source::FingerprintMismatch => {
+                return Ok(TerminalDisposition::Rejected(RejectKind::Invariant));
             }
-            let activity = match self.owner.inspect(tx, dispatch, message).await? {
-                Decision::Accept(activity) => activity,
-                Decision::Reject(reason) => return Ok(TerminalDisposition::Rejected(reason)),
-            };
-            gate.accept(tx, id).await?;
-            let key = format!("{prefix}:{id}:dispatch");
-            let fact = Fact::business(&audit, operation, &key, 200, "success", None)
-                .and_then(|f| f.with_activity(&activity))
-                .map_err(|_| invariant())?;
-            self.owner.audit().append_in(tx, &fact).await?;
-            Ok(TerminalDisposition::Succeeded)
+            Source::Pending => {}
         }
-        .await;
-        audit.finalize(
-            accepted
-                .as_ref()
-                .err()
-                .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
-        );
-        accepted
+        let activity = match self.owner.inspect(tx, dispatch, message).await? {
+            Decision::Accept(activity) => activity,
+            Decision::Reject(reason) => return Ok(TerminalDisposition::Rejected(reason)),
+        };
+        gate.accept(tx, id).await?;
+        let key = format!("{prefix}:{id}:dispatch");
+        let fact = Fact::business(&audit, operation, &key, 200, "success", None)
+            .and_then(|f| f.with_activity(&activity))
+            .map_err(|_| PgError::EffectInvariant)?;
+        self.owner.audit().append_in(tx, &fact).await?;
+        Ok(TerminalDisposition::Succeeded)
     }
 }
 impl<T: Owner> PgConsumerEffect<Vec<u8>> for Effect<T> {
@@ -175,24 +156,25 @@ impl<T: Owner> PgConsumerEffect<Vec<u8>> for Effect<T> {
         tx: &mut PgTransaction<'_>,
         message: &Envelope,
     ) -> Result<(), PgError> {
-        let dispatch = Dispatch::parse(message.id()).ok_or_else(invariant)?;
+        let dispatch = Dispatch::parse(message.id()).ok_or(PgError::EffectInvariant)?;
         let (gate, _) = T::table(dispatch);
         if !matches!(
             self.source(gate, tx, dispatch.id(), message).await?,
             Source::Accepted
         ) {
-            return Err(invariant());
+            return Err(PgError::EffectInvariant);
         }
         if let Dispatch::Native(id) = dispatch {
             let scope = self.owner.native_scope(tx, id).await?;
-            let ids = [dc::CommandId::parse(&id.to_string()).map_err(|_| invariant())?];
-            let ids = dc::ExactCommandIds::new(&ids).map_err(|_| invariant())?;
+            let ids =
+                [dc::CommandId::parse(&id.to_string()).map_err(|_| PgError::EffectInvariant)?];
+            let ids = dc::ExactCommandIds::new(&ids).map_err(|_| PgError::EffectInvariant)?;
             let commands = self.owner.store().recover_exact(tx, scope, ids).await?;
             let [Some(command)] = commands.as_slice() else {
-                return Err(invariant());
+                return Err(PgError::EffectInvariant);
             };
             if !command_matches(command, message) || command.record().dispatched_at.is_none() {
-                return Err(invariant());
+                return Err(PgError::EffectInvariant);
             }
         }
         Ok(())
