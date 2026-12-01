@@ -197,6 +197,23 @@ fn local(a: &w::AccessAccount) -> bool {
         }
     )
 }
+/// The caller holds the original Agent and DA lifecycle fences. Check the pinned recipient
+/// before the general resolver can acquire the current transport's fence.
+pub(super) async fn matches_agent_run(
+    c: &mut PgConnection,
+    b: &Binding,
+    device: rss_mdm_agent_wire::DeviceId,
+) -> Result<bool, Error> {
+    if !mapping(c, b)
+        .await?
+        .is_some_and(|(_, agent)| agent.device == device)
+    {
+        return Ok(false);
+    }
+    Ok(agent(c, b)
+        .await?
+        .is_some_and(|agent| agent.device == device))
+}
 pub(crate) async fn agent(
     c: &mut PgConnection,
     b: &Binding,

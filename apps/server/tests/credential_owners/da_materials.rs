@@ -473,6 +473,27 @@ async fn directory_da_target_isolation(
     Ok(())
 }
 
+async fn check_remapped_projection(c: &Context, run: Uuid) -> Result<()> {
+    crate::assembly::execution_owners_t2::with_registered(c, None, async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let retry: bool = sqlx::query_scalar("SELECT o.status='pending' AND o.settlement_disposition IS NOT DISTINCT FROM 'retry'
+                    AND NOT r.gateway_accepted AND NOT EXISTS (SELECT FROM rss_transactional_messaging.inbox i
+                      WHERE (i.tenant_id,i.domain,i.message_id)=(o.tenant_id,o.domain,o.message_id) AND i.disposition IS NOT NULL)
+                    FROM rss_da.access_runs r JOIN rss_transactional_messaging.outbox o
+                      ON o.tenant_id=r.tenant_id AND o.message_id='access.'||r.id::text
+                    WHERE r.tenant_id=$1::uuid AND r.id=$2")
+                    .bind(c.tenant.to_string()).bind(run).fetch_one(&c.operator).await?;
+                if retry {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.context("the original DA source did not yield to a changed recipient")??;
+        Ok(())
+    }).await
+}
+
 /// Recovery must read Agent liveness from its owner even though the run and binding live in DA.
 #[expect(
     clippy::cognitive_complexity,
@@ -661,10 +682,44 @@ async fn verify_access_recovery(
     // Keep the original frozen binding and a live task, then withdraw its selected Policy
     // before the registered consumer sees this source. Recovery must cancel the same run.
     let withdrawn = Uuid::new_v4();
+    let remapped = Uuid::new_v4();
     let mut setup = seed(c).await?;
     sqlx::query("INSERT INTO rss_da.access_runs(expected_epoch,tenant_id,id,policy_version,origin,access_binding,device,occurrence,created_at,available_at,deadline,state,dispatch_fingerprint)
-        SELECT expected_epoch,tenant_id,$3,policy_version,origin,access_binding,device,$3::uuid::text,created_at,available_at,deadline,state,dispatch_fingerprint FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2")
-        .bind(c.tenant.to_string()).bind(id).bind(withdrawn).execute(&mut *setup).await?;
+        SELECT expected_epoch,tenant_id,new_id,policy_version,origin,access_binding,device,new_id::text,created_at,available_at,deadline,state,dispatch_fingerprint FROM rss_da.access_runs CROSS JOIN unnest($3::uuid[]) AS new_id WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(id).bind([withdrawn, remapped].as_slice()).execute(&mut *setup).await?;
+    setup.commit().await?;
+    // The current recipient is busy after a management rebind. The frozen run must be
+    // evaluated while that fence is still held, without waiting for the replacement Agent.
+    let replacement = rss_mdm_agent_wire::DeviceId::try_from(Uuid::new_v4())?;
+    let mut setup = seed(c).await?;
+    let previous: (Uuid, i64) = sqlx::query_as("SELECT agent_device,revision FROM rss_da.agent_delivery WHERE tenant_id=$1 AND da_device=$2 AND enabled")
+        .bind(binding.tenant).bind(binding.device.into_uuid()).fetch_one(&mut *setup).await?;
+    sqlx::query("UPDATE rss_da.agent_delivery SET agent_device=$3,revision=revision+1 WHERE tenant_id=$1 AND da_device=$2")
+        .bind(binding.tenant).bind(binding.device.into_uuid()).bind(replacement.into_uuid()).execute(&mut *setup).await?;
+    setup.commit().await?;
+    let mut replacement_lock = seed(c).await?;
+    assert!(
+        rss_mdm_registration_service::lifecycle::try_lock_devices_in(
+            StorageProfile::Mdm,
+            &mut replacement_lock,
+            &c.tenant.to_string(),
+            &[replacement]
+        )
+        .await?
+    );
+    crate::command_runtime_t2_support::queue_run_source(c, "rss_da.access_runs", withdrawn).await?;
+    Box::pin(check_remapped_projection(c, withdrawn)).await?;
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        recover(c, &runtime, &audit, &service, remapped),
+    )
+    .await
+    .context("stale DA run waited for replacement Agent")??;
+    assert_eq!(cancelled.cancellation, Cancellation::Confirmed);
+    replacement_lock.rollback().await?;
+    let mut setup = seed(c).await?;
+    sqlx::query("UPDATE rss_da.agent_delivery SET agent_device=$3,revision=$4 WHERE tenant_id=$1 AND da_device=$2")
+        .bind(binding.tenant).bind(binding.device.into_uuid()).bind(previous.0).bind(previous.1).execute(&mut *setup).await?;
     let change = sqlx::query("UPDATE rss_da.policies SET state='disabled' WHERE tenant_id=$1 AND id=$2 AND state='enabled'")
         .bind(binding.tenant).bind(binding.policy).execute(&mut *setup).await?;
     assert_eq!(change.rows_affected(), 1);
@@ -673,7 +728,6 @@ async fn verify_access_recovery(
         use crate::command_runtime_t2_support as command;
         let table = "rss_da.access_runs";
         let group = "mdm.registration.access.dispatch";
-        command::queue_run_source(c, table, withdrawn).await?;
         crate::assembly::execution_owners_t2::with_registered(c, None, async {
             command::wait_for_run_projection(c, table, withdrawn, "access", group, false).await?;
             command::check_owner_projection(c, table, withdrawn, group, false, 0).await

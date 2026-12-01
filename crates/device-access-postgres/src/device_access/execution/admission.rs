@@ -137,22 +137,31 @@ impl Plan {
         if self.binding.tenant.to_string() != tx.tenant_id().to_string() {
             return Err(Error::Invariant.into());
         }
-        let mut context = (&self.binding, target);
+        for device in [target.device, self.binding.device] {
+            if !rss_mdm_registration_service::lifecycle::try_lock_endpoint(tx, device.into_uuid())
+                .await?
+            {
+                return Err(rss_transactional_messaging_postgres::PgError::ResourceBusy.into());
+            }
+        }
         let matched = tx
-            .with_connection_context(&mut context, |(b, target), c| {
-                Box::pin(async move {
-                    Ok(access::account_delivery::agent(c, b)
-                        .await
-                        .map(|a| a.is_some_and(|a| a.device == target.device)))
-                })
-            })
+            .with_connection_context(
+                &mut (&self.binding, target.device),
+                |(binding, device), c| {
+                    Box::pin(async move {
+                        Ok(access::account_delivery::matches_agent_run(c, binding, *device).await)
+                    })
+                },
+            )
             .await??;
+        if !matched {
+            return Ok(Admission::TransportUnavailable);
+        }
         let native =
             agent_facts::agent_binding_in(tx, service.agent_store.clone(), target.device).await?;
-        let transport_ready = matched
-            && native
-                .as_ref()
-                .is_some_and(|b| capable(b, &self.binding.configuration.windows));
+        let transport_ready = native
+            .as_ref()
+            .is_some_and(|b| capable(b, &self.binding.configuration.windows));
         let expected = self.binding.clone();
         let tenant = self.binding.tenant;
         let now = runs::now(tx).await?;
