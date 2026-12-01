@@ -226,6 +226,23 @@ async fn verify_history_admission(
         .execute(operator)
         .await?;
     open().await?;
+    let inventory = inputs.pool("recovery", "mdm_inventory_runtime").await?;
+    let mut check = inventory.acquire().await?;
+    rss_mdm_inventory_postgres::verify_asset_history(&mut check).await?;
+    sqlx::query("ALTER FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) STRICT")
+        .execute(operator)
+        .await?;
+    assert!(
+        rss_mdm_inventory_postgres::verify_asset_history(&mut check)
+            .await
+            .is_err()
+    );
+    sqlx::query(
+        "ALTER FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) CALLED ON NULL INPUT",
+    )
+    .execute(operator)
+    .await?;
+    rss_mdm_inventory_postgres::verify_asset_history(&mut check).await?;
     runtime.close().await;
     Ok(())
 }

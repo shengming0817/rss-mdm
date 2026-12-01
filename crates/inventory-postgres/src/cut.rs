@@ -41,7 +41,7 @@ pub async fn verify_asset_history(c: &mut sqlx::PgConnection) -> Result<(), sqlx
     verify_history(c, false).await
 }
 
-/// Verify the reader's sole privileged capture kernel without granting history writes.
+/// Validate capture and range selection used by product reads, plus writer isolation.
 pub(crate) async fn verify_asset_reader(c: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     verify_history(c, true).await
 }
@@ -84,7 +84,7 @@ async fn verify_history(c: &mut sqlx::PgConnection, reader: bool) -> Result<(), 
             "s",
         ),
     ] {
-        if reader && name != "capture_asset_cut" {
+        if reader && !matches!(name, "capture_asset_cut" | "asset_change_ranges") {
             continue;
         }
         let declaration = format!("CREATE FUNCTION mdm.{name}(");
@@ -123,7 +123,7 @@ async fn verify_history(c: &mut sqlx::PgConnection, reader: bool) -> Result<(), 
         };
         let valid: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure($1)
-             AND p.prosecdef AND p.provolatile::text=$4 AND NOT p.proleakproof
+             AND p.prosecdef AND p.provolatile::text=$4 AND NOT p.proleakproof AND NOT p.proisstrict
              AND p.prorettype=to_regtype($2) AND p.proconfig=ARRAY['search_path=pg_catalog, mdm']
              AND p.prosrc=$3 AND p.proowner=(SELECT relowner FROM pg_class WHERE oid='mdm.asset_epochs'::regclass)
              AND NOT pg_has_role(current_user,p.proowner,'MEMBER')
