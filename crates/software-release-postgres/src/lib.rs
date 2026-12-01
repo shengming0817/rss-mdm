@@ -16,23 +16,8 @@ pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|v| format!("{v:02x}")).collect()
 }
 
-use rss_mdm_backend_postgres_support::{Admission, BackendKind, BackendStorage};
+use rss_mdm_backend_postgres_support::{BackendKind, BackendStorage};
 pub(crate) const STORAGE: BackendStorage = BackendStorage::new(BackendKind::SoftwareRelease);
-pub(crate) const ADMISSION: Admission = Admission {
-    functions: &[],
-    required_keys: &[
-        ("aggregates", &["tenant_id", "id"]),
-        ("immutable", &["tenant_id", "owner", "kind", "key"]),
-        ("requests", &["tenant_id", "id"]),
-    ],
-    tables: &["aggregates", "immutable", "requests"],
-    update_columns: &[
-        "aggregates.revision",
-        "aggregates.document",
-        "aggregates.digest",
-        "aggregates.directory",
-    ],
-};
 
 /// Public Outbox function permissions, installed after the immutable initial product schema.
 pub const OUTBOX_MIGRATION_SQL: &str = include_str!("../migrations/outbox.sql");

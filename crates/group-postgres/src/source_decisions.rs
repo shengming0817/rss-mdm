@@ -35,7 +35,7 @@ impl GroupSources {
             let wanted_kinds = objects.iter().map(|o| o.kind()).collect::<Vec<_>>();
             let wanted_ids = objects.iter().map(|o| o.uuid()).collect::<Vec<_>>();
             let rows=tx.with_connection(move|c|Box::pin(async move {
-                sqlx::query("SELECT object_kind,object_id FROM (SELECT DISTINCT ON(m.object_kind,m.object_id) m.object_kind,m.object_id,m.added FROM mdm_group.member_changes m JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(m.tenant_id,m.run_id) WHERE m.tenant_id=$1::uuid AND m.group_id=$2::uuid AND EXISTS(SELECT FROM unnest($3::smallint[],$4::uuid[]) s(kind,id) WHERE (m.object_kind,m.object_id)=(s.kind,s.id)) AND ((r.phase='published' AND r.base_calculation<=$5) OR r.id=$6::uuid) ORDER BY m.object_kind,m.object_id,m.revision DESC) latest WHERE added")
+                sqlx::query("SELECT object_kind,object_id FROM (SELECT DISTINCT ON(m.object_kind,m.object_id) m.object_kind,m.object_id,m.added FROM mdm_group.member_changes m JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(m.tenant_id,m.run_id) WHERE m.tenant_id=$1::uuid AND m.group_id=$2::uuid AND EXISTS(SELECT FROM unnest($3::smallint[],$4::uuid[]) s(kind,id) WHERE (m.object_kind,m.object_id)=(s.kind,s.id)) AND ((r.phase='published' AND m.revision<=$5) OR r.id=$6::uuid) ORDER BY m.object_kind,m.object_id,m.revision DESC) latest WHERE added")
                     .bind(tenant).bind(group).bind(wanted_kinds).bind(wanted_ids).bind(base).bind(id.to_string()).fetch_all(c).await
             })).await?;
             let matched = rows
@@ -82,7 +82,11 @@ impl GroupSources {
             let evidence: Vec<u8> = row.try_get("evidence")?;
             crate::storage::document(&evidence, row.try_get("evidence_digest")?)?;
             let record: DecisionRecord = data(serde_json::from_slice(&evidence))?;
-            if record.object != object {
+            if record.object != object
+                || (record.decision == crate::DecisionValue::Match)
+                    != row.try_get::<bool, _>("matched")?
+                || record.origin == crate::DecisionOrigin::Manual
+            {
                 return Err(stored_shape());
             }
             result.insert(object, record.source_outcome());

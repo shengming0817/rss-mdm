@@ -47,9 +47,9 @@ done
 for name in database-password platform-password administrator-password; do openssl rand -hex 24 > "$name"; done
 ```
 
-首次安装时，`database.identity`、`database.access`、`database.inventory`、`database.command`、`database.scope_group` 和 `database.asset_input` 分别配置 Identity 运行、Access、Inventory/Group 写入、命令、Scope 接收 Group 事件以及资产输入接收连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。这些连接使用同一产品数据库。共用登录的服务持有其承担的所有权限组，各服务分别持有自己的连接池。
+首次安装时，`database.identity`、`database.access`、`database.inventory`、`database.command`、`database.scope_group`、`database.asset_input`、`database.publication` 和 `database.content` 分别配置 Identity 运行、Access、Inventory/Group 写入、命令、Scope 接收 Group 事件、资产输入接收、软件发布和内容上传连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。这些连接使用同一产品数据库。共用登录的服务持有其承担的所有权限组，各服务分别持有自己的连接池。
 
-Compose 部署通过 `MDM_IDENTITY_LOGIN`、`MDM_ACCESS_LOGIN`、`MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置登录名，默认各自独立。Identity、Access、Inventory 支持全分离、任意两者共用和三者共用。Inventory 与 Command、Scope Group、Asset Input 的既有组合也可按需共用。将需要共用的变量设为同一名称。DA 管理使用 Identity 登录，RSS Agent 任务使用 Command 登录；两者可以共用普通账号或分别配置。能执行原生 SQL 的服务可以组合共享登录获授的列与可见行。Access 读取的请求字段受限，须与 Command 使用不同登录。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
+Compose 部署通过 `MDM_IDENTITY_LOGIN`、`MDM_ACCESS_LOGIN`、`MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN`、`MDM_PUBLICATION_LOGIN`、`MDM_CONTENT_LOGIN` 设置登录名，默认各自独立。Identity、Access、Inventory 支持全分离、任意两者共用和三者共用。Inventory 与 Command、Scope Group、Asset Input 的既有组合也可按需共用。软件发布和内容上传可共用同一登录。安装阶段设置数据库授权并核验租户策略，运行时由 PostgreSQL 对每条业务语句执行授权。将需要共用的变量设为同一名称。DA 管理使用 Identity 登录，RSS Agent 任务使用 Command 登录；两者可以共用普通账号或分别配置。能执行原生 SQL 的服务可以组合共享登录获授的列与可见行。Access 读取的请求字段受限，须与 Command 使用不同登录。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
 
 候选归档通过 `docker load -i server.oci.tar`、`docker load -i installer.oci.tar` 和 `docker load -i identity-ui.image.tar` 导入。按 candidate.json 的固定镜像选择设置环境；Compose 使用当前 Docker context，无宿主 socket 路径准备：
 
@@ -248,14 +248,16 @@ Identity callback 固定 `/api/v1/identity/oidc/callback`，其它 API 保留后
 | 迁移及 Device Access | `mdm_owner`、`da_owner`、`da_access` |
 | 身份及租户 | `mdm_identity_maintenance`、`mdm_identity_provisioning`、`mdm_tenant_registry` |
 | 主服务及业务 | `mdm_runtime`、`mdm_scope_runtime`、`mdm_policy_runtime`、`mdm_resource_runtime`、`mdm_software_runtime` |
-| 内容、遥测、调度与投递 | `mdm_content_runtime`、`mdm_telemetry_runtime`、`mdm_scheduler_runtime`、`mdm_wns_runtime`、`mdm_software_driver`、`mdm_webhook_operator` |
+| 遥测、调度与投递 | `mdm_telemetry_runtime`、`mdm_scheduler_runtime`、`mdm_wns_runtime`、`mdm_webhook_operator` |
 
-下面六个 NOLOGIN 权限组按实际部署登录授权。对每个不同的新登录执行一次 `CREATE ROLE <实际登录> LOGIN INHERIT`，通过 `\password <实际登录>` 设置其私有密码文件中的密码。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
+下面的 NOLOGIN 权限组按实际部署登录授权。对每个不同的新登录执行一次 `CREATE ROLE <实际登录> LOGIN INHERIT`，通过 `\password <实际登录>` 设置其私有密码文件中的密码。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
 
 | 首装配置 | 授予实际登录的权限组 |
 |---|---|
 | `database.identity` | `mdm_identity_runtime` |
 | `database.access` | `mdm_access` |
+| `database.publication` | `mdm_software_driver` |
+| `database.content` | `mdm_content_runtime` |
 | `database.inventory` | `mdm_inventory_runtime` |
 | `database.command` | `mdm_command_runtime` |
 | `database.scope_group` | `mdm_scope_group_consumer` |

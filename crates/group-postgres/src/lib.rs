@@ -25,6 +25,7 @@ mod store;
 pub use event::{EVENT_SCHEMA, GroupChangeKind, GroupChanged};
 pub use model::*;
 pub use store::GroupStore;
+pub mod references;
 mod source_reader;
 pub use source_reader::GroupSources;
 /// One-time owner migration; not executable by the runtime role. No legacy upgrade path.

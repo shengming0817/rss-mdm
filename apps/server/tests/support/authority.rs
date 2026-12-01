@@ -80,6 +80,7 @@ impl Inputs {
 }
 
 pub struct Context {
+    pub installed_protection: Option<Arc<rss_mdm_native_protection::Protector>>,
     pub inputs: Inputs,
     pub profile: String,
     pub tenant: TenantId,
@@ -221,6 +222,7 @@ impl Context {
         )
         .await?;
         Ok(Self {
+            installed_protection: None,
             inputs,
             profile: profile.to_owned(),
             tenant,
@@ -359,7 +361,7 @@ impl Context {
         for bytes in rows {
             let decoded = rss_audit_core::decode_untrusted(&bytes)?;
             let coordinates = decoded.event().context().coordinates();
-            let id = if source == "mdm.business" {
+            let id = if matches!(source, "mdm.business" | "da.business") {
                 coordinates.operation_id().map(|id| id.as_str())
             } else {
                 coordinates.request_id().map(|id| id.as_str())

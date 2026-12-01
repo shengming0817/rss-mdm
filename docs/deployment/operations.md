@@ -20,7 +20,7 @@ UID/GID 10001、0700 准备；额外租户宿主也必须挂载它。安装包�
 
 Command、Inventory、Audit、Ledger 与产品 receipts 的完整结构/权限检查只在构造、显式启动和受控变更重新准入时执行。
 变更相关角色、函数或结构前，停止相关写实例并排空事务，再执行受控变更；使用 access、
-Inventory、Scope、Policy、Resource、Software、Content、Telemetry、Command、租户注册、管理员初始化和 Identity 运行、维护入口各自实际连接重新验证，成功后才恢复接流。
+Inventory、Scope、Policy、Telemetry、Command、租户注册、管理员初始化和 Identity 运行、维护入口各自实际连接重新验证。软件发布和内容上传使用原首装输入重新执行 `rss-mdm install --config <原首装配置路径>`。该入口重放迁移、核验表和函数所需授权，并检查配置中的实际 LOGIN 可以连接并继承分配的权限组。随后使用部署配置经实际入口上传、发布并读取产物。独立 `migrate` 的输入仅含迁移 owner 与安装坐标，承担库结构和权限组核验。完成相关验证后恢复接流。
 目标数据库、角色或部署版本变化时停止并重建相关 runtime，使用新连接完成启动准入后才接流；验证失败保持停机。
 业务操作仍检查租户、必要隔离和持久材料一致性，并传播真实 SQL 权限失败；
 不承诺逐次调用发现管理员带外配置漂移，不支持滚动混跑旧、新契约。
@@ -71,7 +71,7 @@ lagging 是位置比较，不是精确事件数或原子快照。invocationAgeMs
 
 SIGINT/SIGTERM 关闭接入时，Group→Scope、资产输入投影和命令 relay 同时停止新领取。已接入的 HTTP 请求与已领取的消息分别排空，宿主按关闭顺序等待工作任务结束，最后关闭存储及认证 KDF/runtime。整体关闭预算由 `http.total_drain_seconds` 指定，默认 60 秒。命令 worker 停止领取后等待在途 relay 完成 gateway 事务与 outbox 结算；各调度 owner 的 `drain_ms` 默认 20 秒（设备关联 30 秒），与请求、执行、lease 和 KDF 排空分别配置；任一并行分支退出会取消另一分支并等待它结算。关键任务异常或关闭失败返回非零；进程重启由部署 owner 决定。被动查询不延长认证 idle，组件事务使用自身预算完成，宿主不以请求 timeout 丢弃其提交结果。
 
-Inventory 恢复读取按 `inventory_runtime.delivery_batch` 和 `delivery_bytes` 选择完整报告前缀，积压合计超预算仍能逐批前进。单份报告超过读取预算时，`mdm_inventory_report_exceeds_read_budget` 给出 `requiredBytes` 和 `configuredBytes`，调整预算后重启继续读取原报告。运行轮次截止只让出当前工作，Projection 启动独立使用 `startup_seconds`。
+Inventory 在每租户的 `inventory_runtime.delivery_batch` 和 `delivery_bytes` 内轮转完整报告流。有积压时，交付和投影在让出租户名额后续跑；空闲时等待通知、已知到期时间或周期扫描。单流暂缓时其他流继续。单份报告超过预算时，`mdm_inventory_report_exceeds_read_budget` 给出 `requiredBytes` 与 `configuredBytes`，调高预算后重启可从原批次继续。同流后继等待原头确认。Projection 启动独立使用 `startup_seconds`。
 
 审计与业务状态在原 RSS 事务中直接提交。运行连接使用 `READ COMMITTED`，启动校验实际 writer 权限；Plain 不取得租户审计头锁，Ledger 在业务和 Outbox 锁之前取得所选链锁。提交未知沿原操作身份和原请求由业务回执恢复，不直接重执行业务，也不重新生成审计时间或复制回执。暂时缺失不能证明回滚；锁或读取超时继续保留未知状态。既有业务截止时间不续期，由原事务 owner 完成提交或回滚；这些资源边界不是吞吐或设备容量承诺。
 
@@ -99,9 +99,9 @@ Ledger 启动会校验既有链身份并认证有界记录窗口，同 key ID �
 | `commit_unknown` / `CommitUnknown`、`rollback_failed` / `RollbackFailed` | 首次出现即告警；按原消息的 tenant、epoch、domain、message_id 和 fingerprint 查询持久业务及来源回执，不能换 ID、清 Outbox 或把未确认回滚当成已回滚 |
 | `invariant` / `Invariant`、`StorageContract`、`Permanent`，尤其 `phase=runner` | 立即告警；单消息或分区的拒绝只隔离该范围，其他租户与 owner 继续推进。只有明确的整个 worker 故障才按生命周期退出。核对候选、迁移账本、角色/ACL/RLS、可信函数与实际 SQL 失败，修复根因后重启同一身份的服务 |
 
-relay 的完整 messageId 保留类型前缀：`dispatch.<UUID>` 关联同 UUID 的 operation，`action.<UUID>` 关联企业任务 run；recovery 的 `target` 是设备文本 ID 的 SHA-256 scope，结合 `mdm_devices.control_operations` 的 device 字段 定位。使用有设备读取权限的管理查询查看 command、最新 attempt 和 CollectionRun。`phase` 区分 claim、accept、settle 与 runner/scan；relay 的 `status` 保留原事务的 not_started、rolled_back、rollback_failed、commit_unknown 或 fenced，`cause` 单独记录闭合原因。fingerprint 使用原始 32 字节的十六进制值；partition 使用分区键的 SHA-256，避免记录分区文本。外部投递和本地投影分别使用 `mdm_relay_failure`、`mdm_projection_failure`，发现权限故障使用 `mdm_relay_discovery_failed`。claim 尚未取得可信消息身份时只记录 owner、tenant、epoch，不补造 message_id。精确终态回读可以解除消息故障，但不把原未知事务改写为成功。日志不携带预期值、原生正文或浏览器凭据。恢复后确认告警停止、同一 command 可继续收敛；终态任务不得因重启复活。启动核对当前候选安装账本与各能力的必要权限、租户隔离和可信函数，不比较全库结构快照；恢复验证见当前安装联合冷备。
+relay 的完整 messageId 保留类型前缀：`dispatch.<UUID>` 关联同 UUID 的 operation，`action.<UUID>` 关联企业任务 run。Agent 任务使用 `script.<UUID>`、`collection.<UUID>`、`access.<UUID>` 和 `credential.<UUID>`。凭据任务须同时核对 MDM 或 DA 消息域。recovery 的 `target` 是设备文本 ID 的 SHA-256 scope，结合 `mdm_devices.control_operations` 的 device 字段 定位。使用有设备读取权限的管理查询查看 command、最新 attempt 和 CollectionRun。领取故障记录 `phase=claim`，投影阶段见下文。relay 的 `status` 保留原事务的 not_started、rolled_back、rollback_failed、commit_unknown 或 fenced，`cause` 单独记录闭合原因。fingerprint 使用原始 32 字节的十六进制值；partition 使用分区键的 SHA-256，避免记录分区文本。命令调度器发现失败记录 `command_relay_discovery_failed`、owner 和 `reason=unavailable`。Telemetry、Webhook 外部投递记录 `mdm_relay_failure`，各自的发现故障记录 `mdm_relay_discovery_failed`。claim 尚未取得可信消息身份时只记录 owner、tenant、epoch，不补造 message_id。精确终态回读可以解除消息故障，但不把原未知事务改写为成功。日志不携带预期值、原生正文或浏览器凭据。恢复后确认告警停止、同一 command 可继续收敛；终态任务不得因重启复活。启动核对当前候选安装账本与各能力的必要权限、租户隔离和可信函数，不比较全库结构快照；恢复验证见当前安装联合冷备。
 
-Device、Software、Policy Configuration、Registration Installation、Enrollment 和 Native Credentials 使用同库投影。配置、安装和原生凭据命令以 `dispatch.<UUID>` 关联业务操作和设备命令；Enrollment 以 `enrollment.<UUID>` 关联注册任务。成功时业务回执、审计、Inbox 和 Outbox 一起提交，设备命令同时记录投递时间。投影核实业务命令或注册任务已过截止时间或已终止时，Inbox 和受保护死信记录配对的永久拒绝。若 Outbox 自动投递窗口在 ingress 前耗尽，只有来源死信，日志记录 `phase=projection_source` 和 `cause=delivery_expired`。监控 `mdm_command_relay_failure` 的 `projection`（业务与审计事务结算）、`projection_cleanup`（独立来源重试失败）及 `projection_source`（单条来源异常或隔离）。投影由 RSS 统一提交，业务与 Audit 的最终事务诊断取自该事件。`owner`、`tenant`、`epoch`、`message_id` 和 `cause` 用于定位。来源在 ingress 前被隔离时只有来源坐标，`status`、已验证指纹及分区字段仅在实际取得相应证据时出现。已确认回滚并成功让出设备锁的任务由原分区重试。
+命令调度器的全部生产 owner 使用同库投影。配置、安装和原生凭据命令以 `dispatch.<UUID>` 关联业务操作和设备命令；Enrollment 以 `enrollment.<UUID>` 关联注册任务。成功时业务受理标记、审计、Inbox 和源 Outbox 一起提交。原生命令同时记录投递时间。Agent 的接收、启动和执行结果应按同一任务的原 attempt 和协议操作回执另行查询。投影核实业务命令或注册任务已过截止时间或已终止时，Inbox 和受保护死信记录配对的永久拒绝。若 Outbox 自动投递窗口在 ingress 前耗尽，只有来源死信，日志记录 `phase=projection_source` 和 `cause=delivery_expired`。监控 `mdm_command_relay_failure` 的 `projection`（业务与审计事务结算）、`projection_cleanup`（独立来源重试失败）及 `projection_source`（单条来源异常或隔离）。投影由 RSS 统一提交，业务与 Audit 的最终事务诊断取自该事件。`owner`、`tenant`、`epoch`、`message_id` 和 `cause` 用于定位。来源在 ingress 前被隔离时只有来源坐标，`status`、已验证指纹及分区字段仅在实际取得相应证据时出现。已确认回滚并成功让出设备锁的任务由原分区重试。
 
 安装失败保持服务停止并保留证据。回退指停止新部署后恢复原有独立部署及其一致数据库/密钥备份；新代码没有中央认证回退路径。仅在新候选和 smoke 通过后，按精确镜像身份、归档目录和专属缓存记录清理本任务废弃产物，不进行全局 prune。
 

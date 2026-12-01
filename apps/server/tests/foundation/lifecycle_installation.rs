@@ -29,13 +29,7 @@ impl Browser {
             csrf: String::new(),
         })
     }
-    async fn call(
-        &mut self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-        operation: Option<Uuid>,
-    ) -> Result<(u16, Value)> {
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let mut request = self
             .client
             .request(method, format!("http://{}{path}", self.address))
@@ -50,6 +44,16 @@ impl Browser {
         if !self.csrf.is_empty() {
             request = request.header("x-csrf-token", &self.csrf);
         }
+        request
+    }
+    async fn call(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        operation: Option<Uuid>,
+    ) -> Result<(u16, Value)> {
+        let mut request = self.request(method, path);
         if let Some(id) = operation {
             request = request.header("idempotency-key", id.to_string());
         }
@@ -189,6 +193,9 @@ const SPLIT: [&str; 6] = [
     "installation_access",
 ];
 
+#[path = "publication_proof.rs"]
+mod publication_proof;
+
 #[path = "deployment_logins.rs"]
 mod deployment_logins;
 
@@ -248,6 +255,8 @@ pub(crate) async fn shared_da_installation(
             "da_service",
             "access_login",
         ],
+        "installation_publish",
+        "installation_content",
     ))
     .await?;
     Ok((
@@ -260,6 +269,8 @@ async fn fresh(
     root: &Path,
     administrator: &crate::config::Database,
     logins: [&str; 6],
+    publication: &str,
+    content: &str,
 ) -> Result<Installed> {
     use crate::installation::install::{Input, install};
 
@@ -288,12 +299,17 @@ async fn fresh(
         "database":{"name":"mdm_installation_proof","administrator":administrator,
             "identity":{"user":logins[4]},"access":{"user":logins[5]},
             "inventory":{"user":logins[0]},"command":{"user":logins[1]},
-            "scope_group":{"user":logins[2]},"asset_input":{"user":logins[3]}},
+            "scope_group":{"user":logins[2]},"asset_input":{"user":logins[3]},
+            "publication":{"user":publication},"content":{"user":content}},
         "request_slots":32,"buffered_body_bytes":134217728,
         "external_calls":{"apns":{"total":8},"wns":{"total":8,"per_credential":3},"ade":8,"publication":{"total":8}},"device_concurrency":8,"planning_concurrency":8,"organization_name":"First organization","platform_login":"platform","administrator_login":"administrator",
         "platform_password_file":root.join("platform-password"),"administrator_password_file":root.join("administrator-password"),
         "origin":"https://mdm.example.test","listen":address,"trusted_gateway":"127.0.0.1"
     });
+    if publication == content {
+        // Reserve enough of this test cluster for the hosted source pool.
+        installation_input["planning_concurrency"] = json!(4);
+    }
     if logins[2] == "deployment_receiver" {
         deployment_logins::supply_shared_password(root, &mut installation_input).await?;
     }
@@ -348,7 +364,14 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         management,
         address,
         gateway,
-    } = fresh(&root, &administrator, SPLIT).await?;
+    } = fresh(
+        &root,
+        &administrator,
+        SPLIT,
+        "installation_publish",
+        "installation_content",
+    )
+    .await?;
     let management = management.as_str();
     let runtime_path = root.join("installation/runtime.json");
     let runtime_before = std::fs::read(&runtime_path)?;
@@ -450,7 +473,14 @@ pub(in crate::foundation_t2) async fn shared_telemetry() -> Result<()> {
     let admin = inputs.database("shared_telemetry", "postgres");
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let installed = Box::pin(fresh(&root, &admin, SPLIT)).await?;
+    let installed = Box::pin(fresh(
+        &root,
+        &admin,
+        SPLIT,
+        "installation_publish",
+        "installation_content",
+    ))
+    .await?;
     let original = maintenance::desired(&root, installed.first.host_id)?;
     let running = maintenance::Running::open(&original).await?;
     crate::installation::runtime_files::observe_installation(serde_json::from_value(

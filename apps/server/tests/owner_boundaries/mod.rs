@@ -1,5 +1,6 @@
 //! Real independent Group and Compliance consumers of Inventory's bounded facts.
 mod asset_inputs;
+mod frozen_inputs;
 mod group_delta;
 mod personnel_fields;
 mod preview;

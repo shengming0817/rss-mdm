@@ -79,6 +79,34 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
     device_event(&mut tx, tenant, restored_device).await?;
     tx.commit().await?;
     let current = rss_mdm_inventory_postgres::capture_asset_cut(&pool, tenant).await?;
+    let reader = inputs.pool("recovery", "mdm_inventory_runtime").await?;
+    let mut check = reader.begin().await?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+        .bind(tenant.to_string())
+        .execute(&mut *check)
+        .await?;
+    for (lower, upper, expected) in [
+        (None, &frozen, true),
+        (Some(&frozen), &current, true),
+        (Some(&current), &frozen, false),
+        (Some(&current), &current, false),
+    ] {
+        let changed: bool = sqlx::query_scalar(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/group-service/src/identity-changed.sql"
+        )))
+        .bind(tenant.to_string())
+        .bind(lower.map(|c| c.to_json()))
+        .bind(upper.to_json())
+        .fetch_one(&mut *check)
+        .await?;
+        assert_eq!(
+            changed, expected,
+            "first publication and restored identity window"
+        );
+    }
+    check.rollback().await?;
+    reader.close().await;
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
         .bind(tenant.to_string())
@@ -199,5 +227,46 @@ async fn verify_history_admission(
         .await?;
     open().await?;
     runtime.close().await;
+    verify_range_admission(inputs, operator).await
+}
+
+async fn verify_range_admission(inputs: &Inputs, operator: &sqlx::PgPool) -> Result<()> {
+    let inventory = inputs.pool("recovery", "mdm_inventory_runtime").await?;
+    let mut check = inventory.acquire().await?;
+    rss_mdm_inventory_postgres::verify_asset_history(&mut check).await?;
+    sqlx::query("ALTER FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) STRICT")
+        .execute(operator)
+        .await?;
+    assert!(
+        rss_mdm_inventory_postgres::verify_asset_history(&mut check)
+            .await
+            .is_err()
+    );
+    sqlx::query(
+        "ALTER FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) CALLED ON NULL INPUT",
+    )
+    .execute(operator)
+    .await?;
+    rss_mdm_inventory_postgres::verify_asset_history(&mut check).await?;
+    // Keep owner, source, ACL and named output columns identical. A scalar
+    // record would silently discard all but the first writer range.
+    let mut drift = operator.begin().await?;
+    sqlx::raw_sql("SET LOCAL ROLE mdm_owner;
+        DO $test$ DECLARE original text; BEGIN
+          SELECT prosrc INTO STRICT original FROM pg_proc WHERE oid='mdm.asset_change_ranges(uuid,pg_snapshot,uuid[])'::regprocedure;
+          DROP FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]);
+          EXECUTE format('CREATE FUNCTION mdm.asset_change_ranges(cut_epoch uuid,visibility pg_snapshot,ancestors uuid[],
+            OUT event_epoch uuid,OUT lo xid8,OUT hi xid8) RETURNS record
+            LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,mdm AS %L',original);
+        END $test$;
+        REVOKE ALL ON FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) TO mdm_inventory_runtime,mdm_access;
+        SET LOCAL ROLE mdm_inventory_runtime").execute(&mut *drift).await?;
+    assert!(
+        rss_mdm_inventory_postgres::verify_asset_history(&mut drift)
+            .await
+            .is_err()
+    );
+    drift.rollback().await?;
     Ok(())
 }

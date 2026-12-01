@@ -1,5 +1,10 @@
-//! Verify the exact owner bodies and ACL of the privileged retirement participants.
+//! Verify the installed function definitions and tenant-safe definer of the privileged retirement participants.
 pub async fn verify_storage(c: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    rss_mdm_install_support::access_admission::verify_task_tables(
+        c,
+        &["rss_da.access_policy_recovery"],
+    )
+    .await?;
     let install = include_str!("../../../schema/device-access-tasks.sql");
     let body_1 = install
         .split_once("CREATE FUNCTION rss_da.save_retired_access_run(")

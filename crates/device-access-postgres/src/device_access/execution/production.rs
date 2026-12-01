@@ -10,7 +10,6 @@ use rss_transactional_messaging::{
     outbox::{AppendOutcome, OutboxWriter, PendingMessage},
 };
 use rss_transactional_messaging_postgres::PgTransaction;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -22,16 +21,16 @@ fn dispatch(
     now: i64,
 ) -> Result<PendingMessage<Vec<u8>>> {
     let payload = checked_input(serde_json::to_vec(
-        &json!({"version":1,"policyVersion":version,"taskId":id,"device":target.device}),
+        &rss_mdm_command_projection::dispatch::run_payload(version, id, target.device),
     ))?;
     Ok(PendingMessage::new(MessageEnvelope::new(
-        checked_input(MessageId::parse(&format!("access.{id}")))?,
+        super::projection::ROUTE.message_id(id),
         MessageMetadata::new(
             AuthoredMessageMetadata::new(
                 tenant,
                 checked_input(Timepoint::try_from(now))?,
                 messaging_domain(),
-                checked_input(MessageRoute::parse("agent.task"))?,
+                checked_input(MessageRoute::parse(super::projection::ROUTE.route))?,
                 ContractIdentity::new(
                     checked_input(ContractId::parse("mdm.access-dispatch"))?,
                     ContractVersion::from_static_major(1),

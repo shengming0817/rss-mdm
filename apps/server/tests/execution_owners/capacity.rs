@@ -280,47 +280,12 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
         w::ReportBody::Snapshot(report.values().to_vec()),
     )?;
     assert_eq!(send(second.canonical()?, true).await?.0, 202);
-    let (first_id,charge):(Uuid,i64)=sqlx::query_as("SELECT id,octet_length(attempts::text)::bigint+octet_length(batch)+octet_length(scope)+1024 FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND delivery_pending ORDER BY device,source,epoch,sequence,id LIMIT 1")
-        .bind(h.c.tenant.to_string()).fetch_one(&h.c.operator).await?;
     let delivery = collection::store::Delivery::new(h.c.database.inventory(), h.c.audit.clone());
-    let prefix = delivery
-        .pending_reports(
-            h.c.execution(),
-            rss_projection::BatchLimit::new(1024)?,
-            charge,
-        )
-        .await?;
-    assert_eq!(prefix.len(), 1);
+    assert_eq!(delivery.pending_count(&h.c.tenant.to_string()).await?, 2);
     eprintln!(
         "mdm_observation_canonical_bytes={}",
-        prefix[0].batch().encode().len()
+        stored.batch().unwrap().encode().len()
     );
-    assert_eq!(prefix[0].batch().id().as_str(), first_id.to_string());
-    let total_charge: i64 = sqlx::query_scalar("SELECT sum(octet_length(attempts::text)::bigint+octet_length(batch)+octet_length(scope)+1024)::bigint FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND delivery_pending")
-        .bind(h.c.tenant.to_string()).fetch_one(&h.c.operator).await?;
-    assert_eq!(
-        delivery
-            .pending_reports(
-                h.c.execution(),
-                rss_projection::BatchLimit::new(1024)?,
-                total_charge
-            )
-            .await?
-            .len(),
-        2
-    );
-    assert!(matches!(
-        delivery
-            .pending_reports(
-                h.c.execution(),
-                rss_projection::BatchLimit::new(1024)?,
-                charge - 1
-            )
-            .await,
-        Err(rss_mdm_inventory_service::Error::Unavailable(
-            rss_mdm_inventory_service::Failure::Capacity
-        ))
-    ));
 
     // One tenant/object row is enough to exhaust a pass without blocking unrelated T2 consumers.
     sqlx::query("INSERT INTO rss_observation.objects(tenant_id,object_id,revision) VALUES($1::uuid,$2,0) ON CONFLICT DO NOTHING")

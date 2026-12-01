@@ -28,6 +28,10 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
         profile.into(),
         [
             ("postgres".into(), admin),
+            (
+                "mdm_policy_runtime".into(),
+                config.business_databases.policy,
+            ),
             ("mdm_access".into(), config.access_database),
             ("mdm_command_runtime".into(), config.command_database),
             ("mdm_identity_runtime".into(), config.identity.database),
@@ -57,7 +61,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
         ),
         "manual deployment accepted a Timeline login missing DA credential rows"
     );
-    let c = Context::connect(
+    let mut c = Context::connect(
         profile,
         inputs,
         operator,
@@ -65,6 +69,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
         &config.audit,
     )
     .await?;
+    c.installed_protection = Some(config.native_protection.load()?);
     let (device, grant) = material::seed_registration(&c).await?;
     let (p, _, _, trust) = material::qualified_agent(
         &c,

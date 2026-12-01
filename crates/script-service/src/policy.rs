@@ -136,6 +136,15 @@ impl ScriptPolicy {
         device: &rss_mdm_agent_wire::DeviceId,
         now: i64,
     ) -> Result<Option<i64>> {
+        Ok(self.qualification_in(service, tx, device, now).await?.ok())
+    }
+    pub(crate) async fn qualification_in(
+        &self,
+        service: &Transactions,
+        tx: &mut PgTransaction<'_>,
+        device: &rss_mdm_agent_wire::DeviceId,
+        now: i64,
+    ) -> Result<std::result::Result<i64, rss_mdm_policy::pages::TaskAdmission>> {
         crate::storage::lock_device(tx, device).await?;
         let tenant = tx.tenant_id();
         tx.with_connection_context(
@@ -143,8 +152,8 @@ impl ScriptPolicy {
             |(policy, device, service), c| {
                 Box::pin(async move {
                     Ok(async {
-                        if policy.base_on(c, tenant, device, now).await?.is_some() {
-                            return Ok(None);
+                        if let Some(reason) = policy.base_on(c, tenant, device, now).await? {
+                            return Ok(Err(reason));
                         }
                         // Preserve the writer's Group/Scope/object fences and reuse its canonical qualification.
                         let scope = service
@@ -157,7 +166,7 @@ impl ScriptPolicy {
                                 device,
                             )
                             .await?;
-                        Ok(Self::scope_entry(scope).ok())
+                        Ok(Self::scope_entry(scope))
                     }
                     .await)
                 })

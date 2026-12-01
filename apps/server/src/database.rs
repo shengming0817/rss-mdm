@@ -298,7 +298,6 @@ pub(crate) async fn admission(
     rss_mdm_inventory_postgres::verify_asset_history(&mut tx)
         .await
         .map_err(db)?;
-    verify_content_access(&mut tx).await?;
     if !valid {
         return Err(Error::Unavailable(Failure::AccessAdmission));
     }
@@ -339,20 +338,4 @@ impl Database {
             self.pool.clone(),
         )
     }
-}
-
-async fn verify_content_access(tx: &mut sqlx::PgConnection) -> Result<(), Error> {
-    if !rss_mdm_content_service::connections::verify_reservation(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable(Failure::AccessAdmission))?
-    {
-        return Err(Error::Unavailable(Failure::AccessAdmission));
-    }
-    if !rss_mdm_content_service::migration::verify_contract(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable(Failure::AccessAdmission))?
-    {
-        return Err(Error::Unavailable(Failure::AccessAdmission));
-    }
-    Ok(())
 }

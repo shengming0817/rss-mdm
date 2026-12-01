@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub(crate) async fn assemble(
     config: &crate::config::Config,
     storage: &Storage,
+    protection: Arc<rss_mdm_native_protection::Protector>,
     source: Arc<rss_mdm_scope_service::channels::ChannelTargets>,
     sessions: Arc<rss_mdm_authorization_service::session::SessionAuthority>,
 ) -> Result<
@@ -35,10 +36,12 @@ pub(crate) async fn assemble(
         rss_mdm_script_service::worker::Worker::new(
             storage.discovery_pool.clone(),
             storage.storage,
+            protection,
             scripts.clone(),
             storage.reconcile.clone(),
             storage.worker_budget.clone(),
         )
+        .await
         .map_err(|_| Error::Configuration(crate::ConfigIssue::CommandStorage))?,
     );
     Ok((scripts, script_work))

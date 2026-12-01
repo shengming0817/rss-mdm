@@ -215,3 +215,27 @@ async fn seed_run(tx: &mut sqlx::PgConnection, c: &Context, seed: RunSeed<'_>) -
     .await?;
     Ok(())
 }
+
+/// Count SQLx client calls within the production future, excluding fixture and readback SQL.
+pub(crate) async fn measured<F: Future>(future: F) -> (F::Output, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    struct Counter(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Counter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "sqlx::query" {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let result = future
+        .with_subscriber(tracing_subscriber::registry().with(Counter(count.clone())))
+        .await;
+    (result, count.load(Ordering::Relaxed))
+}

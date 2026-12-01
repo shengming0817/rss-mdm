@@ -222,6 +222,33 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
     .await?;
     early.commit().await?;
     let middle = cut(&c).await?;
+    // A live publication sees its own uncommitted change; the earlier fixed cut
+    // excludes that writer even inside the writing transaction.
+    let dirty_sql = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/group-service/src/group-dirty.sql"
+    ));
+    let fixed_sql = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/group-service/src/identity-changed.sql"
+    ));
+    sqlx::query("SET LOCAL ROLE mdm_inventory_runtime")
+        .execute(&mut *late)
+        .await?;
+    let dirty: bool = sqlx::query_scalar(dirty_sql)
+        .bind(c.tenant.to_string())
+        .bind(middle.to_json())
+        .bind(Uuid::new_v4())
+        .fetch_one(&mut *late)
+        .await?;
+    assert!(dirty);
+    let fixed: bool = sqlx::query_scalar(fixed_sql)
+        .bind(c.tenant.to_string())
+        .bind(middle.to_json())
+        .bind(middle.to_json())
+        .fetch_one(&mut *late)
+        .await?;
+    assert!(!fixed);
     late.commit().await?;
     let after = cut(&c).await?;
     let reader = rss_mdm_inventory_service::assets::planning::SnapshotReader::bind(
@@ -277,6 +304,20 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
     let absent:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND revision=$2) AND NOT EXISTS(SELECT FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id LIKE '%:'||$2::text)").bind(c.tenant.to_string()).bind(rolled_id).fetch_one(&c.operator).await?;
     assert!(absent);
     let after_rollback = cut(&c).await?;
+    let mut read = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    sqlx::query("SET LOCAL ROLE mdm_inventory_runtime")
+        .execute(&mut *read)
+        .await?;
+    for (lo, hi, expected) in [(&middle, &after, true), (&after, &after_rollback, false)] {
+        let changed: bool = sqlx::query_scalar(fixed_sql)
+            .bind(c.tenant.to_string())
+            .bind(lo.to_json())
+            .bind(hi.to_json())
+            .fetch_one(&mut *read)
+            .await?;
+        assert_eq!(changed, expected);
+    }
+    read.rollback().await?;
     group::transaction::inspect(
         &owners.storage.runtime,
         c.execution(),
@@ -598,7 +639,7 @@ impl Workers {
     }
 }
 
-async fn definition(c: &Context) -> Result<rss_mdm_inventory::CollectionDefinition> {
+pub(super) async fn definition(c: &Context) -> Result<rss_mdm_inventory::CollectionDefinition> {
     use rss_mdm_inventory::*;
     let field = FieldDefinition {
         time_series: None,
@@ -1086,17 +1127,25 @@ async fn coalesced_static_edit_and_scope_request_are_not_acknowledged_by_old_tas
     Ok(())
 }
 
-async fn put_rule(
+pub(super) async fn put_rule(
     c: &Context,
     owners: &Owners,
     account: &crate::authority_t2_support::Account,
     group: Uuid,
 ) -> Result<Uuid> {
+    put_target_rule(c, owners, account, json!({"kind":"groups","ids":[group]})).await
+}
+async fn put_target_rule(
+    c: &Context,
+    owners: &Owners,
+    account: &crate::authority_t2_support::Account,
+    target: serde_json::Value,
+) -> Result<Uuid> {
     let proof = c.authenticate(account).await?;
     let rule = Uuid::new_v4();
     owners.compliance.execute(&compliance::Command::Put { id:rule, request:Box::new(compliance::operation::Operation {
         operation_id:Uuid::new_v4(), expected_revision:0,
-        input:serde_json::from_value(json!({"presentation":{"name":"actual-inputs"},"severity":"low","enabled":true,"platform":"all","target":{"kind":"groups","ids":[group]},"criteria":{"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"predicate","field":"custom.asset.ready","op":"eq","value":{"kind":"boolean","value":true}}}}))?,
+        input:serde_json::from_value(json!({"presentation":{"name":"actual-inputs"},"severity":"low","enabled":true,"platform":"all","target":target,"criteria":{"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"predicate","field":"custom.asset.ready","op":"eq","value":{"kind":"boolean","value":true}}}}))?,
     })}, &c.request(&proof)?, &proof).await?;
     Ok(rule)
 }
@@ -1170,6 +1219,72 @@ async fn members(
         .await?;
     Ok(())
 }
+#[tokio::test]
+#[ignore = "T2: a rule-only update invalidates an in-group assessment before any worker advances it"]
+async fn rule_only_changes_recheck_frozen_membership_before_evaluation() -> Result<()> {
+    use rss_mdm_compliance::Current;
+    let c = &Context::open("frozen_inputs", &[]).await?;
+    let owners = &Owners::open(c).await?;
+    let account = &c
+        .account(&[
+            P::InventoryRead,
+            P::GroupRead,
+            P::GroupWrite,
+            P::GroupRecompute,
+            P::ComplianceRead,
+            P::ComplianceWrite,
+            P::ComplianceRuleRead,
+        ])
+        .await?;
+    let definition = definition(c).await?;
+    let inside = planning::endpoint(c).await?.members[0].device;
+    let outside = planning::endpoint(c).await?.members[0].device;
+    for (device, member) in [(&inside, true), (&outside, false)] {
+        inventory_field(c, device, &definition, "custom.asset.unrelated", member).await?;
+        inventory(c, device, &definition, true).await?;
+    }
+    let condition = serde_json::from_value(
+        json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{
+        "kind":"predicate","field":"custom.asset.unrelated","op":"eq","value":{"kind":"boolean","value":true}}}),
+    )?;
+    let id = owners
+        .create(c, &c.authenticate(account).await?, Some(condition))
+        .await?;
+    let workers = Workers::start(c, owners, crate::scope_t2::open(c).await?).await?;
+    settled(c).await?;
+    let rule = put_rule(c, owners, account, id).await?;
+    settled(c).await?;
+    workers.close().await?;
+    let coordinates = || {
+        sqlx::query_as::<_, (Uuid, i64)>(
+            "SELECT member_set,member_version FROM mdm_group.groups
+        WHERE tenant_id=$1::uuid AND id=$2",
+        )
+        .bind(c.tenant.to_string())
+        .bind(id)
+        .fetch_one(&c.operator)
+    };
+    let published = coordinates().await?;
+    let evaluation = desired(c, rule).await?;
+    assert_eq!(
+        rule_status(c, owners, account, &inside, rule).await?,
+        Current::Compliant
+    );
+    inventory(c, &outside, &definition, false).await?;
+    assert_eq!(
+        rule_status(c, owners, account, &inside, rule).await?,
+        Current::Compliant
+    );
+    inventory(c, &inside, &definition, false).await?;
+    assert_eq!(
+        rule_status(c, owners, account, &inside, rule).await?,
+        Current::Pending
+    );
+    assert_eq!(coordinates().await?, published);
+    assert_eq!(desired(c, rule).await?, evaluation);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "T2: actual Compliance worker preserves unrelated results, retains Unknown candidates and follows Group entry/exit"]
 async fn compliance_workers_share_candidate_and_freshness_semantics() -> Result<()> {
@@ -2695,3 +2810,6 @@ async fn runtime_claim_recovery_observes_later_publication() -> Result<()> {
     c.close().await;
     Ok(())
 }
+
+#[path = "compliance_pages.rs"]
+mod compliance_pages;

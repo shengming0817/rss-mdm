@@ -2,6 +2,7 @@
 use super::*;
 #[path = "lifecycle_telemetry_data.rs"]
 mod data;
+pub(super) use data::device_context;
 #[path = "lifecycle_telemetry_preparation.rs"]
 mod preparation;
 #[path = "lifecycle_telemetry_recovery.rs"]

@@ -11,8 +11,8 @@ mod observations;
 mod relay;
 pub use observations::{Attempt, Observations, Scan, Snapshot};
 pub use relay::{
-    ProjectionAttempt, RelayAttempt, RelayCheck, RelayEvidence, attempt_kind, discovery_failed,
-    fingerprint, outbox_kind, status,
+    ProjectionAttempt, RelayCheck, RelayEvidence, attempt_kind, discovery_failed, fingerprint,
+    outbox_kind, status,
 };
 mod store;
 pub use store::ObservedStore;
@@ -207,18 +207,6 @@ impl<R> Readiness<R> {
             .lock()
             .expect("relay observations")
             .source_attempt(&scope, binding, started, Err(failure), recovery, None);
-    }
-    pub fn relay_attempt(
-        &self,
-        message: &rss_transactional_messaging::outbox::OutboxMessage,
-        started: u128,
-        attempt: RelayAttempt<ErrorKind, R>,
-    ) {
-        let scope = Scope::new(message.binding.tenant(), &self.domain).expect("owner domain");
-        self.rounds
-            .lock()
-            .expect("relay observations")
-            .relay_attempt(&scope, message, started, attempt, None);
     }
     pub fn relay_claim(
         &self,

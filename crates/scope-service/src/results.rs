@@ -63,6 +63,8 @@ pub async fn published_on(
     )))
 }
 
+pub(crate) const SOURCE_ROW_LIMIT: usize = 16_000;
+
 pub async fn source_rows_on(
     profile: rss_mdm_install_support::StorageProfile,
     c: &mut PgConnection,
@@ -76,9 +78,10 @@ pub async fn source_rows_on(
         .bind(run)
         .bind(device.into_uuid())
         .bind(channel.as_str())
+        .bind((SOURCE_ROW_LIMIT + 1) as i64)
         .fetch_all(c)
         .await?;
-    if rows.len() > 16000 {
+    if rows.len() > SOURCE_ROW_LIMIT {
         return Err(invariant());
     }
     rows.into_iter()

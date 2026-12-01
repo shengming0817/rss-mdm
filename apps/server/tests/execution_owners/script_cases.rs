@@ -21,20 +21,18 @@ async fn start_rechecks_current_profile_without_creating_another_attempt() -> Re
         h.admit(version, id).await?,
         w::PolicyEventDecision::Accepted { .. }
     ));
-    let claims =
+    let progress =
         h.a.script_work
-            .claim_relay(h.c.execution(), std::num::NonZeroUsize::MIN)
-            .await
-            .into_result()?;
-    assert_eq!(claims.len(), 1);
-    for (_, publish) in claims {
-        assert!(
-            publish
-                .await
-                .kind(|_| rss_reconcile::ErrorKind::Transient)
-                .is_none()
-        );
-    }
+            .project_batch(h.c.execution(), vec![()])
+            .await?;
+    assert_eq!(progress.completed, 1);
+    crate::command_runtime_t2_support::check_projection_receipt(
+        &h.c,
+        &format!("script.{id}"),
+        "mdm.script.dispatch",
+        true,
+    )
+    .await?;
     let claim = w::TaskClaimRequest::new(
         Uuid::new_v4(),
         vec![w::ExecutorProfile::PowerShell7],
@@ -294,3 +292,164 @@ async fn periodic_assignment_keeps_history_separate_from_current_admission() -> 
 
 #[path = "policy_events.rs"]
 mod policy_events;
+
+#[tokio::test]
+#[ignore = "T2: a pending self-service script survives temporary loss of its executor and is offered under the original run"]
+async fn pending_script_preserves_original_offer() -> Result<()> {
+    let h = Harness::open().await?;
+    let (_, resolution, run_id) = pending_invocation(&h).await?;
+    let empty = script_announcement(vec![])?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &empty, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    assert_eq!(
+        h.a.script_work
+            .project_batch(h.c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    command::check_projection_receipt(
+        &h.c,
+        &format!("script.{}", run_id),
+        "mdm.script.dispatch",
+        true,
+    )
+    .await?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &script_announcement(vec![])?, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    let mut tx = command::seed_transaction(&h.c).await?;
+    sqlx::query("UPDATE mdm_scope.scopes SET resolution=$3 WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(h.c.tenant.to_string())
+        .bind(h.scope)
+        .bind(resolution)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    // A poll that skipped a pending run retains its cursor. Finish that scan, then revisit its head.
+    let mut offered = None;
+    for _ in 0..2 {
+        let response = h
+            .delivery
+            .claim(
+                &h.p,
+                &script_announcement(vec![w::ExecutorProfile::PowerShell7])?,
+                &request(&h.c),
+            )
+            .await?;
+        if let Some(task) = response.task() {
+            offered = Some(task.payload.task_id());
+            break;
+        }
+    }
+    assert_eq!(offered, Some(run_id));
+    h.close().await
+}
+
+#[tokio::test]
+#[ignore = "T2: a pending self-service invocation rejected after Policy withdrawal has no dispatch audit or device offer"]
+async fn pending_script_rejects_disabled_policy() -> Result<()> {
+    let h = Harness::open().await?;
+    let (policy, _, run_id) = pending_invocation(&h).await?;
+    let mut tx = command::seed_transaction(&h.c).await?;
+    let changed = sqlx::query("UPDATE mdm_policy.policies SET state='disabled' WHERE tenant_id=$1::uuid AND id=$2 AND state='enabled'")
+        .bind(h.c.tenant.to_string()).bind(policy).execute(&mut *tx).await?;
+    assert_eq!(changed.rows_affected(), 1);
+    tx.commit().await?;
+    let before = h.c.audit_count("mdm.business", &run_id.to_string()).await?;
+    h.a.script_work
+        .project_batch(h.c.execution(), vec![()])
+        .await?;
+    command::check_owner_projection(
+        &h.c,
+        "mdm_script.runs",
+        run_id,
+        "mdm.script.dispatch",
+        false,
+        before,
+    )
+    .await?;
+    assert!(
+        h.delivery
+            .claim(
+                &h.p,
+                &script_announcement(vec![w::ExecutorProfile::PowerShell7])?,
+                &request(&h.c)
+            )
+            .await?
+            .task()
+            .is_none()
+    );
+    h.close().await
+}
+
+fn script_announcement(profiles: Vec<w::ExecutorProfile>) -> Result<w::TaskClaimRequest> {
+    Ok(w::TaskClaimRequest::new(
+        Uuid::new_v4(),
+        profiles,
+        context(),
+    )?)
+}
+
+async fn pending_invocation(h: &Harness) -> Result<(Uuid, Uuid, Uuid)> {
+    let initial = script_announcement(vec![w::ExecutorProfile::PowerShell7])?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &initial, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    let (policy, _) = h.policy("pending-script").await?;
+    let tenant = h.c.tenant.to_string();
+    let mut tx = command::seed_transaction(&h.c).await?;
+    sqlx::query("UPDATE mdm_policy.policies SET definition=jsonb_set(definition,'{selfService}',$3) WHERE tenant_id=$1::uuid AND id=$2")
+      .bind(&tenant).bind(policy).bind(json!({"access":{"kind":"device"},"published":true,"allowAi":false,"riskLevel":2,"presentation":{"displayName":"Script","description":"","prerequisites":"","sideEffects":"","category":"Script","keywords":[]}})).execute(&mut *tx).await?;
+    let resolution: Uuid = sqlx::query_scalar(
+        "SELECT resolution FROM mdm_scope.scopes WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(&tenant)
+    .bind(h.scope)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE mdm_scope.scopes SET resolution=NULL WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(&tenant)
+        .bind(h.scope)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let operation = w::SelfServiceInvoke {
+        operation_id: Uuid::new_v4(),
+        policy_id: policy,
+        source: w::SelfServiceCaller::Human,
+        confirmed: true,
+        parameters: Default::default(),
+    };
+    let audit = request(&h.c);
+    let accepted = script::transaction::run(
+        &h.audit,
+        &h.a.resources.storage.runtime,
+        h.c.execution(),
+        &audit,
+        (&h.a.scripts, &h.p, &audit, operation),
+        |(owner, p, audit, input), tx| {
+            Box::pin(async move {
+                owner
+                    .invoke_self_service_in(tx, p, None, input, audit)
+                    .await
+            })
+        },
+    )
+    .await?;
+    let accepted: w::SelfServiceAccepted = serde_json::from_value(accepted)?;
+    Ok((policy, resolution, accepted.run_id))
+}

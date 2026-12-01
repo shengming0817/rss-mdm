@@ -1,5 +1,9 @@
 use crate::{Error, Failure};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{
+    Acquire as _, PgPool, Postgres, Transaction,
+    postgres::{PgArguments, PgRow},
+    query::QueryAs,
+};
 #[derive(Clone)]
 pub struct Store {
     profile: rss_mdm_install_support::StorageProfile,
@@ -54,13 +58,51 @@ impl Store {
         tenant: &str,
     ) -> Result<Transaction<'_, Postgres>, Error> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query("SET TRANSACTION READ ONLY")
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('statement_timeout','1000',true),set_config('lock_timeout','1000',true)").bind(tenant).execute(&mut *tx).await.map_err(db)?;
+        configure_read(&mut tx, tenant).await?;
         Ok(tx)
     }
+
+    /// A cancelled metadata query may leave unread PostgreSQL messages. Reuse the
+    /// checkout only after its read transaction has completely rolled back.
+    pub(crate) async fn metadata_row<T>(
+        &self,
+        tenant: &str,
+        query: QueryAs<'_, Postgres, T, PgArguments>,
+    ) -> Result<Option<T>, Error>
+    where
+        T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
+    {
+        let mut read = MetadataConnection {
+            connection: self.pool.acquire().await.map_err(db)?,
+            settled: false,
+        };
+        let mut tx = read.connection.begin().await.map_err(db)?;
+        configure_read(&mut tx, tenant).await?;
+        let row = query.fetch_optional(&mut *tx).await.map_err(db)?;
+        tx.rollback().await.map_err(db)?;
+        read.settled = true;
+        Ok(row)
+    }
+}
+
+struct MetadataConnection {
+    connection: sqlx::pool::PoolConnection<Postgres>,
+    settled: bool,
+}
+impl Drop for MetadataConnection {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.connection.close_on_drop();
+        }
+    }
+}
+async fn configure_read(connection: &mut sqlx::PgConnection, tenant: &str) -> Result<(), Error> {
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *connection)
+        .await
+        .map_err(db)?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('statement_timeout','1000',true),set_config('lock_timeout','1000',true)").bind(tenant).execute(connection).await.map_err(db)?;
+    Ok(())
 }
 pub(crate) fn db(error: sqlx::Error) -> Error {
     let _ = error;

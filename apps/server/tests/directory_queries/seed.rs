@@ -40,12 +40,7 @@ type Cases = Vec<(String, String, Value)>;
 async fn resources(c: &Context, cases: &mut Cases) -> Result<r::Version> {
     let software = super::super::software_t2::support::software(c, "z-directory-software").await?;
     let owner = planning::owner(c, "mdm_resource_runtime").await?;
-    let store = ResourceStore::new(
-        owner.runtime.clone(),
-        c.execution(),
-        crate::authority_t2_support::deadline(),
-    )
-    .await?;
+    let store = ResourceStore::new(owner.runtime.clone());
     let kinds = [
         (r::Kind::Software, "software"),
         (r::Kind::Script, "script"),
@@ -115,12 +110,7 @@ async fn foreign_resource(c: &Context) -> Result<()> {
         4,
     )
     .await?;
-    let foreign_store = ResourceStore::new(
-        foreign_runtime.clone(),
-        c.inputs.installation.execution(foreign, 1)?,
-        crate::authority_t2_support::deadline(),
-    )
-    .await?;
+    let foreign_store = ResourceStore::new(foreign_runtime.clone());
     resource_change(
         c.inputs.installation.execution(foreign, 1)?,
         &foreign_store,
@@ -758,12 +748,7 @@ fn assert_seek_index(plan: &Value) {
 
 pub(super) async fn literal_name(c: &Context, name: &str, revision: u64) -> Result<()> {
     let owner = planning::owner(c, "mdm_resource_runtime").await?;
-    let store = ResourceStore::new(
-        owner.runtime.clone(),
-        c.execution(),
-        crate::authority_t2_support::deadline(),
-    )
-    .await?;
+    let store = ResourceStore::new(owner.runtime.clone());
     let result = resource_change(
         c.execution(),
         &store,
