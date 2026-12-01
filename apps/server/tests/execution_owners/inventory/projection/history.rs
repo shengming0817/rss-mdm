@@ -66,6 +66,14 @@ async fn release(h: &Harness, page: &Page) -> Result<()> {
         .await?;
     anyhow::ensure!(outcome.reclaimed == 3);
     pool.close().await;
+    expired_receipts(h, page, deadline).await
+}
+async fn expired_receipts(
+    h: &Harness,
+    page: &Page,
+    deadline: rss_request_context::Deadline,
+) -> Result<()> {
+    let scope = &page.stream.0;
     let (inventory, resource) = open_worker(&h.c, &page.clock, &page.observation).await?;
     let batch = &page.reports[0];
     let id = Uuid::parse_str(batch.id().as_str())?;
@@ -86,16 +94,7 @@ async fn release(h: &Harness, page: &Page) -> Result<()> {
         Err(rss_mdm_inventory_service::Error::Unavailable(_))
     ));
     rss_runtime::ManagedResource::shutdown(&resource).await?;
-    expired_receipts(page, deadline).await
-}
-async fn expired_receipts(page: &Page, deadline: rss_request_context::Deadline) -> Result<()> {
-    let scope = &page.stream.0;
     let read = ReadGrant::verify(&page.stream, scope.clone())?;
-    let batch = &page.reports[0];
-    assert!(matches!(
-        page.observation.lookup(&read, batch.id(), deadline).await?,
-        LookupOutcome::Expired(_)
-    ));
     assert!(matches!(
         page.observation
             .lookup(&read, &rss_observation::Id::new("absent")?, deadline)

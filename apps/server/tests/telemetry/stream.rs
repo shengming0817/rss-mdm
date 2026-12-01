@@ -96,8 +96,8 @@ async fn upload(
     let author = rss_mdm_authorization_service::Actor::Account {
         user: c.user(Uuid::new_v4()),
     };
-    sqlx::query("INSERT INTO mdm_policy.policies(tenant_id,id,revision,current_version,version_number,state,definition,author,updated_at) VALUES($1::uuid,$2,1,$3,1,$7,$4,$5,$6)")
-        .bind(c.tenant.to_string()).bind(policy).bind(version).bind(definition).bind(serde_json::to_value(author)?).bind(now).bind(if page==0 {"enabled"} else {"archived"}).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_policy.policies(tenant_id,id,revision,current_version,version_number,state,definition,author,updated_at) VALUES($1::uuid,$2,1,$3,1,CASE WHEN $7 THEN 'enabled' ELSE 'archived' END,$4,$5,$6)")
+        .bind(c.tenant.to_string()).bind(policy).bind(version).bind(definition).bind(serde_json::to_value(author)?).bind(now).bind(page==0).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,resource,resource_version,frozen,fingerprint) VALUES($1::uuid,$2,$3,1,'telemetry_profile','profile','v1',$4,$5)")
         .bind(c.tenant.to_string()).bind(version).bind(policy).bind(&frozen).bind(Sha256::digest(serde_json::to_vec(&frozen)?).to_vec()).execute(&mut *tx).await?;
     let configuration = signing

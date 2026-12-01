@@ -584,6 +584,12 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
         );
     }
     read.rollback().await?;
+    assert_eq!(
+        poll(partial.report_id(), module_certificate.clone())
+            .await?
+            .0,
+        200
+    );
     assert!(worker_lifecycle.shutdown().join().await?.is_clean());
     Box::pin(check_module_detail(
         &module_context,
@@ -593,12 +599,6 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
     ))
     .await?;
 
-    assert_eq!(
-        poll(partial.report_id(), module_certificate.clone())
-            .await?
-            .0,
-        200
-    );
     let mut revoke = command::seed_transaction(&module_context).await?;
     sqlx::query(
         "UPDATE mdm_access.credentials SET state='revoked' WHERE tenant_id=$1::uuid AND id=$2",
