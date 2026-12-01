@@ -221,7 +221,7 @@ let asset_input_health=Arc::new(crate::local_delivery::Health::default());
                             &compiled.config,
                             &compiled.identity,
                             compiled.identity_management.clone(),
-                            if compiled.config.device_access.is_some() {Some(crate::assembly::device_access::identity_platform(&compiled.config).await.map_err(assembly_error)?)} else {None},
+                            if compiled.config.device_access.is_some() {Some(crate::assembly::device_access::identity_platform(&compiled.config))} else {None},
                             |resource| startup.stage_resource(resource),
                         )
                         .await

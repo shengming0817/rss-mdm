@@ -45,7 +45,7 @@ GRANT UPDATE(revision,enabled,desired,current_run,deleted) ON mdm_compliance.rul
 GRANT DELETE ON mdm_compliance.fields,mdm_compliance.groups TO mdm_inventory_runtime;
 
 CREATE TABLE mdm_compliance.runs (
- evaluation_page_limit smallint CHECK(evaluation_page_limit BETWEEN 1 AND 32),
+ evaluation_page_limit smallint CHECK(evaluation_page_limit BETWEEN 1 AND 64),
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
  tenant_id uuid NOT NULL,id uuid NOT NULL,rule_id uuid NOT NULL,rule_revision bigint NOT NULL,
  input jsonb NOT NULL CHECK(octet_length(input::text)<=1048576),

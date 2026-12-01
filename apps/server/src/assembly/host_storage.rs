@@ -14,7 +14,6 @@ pub(super) async fn admit(
             rss_mdm_script_service::verify_storage(c).await?;
             rss_mdm_software_service::deployment::storage_authority::verify_effect_storage(c)
                 .await?;
-            rss_mdm_device_access_postgres::device_access::execution::verify_storage(c).await?;
             rss_mdm_recovery_credentials::verify_storage(c).await?;
             rss_mdm_inventory_service::collection::execution::verify_storage(c).await?;
             rss_mdm_windows_channel::verify_delivery(c).await?;

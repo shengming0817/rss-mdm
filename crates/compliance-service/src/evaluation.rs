@@ -12,78 +12,61 @@ impl Compliance {
         r: &Rule,
         candidate: &rss_mdm_inventory::AssetCut,
     ) -> Result<Input> {
-        let t = tx.tenant_id();
-        let definition: Definition = r.definition.clone();
-        let mut groups = Vec::new();
-        let mut ids = definition.groups();
-        ids.sort();
-        for id in ids {
-            let gid = stored(rss_mdm_group::GroupId::parse(&id.to_string()))?;
-            let g = checked(self.groups.lock_reference_target_in(tx, gid).await?)?;
-            if g.asset_context != rss_mdm_group::AssetContext::Endpoint {
+        let definition = r.definition.clone();
+        let ids = definition.groups();
+        let captured = checked(self.groups.capture_references_in(tx, &ids).await?)?;
+        let mut groups = Vec::with_capacity(captured.len());
+        let mut expected = Vec::with_capacity(captured.len());
+        for reference in captured {
+            let group = reference.group;
+            if group.asset_context != rss_mdm_group::AssetContext::Endpoint {
                 return Err(Error::Malformed.into());
             }
-            let source = checked(self.groups.capture_source_in(tx, gid).await?)?;
-            let definition_revision = stored(i64::try_from(source.coordinates.definition_version))?;
-            let set = checked(self.groups.current_member_set_in(tx, gid).await?)?;
-            let mut ready = g.kind == group::GroupKind::Static;
-            let mut asset_cut = None;
-            if let Some(set) = set {
-                let build = checked(self.groups.build_in(tx, set).await?)?;
+            let id = stored(Uuid::parse_str(&group.id.to_string()))?;
+            let mut input = GroupInput {
+                id,
+                revision: reference.revision,
+                member_version: group.member_version,
+                member_set: None,
+                asset_cut: None,
+                ready: group.kind == group::GroupKind::Static,
+            };
+            if let Some(build) = reference.build {
                 let receipt = build
                     .receipt
                     .ok_or(Error::Unavailable(Failure::ComplianceStorage))?;
-                if receipt.group.id != gid || receipt.group.member_version != g.member_version {
+                if build.request.group != group.id
+                    || receipt.group.id != group.id
+                    || receipt.group.member_version != group.member_version
+                {
                     return Err(Error::Unavailable(Failure::ComplianceStorage).into());
                 }
-                ready = build.request.rule_version == g.rule_version;
-                if g.kind != group::GroupKind::Static {
-                    let at = rss_mdm_inventory::AssetCut::from_input_version(
-                        &build.request.input_version,
-                    )
-                    .map_err(|_| Error::Unavailable(Failure::ComplianceStorage))?;
-                    asset_cut = Some(at.clone());
-                    let tenant = t.to_string();
-                    let dirty: bool = tx
-                        .with_connection(move |c| {
-                            Box::pin(async move {
-                                sqlx::query_scalar(include_str!("capture-dirty.sql"))
-                                    .bind(tenant)
-                                    .bind(at.to_json())
-                                    .bind(id)
-                                    .fetch_one(c)
-                                    .await
-                            })
-                        })
-                        .await?;
-                    ready &= !dirty;
+                input.member_set = Some(stored(Uuid::parse_str(&build.request.id.to_string()))?);
+                input.ready = build.request.rule_version == group.rule_version;
+                if group.kind != group::GroupKind::Static {
+                    input.asset_cut = Some(
+                        rss_mdm_inventory::AssetCut::from_input_version(
+                            &build.request.input_version,
+                        )
+                        .map_err(|_| Error::Unavailable(Failure::ComplianceStorage))?,
+                    );
                 }
             }
-            let expected = group::sources::CurrentMembership {
+            expected.push(group::sources::CurrentMembership {
                 id,
-                revision: definition_revision,
-                member_set: set
-                    .map(|v| stored(Uuid::parse_str(&v.to_string())))
-                    .transpose()?,
-                member_version: g.member_version,
-            };
-            ready &= checked(
-                self.groups
-                    .current_memberships_in(tx, std::slice::from_ref(&expected))
-                    .await?,
-            )?
-            .iter()
-            .any(|current| current.membership == expected);
-            groups.push(GroupInput {
-                id,
-                revision: definition_revision,
-                member_version: g.member_version as i64,
-                member_set: set
-                    .map(|v| stored(Uuid::parse_str(&v.to_string())))
-                    .transpose()?,
-                asset_cut,
-                ready,
+                revision: input.revision,
+                member_version: input.member_version,
+                member_set: input.member_set,
             });
+            groups.push(input);
+        }
+        if !groups.is_empty() {
+            let current = checked(self.groups.current_memberships_in(tx, &expected).await?)?;
+            let dirty = self.dirty_group_inputs(tx, &groups).await?;
+            for (g, coordinate) in groups.iter_mut().zip(expected) {
+                g.ready &=
+                    current.iter().any(|s| s.membership == coordinate) && !dirty.contains(&g.id);
+            }
         }
         Ok(Input {
             rule: r.id,
@@ -104,11 +87,18 @@ impl Compliance {
         candidate: &rss_mdm_inventory::AssetCut,
     ) -> Result<Uuid> {
         let input = self.capture(tx, r, candidate).await?;
+        self.enqueue_captured(tx, &input).await
+    }
+    pub(super) async fn enqueue_captured(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        input: &Input,
+    ) -> Result<Uuid> {
         let task = Uuid::new_v4();
         let t = tx.tenant_id();
-        let id = r.id;
-        let revision = r.revision;
-        self.enqueue_task_in(tx, task, &input).await?;
+        let id = input.rule;
+        let revision = input.revision;
+        self.enqueue_task_in(tx, task, input).await?;
         if !tx
             .with_connection(move |c| {
                 Box::pin(async move { pg::desired(c, t, id, revision, task).await })
@@ -176,7 +166,11 @@ impl Compliance {
         let selection = input.definition.criteria.selection();
         let (cap, mut progress) = self.evaluation(tx, task).await?;
         let resumed = progress.is_some();
-        let mut limit = if resumed { 1 } else { cap.unwrap_or(32) };
+        let mut limit = if resumed {
+            1
+        } else {
+            cap.unwrap_or(pg::RESULT_PAGE_SIZE)
+        };
         let initial = limit;
         let id = task.to_string();
         let version = input.asset_cut.input_version();
@@ -269,10 +263,12 @@ impl Compliance {
         if resumed {
             self.clear_evaluation(tx, task).await?;
         }
-        let targets = self
-            .group_targets(tx, input, page.devices(), cursor)
-            .await?;
+        let targets = self.group_targets(tx, input, page.devices()).await?;
         let platforms = self.platforms(tx, input, page.devices()).await?;
+        if page.devices().len() != evaluated.objects.len() {
+            return Err(Error::Unavailable(Failure::ComplianceStorage).into());
+        }
+        let mut results = pg::ResultPage::default();
         for (device, e) in page.devices().iter().zip(evaluated.objects) {
             let document = assessment(
                 input,
@@ -287,12 +283,16 @@ impl Compliance {
                     .cloned()
                     .unwrap_or_default(),
             )?;
-            let t = tx.tenant_id();
-            let name = device.scalars.device;
-            tx.with_connection(move |c| {
-                Box::pin(async move { pg::result(c, t, task, &name, &document).await })
-            })
-            .await?;
+            if !results.push(device.scalars.device, &document)? {
+                return Err(Error::Unavailable(Failure::AssetBytesLimit).into());
+            }
+        }
+        let t = tx.tenant_id();
+        if !tx
+            .with_connection(move |c| Box::pin(results.insert(c, t, task)))
+            .await?
+        {
+            return Err(Error::Unavailable(Failure::AssetBytesLimit).into());
         }
         if page.more {
             let next = page
@@ -485,7 +485,6 @@ impl Compliance {
         tx: &mut PgTransaction<'_>,
         input: &Input,
         devices: &[rss_mdm_inventory_service::assets::DeviceSummary],
-        cursor: Option<rss_mdm_agent_wire::DeviceId>,
     ) -> Result<BTreeMap<rss_mdm_agent_wire::DeviceId, Vec<GroupEvidence>>> {
         let mut targets: BTreeMap<rss_mdm_agent_wire::DeviceId, Vec<GroupEvidence>> = devices
             .iter()
@@ -504,72 +503,47 @@ impl Compliance {
                 )
             })
             .collect();
-        for (index, g) in input.groups.iter().enumerate() {
-            if let Some(set) = g.member_set {
-                self.group_target_page(
-                    tx,
-                    set,
-                    cursor,
-                    devices.last().map(|d| &d.scalars.device),
-                    index,
-                    &mut targets,
-                )
-                .await?;
+        let keys: Vec<_> = devices
+            .iter()
+            .map(|d| rss_mdm_agent_wire::ObjectRef::Endpoint(d.scalars.device))
+            .collect();
+        for (index, group) in input.groups.iter().enumerate() {
+            let Some(set) = group.member_set else {
+                continue;
+            };
+            let set = stored(rss_mdm_group::OperationId::parse(&set.to_string()))?;
+            let mut remaining = keys.as_slice();
+            let mut width = keys.len();
+            while !remaining.is_empty() {
+                let count = width.min(remaining.len());
+                let result = self
+                    .groups
+                    .source_decisions_in(
+                        tx,
+                        set,
+                        &remaining[..count],
+                        rss_mdm_group::limits::BATCH_BYTES,
+                    )
+                    .await?;
+                if matches!(result, Err(group::Rejection::PageBudgetExceeded)) && count > 1 {
+                    width = count.div_ceil(2);
+                    continue;
+                }
+                for (key, outcome) in checked(result)?.outcomes {
+                    let evidence = targets
+                        .get_mut(&endpoint(key)?)
+                        .ok_or(Error::Unavailable(Failure::ComplianceStorage))?;
+                    evidence[index].decision = match outcome {
+                        rss_mdm_group::Outcome::Match => Decision::Match,
+                        rss_mdm_group::Outcome::NoMatch => Decision::NoMatch,
+                        rss_mdm_group::Outcome::Unknown(_) => Decision::Unknown,
+                    };
+                }
+                remaining = &remaining[count..];
             }
         }
         Ok(targets)
     }
-    async fn group_target_page(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        set: Uuid,
-        mut after: Option<rss_mdm_agent_wire::DeviceId>,
-        last_device: Option<&rss_mdm_agent_wire::DeviceId>,
-        index: usize,
-        targets: &mut BTreeMap<rss_mdm_agent_wire::DeviceId, Vec<GroupEvidence>>,
-    ) -> Result<()> {
-        loop {
-            let records = checked(
-                self.groups
-                    .build_decisions_in(
-                        tx,
-                        stored(rss_mdm_group::OperationId::parse(&set.to_string()))?,
-                        after.map(rss_mdm_agent_wire::ObjectRef::Endpoint),
-                        1,
-                        rss_mdm_group::limits::BATCH_BYTES,
-                    )
-                    .await?,
-            )?;
-            let records = records.items;
-            let Some(last) = records.last().map(|r| endpoint(r.object)).transpose()? else {
-                return Ok(());
-            };
-            if after.as_ref().is_some_and(|a| a >= &last) {
-                return Err(Error::Unavailable(Failure::ComplianceStorage).into());
-            }
-            merge_targets(targets, index, records)?;
-            if last_device.is_none_or(|d| last >= *d) {
-                return Ok(());
-            }
-            after = Some(last);
-        }
-    }
-}
-fn merge_targets(
-    targets: &mut BTreeMap<rss_mdm_agent_wire::DeviceId, Vec<GroupEvidence>>,
-    index: usize,
-    records: Vec<group::DecisionRecord>,
-) -> Result<()> {
-    for record in records {
-        if let Some(target) = targets.get_mut(&endpoint(record.object)?) {
-            target[index].decision = match record.decision {
-                group::DecisionValue::Match => Decision::Match,
-                group::DecisionValue::NoMatch => Decision::NoMatch,
-                _ => Decision::Unknown,
-            };
-        }
-    }
-    Ok(())
 }
 
 impl Compliance {
@@ -593,7 +567,7 @@ impl Compliance {
                     .finish_task_in(binding, tx, task, Some("superseded"))
                     .await;
             }
-            self.enqueue(tx, r, candidate).await?;
+            self.enqueue_captured(tx, &next).await?;
         }
         return self
             .finish_task_in(binding, tx, task, Some("superseded"))

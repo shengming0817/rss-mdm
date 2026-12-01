@@ -286,3 +286,6 @@ async fn recompute(
     )
     .await
 }
+
+#[path = "projection_pages.rs"]
+mod projection_pages;

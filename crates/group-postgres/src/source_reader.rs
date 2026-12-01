@@ -176,37 +176,7 @@ impl GroupSources {
                 .bind(tenant).bind(id.to_string()).fetch_optional(c).await
         })).await?;
         let row = input!(row.ok_or(Rejection::NotFound));
-        let document: Vec<u8> = row.try_get("input")?;
-        db::document(&document, row.try_get("fingerprint")?)?;
-        let request: BuildRequest = data(serde_json::from_slice(&document))?;
-        if request.id != id {
-            return Err(stored_shape());
-        }
-        let phase: &str = row.try_get("phase")?;
-        if phase == "superseded" {
-            return Ok(Err(Rejection::VersionConflict));
-        }
-        if !matches!(phase, "reading" | "diff" | "ready" | "published") {
-            return Err(stored_shape());
-        }
-        Ok(Ok(MemberBuild {
-            published_authority: row
-                .try_get::<Option<i64>, _>("authority_version")?
-                .map(|v| data(u64::try_from(v)))
-                .transpose()?,
-            request,
-            cursor: crate::storage::cursor(&row, "cursor_kind", "cursor")?,
-            difference_cursor: crate::storage::cursor(&row, "diff_cursor_kind", "diff_cursor")?,
-            objects: data(usize::try_from(row.try_get::<i64, _>("object_count")?))?,
-            processed: data(usize::try_from(row.try_get::<i64, _>("processed_count")?))?,
-            members: data(usize::try_from(row.try_get::<i64, _>("member_count")?))?,
-            input_sealed: phase != "reading",
-            ready: matches!(phase, "ready" | "published"),
-            receipt: row
-                .try_get::<Option<Vec<u8>>, _>("receipt")?
-                .map(|b| data(serde_json::from_slice(&b)))
-                .transpose()?,
-        }))
+        decode_build(id, row)
     }
 
     /// Read Group-owned source facts in the initiating transaction.
@@ -296,4 +266,42 @@ impl GroupSources {
             bytes,
         }))
     }
+}
+
+/// Decode and authenticate the immutable build for both point and page reads.
+pub(crate) fn decode_build(
+    id: OperationId,
+    row: sqlx::postgres::PgRow,
+) -> InTransaction<MemberBuild> {
+    let document: Vec<u8> = row.try_get("input")?;
+    db::document(&document, row.try_get("fingerprint")?)?;
+    let request: BuildRequest = data(serde_json::from_slice(&document))?;
+    if request.id != id {
+        return Err(stored_shape());
+    }
+    let phase: &str = row.try_get("phase")?;
+    if phase == "superseded" {
+        return Ok(Err(Rejection::VersionConflict));
+    }
+    if !matches!(phase, "reading" | "diff" | "ready" | "published") {
+        return Err(stored_shape());
+    }
+    Ok(Ok(MemberBuild {
+        published_authority: row
+            .try_get::<Option<i64>, _>("authority_version")?
+            .map(|v| data(u64::try_from(v)))
+            .transpose()?,
+        request,
+        cursor: crate::storage::cursor(&row, "cursor_kind", "cursor")?,
+        difference_cursor: crate::storage::cursor(&row, "diff_cursor_kind", "diff_cursor")?,
+        objects: data(usize::try_from(row.try_get::<i64, _>("object_count")?))?,
+        processed: data(usize::try_from(row.try_get::<i64, _>("processed_count")?))?,
+        members: data(usize::try_from(row.try_get::<i64, _>("member_count")?))?,
+        input_sealed: phase != "reading",
+        ready: matches!(phase, "ready" | "published"),
+        receipt: row
+            .try_get::<Option<Vec<u8>>, _>("receipt")?
+            .map(|b| data(serde_json::from_slice(&b)))
+            .transpose()?,
+    }))
 }

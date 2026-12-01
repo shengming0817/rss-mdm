@@ -4,16 +4,6 @@
       "schema": "rss_da",
       "table": "agent_delivery",
       "delete_policy": null
-    },
-    {
-      "schema": "rss_da",
-      "table": "access_runs",
-      "delete_policy": null
-    },
-    {
-      "schema": "rss_da",
-      "table": "credential_runs",
-      "delete_policy": null
     }
   ],
   "functions": [

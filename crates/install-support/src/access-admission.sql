@@ -1,8 +1,8 @@
 WITH contract AS (
  SELECT DISTINCT * FROM jsonb_to_recordset($2->'tables')
- AS t(schema text, "table" text, delete_policy text, insert_policy text, update_policy text)
+ AS t(schema text, "table" text, delete_policy text, insert_policy text)
 ), owned AS (
- SELECT t.schema,t."table",c.oid,c.relrowsecurity,c.relforcerowsecurity,t.delete_policy,t.insert_policy,t.update_policy
+ SELECT t.schema,t."table",c.oid,c.relrowsecurity,c.relforcerowsecurity,t.delete_policy,t.insert_policy
  FROM contract t JOIN pg_namespace n ON n.nspname=t.schema
  JOIN pg_class c ON c.relnamespace=n.oid AND c.relname=t."table" AND c.relkind='r'
 ), functions AS (
@@ -21,10 +21,8 @@ UNION ALL SELECT 'policy '||c.oid::regclass::text FROM owned c WHERE
   EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polpermissive AND p.polname<>'tenant'
    AND (0::oid=ANY(p.polroles) OR EXISTS(SELECT FROM pg_roles r WHERE r.oid=ANY(p.polroles) AND pg_has_role(current_user,r.oid,'USAGE'))))
   OR
-  (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid AND (0::oid=ANY(polroles) OR $1::text::regrole::oid=ANY(polroles)))<>1+(c.delete_policy IS NOT NULL AND c.delete_policy<>'tenant')::int+(c.insert_policy IS NOT NULL)::int+(c.update_policy IS NOT NULL)::int
+  (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid AND (0::oid=ANY(polroles) OR $1::text::regrole::oid=ANY(polroles)))<>1+(c.delete_policy IS NOT NULL AND c.delete_policy<>'tenant')::int+(c.insert_policy IS NOT NULL)::int
   OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid] AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid' AND pg_get_expr(p.polqual,p.polrelid)=pg_get_expr(p.polwithcheck,p.polrelid))
-  OR c.update_policy IS NOT NULL AND NOT pg_has_role(current_user,$1::text::regrole,'USAGE')
-  OR c.update_policy IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='targeted_update' AND p.polcmd='w' AND NOT p.polpermissive AND p.polroles=ARRAY[$1::text::regrole::oid] AND lower(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'))=c.update_policy AND pg_get_expr(p.polqual,p.polrelid)=pg_get_expr(p.polwithcheck,p.polrelid))
   OR c.insert_policy IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='insert_only' AND p.polcmd='a' AND NOT p.polpermissive AND p.polroles=ARRAY[0::oid] AND p.polqual IS NULL AND lower(regexp_replace(pg_get_expr(p.polwithcheck,p.polrelid),'[[:space:]()]','','g'))=c.insert_policy)
   OR c.delete_policy IS NOT NULL AND c.delete_policy<>'tenant' AND NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='expired_only' AND p.polcmd='d' AND NOT p.polpermissive AND p.polroles=ARRAY[0::oid] AND p.polwithcheck IS NULL AND lower(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'))=c.delete_policy)
 LIMIT 1

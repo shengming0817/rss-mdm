@@ -173,7 +173,7 @@ pub(super) async fn seed_binding(
     reason = "one RSS material lifecycle proves wire AAD, DA custody, settlement and resolver behavior against the same committed and revoked delivery"
 )]
 pub(super) async fn verify(
-    c: &Context,
+    c: &Arc<Context>,
     agent: &DevicePrincipal,
     da: &DaRegistration,
     person: Uuid,
@@ -198,45 +198,19 @@ pub(super) async fn verify(
     )
     .await?;
     let account = binding.account.clone().context("fixture account")?;
-    let profile = rss_mdm_agent_wire::enroll::RuntimeProfile {
-        capabilities: vec![
-            w::Capability::InventoryCollectionV1,
-            w::Capability::CredentialsWindowsV1,
-            w::Capability::DeviceAccessV1,
-            w::Capability::DeviceAccessWhfbV1,
-        ],
-        platform: w::TaskPlatform::Windows,
-        architecture: w::TaskArchitecture::X86_64,
-        execution_context: w::SoftwareExecutionContext {
-            revision: 1,
-            msix_sideload: false,
-            msix_unsigned: false,
-            os_version: [10, 0, 26100, 0],
-            system_broker: true,
-            user_helper: true,
-            interactive_user: Some(w::SoftwareInteractiveUser {
-                identity: SID.into(),
-                windows_authority: Some(w::AccessWindowsAuthority::Local),
-                generated_uid: None,
-                session_id: Uuid::new_v4(),
-                administrator: false,
-            }),
-            source_credentials: vec![],
-        },
-    };
-    profile
-        .validate()
-        .context("validate the persisted Agent runtime profile")?;
-    sqlx::query("INSERT INTO mdm_agent.bindings (tenant_id, device, wire_version, capabilities, platform, architecture, execution_context) VALUES ($1, $2, 1, $3, 'windows', 'x86_64', $4)")
-        .bind(tenant).bind(agent.device().into_uuid()).bind(serde_json::to_string(&profile.capabilities)?)
-        .bind(serde_json::to_value(&profile.execution_context)?)
-        .execute(&mut *tx).await?;
     tx.commit().await?;
+    let context: serde_json::Value = sqlx::query_scalar(
+        "SELECT execution_context FROM mdm_agent.bindings WHERE tenant_id=$1 AND device=$2",
+    )
+    .bind(tenant)
+    .bind(agent.device().into_uuid())
+    .fetch_one(&c.operator)
+    .await?;
     let access_run = Box::pin(admit_pending_access(
         c,
         agent,
         &binding,
-        profile.execution_context.clone(),
+        serde_json::from_value(context)?,
     ))
     .await?;
     let protection = protection(c, "old")?;
@@ -472,7 +446,7 @@ async fn directory_da_target_isolation(
         .bind(serde_json::to_value(rss_mdm_task_state::RunState::new(at+300,at)?)?)
         .bind(serde_json::json!({"installation":agent.installation(),"epoch":epoch,"authority":null}))
         .execute(&mut *tx).await?;
-    sqlx::query("SET LOCAL ROLE mdm_command_runtime")
+    sqlx::query("SET LOCAL ROLE da_service")
         .execute(&mut *tx)
         .await?;
     let q = SCHEMA.parse(&format!("filter=id=={id}"))?;
@@ -490,7 +464,46 @@ async fn directory_da_target_isolation(
         !rows[0].1,
         "the MDM read role excludes the standalone DA target"
     );
+    credential_visibility(&mut tx, binding.tenant, id).await?;
     tx.rollback().await?;
+    Ok(())
+}
+
+async fn credential_visibility(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    id: Uuid,
+) -> Result<()> {
+    sqlx::query("RESET ROLE").execute(&mut **tx).await?;
+    let targeted: Uuid = sqlx::query_scalar("SELECT id FROM rss_da.credential_runs WHERE tenant_id=$1 AND da_execution IS NOT NULL ORDER BY id LIMIT 1")
+        .bind(tenant).fetch_one(&mut **tx).await?;
+    sqlx::query("CREATE ROLE da_timeline_reader IN ROLE mdm_identity_runtime,mdm_access")
+        .execute(&mut **tx)
+        .await?;
+    for (role, expected) in [
+        ("SET LOCAL ROLE mdm_identity_runtime", (false, true)),
+        ("SET LOCAL ROLE mdm_command_runtime", (true, false)),
+        ("SET LOCAL ROLE mdm_access", (true, true)),
+        ("SET LOCAL ROLE da_timeline_reader", (true, true)),
+        ("SET LOCAL ROLE da_service", (true, true)),
+    ] {
+        sqlx::raw_sql(role).execute(&mut **tx).await?;
+        let visible: (bool,bool) = sqlx::query_as("SELECT EXISTS(SELECT FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$2), EXISTS(SELECT FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$3)")
+            .bind(tenant).bind(id).bind(targeted).fetch_one(&mut **tx).await?;
+        assert_eq!(visible, expected, "{role}");
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+            .bind(Uuid::new_v4().to_string())
+            .execute(&mut **tx)
+            .await?;
+        let cross_tenant: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_da.access_runs WHERE tenant_id=$1) OR EXISTS(SELECT FROM rss_da.credential_runs WHERE tenant_id=$1)")
+            .bind(tenant).fetch_one(&mut **tx).await?;
+        assert!(!cross_tenant, "{role} could see another tenant's task");
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+            .bind(tenant.to_string())
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("RESET ROLE").execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
@@ -521,7 +534,7 @@ async fn check_remapped_projection(c: &Context, run: Uuid) -> Result<()> {
     reason = "the same frozen DA and Agent runs must survive recovery while live and lose execution after either registration is revoked"
 )]
 async fn verify_access_recovery(
-    c: &Context,
+    c: &Arc<Context>,
     id: Uuid,
     agent: &DevicePrincipal,
     binding: &access::Binding,
@@ -603,8 +616,10 @@ async fn verify_access_recovery(
     directory_da_target_isolation(c, binding, agent, credential_id)
         .await
         .context("verify DA task directory before dispatch")?;
-    Box::pin(check_agent_projection(c, id, credential_id))
-        .await
+    // Poll the registered host on its own task, outside the nested device recovery future.
+    let host = c.clone();
+    tokio::task::spawn_local(async move { check_agent_projection(&host, id, credential_id).await })
+        .await?
         .context("check the registered DA projections")?;
     // Diagnostic lookup uses the actual DA authority and the original frozen registration.
     let account = c
@@ -729,7 +744,9 @@ async fn verify_access_recovery(
         .await?
     );
     crate::command_runtime_t2_support::queue_run_source(c, "rss_da.access_runs", withdrawn).await?;
-    Box::pin(check_remapped_projection(c, withdrawn)).await?;
+    let host = c.clone();
+    tokio::task::spawn_local(async move { check_remapped_projection(&host, withdrawn).await })
+        .await??;
     let cancelled = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         recover(c, &runtime, &audit, &service, remapped),
@@ -745,16 +762,19 @@ async fn verify_access_recovery(
         .bind(binding.tenant).bind(binding.policy).execute(&mut *setup).await?;
     assert_eq!(change.rows_affected(), 1);
     setup.commit().await?;
-    {
+    let host = c.clone();
+    tokio::task::spawn_local(async move {
         use crate::command_runtime_t2_support as command;
         let table = "rss_da.access_runs";
         let group = "mdm.registration.access.dispatch";
-        crate::assembly::execution_owners_t2::with_registered(c, None, async {
-            command::wait_for_run_projection(c, table, withdrawn, "access", group, false).await?;
-            command::check_owner_projection(c, table, withdrawn, group, false, 0).await
+        crate::assembly::execution_owners_t2::with_registered(&host, None, async {
+            command::wait_for_run_projection(&host, table, withdrawn, "access", group, false)
+                .await?;
+            command::check_owner_projection(&host, table, withdrawn, group, false, 0).await
         })
-        .await?;
-    }
+        .await
+    })
+    .await??;
     assert_eq!(
         recover(c, &runtime, &audit, &service, withdrawn)
             .await?
@@ -854,7 +874,7 @@ async fn verify_access_recovery(
     let disabled_credential = Arc::new(disabled_credential.settlement_only());
     let prepared = crate::command_runtime_t2_support::Prepared::open(c, |_| {}).await?;
     let paused_credentials = recovery::tasks::worker::Worker::new(
-        prepared.storage.discovery_pool.clone(),
+        c.database.archive_pool(),
         c.execution().storage(),
         prepared.protection.clone(),
         disabled_credential.clone(),
@@ -911,7 +931,7 @@ async fn verify_access_recovery(
     let context: w::SoftwareExecutionContext = serde_json::from_value(context)?;
     let service = Arc::new(service.settlement_only());
     let paused_access = execution::worker::Worker::new(
-        prepared.storage.discovery_pool.clone(),
+        c.database.archive_pool(),
         c.execution().storage(),
         prepared.protection.clone(),
         service.clone(),

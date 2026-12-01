@@ -211,25 +211,45 @@ pub(crate) fn frozen_explanation(
     device: &rss_mdm_agent_wire::DeviceId,
     rows: &[RowInput],
 ) -> Result<Option<s::MemberExplanation>, SourceError> {
-    let mut known = BTreeSet::new();
-    let mut uncertain = BTreeSet::new();
+    let mut evidence = FrozenEvidence::default();
     for row in rows {
-        if row.unknown || !row.input.verified {
-            uncertain.insert(row.source);
+        evidence.observe(row.source, row.unknown || !row.input.verified);
+    }
+    evidence.explain(tenant, frozen, device)
+}
+
+#[derive(Default)]
+pub(crate) struct FrozenEvidence {
+    known: BTreeSet<usize>,
+    uncertain: BTreeSet<usize>,
+}
+
+impl FrozenEvidence {
+    pub(crate) fn observe(&mut self, source: usize, unknown: bool) {
+        if unknown {
+            self.uncertain.insert(source);
         } else {
-            known.insert(row.source);
+            self.known.insert(source);
         }
     }
-    let at = Timepoint::try_from(frozen.as_of).map_err(|_| SourceError::Invariant)?;
-    resolve_membership(
-        tenant,
-        frozen,
-        ObjectRef::Endpoint(*device),
-        at,
-        &known,
-        &uncertain,
-        None,
-    )
+
+    pub(crate) fn explain(
+        &self,
+        tenant: TenantId,
+        frozen: &ScopeInput,
+        device: &rss_mdm_agent_wire::DeviceId,
+    ) -> Result<Option<s::MemberExplanation>, SourceError> {
+        let at = Timepoint::try_from(frozen.as_of).map_err(|_| SourceError::Invariant)?;
+        resolve_membership(
+            tenant,
+            frozen,
+            ObjectRef::Endpoint(*device),
+            at,
+            &self.known,
+            &self.uncertain,
+            None,
+        )
+    }
 }
 
 /// A confirmed exclusion dominates uncertainty, including conflicting identities.

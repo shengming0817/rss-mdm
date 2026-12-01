@@ -318,7 +318,6 @@ async fn verify_reader_access(tx: &mut sqlx::PgConnection) -> Result<(), Error> 
                 rss_mdm_install_support::StorageProfile::Mdm,
             ),
         ),
-        ("timeline", rss_mdm_timeline_service::ACCESS_ADMISSION_SQL),
     ] {
         let valid: bool = sqlx::query_scalar(statement)
             .fetch_one(&mut *tx)

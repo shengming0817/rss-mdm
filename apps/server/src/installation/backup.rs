@@ -544,6 +544,7 @@ async fn activate_restored(
             .map_err(|_| Error::Storage)?;
     let config: crate::config::Config =
         serde_json::from_value(frozen.runtime.clone()).map_err(|_| Error::Corrupt)?;
+    super::install::verify_da_deployment(&config).await?;
     let mut required =
         accounts::initialized_tenants(&mut c, &config.identity.instance_id, &frozen.tenants)
             .await?;

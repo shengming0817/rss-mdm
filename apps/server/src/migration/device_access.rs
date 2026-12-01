@@ -58,8 +58,7 @@ impl Host for Composition {
     }
 }
 pub async fn verify_runtime(c: &mut PgConnection) -> Result<(), sqlx::Error> {
-    rss_mdm_install_support::verify_manifest(c, DA, &units()).await?;
-    da::verify_catalog(c).await
+    rss_mdm_install_support::verify_manifest(c, DA, &units()).await
 }
 /// Exact hosted DA access rights; cross-product Agent reads remain explicit and read-only.
 pub async fn verify_access(

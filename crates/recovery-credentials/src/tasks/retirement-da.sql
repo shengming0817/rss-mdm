@@ -1,6 +1,6 @@
 SELECT a.id,a.state
 FROM rss_da.credential_runs a
-WHERE a.tenant_id=$1::uuid AND a.device=$2 AND a.id>$3
+WHERE a.da_execution IS NULL AND a.tenant_id=$1::uuid AND a.device=$2 AND a.id>$3
  AND a.state->>'execution' IN ('not_started','running','waiting_reboot','unknown')
  AND a.state->>'cancellation'='none'
  AND EXISTS(
