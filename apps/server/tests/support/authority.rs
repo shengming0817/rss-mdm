@@ -359,7 +359,7 @@ impl Context {
         for bytes in rows {
             let decoded = rss_audit_core::decode_untrusted(&bytes)?;
             let coordinates = decoded.event().context().coordinates();
-            let id = if source == "mdm.business" {
+            let id = if matches!(source, "mdm.business" | "da.business") {
                 coordinates.operation_id().map(|id| id.as_str())
             } else {
                 coordinates.request_id().map(|id| id.as_str())

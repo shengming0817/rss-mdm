@@ -1,5 +1,5 @@
 //! Content management borrows its own runtime and the established identity ports.
-use crate::{Error, Failure, identity::Identity, owner_storage::OwnerRuntime};
+use crate::{Error, identity::Identity, owner_storage::OwnerRuntime};
 use std::{sync::Arc, time::Duration};
 pub(crate) struct Resource(pub Arc<rss_mdm_content_service::Store>);
 impl rss_runtime::ManagedResource for Resource {
@@ -31,12 +31,9 @@ pub(crate) async fn open(
     match rss_mdm_content_service::Store::open(
         protection,
         c,
-        config.management_binding()?,
         Arc::new(crate::lifecycle::RuntimeTimer),
         pool.clone(),
-    )
-    .await
-    {
+    ) {
         Ok(store) => Ok(Some(store)),
         Err(e) => {
             pool.close().await;
@@ -45,49 +42,14 @@ pub(crate) async fn open(
     }
 }
 
-pub(crate) async fn access(
+pub(crate) fn access(
     owner: &OwnerRuntime,
     identity: &Identity,
     authorization: Arc<rss_mdm_authorization_service::Store>,
     content: Arc<rss_mdm_content_service::Store>,
     clock: Arc<dyn crate::clock::Clock>,
-) -> Result<Arc<rss_mdm_content_service::service::Access>, Error> {
-    owner
-        .runtime
-        .local_tx(
-            identity.management_binding,
-            crate::identity::deadline(),
-            move |tx| {
-                Box::pin(async move {
-                    tx.with_connection(move |c| {
-                        Box::pin(async move {
-                            if !sqlx::query_scalar::<_, bool>(
-                                rss_mdm_content_service::ADMISSION_SQL,
-                            )
-                            .fetch_one(&mut *c)
-                            .await?
-                            {
-                                return Err(sqlx::Error::Protocol(
-                                    "owner storage admission rejected".into(),
-                                ));
-                            }
-                            Ok(())
-                        })
-                    })
-                    .await
-                })
-            },
-        )
-        .await
-        .fold(
-            Ok,
-            |_| Err(Error::Unavailable(Failure::Database)),
-            |_| Err(Error::Unavailable(Failure::Database)),
-            |_| Err(Error::RollbackFailed),
-            |_| Err(Error::CommitUnknown),
-            |_| Err(Error::Unavailable(Failure::Database)),
-        )?;
-    Ok(Arc::new(rss_mdm_content_service::service::Access {
+) -> Arc<rss_mdm_content_service::service::Access> {
+    Arc::new(rss_mdm_content_service::service::Access {
         sessions: rss_mdm_authorization_service::session::SessionAuthority::new(
             identity.authority.clone(),
         ),
@@ -97,5 +59,5 @@ pub(crate) async fn access(
         content: Some(content),
         clock: Arc::new(crate::clock::ContentClock(clock)),
         catalog: Arc::new(rss_mdm_software_service::catalog::Reader::new()),
-    }))
+    })
 }

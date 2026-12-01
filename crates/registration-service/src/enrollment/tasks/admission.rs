@@ -422,19 +422,17 @@ fn dispatch(
     use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
     use rss_transactional_messaging::{message::*, outbox::PendingMessage};
     use sha2::{Digest, Sha256};
-    let payload = checked_input(serde_json::to_vec(&dispatch_payload(
-        version,
-        input.id,
-        input.target.device,
-    )))?;
+    let payload = checked_input(serde_json::to_vec(
+        &rss_mdm_command_projection::dispatch::run_payload(version, input.id, input.target.device),
+    ))?;
     Ok(PendingMessage::new(MessageEnvelope::new(
-        checked_input(MessageId::parse(&format!("enrollment.{}", input.id)))?,
+        super::projection::ROUTE.message_id(input.id),
         MessageMetadata::new(
             AuthoredMessageMetadata::new(
                 tenant,
                 checked_input(Timepoint::try_from(input.now))?,
                 messaging_domain(profile),
-                checked_input(MessageRoute::parse("agent.enrollment"))?,
+                checked_input(MessageRoute::parse(super::projection::ROUTE.route))?,
                 ContractIdentity::new(
                     checked_input(ContractId::parse("mdm.registration.enrollment-dispatch"))?,
                     ContractVersion::from_static_major(1),
@@ -448,12 +446,4 @@ fn dispatch(
         ),
         payload,
     )))
-}
-
-pub(super) fn dispatch_payload(
-    version: Uuid,
-    id: Uuid,
-    device: rss_mdm_agent_wire::DeviceId,
-) -> serde_json::Value {
-    serde_json::json!({"version":1, "policyVersion":version, "taskId":id, "device":device})
 }

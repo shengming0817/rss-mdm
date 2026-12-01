@@ -5,7 +5,6 @@ use rss_mdm_backend_postgres_support::MAX_DOCUMENT;
 use rss_mdm_backend_postgres_support::digest;
 use rss_mdm_backend_postgres_support::{AggregateRecord, RequestRecord};
 use rss_request_context::TenantId;
-use rss_transactional_messaging::fence::ExecutionBinding;
 use rss_transactional_messaging::policy::OperationDeadline;
 use rss_transactional_messaging_postgres::{PgError, PgOutboxWriter, PgRuntime, PgTransaction};
 use serde_json::{Value, json};
@@ -96,31 +95,12 @@ impl ResourceStore {
         ))
     }
 
-    /// Admit the exact schema and effective runtime privileges, then borrow the host runtime.
-    /// Returns a settlement error on admission failure; never migrates or closes the runtime.
-    pub async fn new(
-        runtime: Arc<PgRuntime>,
-        binding: ExecutionBinding,
-        d: OperationDeadline,
-    ) -> Result<Self, Error> {
-        settle(
-            runtime
-                .local_tx(binding, d, |tx| {
-                    Box::pin(async move {
-                        STORAGE.verify(tx, crate::ADMISSION).await?;
-                        let complete: bool = tx.with_connection(|c| Box::pin(async move {
-                            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='mdm_resource.aggregates'::regclass AND attname='directory' AND atttypid='jsonb'::regtype AND attnotnull AND NOT attisdropped)").fetch_one(c).await
-                        })).await?;
-                        if !complete { return Err(STORAGE.fault("directory admission")); }
-                        Ok(Ok(()))
-                    })
-                })
-                .await,
-        )?;
-        Ok(Self {
+    /// Borrow the host runtime for tenant-scoped storage operations.
+    pub fn new(runtime: Arc<PgRuntime>) -> Self {
+        Self {
             writer: PgOutboxWriter::new(runtime.clone(), event::domain()),
             runtime,
-        })
+        }
     }
     /// Validate runtime provenance before any companion effects.
     pub fn validate_transaction(&self, tx: &PgTransaction<'_>) -> InTransaction<()> {

@@ -44,7 +44,14 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         let mut admin = Inputs::load()?.database(profile, "postgres");
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        let installed = Box::pin(fresh(&root, &admin, logins))
+        let shared = profile == "installation_shared";
+        let publication = "deployment_publication";
+        let content = if shared {
+            publication
+        } else {
+            "deployment_content"
+        };
+        let installed = Box::pin(fresh(&root, &admin, logins, publication, content))
             .await
             .context(profile)?;
         admin.name = "mdm_installation_proof".into();
@@ -55,7 +62,23 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         sqlx::raw_sql("CREATE SCHEMA deployment_reports; CREATE TABLE deployment_reports.totals(day date, total bigint);
             GRANT USAGE ON SCHEMA deployment_reports TO deployment_writer;
             GRANT SELECT,INSERT ON deployment_reports.totals TO deployment_writer").execute(&operator).await?;
-        let runtime = maintenance::desired(&root, installed.first.host_id)?;
+        let mut runtime = maintenance::desired(&root, installed.first.host_id)?;
+        ensure!(runtime["publication"]["database"]["user"] == publication);
+        ensure!(runtime["business_databases"]["content"]["user"] == content);
+        ensure!(
+            (runtime["publication"]["database"]["password_file"]
+                == runtime["business_databases"]["content"]["password_file"])
+                == shared
+        );
+        if shared {
+            publication_proof::missing_upload_grant(
+                &operator,
+                &installed.source,
+                diagnostics.path(),
+            )
+            .await?;
+            publication_proof::configure(&mut runtime);
+        }
         let partial = profile == "installation_partial";
         if partial {
             sqlx::query("ALTER ROLE deployment_receiver BYPASSRLS")
@@ -81,6 +104,9 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         business
             .login(&tenant.to_string(), "administrator", FIRST_PASSWORD)
             .await?;
+        if shared {
+            publication_proof::upload_and_publish(&mut business, tenant, &operator).await?;
+        }
         let mut reader = exercise(
             &mut business,
             tenant,
@@ -92,6 +118,7 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         personnel(&mut business, &mut reader, &installed.first, &operator).await?;
         let config = serde_json::from_value(runtime)?;
         verify_command(&config, tenant).await?;
+        installed_agent(&config, &admin, tenant).await?;
         if !partial {
             assert_wake_read_boundary(&operator, tenant).await?;
             sqlx::query("GRANT mdm_access TO deployment_writer")
@@ -629,4 +656,52 @@ async fn personnel(
             == 401
     );
     Ok(())
+}
+
+async fn installed_agent(
+    config: &crate::config::Config,
+    primary: &crate::config::Database,
+    tenant: Uuid,
+) -> Result<()> {
+    let tenant = rss_request_context::TenantId::parse(&tenant.to_string())?;
+    let inputs = Inputs::load()?;
+    let c = Box::pin(super::telemetry::device_context(
+        config,
+        primary,
+        &inputs.directory,
+        tenant,
+    ))
+    .await?;
+    let result =
+        Box::pin(crate::assembly::execution_owners_t2::installed_script_projection(&c, config))
+            .await;
+    c.close().await;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "T2: a fresh installation with split deployment credentials projects the original Agent run"]
+async fn split_command_login_projects_agent_run() -> Result<()> {
+    let mut admin = Inputs::load()?.database("installation_command_split", "postgres");
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let installed = Box::pin(fresh(
+        &root,
+        &admin,
+        SPLIT,
+        "installation_publish",
+        "installation_content",
+    ))
+    .await?;
+    admin.name = "mdm_installation_proof".into();
+    let runtime = maintenance::desired(&root, installed.first.host_id)?;
+    let running = Box::pin(maintenance::Running::open(&runtime)).await?;
+    let result = Box::pin(installed_agent(
+        &serde_json::from_value(runtime)?,
+        &admin,
+        installed.first.tenant_id,
+    ))
+    .await;
+    running.close().await?;
+    result
 }

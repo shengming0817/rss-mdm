@@ -109,10 +109,17 @@ impl Groups {
     ) -> Result<i64> {
         self.check_task_transaction(tx)?;
         let tenant = tx.tenant_id().to_string();
-        let (revision, required): (i64, Option<Value>) = tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_as("SELECT input_revision,input_cut FROM mdm_group.groups WHERE tenant_id=$1::uuid AND id=$2")
-                .bind(tenant).bind(group).fetch_one(c).await
-        })).await?;
+        let (revision, required): (i64, Option<Value>) = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_as(include_str!("covered-inputs.sql"))
+                        .bind(tenant)
+                        .bind(group)
+                        .fetch_one(c)
+                        .await
+                })
+            })
+            .await?;
         if revision != 0
             && let Some(id) = object_cut
             && !self.object_cut_current_in(tx, id).await?

@@ -17,7 +17,7 @@ pub(super) struct Upload {
     sample: i64,
 }
 
-async fn device_context(
+pub(in super::super) async fn device_context(
     config: &crate::config::Config,
     primary: &crate::config::Database,
     dir: &Path,

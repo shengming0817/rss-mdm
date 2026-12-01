@@ -38,10 +38,12 @@ pub(crate) async fn assemble(
         rss_mdm_inventory_service::collection::execution::worker::Worker::new(
             storage.discovery_pool.clone(),
             storage.storage,
+            protection,
             collections.clone(),
             storage.reconcile.clone(),
             storage.worker_budget.clone(),
-        )?,
+        )
+        .await?,
     );
     Ok((collections, collection_work))
 }

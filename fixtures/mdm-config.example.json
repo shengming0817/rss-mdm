@@ -270,8 +270,8 @@
       "host": "postgres.example.test",
       "port": 5432,
       "name": "mdm",
-      "user": "mdm_software_driver",
-      "password_file": "/run/mdm/mdm-software-driver-password",
+      "user": "mdm_publication_login",
+      "password_file": "/run/secrets/mdm_publication_login_password",
       "ca_file": "/run/mdm/database-ca.pem"
     },
     "sources": []
@@ -321,8 +321,8 @@
       "host": "postgres.example.test",
       "port": 5432,
       "name": "mdm",
-      "user": "mdm_content_runtime",
-      "password_file": "/run/mdm/mdm-planning-password",
+      "user": "mdm_content_login",
+      "password_file": "/run/secrets/mdm_content_login_password",
       "ca_file": "/run/mdm/database-ca.pem"
     },
     "telemetry": {

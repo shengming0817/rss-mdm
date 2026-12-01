@@ -95,7 +95,39 @@ impl rss_mdm_install_support::Host for MdmInstallation<'_> {
         Box::pin(async move { apply_schema(tx, self.installation, self.instance, name, sql).await })
     }
     fn verify<'a>(&'a self, c: &'a mut PgConnection) -> rss_mdm_install_support::Pending<'a, ()> {
-        Box::pin(async move { verify_installation(c, self.installation, self.instance).await })
+        Box::pin(async move {
+            verify_installation(c, self.installation, self.instance).await?;
+            let issue: Option<String> =
+                sqlx::query_scalar(include_str!("migration/software-content.sql"))
+                    .fetch_optional(&mut *c)
+                    .await
+                    .map_err(|_| {
+                        MigrationError::at("software/content", "cannot inspect installed tables")
+                    })?;
+            if let Some(issue) = issue {
+                tracing::error!(target: "rss_mdm_app::storage_diagnostic", %issue, "software/content installation rejected");
+                return Err(MigrationError::at(
+                    "software/content",
+                    "installed storage contract differs",
+                ));
+            }
+            if !rss_mdm_content_service::migration::verify_contract(c)
+                .await
+                .map_err(|_| MigrationError::at("content", "cannot inspect generation functions"))?
+            {
+                return Err(MigrationError::at("content", "generation functions differ"));
+            }
+            if !rss_mdm_content_service::connections::verify_reservation(c)
+                .await
+                .map_err(|_| MigrationError::at("content", "cannot inspect reservation function"))?
+            {
+                return Err(MigrationError::at(
+                    "content",
+                    "reservation function differs",
+                ));
+            }
+            Ok(())
+        })
     }
 }
 async fn apply_schema(

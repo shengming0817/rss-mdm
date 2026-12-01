@@ -104,12 +104,7 @@ async fn catalog(
 }
 async fn version(c: &Context, v: r::Version) -> Result<()> {
     let owner = planning::owner(c, "mdm_resource_runtime").await?;
-    let store = rss_mdm_resource_postgres::ResourceStore::new(
-        owner.runtime.clone(),
-        c.execution(),
-        crate::authority_t2_support::deadline(),
-    )
-    .await?;
+    let store = rss_mdm_resource_postgres::ResourceStore::new(owner.runtime.clone());
     for (revision, command) in [
         (0, rss_mdm_resource_postgres::Command::Create(v.kind())),
         (1, rss_mdm_resource_postgres::Command::Insert(v.clone())),

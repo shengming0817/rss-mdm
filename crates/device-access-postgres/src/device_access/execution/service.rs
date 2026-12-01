@@ -36,13 +36,11 @@ impl Transactions {
                 Box::pin(async move {
                     tx.with_connection(|c| {
                         Box::pin(async move {
-                            let valid: bool = sqlx::query_scalar(include_str!("admission.sql"))
-                                .fetch_one(c)
-                                .await?;
-                            if !valid {
-                                return Err(sqlx::Error::Protocol("task owner admission".into()));
-                            }
-                            Ok(())
+                            rss_mdm_install_support::access_admission::verify_task_tables(
+                                c,
+                                &["rss_da.access_runs", "rss_da.access_policy_recovery"],
+                            )
+                            .await
                         })
                     })
                     .await

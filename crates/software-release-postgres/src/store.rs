@@ -3,7 +3,6 @@ use crate::{STORAGE, codec, core::*, error::*, event};
 use rss_mdm_backend_postgres_support::digest;
 use rss_mdm_backend_postgres_support::{AggregateRecord, RequestRecord};
 use rss_request_context::TenantId;
-use rss_transactional_messaging::fence::ExecutionBinding;
 use rss_transactional_messaging::policy::OperationDeadline;
 use rss_transactional_messaging_postgres::{PgError, PgOutboxWriter, PgRuntime, PgTransaction};
 use serde_json::{Value, json};
@@ -51,27 +50,12 @@ impl ReleaseStore {
         ))
     }
 
-    /// Admit the exact schema and effective runtime privileges, then borrow the host runtime.
-    /// Returns a settlement error on admission failure; never migrates or closes the runtime.
-    pub async fn new(
-        runtime: Arc<PgRuntime>,
-        binding: ExecutionBinding,
-        d: OperationDeadline,
-    ) -> Result<Self, Error> {
-        settle(
-            runtime
-                .local_tx(binding, d, |tx| {
-                    Box::pin(async move {
-                        STORAGE.verify(tx, crate::ADMISSION).await?;
-                        Ok(Ok(()))
-                    })
-                })
-                .await,
-        )?;
-        Ok(Self {
+    /// Borrow the host runtime for tenant-scoped storage operations.
+    pub fn new(runtime: Arc<PgRuntime>) -> Self {
+        Self {
             writer: PgOutboxWriter::new(runtime.clone(), event::domain()),
             runtime,
-        })
+        }
     }
     fn check(&self, tx: &PgTransaction<'_>) -> InTransaction<()> {
         self.writer.validate_transaction(tx)?;

@@ -56,15 +56,11 @@ impl Transactions {
                     tx.with_connection(|c| {
                         Box::pin(async move {
                             crate::verify_agent_authority(profile, c).await?;
-                            let valid: bool = sqlx::query_scalar(
-                                crate::storage_profile::sql(profile).task_admission,
+                            rss_mdm_install_support::access_admission::verify_task_tables(
+                                c,
+                                &crate::storage_profile::sql(profile).task_tables,
                             )
-                            .fetch_one(c)
-                            .await?;
-                            if !valid {
-                                return Err(sqlx::Error::Protocol("task owner admission".into()));
-                            }
-                            Ok(())
+                            .await
                         })
                     })
                     .await

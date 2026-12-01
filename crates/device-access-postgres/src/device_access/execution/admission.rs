@@ -121,68 +121,102 @@ pub fn capable(
                         .capabilities
                         .contains(&wire::Capability::DeviceAccessWhfbV1))))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    Allowed,
+    TransportUnavailable,
+    Withdrawn,
+}
 impl Plan {
+    pub(super) async fn admission_in(
+        &self,
+        service: &Transactions,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+    ) -> Result<Admission> {
+        if self.binding.tenant.to_string() != tx.tenant_id().to_string() {
+            return Err(Error::Invariant.into());
+        }
+        for device in [target.device, self.binding.device] {
+            if !rss_mdm_registration_service::lifecycle::try_lock_endpoint(tx, device.into_uuid())
+                .await?
+            {
+                return Err(rss_transactional_messaging_postgres::PgError::ResourceBusy.into());
+            }
+        }
+        let matched = tx
+            .with_connection_context(
+                &mut (&self.binding, target.device),
+                |(binding, device), c| {
+                    Box::pin(async move {
+                        Ok(access::account_delivery::matches_agent_run(c, binding, *device).await)
+                    })
+                },
+            )
+            .await??;
+        if !matched {
+            return Ok(Admission::TransportUnavailable);
+        }
+        let native =
+            agent_facts::agent_binding_in(tx, service.agent_store.clone(), target.device).await?;
+        let transport_ready = native
+            .as_ref()
+            .is_some_and(|b| capable(b, &self.binding.configuration.windows));
+        let expected = self.binding.clone();
+        let tenant = self.binding.tenant;
+        let now = runs::now(tx).await?;
+        let authorized = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    let current = match access::storage::locked_in(c, tenant, expected.id).await {
+                        Ok(b) => b,
+                        Err(
+                            AccessError::Forbidden | AccessError::Conflict | AccessError::NotFound,
+                        ) => {
+                            return Ok(Ok(false));
+                        }
+                        Err(_) => {
+                            return Err(sqlx::Error::Protocol(
+                                "device access authority unavailable".into(),
+                            ));
+                        }
+                    };
+                    if current
+                        .definition_digest()
+                        .map_err(|_| sqlx::Error::Protocol("device access definition".into()))?
+                        != expected
+                            .definition_digest()
+                            .map_err(|_| sqlx::Error::Protocol("device access definition".into()))?
+                    {
+                        return Ok(Ok(false));
+                    }
+                    // An already accepted unlink is deliverable after scope exit; it cannot grant access.
+                    if current.state == rss_mdm_device_access::State::Revoked {
+                        return Ok(Ok(true));
+                    }
+                    match policy_read_on(c, &current.device, current.policy, now).await {
+                        Ok(selected) => Ok(Ok(selected.version == current.policy_version)),
+                        Err(AccessError::Forbidden) => Ok(Ok(false)),
+                        Err(error) => Ok(Err(Error::from(error))),
+                    }
+                })
+            })
+            .await??;
+        Ok(if !authorized {
+            Admission::Withdrawn
+        } else if transport_ready {
+            Admission::Allowed
+        } else {
+            Admission::TransportUnavailable
+        })
+    }
     pub(crate) async fn allowed_in(
         &self,
         service: &Transactions,
         tx: &mut PgTransaction<'_>,
         target: &Target,
     ) -> Result<bool> {
-        let mut context = (&self.binding, target);
-        let matched = tx
-            .with_connection_context(&mut context, |(b, target), c| {
-                Box::pin(async move {
-                    Ok(access::account_delivery::agent(c, b)
-                        .await
-                        .map(|a| a.is_some_and(|a| a.device == target.device)))
-                })
-            })
-            .await??;
-        if !matched {
-            return Ok(false);
-        }
-        let native =
-            agent_facts::agent_binding_in(tx, service.agent_store.clone(), target.device).await?;
-        if !native
-            .as_ref()
-            .is_some_and(|b| capable(b, &self.binding.configuration.windows))
-        {
-            return Ok(false);
-        }
-        let expected = self.binding.clone();
-        let tenant = self.binding.tenant;
-        tx.with_connection(move |c| {
-            Box::pin(async move {
-                let current = match access::storage::locked_in(c, tenant, expected.id).await {
-                    Ok(b) => b,
-                    Err(AccessError::Forbidden | AccessError::Conflict | AccessError::NotFound) => {
-                        return Ok(Ok(false));
-                    }
-                    Err(_) => {
-                        return Err(sqlx::Error::Protocol(
-                            "device access authority unavailable".into(),
-                        ));
-                    }
-                };
-                if current
-                    .definition_digest()
-                    .map_err(|_| sqlx::Error::Protocol("device access definition".into()))?
-                    != expected
-                        .definition_digest()
-                        .map_err(|_| sqlx::Error::Protocol("device access definition".into()))?
-                {
-                    return Ok(Ok(false));
-                }
-                // An already accepted unlink is deliverable after scope exit; it cannot grant access.
-                if current.state == rss_mdm_device_access::State::Revoked {
-                    return Ok(Ok(true));
-                }
-                let enabled: bool = sqlx::query_scalar("SELECT current_setting('rss.tenant_id',true)=$1::text AND rss_da.access_policy($2,$3,floor(extract(epoch FROM clock_timestamp()))::bigint)->>'version'=$4")
-                    .bind(tenant).bind(current.policy).bind(current.device.into_uuid()).bind(current.policy_version.to_string()).fetch_one(c).await?;
-                Ok(Ok(enabled))
-            })
-        })
-        .await?
+        Ok(self.admission_in(service, tx, target).await? == Admission::Allowed)
     }
     pub(crate) async fn task(
         &self,

@@ -1,11 +1,9 @@
 //! A deferred trigger holds the actual COMMIT. The one-connection relay keeps TLS
 //! end to end and drops only the next server response after the database reaches that gate.
+use super::super::drain::drop_commit_reply;
 use super::*;
 use crate::authority_t2_support::wait_for_blocked_attempt;
-use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::{TcpListener, TcpStream},
-};
+use tokio::net::TcpListener;
 
 pub(super) async fn exercise(
     h: &Harness,
@@ -143,7 +141,7 @@ async fn lost_commit(h: &Harness, page: &Page, lock: i64) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let armed = CancellationToken::new();
-    let relay = tokio::spawn(relay(listener, db, armed.clone()));
+    let relay = tokio::spawn(drop_commit_reply(listener, db, armed.clone()));
     let proxy = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(h.c.inputs.options(&h.c.profile, "mdm_runtime")?.port(port))
@@ -173,27 +171,4 @@ async fn lost_commit(h: &Harness, page: &Page, lock: i64) -> Result<()> {
     );
     proxy.close().await;
     Ok(())
-}
-async fn relay(
-    listener: TcpListener,
-    db: crate::config::Database,
-    lost: CancellationToken,
-) -> Result<()> {
-    let (client, _) = listener.accept().await?;
-    let server = TcpStream::connect((db.host.as_str(), db.port)).await?;
-    let (mut from_client, mut to_client) = client.into_split();
-    let (mut from_server, mut to_server) = server.into_split();
-    let forward = tokio::io::copy(&mut from_client, &mut to_server);
-    let responses = async {
-        let mut bytes = [0; 8192];
-        loop {
-            let n = from_server.read(&mut bytes).await?;
-            anyhow::ensure!(n > 0, "upstream closed before settlement");
-            if lost.is_cancelled() {
-                return Ok::<_, anyhow::Error>(());
-            }
-            to_client.write_all(&bytes[..n]).await?;
-        }
-    };
-    tokio::select! { r=forward => anyhow::bail!("client closed before settlement: {r:?}"), r=responses => r }
 }

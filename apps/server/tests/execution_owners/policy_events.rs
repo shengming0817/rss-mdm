@@ -380,6 +380,60 @@ async fn original_parent_receipt_and_member_progress() -> Result<()> {
             .0,
         404
     );
+    let native_id: Uuid = serde_json::from_value(row["id"].clone())?;
+    let (version,edition):(String,i32)=sqlx::query_as("DELETE FROM mdm_windows.capabilities WHERE tenant_id=$1::uuid AND device=$2 RETURNING os_version,edition").bind(h.c.tenant.to_string()).bind(native_device.into_uuid()).fetch_one(&h.c.operator).await?;
+    assert_eq!(
+        h.a.collection_work
+            .project_batch(h.c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    command::check_projection_receipt(
+        &h.c,
+        &format!("collection.{native_id}"),
+        "mdm.collection.dispatch",
+        true,
+    )
+    .await?;
+    let recover = async || -> Result<()> {
+        let binding = h.c.execution();
+        script::transaction::run(
+            &h.audit,
+            &h.a.resources.storage.runtime,
+            binding,
+            &request(&h.c),
+            (&h.a.collections, binding, &h.audit, request(&h.c)),
+            |(service, binding, audit, request), tx| {
+                Box::pin(async move {
+                    audit.prepare_in(tx, request, &[]).await?;
+                    rss_mdm_inventory_service::collection::execution::recovery::recover_one(
+                        *binding, service, tx, native_id,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            },
+        )
+        .await?;
+        Ok(())
+    };
+    recover()
+        .await
+        .map_err(|e| anyhow::anyhow!("native prepare without current capabilities: {e:#}"))?;
+    let waiting:bool=sqlx::query_scalar("SELECT native_delivery='queued' AND collection_run IS NULL FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(native_id).fetch_one(&h.c.operator).await?;
+    assert!(waiting);
+    sqlx::query("INSERT INTO mdm_windows.capabilities(tenant_id,device,protocol_epoch,os_version,edition,session,observed_at) SELECT tenant_id,id,epoch,$3,$4,1,extract(epoch FROM clock_timestamp())::bigint FROM mdm_access.devices WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(h.c.tenant.to_string()).bind(native_device.into_uuid()).bind(version).bind(edition).execute(&h.c.operator).await?;
+    recover().await.map_err(|e| {
+        anyhow::anyhow!("native prepare after restoring current capabilities: {e:#}")
+    })?;
+    let prepared:bool=sqlx::query_scalar("SELECT gateway_accepted AND native_delivery='prepared' AND collection_run IS NOT NULL FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(h.c.tenant.to_string()).bind(native_id).fetch_one(&h.c.operator).await?;
+    assert!(
+        prepared,
+        "native Collection did not prepare the accepted run"
+    );
     contended_software_member(&h, &events, &worker).await?;
     let mut invalid = command::seed_transaction(&h.c).await?;
     sqlx::query("UPDATE mdm_access.devices SET epoch=$3 WHERE tenant_id=$1::uuid AND id=$2")
