@@ -345,6 +345,7 @@ async fn competing_starts(
         patch: None,
     };
     let request = c.request(proof)?;
+    let runtime = c.inputs.pool(&c.profile, "mdm_inventory_runtime").await?;
     let winner = group::transaction::run(
         &owners.storage.audit,
         &owners.storage.runtime,
@@ -376,6 +377,17 @@ async fn competing_starts(
             .bind(format!("group:{}:{id}", c.tenant))
             .fetch_one(&c.operator)
             .await?;
+            let mut collision = begin(c, &runtime, false).await?;
+            let denied = sqlx::query("SELECT * FROM mdm_group.lock_reference_target($1)")
+                .bind(id)
+                .fetch_all(&mut *collision)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                denied.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("40001")
+            );
+            collision.rollback().await?;
             let loser = group_delta::start(owners, c, proof, id, cut, false, 0).await;
             assert!(held);
             assert!(loser.is_err(), "competing admission unexpectedly succeeded");
