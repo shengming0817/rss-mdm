@@ -292,3 +292,99 @@ async fn periodic_assignment_keeps_history_separate_from_current_admission() -> 
 
 #[path = "policy_events.rs"]
 mod policy_events;
+
+#[tokio::test]
+#[ignore = "T2: a pending self-service script survives temporary loss of its executor and is offered under the original run"]
+async fn pending_script_preserves_original_offer() -> Result<()> {
+    let h = Harness::open().await?;
+    let announce = |profiles| w::TaskClaimRequest::new(Uuid::new_v4(), profiles, context());
+    let initial = announce(vec![w::ExecutorProfile::PowerShell7])?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &initial, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    let (policy, _) = h.policy("pending-script").await?;
+    let tenant = h.c.tenant.to_string();
+    let mut tx = command::seed_transaction(&h.c).await?;
+    sqlx::query("UPDATE mdm_policy.policies SET definition=jsonb_set(definition,'{selfService}',$3) WHERE tenant_id=$1::uuid AND id=$2")
+      .bind(&tenant).bind(policy).bind(json!({"access":{"kind":"device"},"published":true,"allowAi":false,"riskLevel":2,"presentation":{"displayName":"Script","description":"","prerequisites":"","sideEffects":"","category":"Script","keywords":[]}})).execute(&mut *tx).await?;
+    let resolution: Uuid = sqlx::query_scalar(
+        "SELECT resolution FROM mdm_scope.scopes WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(&tenant)
+    .bind(h.scope)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE mdm_scope.scopes SET resolution=NULL WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(&tenant)
+        .bind(h.scope)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let operation = w::SelfServiceInvoke {
+        operation_id: Uuid::new_v4(),
+        policy_id: policy,
+        source: w::SelfServiceCaller::Human,
+        confirmed: true,
+        parameters: Default::default(),
+    };
+    let audit = request(&h.c);
+    let accepted = script::transaction::run(
+        &h.audit,
+        &h.a.resources.storage.runtime,
+        h.c.execution(),
+        &audit,
+        (&h.a.scripts, &h.p, &audit, operation),
+        |(owner, p, audit, input), tx| {
+            Box::pin(async move {
+                owner
+                    .invoke_self_service_in(tx, p, None, input, audit)
+                    .await
+            })
+        },
+    )
+    .await?;
+    let accepted: w::SelfServiceAccepted = serde_json::from_value(accepted)?;
+    let empty = announce(vec![])?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &empty, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    assert_eq!(
+        h.a.script_work
+            .project_batch(h.c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    command::check_projection_receipt(
+        &h.c,
+        &format!("script.{}", accepted.run_id),
+        "mdm.script.dispatch",
+        true,
+    )
+    .await?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &announce(vec![])?, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    let mut tx = command::seed_transaction(&h.c).await?;
+    sqlx::query("UPDATE mdm_scope.scopes SET resolution=$3 WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(tenant)
+        .bind(h.scope)
+        .bind(resolution)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(h.claim().await?.payload.task_id(), accepted.run_id);
+    h.close().await
+}

@@ -94,16 +94,17 @@ impl CollectionService {
                 if now >= run.deadline || run.delivery != super::model::NativeDelivery::Queued {
                     return Ok(Decision::Reject(RejectKind::Permanent));
                 }
-                let tenant = tx.tenant_id();
-                tx.with_connection_context(
-                    &mut (&self.transactions, run.target),
-                    |(service, target), c| {
-                        Box::pin(async move {
-                            Ok(super::native::eligible_on(service, c, tenant, target, id).await)
-                        })
-                    },
-                )
-                .await??
+                let plan =
+                    super::policy::read_in(&self.transactions, tx, run.policy_version).await?;
+                if !matches!(
+                    plan.frozen,
+                    super::frozen::Published::NativeCollection { .. }
+                ) {
+                    return Ok(Decision::Reject(RejectKind::Invariant));
+                }
+                // The durable wake exposes this queued run to native prepare, which revalidates
+                // current device capabilities for as long as the original run is eligible.
+                true
             }
             _ => return Ok(Decision::Reject(RejectKind::Invariant)),
         };

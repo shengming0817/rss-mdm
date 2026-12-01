@@ -295,7 +295,7 @@ pub(crate) async fn await_projection(c: &Context, id: uuid::Uuid, group: &str) -
     await_source(c, &source, group).await
 }
 
-async fn await_source(c: &Context, source: &str, group: &str) -> Result<()> {
+pub(crate) async fn await_source(c: &Context, source: &str, group: &str) -> Result<()> {
     let wait = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let settled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_transactional_messaging.inbox WHERE tenant_id=$1::uuid AND message_id=$2 AND consumer_group=$3 AND disposition IS NOT NULL)")
@@ -500,5 +500,58 @@ pub(crate) async fn queue_run_source(
     anyhow::ensure!(result == "inserted", "source {prefix}.{id}: {result}");
     sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET dispatch_fingerprint=$3 WHERE tenant_id=$1::uuid AND id=$2 AND NOT gateway_accepted"))).bind(c.tenant.to_string()).bind(id).bind(MessageFingerprint::of(&envelope).as_bytes().as_slice()).execute(&mut *tx).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Exercise the policy-event producer, including its business row, immutable evidence and source.
+pub(crate) async fn admit_credential(
+    c: &Context,
+    runtime: &Arc<rss_transactional_messaging_postgres::PgRuntime>,
+    audit: &rss_mdm_audit_integration::AuditStore,
+    owner: &rss_mdm_recovery_credentials::tasks::Transactions,
+    version: uuid::Uuid,
+    device: rss_mdm_agent_wire::DeviceId,
+    id: uuid::Uuid,
+) -> Result<()> {
+    use rss_mdm_audit_integration::{AuditIntent, Origin, RequestAudit, activity::ActivityOrigin};
+    use rss_mdm_recovery_credentials::tasks;
+    let binding = c.execution();
+    let request = RequestAudit::new(
+        Origin::Background,
+        owner.profile(),
+        binding,
+        "command_dispatch",
+        AuditIntent::Management,
+    );
+    let decision = tasks::transaction::run(
+        audit,
+        runtime,
+        binding,
+        &request,
+        (owner, audit, &request),
+        move |(owner, audit, request), tx| {
+            Box::pin(async move {
+                audit.prepare_in(tx, request, &[]).await?;
+                owner
+                    .accept_event_in(
+                        binding,
+                        tx,
+                        version,
+                        &tasks::Target { device },
+                        (id, ActivityOrigin::Policy),
+                        time::OffsetDateTime::now_utc().unix_timestamp() + 300,
+                    )
+                    .await
+            })
+        },
+    )
+    .await?;
+    anyhow::ensure!(
+        matches!(
+            decision,
+            rss_mdm_agent_wire::runtime::PolicyEventDecision::Accepted { .. }
+        ),
+        "credential admission: {decision:?}"
+    );
     Ok(())
 }

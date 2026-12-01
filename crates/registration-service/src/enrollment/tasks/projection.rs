@@ -1,9 +1,9 @@
-use super::{Service, admission, policy, storage, transaction::Fault};
+use super::{Service, policy, storage, transaction::Fault};
 use rss_mdm_audit_integration::{
     AuditStore, StorageProfile, activity::ActivityPhase, operation::OperationOwner,
 };
 use rss_mdm_command_projection::{
-    dispatch::{Decision, Envelope, Owner, Publication, eligibility_unconfirmed},
+    dispatch::{Decision, Envelope, Owner, Publication, eligibility_unconfirmed, matches_run},
     gate::{Dispatch, Gate, Routes},
 };
 use rss_transactional_messaging::{
@@ -29,12 +29,15 @@ fn storage_error(error: Fault) -> PgError {
     }
 }
 
-impl Owner for Service {
-    const ROUTES: Routes = Routes::Run(rss_mdm_command_projection::gate::RunRoute {
+pub(super) const ROUTE: rss_mdm_command_projection::gate::RunRoute =
+    rss_mdm_command_projection::gate::RunRoute {
         prefix: "enrollment",
         route: "agent.enrollment",
         audit_prefix: "enrollment",
-    });
+    };
+
+impl Owner for Service {
+    const ROUTES: Routes = Routes::Run(ROUTE);
     const SERVICE: &'static str = "enrollment-dispatch";
     fn profile(&self) -> StorageProfile {
         Service::profile(self)
@@ -84,14 +87,7 @@ impl Owner for Service {
         let run = storage::read_run(self.profile(), tx, dispatch.id())
             .await
             .map_err(storage_error)?;
-        let payload = serde_json::from_slice::<serde_json::Value>(message.payload());
-        if payload.ok()
-            != Some(admission::dispatch_payload(
-                run.policy_version,
-                run.id,
-                run.target.device,
-            ))
-        {
+        if !matches_run(message, run.policy_version, run.id, run.target.device) {
             return Ok(Decision::Reject(RejectKind::Invariant));
         }
         let now = storage::now(tx).await.map_err(storage_error)?;

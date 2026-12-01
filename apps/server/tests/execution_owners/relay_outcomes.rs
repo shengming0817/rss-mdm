@@ -151,26 +151,23 @@ async fn script_projection_recovers_original_outcome() -> Result<()> {
             Ok(owner.inject_projection_fault(fault)?)
         },
         async |expected| {
-            let (owner, kind) =
+            let (fixture, kind) =
                 if expected == rss_mdm_audit_integration::WriteOutcome::RollbackFailed {
-                    (&h.a.script_work, rss_reconcile::ErrorKind::RollbackFailed)
+                    (&h.a, rss_reconcile::ErrorKind::RollbackFailed)
                 } else {
-                    (
-                        &standby.script_work,
-                        rss_reconcile::ErrorKind::CommitUnknown,
-                    )
+                    (&standby, rss_reconcile::ErrorKind::CommitUnknown)
                 };
-            assert_eq!(
-                owner
-                    .project_batch(h.c.execution(), vec![()])
-                    .await?
-                    .completed,
-                0
-            );
-            assert_eq!(
-                owner.health().relay,
-                Some(rss_mdm_recovery_observation::Phase::Failed(kind))
-            );
+            let stack = start_relay(&h.c, fixture, Arc::default(), 1, None).await?;
+            let seen = tokio::time::timeout(Duration::from_secs(15), async {
+                while fixture.script_work.health().relay
+                    != Some(rss_mdm_recovery_observation::Phase::Failed(kind))
+                {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await;
+            assert!(stack.shutdown().join().await?.is_clean());
+            seen?;
             command::check_projection_receipt(&h.c, &source, group, false).await?;
             assert!(!accepted(&h, id).await?);
             assert_eq!(
@@ -186,33 +183,20 @@ async fn script_projection_recovers_original_outcome() -> Result<()> {
     fresh
         .script_work
         .inject_projection_fault(Fault::CommitUnknownAfterAck)?;
-    assert_eq!(
-        fresh
-            .script_work
-            .project_batch(h.c.execution(), vec![()])
-            .await?
-            .completed,
-        0
-    );
-    command::check_projection_receipt(&h.c, &source, group, true).await?;
+    let hint = Arc::new(tokio::sync::Notify::new());
+    let stack = start_relay(&h.c, &fresh, hint.clone(), 1, None).await?;
+    command::wait_for_run_projection(&h.c, "mdm_script.runs", id, "script", group, true).await?;
     assert!(accepted(&h, id).await?);
-    fresh.script_work.verify_relay().await;
-    h.a.script_work.verify_relay().await;
-    command::check_recovered_projection(
-        &h.c,
-        id,
-        before,
-        [
-            fresh.script_work.health().relay,
-            h.a.script_work.health().relay,
-        ],
-        fresh
-            .script_work
-            .project_batch(h.c.execution(), vec![()])
-            .await?
-            .completed,
-    )
+    hint.notify_one();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while fresh.script_work.health().relay != Some(rss_mdm_recovery_observation::Phase::Healthy)
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
     .await?;
+    assert!(stack.shutdown().join().await?.is_clean());
+    command::check_owner_projection(&h.c, "mdm_script.runs", id, group, true, before).await?;
     fresh.close().await?;
     h.close().await
 }
@@ -271,14 +255,35 @@ async fn registered_script_projection_isolates_cancelled_run() -> Result<()> {
 #[ignore = "T2: registered MDM credential projection accepts original Agent work and isolates cancellation"]
 async fn mdm_credential_originals() -> Result<()> {
     let h = Harness::with_capabilities("shared", &[w::Capability::CredentialsWindowsV1]).await?;
-    let mut state = rss_mdm_task_state::RunState::new(now() + 300, now())?;
+    let assembly = agent_credentials(&h.c, &h.a).await?;
+    let r = &h.a.resources;
+    let owner = rss_mdm_recovery_credentials::tasks::Transactions::bind(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        r.storage.runtime.clone(),
+        h.c.execution(),
+        h.audit.clone(),
+        assembly.materials[0].clone(),
+    )
+    .await?;
     let mut cases = Vec::new();
     for accepted in [true, false] {
+        let id = Uuid::new_v4();
+        let version = super::super::retirement::credential_policy(&h).await?;
+        command::admit_credential(
+            &h.c,
+            &r.storage.runtime,
+            &h.audit,
+            &owner,
+            version,
+            *h.p.device(),
+            id,
+        )
+        .await?;
         if !accepted {
-            state.cancel();
+            let mut tx = command::seed_transaction(&h.c).await?;
+            sqlx::query("UPDATE mdm_recovery_tasks.runs SET state=jsonb_set(state,'{cancellation}',to_jsonb('confirmed'::text)) WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(id).execute(&mut *tx).await?;
+            tx.commit().await?;
         }
-        let id = super::super::retirement::credential_run(&h, &state, false).await?;
-        command::queue_run_source(&h.c, "mdm_recovery_tasks.runs", id).await?;
         cases.push((
             id,
             accepted,
@@ -308,4 +313,113 @@ async fn mdm_credential_originals() -> Result<()> {
     }
     assert!(stack.shutdown().join().await?.is_clean());
     h.close().await
+}
+
+#[tokio::test]
+#[ignore = "T2: the frozen task binds device and policy version independently of a valid message fingerprint"]
+async fn registered_agent_projection_checks_frozen_coordinates() -> Result<()> {
+    let (h, id) = admitted("agent_coordinates").await?;
+    let peer = Harness::open_in("agent_coordinates").await?;
+    let announcement = w::TaskClaimRequest::new(
+        Uuid::new_v4(),
+        vec![w::ExecutorProfile::PowerShell7],
+        context(),
+    )?;
+    peer.delivery
+        .claim(&peer.p, &announcement, &request(&peer.c))
+        .await?;
+    let (_, version) = peer.policy("same-id-in-peer").await?;
+    assert!(matches!(
+        peer.admit(version, id).await?,
+        w::PolicyEventDecision::Accepted { .. }
+    ));
+    let (_, other_version) = h.policy("different-policy").await?;
+    let second = Uuid::new_v4();
+    assert!(matches!(
+        h.admit(other_version, second).await?,
+        w::PolicyEventDecision::Accepted { .. }
+    ));
+    for (run, field) in [(id, "device"), (second, "policyVersion")] {
+        let mut setup = command::seed_transaction(&h.c).await?;
+        let name = format!("script.{run}");
+        let payload:Vec<u8>=sqlx::query_scalar("DELETE FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2 AND status='pending' RETURNING payload").bind(h.c.tenant.to_string()).bind(&name).fetch_one(&mut *setup).await?;
+        let mut body: Value = serde_json::from_slice(&payload)?;
+        body[field] = json!(Uuid::new_v4());
+        let message = source(
+            &h,
+            &name,
+            &format!("invalid-{run}"),
+            serde_json::to_vec(&body)?,
+        )?;
+        sqlx::query(
+            "UPDATE mdm_script.runs SET dispatch_fingerprint=$3 WHERE tenant_id=$1::uuid AND id=$2",
+        )
+        .bind(h.c.tenant.to_string())
+        .bind(run)
+        .bind(message.fingerprint().as_bytes().as_slice())
+        .execute(&mut *setup)
+        .await?;
+        setup.commit().await?;
+        append(&h, vec![message]).await?;
+    }
+    let stack = registered_relay(&h, Arc::default(), 4).await?;
+    command::wait_for_run_projection(
+        &peer.c,
+        "mdm_script.runs",
+        id,
+        "script",
+        "mdm.script.dispatch",
+        true,
+    )
+    .await?;
+    for run in [id, second] {
+        let source = format!("script.{run}");
+        command::await_source(&h.c, &source, "mdm.script.dispatch").await?;
+        let unchanged:bool=sqlx::query_scalar("SELECT NOT r.gateway_accepted AND i.disposition='rejected_invariant' AND o.status='dead_letter' AND i.fingerprint=o.fingerprint AND o.fingerprint=r.dispatch_fingerprint AND r.state->>'execution'='not_started' FROM mdm_script.runs r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id=$3 JOIN rss_transactional_messaging.inbox i ON (i.tenant_id,i.consumer_group,i.message_id)=(o.tenant_id,o.projected_group,o.message_id) WHERE r.tenant_id=$1::uuid AND r.id=$2")
+            .bind(h.c.tenant.to_string()).bind(run).bind(source).fetch_one(&h.c.operator).await?;
+        assert!(unchanged);
+    }
+    assert!(stack.shutdown().join().await?.is_clean());
+    verify_command_tenant_policy(&h).await?;
+    peer.close().await?;
+    h.close().await
+}
+
+async fn verify_command_tenant_policy(h: &Harness) -> Result<()> {
+    let r = &h.a.resources;
+    for table in [
+        "rss_da.access_runs",
+        "rss_da.credential_runs",
+        "mdm_recovery_tasks.runs",
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE POLICY t2_extra_select ON {table} FOR SELECT TO mdm_command_runtime USING(false)"))).execute(&h.c.operator).await?;
+        let rejected = if table == "rss_da.access_runs" {
+            Box::pin(crate::assembly::access_execution::assemble(
+                r.storage.discovery_pool.clone(),
+                r.storage.runtime.clone(),
+                h.c.execution(),
+                r.storage.audit.clone(),
+                r.protection.clone(),
+                None,
+                r.storage.reconcile.clone(),
+                r.storage.worker_budget.clone(),
+                true,
+            ))
+            .await
+            .is_err()
+        } else {
+            Box::pin(agent_credentials(&h.c, &h.a)).await.is_err()
+        };
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP POLICY t2_extra_select ON {table}"
+        )))
+        .execute(&h.c.operator)
+        .await?;
+        anyhow::ensure!(
+            rejected,
+            "{table} admitted an unexpected effective permissive policy"
+        );
+    }
+    Box::pin(agent_credentials(&h.c, &h.a)).await?;
+    Ok(())
 }

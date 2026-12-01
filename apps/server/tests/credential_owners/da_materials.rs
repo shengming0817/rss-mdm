@@ -526,7 +526,6 @@ async fn verify_access_recovery(
         .await
         .context("bind the DA access execution owner")?,
     );
-    let id = Uuid::new_v4();
     let at = now();
     let state = RunState::new(at + 600, at)?;
     let original = serde_json::to_value(&state)?;
@@ -546,17 +545,43 @@ async fn verify_access_recovery(
         &audit,
         &original,
         at,
+        true,
     )
     .await
     .context("prepare the RSS credential execution owner and frozen run")?;
     directory_da_target_isolation(c, binding, agent, credential_id).await?;
-    let mut tx = seed(c).await?;
-    sqlx::query("INSERT INTO rss_da.access_runs (expected_epoch,tenant_id, id, policy_version, origin, access_binding, device, occurrence, created_at, available_at, deadline, state, dispatch_fingerprint) VALUES (current_setting('rss.execution_epoch')::bigint,$1, $2, $3, '\"policy\"', $4, $5, $6, $7, $7, $8, $9, $10)")
-        .bind(binding.tenant).bind(id).bind(binding.policy_version).bind(serde_json::to_value(binding)?)
-        .bind(agent.device().into_uuid()).bind(format!("binding:{}",binding.id))
-        .bind(at).bind(at+600).bind(&original).bind(vec![7_u8;32]).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Box::pin(check_agent_projection(c, agent, id, credential_id)).await?;
+    let request = rss_mdm_audit_integration::RequestAudit::new(
+        rss_mdm_audit_integration::Origin::Request,
+        StorageProfile::Da,
+        c.execution(),
+        "agent_claim",
+        rss_mdm_audit_integration::AuditIntent::Management,
+    );
+    let context: serde_json::Value = sqlx::query_scalar(
+        "SELECT execution_context FROM mdm_agent.bindings WHERE tenant_id=$1 AND device=$2",
+    )
+    .bind(binding.tenant)
+    .bind(agent.device().into_uuid())
+    .fetch_one(&c.operator)
+    .await?;
+    let input = w::TaskClaimRequest::new(Uuid::new_v4(), vec![], serde_json::from_value(context)?)?;
+    execution::transaction::run(
+        &audit,
+        &runtime,
+        c.execution(),
+        &request,
+        (&service, agent, &input, &request),
+        |(owner, agent, input, request), tx| {
+            Box::pin(async move {
+                owner.agent_prepare_in(tx, agent).await?;
+                owner.agent_admit_in(tx, agent, input, request).await
+            })
+        },
+    )
+    .await?;
+    let id:Uuid=sqlx::query_scalar("SELECT id FROM rss_da.access_runs WHERE tenant_id=$1 AND device=$2 AND access_binding->>'id'=$3 AND da_target IS NULL")
+        .bind(binding.tenant).bind(agent.device().into_uuid()).bind(binding.id.to_string()).fetch_one(&c.operator).await?;
+    Box::pin(check_agent_projection(c, id, credential_id)).await?;
     // Diagnostic lookup uses the actual DA authority and the original frozen registration.
     let account = c
         .account(&[rss_mdm_authorization_service::Permission::OperationRead])
@@ -729,7 +754,7 @@ async fn verify_access_recovery(
     setup.commit().await?;
     // Independent disabled-host state leaves the enabled revocation proofs above meaningful.
     let (disabled_credential, [disabled_id]) = credential_runs::<1>(
-        c, agent, binding, protection, &runtime, &audit, &original, at,
+        c, agent, binding, protection, &runtime, &audit, &original, at, false,
     )
     .await?;
     crate::command_runtime_t2_support::queue_run_source(c, "rss_da.credential_runs", disabled_id)
@@ -912,36 +937,33 @@ async fn credential_runs<const N: usize>(
     audit: &Arc<rss_mdm_audit_integration::AuditStore>,
     state: &serde_json::Value,
     at: i64,
+    admit_first: bool,
 ) -> Result<(recovery::tasks::Service, [Uuid; N])> {
     use recovery::tasks;
     let product = Arc::new(pg::recovery::eligibility::AccessEligibility { admission: None });
-    let service = tasks::Service::new(
-        tasks::Transactions::bind(
-            StorageProfile::Da,
-            runtime.clone(),
-            c.execution(),
-            audit.clone(),
-            Arc::new(tasks::Materials {
-                accepting: true,
-                product: Some(product),
-                agent_store: Arc::new(
-                    rss_mdm_agent_channel::enrollment_facts::EnrollmentFacts::new(
-                        StorageProfile::Mdm,
-                    ),
-                ),
-                source: Arc::new(rss_mdm_scope_service::registration::EnrollmentSources(
-                    Arc::new(rss_mdm_scope_service::channels::ChannelTargets::new(
-                        StorageProfile::Mdm,
-                        Some(Arc::new(rss_mdm_device_service::planning::PlanningObjects)),
-                    )),
+    let transactions = tasks::Transactions::bind(
+        StorageProfile::Da,
+        runtime.clone(),
+        c.execution(),
+        audit.clone(),
+        Arc::new(tasks::Materials {
+            accepting: true,
+            product: Some(product),
+            agent_store: Arc::new(
+                rss_mdm_agent_channel::enrollment_facts::EnrollmentFacts::new(StorageProfile::Mdm),
+            ),
+            source: Arc::new(rss_mdm_scope_service::registration::EnrollmentSources(
+                Arc::new(rss_mdm_scope_service::channels::ChannelTargets::new(
+                    StorageProfile::Mdm,
+                    Some(Arc::new(rss_mdm_device_service::planning::PlanningObjects)),
                 )),
-                capacity: Arc::new(crate::assembly::capacity::Capacity),
-                recovery_credentials: protection,
-            }),
-        )
-        .await
-        .context("bind the RSS credential execution owner")?,
-    );
+            )),
+            capacity: Arc::new(crate::assembly::capacity::Capacity),
+            recovery_credentials: protection,
+        }),
+    )
+    .await
+    .context("bind the RSS credential execution owner")?;
     let operation = rss_mdm_policy::CredentialOperation::RotateRssLogin {
         binding: binding.id,
         binding_generation: binding.generation,
@@ -956,10 +978,20 @@ async fn credential_runs<const N: usize>(
         window: None,
     };
     // Recovery reads the frozen policy and current material authority; it does not recreate Scope admission.
+    let scope = if admit_first {
+        let object = serde_json::from_value(
+            serde_json::json!({"object":{"kind":"endpoint","id":agent.device()},"associationVersion":null,"verified":true,"members":[{"device":agent.device(),"channel":"agent"}]}),
+        )?;
+        crate::planning_t2_support::published(c, &object)
+            .await?
+            .scope
+    } else {
+        Uuid::new_v4()
+    };
     let definition = rss_mdm_policy::Definition {
         custom_event: None,
         alias: None,
-        scope: Uuid::new_v4(),
+        scope,
         self_service: None,
         action: rss_mdm_policy::Action::Credential {
             operation: operation.clone(),
@@ -997,7 +1029,8 @@ async fn credential_runs<const N: usize>(
         },
     };
     let mut tx = seed(c).await?;
-    for id in ids {
+    let mut admitted = None;
+    for (index, id) in ids.iter().copied().enumerate() {
         let policy = Uuid::new_v4();
         let version = Uuid::new_v4();
         sqlx::query("INSERT INTO mdm_policy.policies(tenant_id,id,revision,current_version,version_number,state,definition,author,updated_at) VALUES($1,$2,1,$3,1,'enabled',$4,$5,$6)")
@@ -1005,12 +1038,28 @@ async fn credential_runs<const N: usize>(
         .bind(serde_json::to_value(rss_mdm_authorization_service::Actor::Account { user: c.user(binding.person.principal) })?).bind(at).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,frozen,fingerprint) VALUES($1,$2,$3,1,'credential',$4,$5)")
         .bind(binding.tenant).bind(version).bind(policy).bind(&frozen).bind(vec![11_u8;32]).execute(&mut *tx).await?;
+        if admit_first && index == 0 {
+            admitted = Some((version, id));
+            continue;
+        }
         sqlx::query("INSERT INTO rss_da.credential_runs(expected_epoch,tenant_id,id,policy_version,device,occurrence,available_at,deadline,state,dispatch_fingerprint,created_at,source_objects,origin,material_binding) VALUES(current_setting('rss.execution_epoch')::bigint,$1,$2,$3,$4,'rss-recovery-proof',$5,$6,$7,$8,$5,'[]','\"policy\"',$9)")
         .bind(binding.tenant).bind(id).bind(version).bind(agent.device().into_uuid())
         .bind(at).bind(at+600).bind(state).bind(vec![13_u8;32]).bind(serde_json::to_value(&anchor)?).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    Ok((service, ids))
+    if let Some((version, id)) = admitted {
+        crate::command_runtime_t2_support::admit_credential(
+            c,
+            runtime,
+            audit,
+            &transactions,
+            version,
+            *agent.device(),
+            id,
+        )
+        .await?;
+    }
+    Ok((tasks::Service::new(transactions), ids))
 }
 
 async fn recover_credential(
@@ -1247,24 +1296,8 @@ async fn retire_credential(
 
 /// Add the real dispatch identity to the existing minimal pending-run baseline.
 
-async fn check_agent_projection(
-    c: &Context,
-    agent: &DevicePrincipal,
-    access: Uuid,
-    credential: Uuid,
-) -> Result<()> {
+async fn check_agent_projection(c: &Context, access: Uuid, credential: Uuid) -> Result<()> {
     use crate::command_runtime_t2_support as command;
-    let mut tx = seed(c).await?;
-    let object = serde_json::json!({"object":{"kind":"endpoint","id":agent.device()},"associationVersion":null,"verified":true,"members":[{"device":agent.device(),"channel":"agent"}]});
-    sqlx::query(
-        "UPDATE rss_da.credential_runs SET source_objects=$3 WHERE tenant_id=$1::uuid AND id=$2",
-    )
-    .bind(c.tenant.to_string())
-    .bind(credential)
-    .bind(serde_json::json!([object]))
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
     let mut cases = Vec::new();
     for (table, prefix, group, id) in [
         (
@@ -1280,7 +1313,6 @@ async fn check_agent_projection(
             credential,
         ),
     ] {
-        command::queue_run_source(c, table, id).await?;
         let mut tx = seed(c).await?;
         let rejected = Uuid::new_v4();
         let sql = if prefix == "access" {

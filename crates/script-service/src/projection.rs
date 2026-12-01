@@ -86,18 +86,12 @@ impl ScriptService {
             matches!(&invocation.authorization, rss_mdm_agent_wire::runtime::TaskAuthorization::SelfService { policy_id, policy_version, .. } if *policy_id == plan.owner && *policy_version == plan.id)
                 && run.resource_id == plan.frozen.resource.id
                 && scope == plan.policy.definition.scope
-                && super::policy::admission_in(
-                    &self.transactions.source,
-                    tx,
-                    scope,
-                    rss_mdm_scope_service::channels::Channel::Agent,
-                    &run.target.device,
-                )
-                .await?
-                    != rss_mdm_scope_service::channels::ScopeAdmission::Excluded
                 && plan
-                    .run_admission_in(&self.transactions, tx, &run.target)
-                    .await?
+                    .frozen
+                    .definition
+                    .validate_parameters(&serde_json::json!(invocation.parameters))
+                    .is_ok()
+            // Offer advances the pending scope and revalidates current eligibility for this exact run.
         } else {
             plan.authorized_run_in(&self.transactions, tx, &run).await?
         };

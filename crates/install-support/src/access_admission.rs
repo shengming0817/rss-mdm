@@ -38,3 +38,21 @@ pub async fn verify(
     }
     Ok(true)
 }
+
+/// Check the effective tenant policy on the transaction connection used by a task owner.
+/// Restrictive product policies can further narrow its rows.
+pub async fn verify_task_tables(
+    c: &mut sqlx::PgConnection,
+    tables: &[&str],
+) -> Result<(), sqlx::Error> {
+    let valid: bool = sqlx::query_scalar(include_str!("task-tenant-policy.sql"))
+        .bind(tables)
+        .fetch_one(c)
+        .await?;
+    if !valid {
+        return Err(sqlx::Error::Protocol(
+            "task owner tenant isolation rejected".into(),
+        ));
+    }
+    Ok(())
+}
