@@ -2,8 +2,8 @@
 use crate::device_access::execution::{Error, Service};
 use rss_mdm_audit_integration::RequestAudit;
 use rss_reconcile::{ActualState, DesiredState, ReconcileDiff, ReconcileStep, Reconciler};
-use rss_transactional_messaging::outbox::OutboxRelayStore;
-use rss_transactional_messaging_postgres::{PgOutboxStore, PgTransaction};
+use rss_transactional_messaging::fence::ExecutionBinding;
+use rss_transactional_messaging_postgres::PgTransaction;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -12,49 +12,31 @@ use uuid::Uuid;
 pub struct Worker {
     read_pool: sqlx::PgPool,
     storage: rss_transactional_messaging::fence::StorageIdentity,
-    readiness: rss_mdm_recovery_observation::Readiness<
-        rss_transactional_messaging_postgres::PgOutboxRecovery,
-    >,
+    readiness: rss_mdm_command_projection::Health,
     service: Arc<Service>,
     store: rss_mdm_work_page::scheduler::Scheduler,
-    outbox: Arc<PgOutboxStore<()>>,
+    projection: rss_mdm_command_projection::Projection<Service>,
     budget: Arc<rss_mdm_work_page::capacity::Capacity>,
 }
 impl Worker {
-    pub fn new(
+    pub async fn new(
         read_pool: sqlx::PgPool,
         storage: rss_transactional_messaging::fence::StorageIdentity,
+        protection: Arc<rss_mdm_native_protection::Protector>,
         service: Arc<Service>,
         store: rss_mdm_work_page::scheduler::Scheduler,
         budget: Arc<rss_mdm_work_page::capacity::Capacity>,
     ) -> std::result::Result<Self, Error> {
-        let delivery = rss_transactional_messaging::policy::DeliveryBudget::new(
-            Duration::from_secs(60),
-            Duration::from_secs(6),
-            Duration::from_secs(6),
-            Duration::from_secs(6),
-        )
-        .map_err(|_| Error::Invariant)?;
-        let outbox = Arc::new(
-            PgOutboxStore::new(
-                service.transactions.runtime.clone(),
-                crate::device_access::execution::production::messaging_domain(),
-                delivery,
-            )
-            .map_err(|_| Error::Unavailable)?,
-        );
-        let readiness = rss_mdm_recovery_observation::Readiness::new(
-            "mdm.registration.device-access.v1",
-            service.accepts_new_work(),
-            false,
-        );
+        let domain = super::production::messaging_domain();
+        let readiness = rss_mdm_command_projection::Health::new("mdm.registration.device-access.v1", service.accepts_new_work(), false);
+        let projection = rss_mdm_command_projection::Projection::new(service.transactions.runtime.clone(), protection, domain, super::projection::GROUP, service.clone(), storage).await.map_err(|_| Error::Unavailable)?;
         Ok(Self {
             read_pool,
             storage,
             readiness,
             service,
             store,
-            outbox,
+            projection,
             budget,
         })
     }
@@ -136,81 +118,6 @@ impl Worker {
                 .map(|_| ())
                 .map_err(|e| failure(e.clone()).kind()),
         );
-    }
-    pub async fn claim_relay(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        limit: std::num::NonZeroUsize,
-    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
-        Vec<(
-            rss_transactional_messaging::outbox::OutboxMessage,
-            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
-        )>,
-        rss_transactional_messaging::outbox::OutboxFailure,
-    > {
-        if !self.service.accepts_new_work() {
-            return rss_transactional_messaging::transaction::LocalTxAttempt::not_started(
-                rss_transactional_messaging::outbox::OutboxFailure::new(
-                    rss_transactional_messaging::error::MessagingError::new(
-                        rss_transactional_messaging::error::MessagingErrorKind::Permanent,
-                        Error::Forbidden,
-                    ),
-                    Vec::new(),
-                ),
-            );
-        }
-        let claims = self
-            .outbox
-            .claim_partition_heads(
-                binding,
-                limit,
-                crate::device_access::execution::transaction::deadline(),
-            )
-            .await;
-        claims.map(|claims| {
-            claims
-                .into_iter()
-                .map(|claim| {
-                    (
-                        rss_transactional_messaging::outbox::OutboxMessage::new(
-                            binding,
-                            PgOutboxStore::<()>::message(&claim),
-                        ),
-                        self.relay_claim(binding, claim),
-                    )
-                })
-                .collect()
-        })
-    }
-    async fn relay_claim(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        claim: rss_transactional_messaging_postgres::PgOutboxClaim,
-    ) -> rss_mdm_work_page::relay::Attempt<Error> {
-        use rss_transactional_messaging::transaction::LocalTxAttempt;
-        let message = PgOutboxStore::<()>::message(&claim);
-
-        let id = message
-            .message_id()
-            .as_str()
-            .strip_prefix("access.")
-            .and_then(|s| Uuid::parse_str(s).ok());
-        let business = match id {
-            Some(id) => {
-                self.service
-                    .accept_action_dispatch(binding, id, message.fingerprint().as_bytes().to_vec())
-                    .await
-            }
-            None => LocalTxAttempt::not_started(Error::Invariant),
-        };
-        rss_mdm_work_page::relay::settle(
-            &self.outbox,
-            claim,
-            business,
-            permanent,
-            crate::device_access::execution::transaction::deadline(),
-        )
-        .await
     }
 }
 fn permanent(e: &Error) -> bool {
@@ -486,60 +393,20 @@ impl Worker {
         self.record_relay_health(&result);
         result
     }
-    pub fn relay_check(
+    pub async fn project_batch<S: Send>(
         &self,
-    ) -> Option<(
-        rss_mdm_work_page::relay::Check<'_>,
-        &rss_transactional_messaging_postgres::PgRuntime,
-        &rss_transactional_messaging_postgres::PgOutboxStore<()>,
-    )> {
-        Some((
-            self.readiness.relay_check()?,
-            &self.service.transactions.runtime,
-            &self.outbox,
-        ))
-    }
-    pub fn relay_mark(&self) -> u128 {
-        self.readiness.relay_mark()
-    }
-    pub fn observe_claim(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        started: u128,
-        outcome: std::result::Result<
-            (),
-            std::sync::Arc<
-                rss_transactional_messaging::transaction::LocalTxFailure<
-                    rss_transactional_messaging::outbox::OutboxFailure,
-                >,
-            >,
-        >,
-    ) {
-        self.readiness.relay_claim(binding, started, outcome);
-    }
-    pub fn observe_relay(
-        &self,
-        message: &rss_transactional_messaging::outbox::OutboxMessage,
-        started: u128,
-        attempt: &rss_mdm_work_page::relay::Attempt<Error>,
-    ) {
-        self.readiness.relay_attempt(
-            message,
-            started,
-            attempt.diagnostic(|e| failure(e.clone()).kind()),
-        );
+        binding: ExecutionBinding,
+        slots: Vec<S>,
+    ) -> std::result::Result<
+        rss_mdm_command_projection::BatchProgress,
+        rss_mdm_command_projection::BatchFailure,
+    > {
+        if !self.service.accepts_new_work() { return Ok(rss_mdm_command_projection::BatchProgress::default()); }
+        self.projection.batch(&self.readiness, binding, slots).await
     }
     pub async fn verify_relay(&self) {
-        let Some((probe, runtime, store)) = self.relay_check() else {
-            return;
-        };
-
-        let id = probe
-            .message
-            .id
-            .as_str()
-            .strip_prefix("access.")
-            .and_then(|id| Uuid::parse_str(id).ok());
-        rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
+        if let Some(probe) = self.readiness.relay_check() {
+            self.projection.verify(probe).await;
+        }
     }
 }

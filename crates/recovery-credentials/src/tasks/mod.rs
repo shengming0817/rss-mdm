@@ -10,6 +10,7 @@ pub mod publication;
 mod service;
 pub mod transaction;
 pub mod wake;
+mod projection;
 pub mod worker;
 pub use error::Error;
 use rss_mdm_authorization_service as authorization;

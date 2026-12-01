@@ -12,6 +12,7 @@ mod service;
 pub mod storage;
 pub mod transaction;
 pub mod wake;
+mod projection;
 pub mod worker;
 pub use error::Error;
 use rss_mdm_audit_integration::RequestAudit;
