@@ -77,7 +77,18 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         )
         .await
         .context(profile)?;
-        verify_command(serde_json::from_value(runtime)?, tenant).await?;
+        let config = serde_json::from_value(runtime)?;
+        verify_command(&config, tenant).await?;
+        if !partial {
+            assert_deployment_function_grants(&operator).await?;
+            sqlx::query("GRANT mdm_access TO deployment_writer")
+                .execute(&operator)
+                .await?;
+            assert_browser_grant(&config.command_database, tenant, true).await?;
+            sqlx::query("REVOKE mdm_access FROM deployment_writer")
+                .execute(&operator)
+                .await?;
+        }
         running.close().await?;
         operator.close().await;
     }
@@ -168,7 +179,7 @@ pub(super) async fn verify_credentials(runtime: &Value, logins: [&str; 4]) -> Re
     Ok(())
 }
 
-pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) -> Result<()> {
+pub(super) async fn verify_command(config: &crate::config::Config, tenant: Uuid) -> Result<()> {
     use rss_device_command::{BatchLimit, Coordinate, DeviceId, Scope, Store};
     use rss_transactional_messaging::policy::OperationDeadline;
     let db = &config.command_database;
@@ -215,7 +226,41 @@ pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) 
         .fold(Ok, Err, Err, Err, Err, Err)?;
     runtime.close().await;
     other.close().await;
+    assert_browser_grant(db, tenant, false).await
+}
 
+async fn assert_deployment_function_grants(operator: &sqlx::PgPool) -> Result<()> {
+    for statement in [
+        "GRANT EXECUTE ON FUNCTION mdm_planning.configuration_windows_pending_operations(uuid,uuid) TO mdm_resource_runtime",
+        "GRANT EXECUTE ON FUNCTION mdm_recovery_tasks.native_status(uuid) TO PUBLIC",
+        "GRANT EXECUTE ON FUNCTION mdm_registration_tasks.save_retired_run(uuid,uuid,jsonb,jsonb) TO mdm_access WITH GRANT OPTION",
+        "REVOKE EXECUTE ON FUNCTION mdm_planning.configuration_device_key(uuid) FROM mdm_policy_runtime",
+    ] {
+        let mut tx = operator.begin().await?;
+        sqlx::query(statement).execute(&mut *tx).await?;
+        let rejected = crate::migration::verify_projection_grants(&mut tx)
+            .await
+            .unwrap_err();
+        ensure!(
+            matches!(rejected, sqlx::Error::Protocol(_)),
+            "unexpected deployment error {rejected}"
+        );
+        tx.rollback().await?;
+    }
+    let mut tx = operator.begin().await?;
+    sqlx::raw_sql("GRANT mdm_policy_runtime TO deployment_writer;
+        GRANT EXECUTE ON FUNCTION mdm_planning.configuration_windows_pending_operations(uuid,uuid) TO deployment_writer")
+        .execute(&mut *tx).await?;
+    crate::migration::verify_projection_grants(&mut tx).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn assert_browser_grant(
+    db: &crate::config::Database,
+    tenant: Uuid,
+    allowed: bool,
+) -> Result<()> {
     use sqlx::Connection;
     let mut c = sqlx::PgConnection::connect_with(&db.options()?).await?;
     let mut tx = c.begin().await?;
@@ -227,11 +272,19 @@ pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) 
     .await?;
     let inserted = sqlx::query("INSERT INTO mdm_access.certificate_grants(tenant_id,id,operation_id,source,device,platform,spki,secret_digest,request_digest,state,expires_at)
         VALUES ($1,$2,$3,'browser',$4,'windows',repeat('a',64),repeat('b',64),repeat('c',64),'pending',now()+interval '1 day')")
-        .bind(tenant).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(&mut *tx).await?;
-    ensure!(
-        inserted.rows_affected() == 1,
-        "tenant-bound browser grant on the deployment command login"
-    );
+        .bind(tenant).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(&mut *tx).await;
+    if allowed {
+        ensure!(
+            inserted?.rows_affected() == 1,
+            "shared login with Registration INSERT"
+        );
+    } else {
+        let error = inserted.expect_err("command-only login selected a non-native grant source");
+        ensure!(
+            error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"),
+            "{error}"
+        );
+    }
     tx.rollback().await?;
     Ok(())
 }

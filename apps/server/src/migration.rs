@@ -322,10 +322,47 @@ async fn verify_installation(
             tracing::error!(%error, "Audit installation structure rejected");
             MigrationError::at("audit-v1", "storage structure rejected")
         })?;
+    verify_projection_grants(&mut tx).await.map_err(|error| {
+        tracing::error!(%error, "installation function grants rejected");
+        MigrationError::at("installation", "projection function grants")
+    })?;
     verify_identity_storage(&mut tx, instance)
         .await
         .map_err(installation_error)?;
     tx.rollback().await.map_err(installation_error)
+}
+
+/// The installer owns these grants; serving a request never depends on the login's role topology.
+pub(crate) async fn verify_projection_grants(
+    c: &mut PgConnection,
+) -> std::result::Result<(), sqlx::Error> {
+    use rss_mdm_install_support::catalog::verify_function_grants;
+    let capabilities: &[&str] = &["mdm_access", "mdm_command_runtime", "mdm_policy_runtime"];
+    verify_function_grants(
+        c,
+        &[
+            ("mdm_planning.configuration_device_key(uuid)", capabilities),
+            (
+                "mdm_planning.configuration_windows_pending_operations(uuid,uuid)",
+                capabilities,
+            ),
+            ("mdm_recovery_tasks.native_status(uuid)", capabilities),
+            (
+                "mdm_recovery_tasks.retirement_commands(uuid,text)",
+                capabilities,
+            ),
+            (
+                "mdm_recovery_tasks.save_retired_command(uuid,uuid,bigint,bigint)",
+                capabilities,
+            ),
+        ],
+    )
+    .await?;
+    verify_function_grants(
+        c,
+        rss_mdm_registration_service::installation_function_grants(StorageProfile::Mdm),
+    )
+    .await
 }
 
 #[cfg(test)]

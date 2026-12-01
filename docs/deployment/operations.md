@@ -16,6 +16,8 @@ UID/GID 10001、0700 准备；额外租户宿主也必须挂载它。安装包�
 该卷不持有设备身份或业务权威，不属于恢复备份；清理空间前先停止对应工作并核实文件已关闭，
 不能用删除临时文件绕过未决解析或配额记录。
 
+安装器在新装和安装重放时核对 Policy、Registration 和 Native Credentials 特权函数的执行授权。一个登录可以继承多项业务能力。仅有命令写入能力时，证书授权来源由数据库固定为 `native`；显式选择其他来源需要注册写入能力。
+
 Command、Inventory、Audit、Ledger 与产品 receipts 的完整结构/权限检查只在构造、显式启动和受控变更重新准入时执行。
 变更相关角色、函数或结构前，停止相关写实例并排空事务，再执行受控变更；使用 access、
 Inventory、Scope、Policy、Resource、Software、Content、Telemetry、Command、租户注册、管理员初始化和 Identity 运行、维护入口各自实际连接重新验证，成功后才恢复接流。

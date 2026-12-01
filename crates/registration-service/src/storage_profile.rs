@@ -268,6 +268,7 @@ pub(crate) struct Statements {
     pub agent_default_values: &'static str,
     pub agent_issuance_save_certificate_4: &'static str,
     pub common_authority_admission: &'static str,
+    pub function_grants: &'static [(&'static str, &'static [&'static str])],
     pub authority_capture_header: &'static str,
     pub authority_sources_header: &'static str,
     pub authority_members_header: &'static str,
@@ -345,7 +346,7 @@ CREATE TABLE "###, $access_schema, r###"certificate_grants (
  tenant_id uuid NOT NULL,
  id uuid NOT NULL,
  operation_id uuid NOT NULL,
- source text NOT NULL,
+ source text NOT NULL DEFAULT 'native',
  actor text,
  instance text,
  device uuid NOT NULL CHECK(device <> '00000000-0000-0000-0000-000000000000'::uuid),
@@ -805,7 +806,10 @@ ALTER TABLE "###, $access_schema, "certificate_issuances ", $index_79, " FOREIGN
 GRANT SELECT,INSERT ON "###, $access_schema, "certificate_grants,", $access_schema, "certificate_issuances TO ", $access_role, r###";
 GRANT UPDATE(actor,instance,state) ON "###, $access_schema, "certificate_grants TO ", $access_role, r###";
 GRANT UPDATE(state,certificate_chain,metadata,fingerprint,activation_operation,activation_digest,activation_result,credential) ON "###, $access_schema, "certificate_issuances TO ", $access_role, r###";
-GRANT SELECT,INSERT ON "###, $access_schema, "certificate_grants TO ", $command_runtime, r###";
+-- The command writer omits source; only Registration can choose a different origin.
+GRANT SELECT ON "###, $access_schema, "certificate_grants TO ", $command_runtime, r###";
+GRANT INSERT(tenant_id,id,operation_id,actor,instance,device,platform,secret_digest,request_digest,spki,state,created_at,expires_at,native_authority)
+ ON "###, $access_schema, "certificate_grants TO ", $command_runtime, r###";
 GRANT SELECT(tenant_id,credential,not_after) ON "###, $access_schema, "certificate_issuances TO ", $command_runtime, ",", $inventory_runtime, ",", $scope_runtime, ",", $policy_runtime, ",", $telemetry_runtime, r###";
 GRANT UPDATE(last_communication_received_at) ON "###, $access_schema, "devices TO ", $access_role, ", ", $command_runtime, r###";
 GRANT UPDATE(first_authenticated_at) ON "###, $access_schema, "devices TO ", $access_role, ", ", $command_runtime, r###";
@@ -893,7 +897,6 @@ INSERT INTO
 "###, $access_schema, r###"certificate_grants(tenant_id,
 id,
 operation_id,
-source,
 actor,
 instance,
 device,
@@ -908,7 +911,6 @@ native_authority)
 VALUES($1::uuid,
 $2,
 $3,
-'native',
 $4,
 $5,
 $6,
@@ -1296,6 +1298,13 @@ COMMIT;
                 current_members: concat!("SELECT ", $access_schema, "channel_members_current($1,$2)"),
                 agent_default_values: concat!($default_agent_values),
                 agent_issuance_save_certificate_4: concat!("SELECT binding FROM ", $pki_signing, " WHERE tenant_id=$1::uuid AND attempt=$2"),
+                function_grants: &[
+                    (concat!($access_schema,"capture_asset_authority()"), &[]),
+                    (concat!($access_schema,"asset_sources_at(uuid[],jsonb)"), &[$access_role,$identity_runtime,$inventory_runtime,$scope_runtime,$policy_runtime,$telemetry_runtime,$command_runtime]),
+                    (concat!($access_schema,"channel_members_current(jsonb,text)"), &[$access_role,$command_runtime,$policy_runtime,$scope_runtime,$inventory_runtime,$telemetry_runtime]),
+                    (concat!($access_schema,"seed_tenant_settings(uuid)"), &[]),
+                    (concat!($mdm_registration_tasks_save_retired_run,"(uuid,uuid,jsonb,jsonb)"), &[$access_role,$command_runtime]),
+                ],
                 common_authority_admission: concat!("WITH expected(signature,language,result,definer,returns_set,volatility,names,config,body) AS (VALUES\n('", $access_schema, "capture_asset_authority()','plpgsql','trigger',true,false,'v',ARRAY[]::text[],ARRAY['", $trigger_path, "']::text[],$1::text),\n('", $access_schema, "asset_sources_at(uuid[],jsonb)','sql','record',true,true,'s',ARRAY['p_devices','p_cut','device','channel','source','epoch']::text[],ARRAY['search_path=pg_catalog']::text[],$2::text),\n('", $access_schema, "channel_members_current(jsonb,text)','plpgsql','jsonb',true,false,'s',ARRAY['p_input','p_channel']::text[],ARRAY['search_path=pg_catalog']::text[],$3::text),\n('", $access_schema, "seed_tenant_settings(uuid)','sql','void',false,false,'v',ARRAY['t']::text[],ARRAY['search_path=pg_catalog, pg_temp']::text[],$4::text),\n('", $mdm_registration_tasks_save_retired_run, "(uuid,uuid,jsonb,jsonb)','sql','boolean',true,false,'v',ARRAY['p_device','p_run','p_previous','p_state']::text[],ARRAY['search_path=pg_catalog']::text[],$5::text)\n)\nSELECT e.signature FROM expected e\nLEFT JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)\nLEFT JOIN pg_language l ON l.oid=p.prolang\nLEFT JOIN pg_roles r ON r.oid=p.proowner\nWHERE p.oid IS NULL OR l.lanname<>e.language OR p.prorettype<>to_regtype(e.result)\n OR p.prokind<>'f' OR p.prosecdef<>e.definer OR p.proretset<>e.returns_set\n OR p.proisstrict OR p.proparallel<>'u'\n OR p.provolatile::text<>e.volatility OR p.proleakproof OR p.prosrc<>e.body\n OR coalesce(p.proargnames,ARRAY[]::text[]) IS DISTINCT FROM e.names OR p.proconfig IS DISTINCT FROM e.config\n OR p.proowner<>(SELECT nspowner FROM pg_namespace WHERE oid=p.pronamespace) OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole\nORDER BY e.signature LIMIT 1\n"),
                 authority_capture_header: concat!("CREATE FUNCTION ", $access_schema, "capture_asset_authority("),
                 authority_sources_header: concat!("CREATE FUNCTION ", $access_schema, "asset_sources_at("),

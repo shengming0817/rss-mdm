@@ -87,3 +87,26 @@ fn local_names(names: std::collections::BTreeSet<String>) -> Result<Vec<String>,
         })
         .collect()
 }
+
+/// Verify a deployment's function grants. A login can inherit several allowed capabilities.
+pub async fn verify_function_grants(
+    c: &mut sqlx::PgConnection,
+    grants: &[(&str, &[&str])],
+) -> Result<(), sqlx::Error> {
+    for &(signature, capabilities) in grants {
+        let valid: bool = sqlx::query_scalar(
+            "WITH required AS (SELECT role::regrole::oid AS oid FROM unnest($2::text[]) role)
+             SELECT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure($1)
+              AND NOT EXISTS(SELECT FROM required r WHERE NOT has_function_privilege(r.oid,p.oid,'EXECUTE'))
+              AND NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                WHERE CASE WHEN a.grantee=0 THEN true WHEN a.grantee=p.proowner THEN false
+                  ELSE a.is_grantable OR NOT EXISTS(SELECT FROM required r WHERE pg_has_role(a.grantee,r.oid,'USAGE')) END))"
+        ).bind(signature).bind(capabilities).fetch_one(&mut *c).await?;
+        if !valid {
+            return Err(sqlx::Error::Protocol(format!(
+                "installation function grants rejected: {signature}"
+            )));
+        }
+    }
+    Ok(())
+}

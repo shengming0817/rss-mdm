@@ -38,7 +38,7 @@ impl Transactions {
             == Some("Full");
         let mut after = Uuid::nil();
         loop {
-            let rows=sqlx::query("SELECT id,device,input_context,request,authority::text FROM mdm_planning.configuration_windows_pending_operations($1,$2)")
+            let rows=sqlx::query("SELECT id,device,input_context,request,authority FROM mdm_planning.configuration_windows_pending_operations($1,$2)")
                 .bind(device.into_uuid()).bind(after).fetch_all(&mut *c).await.map_err(db)?;
             let count = rows.len();
             for row in rows {

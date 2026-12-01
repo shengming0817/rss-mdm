@@ -120,10 +120,11 @@ CREATE POLICY tenant ON mdm_planning.configuration_recovery USING(tenant_id=null
 CREATE INDEX configuration_operations_device_directory ON mdm_planning.configuration_operations(tenant_id,device,id);
 COMMIT;
 
-CREATE FUNCTION mdm_planning.configuration_windows_pending_operations(p_device uuid, p_after uuid) RETURNS SETOF mdm_planning.configuration_operations
+CREATE FUNCTION mdm_planning.configuration_windows_pending_operations(p_device uuid, p_after uuid)
+ RETURNS TABLE(id uuid, device uuid, input_context jsonb, request bytea, authority text)
  LANGUAGE sql SECURITY DEFINER SET search_path TO 'pg_catalog'
  AS $$
- SELECT o.* FROM mdm_planning.configuration_operations o
+ SELECT o.id,o.device,o.input_context,o.request,o.authority::text FROM mdm_planning.configuration_operations o
  JOIN rss_device_command.commands d ON d.tenant_id=o.tenant_id AND d.command_id=o.id::text
  JOIN mdm_access.devices r ON(r.tenant_id,r.id)=(o.tenant_id,o.device)
  WHERE o.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid

@@ -193,6 +193,14 @@ impl Host for Installation<'_> {
     }
     fn verify<'a>(&'a self, c: &'a mut sqlx::PgConnection) -> Pending<'a, ()> {
         Box::pin(async move {
+            rss_mdm_install_support::catalog::verify_function_grants(
+                c,
+                registration::installation_function_grants(DA),
+            )
+            .await
+            .map_err(|_| {
+                rss_mdm_install_support::Error::at("fixture", "Registration function grants")
+            })?;
             rss_mdm_install_support::verify_manifest(c, DA, &units())
                 .await
                 .map_err(|_| rss_mdm_install_support::Error::at("fixture", "manifest"))?;
