@@ -115,9 +115,8 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
                 let roots = ["device.os.name".to_owned()];
                 assert!(reader.catalog_changed_in(tx, old, new, &roots).await?);
                 assert!(!reader.catalog_changed_in(tx, old, old, &roots).await?);
-                let keys = reader
-                    .changed_devices_in(tx, old, new, &[], None, 1000)
-                    .await?;
+                let keys =
+                    crate::authority_t2_support::window_devices(reader, tx, old, new).await?;
                 assert_eq!(
                     keys.iter().map(|k| k.into_uuid()).collect::<Vec<_>>(),
                     vec![restored_device]
@@ -190,6 +189,14 @@ async fn verify_history_admission(
     )
     .execute(operator)
     .await?;
+    open().await?;
+    sqlx::query("ALTER FUNCTION mdm_group.decision_history(uuid,uuid) STRICT")
+        .execute(operator)
+        .await?;
+    assert!(open().await.is_err());
+    sqlx::query("ALTER FUNCTION mdm_group.decision_history(uuid,uuid) CALLED ON NULL INPUT")
+        .execute(operator)
+        .await?;
     open().await?;
     runtime.close().await;
     Ok(())

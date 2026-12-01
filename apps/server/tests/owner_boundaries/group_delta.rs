@@ -282,6 +282,19 @@ async fn change_round(
     }
     Ok(cut)
 }
+pub(super) async fn first_object_page(c: &Context, owners: &Owners, task: Uuid) -> Result<()> {
+    owners.drive(c, task, true).await?;
+    let recovered = Owners::open(c).await?;
+    for _ in 0..16 {
+        let waiting:bool=sqlx::query_scalar("SELECT j.event_cursor IS NOT NULL AND NOT j.events_complete FROM mdm_assets.group_tasks j WHERE j.id=$1")
+            .bind(task).fetch_one(&c.operator).await?;
+        if !waiting {
+            return Ok(());
+        }
+        recovered.drive(c, task, true).await?;
+    }
+    anyhow::bail!("test fixture exceeded its bounded event scan");
+}
 async fn publish_pair(
     owners: &Owners,
     c: &Context,
@@ -294,7 +307,7 @@ async fn publish_pair(
     let delta = start(owners, c, &proof, groups[0], cut, true, 1000).await?;
     let full = start(owners, c, &proof, groups[1], cut, false, 1000).await?;
     if restart {
-        owners.drive(c, delta, true).await?;
+        first_object_page(c, owners, delta).await?;
         let (phase,cursor,prior):(String,Option<Uuid>,Uuid)=sqlx::query_as("SELECT r.phase,r.cursor,g.member_set FROM mdm_group.member_runs r JOIN mdm_group.groups g ON(g.tenant_id,g.id)=(r.tenant_id,r.group_id) WHERE r.id=$1")
                 .bind(delta).fetch_one(&c.operator).await?;
         assert_eq!(phase, "reading");
@@ -461,7 +474,7 @@ async fn array_checkpoint_and_new_report_survive_restart() -> Result<()> {
     facts(&c, &object, &def, items).await?;
     let cut = super::asset_inputs::cut(&c).await?;
     let task = start(&owners, &c, &proof, id, &cut, true, 1000).await?;
-    owners.drive(&c, task, true).await?;
+    first_object_page(&c, &owners, task).await?;
     let (prior, cursor, processed, arrays): (Uuid, Option<Uuid>, i64, i64) = sqlx::query_as(
         "SELECT g.member_set,r.cursor,r.processed_count,(SELECT count(*) FROM mdm_assets.group_evaluation_arrays WHERE tenant_id=g.tenant_id AND task=r.id) FROM mdm_group.groups g JOIN mdm_group.member_runs r ON(r.tenant_id,r.group_id)=(g.tenant_id,g.id) WHERE r.id=$1")
         .bind(task).fetch_one(&c.operator).await?;

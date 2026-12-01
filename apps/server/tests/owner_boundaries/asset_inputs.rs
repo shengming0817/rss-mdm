@@ -235,14 +235,10 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
         (&reader, &before, &middle, &after),
         |ctx, tx| {
             Box::pin(async move {
-                let first_keys = ctx
-                    .0
-                    .changed_devices_in(tx, ctx.1, ctx.2, &[], None, 1000)
-                    .await?;
-                let late_keys = ctx
-                    .0
-                    .changed_devices_in(tx, ctx.2, ctx.3, &[], None, 1000)
-                    .await?;
+                let first_keys =
+                    crate::authority_t2_support::window_devices(ctx.0, tx, ctx.1, ctx.2).await?;
+                let late_keys =
+                    crate::authority_t2_support::window_devices(ctx.0, tx, ctx.2, ctx.3).await?;
                 assert_eq!(first_keys, vec![high_device]);
                 assert_eq!(late_keys, vec![low_device]);
                 let first = ctx
@@ -288,8 +284,7 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
         |(reader, old, new), tx| {
             Box::pin(async move {
                 assert!(
-                    reader
-                        .changed_devices_in(tx, old, new, &[], None, 1000)
+                    crate::authority_t2_support::window_devices(reader, tx, old, new)
                         .await?
                         .is_empty()
                 );

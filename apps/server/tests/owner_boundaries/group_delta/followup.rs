@@ -302,7 +302,7 @@ impl RestartInputs {
         let proof = c.authenticate(account).await?;
         let delta = start(owners, c, &proof, groups[0], &frozen, true, 1000).await?;
         let full = start(owners, c, &proof, groups[1], &frozen, false, 1000).await?;
-        owners.drive(c, delta, true).await?;
+        first_object_page(c, owners, delta).await?;
         let cursor: Uuid = sqlx::query_scalar(
             "SELECT cursor FROM mdm_group.member_runs WHERE id=$1 AND phase='reading'",
         )
@@ -314,4 +314,142 @@ impl RestartInputs {
         self.capture(c, &[self.positive], &[]).await?;
         Ok((delta, full))
     }
+}
+
+async fn switch_source(c: &Context, device: Uuid, enabled: bool) -> Result<AssetCut> {
+    let mut tx = seed_transaction(c).await?;
+    sqlx::query(
+        "UPDATE mdm_access.report_sources SET enabled=$3 WHERE tenant_id=$1::uuid AND device=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(device)
+    .bind(enabled)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let cut = super::super::asset_inputs::cut(c).await?;
+    device_cut(c, &cut, &[device], &[]).await?;
+    Ok(cut)
+}
+async fn stop_at_publication(c: &Context, owners: &Owners, id: Uuid) -> Result<()> {
+    for _ in 0..16 {
+        owners.drive(c, id, true).await?;
+        let published: bool =
+            sqlx::query_scalar("SELECT phase='published' FROM mdm_group.member_runs WHERE id=$1")
+                .bind(id)
+                .fetch_one(&c.operator)
+                .await?;
+        if published {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("fixture failed to reach publication");
+}
+async fn replacement(c: &Context, id: Uuid) -> Result<Uuid> {
+    Ok(
+        sqlx::query_scalar("SELECT replacement_task FROM mdm_assets.group_tasks WHERE id=$1")
+            .bind(id)
+            .fetch_one(&c.operator)
+            .await?,
+    )
+}
+#[tokio::test]
+#[ignore = "T2: a later publication completes before its propagating predecessor without reversing any replacement edge"]
+async fn successive_publications_link_forward() -> Result<()> {
+    let c = Context::open("planning_workers", &[]).await?;
+    let account = c
+        .account(&[
+            P::GroupRead,
+            P::GroupWrite,
+            P::GroupRecompute,
+            P::InventoryRead,
+        ])
+        .await?;
+    let proof = c.authenticate(&account).await?;
+    let owners = Owners::open(&c).await?;
+    let device = planning::endpoint(&c).await?.members[0].device;
+    super::super::preview::os_fact(&c, device).await?;
+    switch_source(&c, device.into_uuid(), true).await?;
+    let group = associated_group(&c, &owners, &proof, os("Windows")).await?;
+    let cut = switch_source(&c, device.into_uuid(), false).await?;
+    let a = start(&owners, &c, &proof, group, &cut, true, 1000).await?;
+    switch_source(&c, device.into_uuid(), true).await?;
+    stop_at_publication(&c, &owners, a).await?;
+    let b = replacement(&c, a).await?;
+    stop_at_publication(&c, &owners, b).await?;
+    switch_source(&c, device.into_uuid(), false).await?;
+    owners.settle(&c, b).await?;
+    let last = replacement(&c, b).await?;
+    assert_ne!(a, last);
+    owners.settle(&c, last).await?;
+    owners.settle(&c, a).await?;
+    assert_eq!(replacement(&c, a).await?, b);
+    assert_eq!(counts(&c, last).await?, (0, 0, 1));
+    assert!(pending(&c, group).await?.is_empty());
+    Ok(())
+}
+#[tokio::test]
+#[ignore = "T2: a revoked submitter cannot invalidate an independently authorized manual recompute"]
+async fn manual_requests_preserve_each_authority() -> Result<()> {
+    let c = Context::open("planning_workers", &[]).await?;
+    let permissions = [
+        P::GroupRead,
+        P::GroupWrite,
+        P::GroupRecompute,
+        P::InventoryRead,
+    ];
+    let a = c.account(&permissions).await?;
+    let b = c.account(&permissions).await?;
+    let pa = c.authenticate(&a).await?;
+    let pb = c.authenticate(&b).await?;
+    let owners = Owners::open(&c).await?;
+    let device = planning::endpoint(&c).await?.members[0].device;
+    super::super::preview::os_fact(&c, device).await?;
+    switch_source(&c, device.into_uuid(), true).await?;
+    let group = associated_group(&c, &owners, &pa, os("Windows")).await?;
+    let first = command(&c, &owners, &pa, group, group::GroupChange::Recompute {}).await?;
+    let second = command(&c, &owners, &pb, group, group::GroupChange::Recompute {}).await?;
+    assert_ne!(first, second);
+    sqlx::query("UPDATE mdm_access.authorization_rules SET document=NULL,revision=revision+1 WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(a.rule).execute(&c.operator).await?;
+    assert!(owners.settle(&c, first).await.is_err());
+    let failure: String =
+        sqlx::query_scalar("SELECT failure FROM mdm_assets.group_tasks WHERE id=$1 AND completed")
+            .bind(first)
+            .fetch_one(&c.operator)
+            .await?;
+    assert_eq!(failure, "permission_denied");
+    owners.settle(&c, second).await?;
+    assert_eq!(counts(&c, second).await?, (1, 0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: repeated asset events have bounded checkpoints and evaluate one distinct device after restart"]
+async fn repeated_events_resume_without_reevaluating_the_device() -> Result<()> {
+    let c = Context::open("planning_workers", &[]).await?;
+    let account = c
+        .account(&[P::GroupRead, P::GroupWrite, P::InventoryRead])
+        .await?;
+    let owners = Owners::open(&c).await?;
+    let device = planning::endpoint(&c).await?.members[0].device;
+    super::super::preview::os_fact(&c, device).await?;
+    let groups = initial_groups(&c, &owners, &account, AssetContext::Endpoint).await?;
+    asset_rows(&c, &vec![device.into_uuid(); 2001], false).await?;
+    let cut = super::super::asset_inputs::cut(&c).await?;
+    let proof = c.authenticate(&account).await?;
+    let run = start(&owners, &c, &proof, groups[0], &cut, true, 1000).await?;
+    owners.drive(&c, run, true).await?;
+    let staging:(bool,i64,i64)=sqlx::query_as("SELECT j.event_cursor IS NOT NULL AND NOT events_complete,
+        (SELECT count(*) FROM mdm_assets.group_changed_devices k WHERE (k.tenant_id,k.task)=(j.tenant_id,j.id)),r.processed_count
+        FROM mdm_assets.group_tasks j JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(j.tenant_id,j.id) WHERE j.id=$1")
+        .bind(run).fetch_one(&c.operator).await?;
+    assert_eq!(staging, (true, 1, 0));
+    Owners::open(&c).await?.settle(&c, run).await?;
+    let finished:(bool,i64,i64)=sqlx::query_as("SELECT j.events_complete,
+        (SELECT count(*) FROM mdm_assets.group_changed_devices k WHERE (k.tenant_id,k.task)=(j.tenant_id,j.id)),r.processed_count
+        FROM mdm_assets.group_tasks j JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(j.tenant_id,j.id) WHERE j.id=$1")
+        .bind(run).fetch_one(&c.operator).await?;
+    assert_eq!(finished, (true, 0, 1));
+    Ok(())
 }
