@@ -32,6 +32,8 @@ services:
       MDM_PRODUCT_ORIGIN: ${MDM_PRODUCT_ORIGIN:?canonical HTTPS hostname required}
       MDM_HTTP_REQUEST_SLOTS: ${MDM_HTTP_REQUEST_SLOTS:-32}
       MDM_HTTP_BUFFERED_BODY_BYTES: ${MDM_HTTP_BUFFERED_BODY_BYTES:-134217728}
+      MDM_IDENTITY_LOGIN: ${MDM_IDENTITY_LOGIN:-mdm_identity_login}
+      MDM_ACCESS_LOGIN: ${MDM_ACCESS_LOGIN:-mdm_access_login}
       MDM_INVENTORY_LOGIN: ${MDM_INVENTORY_LOGIN:-mdm_inventory_login}
       MDM_COMMAND_LOGIN: ${MDM_COMMAND_LOGIN:-mdm_command_login}
       MDM_SCOPE_GROUP_LOGIN: ${MDM_SCOPE_GROUP_LOGIN:-mdm_scope_group_login}

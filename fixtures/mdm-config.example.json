@@ -80,7 +80,7 @@
       "host": "postgres.example.test",
       "port": 5432,
       "name": "mdm",
-      "user": "mdm_identity_runtime",
+      "user": "mdm_identity_login",
       "password_file": "/run/mdm/identity-runtime-password",
       "ca_file": "/run/mdm/database-ca.pem"
     },
@@ -141,7 +141,7 @@
     "host": "postgres.example.test",
     "port": 5432,
     "name": "mdm",
-    "user": "mdm_access",
+    "user": "mdm_access_login",
     "password_file": "/run/mdm/mdm-access-password",
     "ca_file": "/run/mdm/database-ca.pem"
   },
