@@ -301,6 +301,15 @@ pub(super) async fn browser_session(
         proof,
     };
     let response = complete_challenge(c, &url, &cookie, &input).await?;
+    confirm_proposal(c, &url, response, expected_principal).await
+}
+
+async fn confirm_proposal(
+    c: &Browser<'_>,
+    url: &str,
+    response: reqwest::Response,
+    expected_principal: Uuid,
+) -> Result<SessionSecret> {
     let pending: Vec<_> = response.headers().get_all("set-cookie").iter().collect();
     anyhow::ensure!(
         pending.len() == 1,

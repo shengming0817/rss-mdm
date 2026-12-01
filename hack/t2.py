@@ -169,13 +169,15 @@ def run_modules(modules, output=None):
 
 def main(argv=None):
     require_lease(ROOT)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--module', choices=('affected', 'all', *MODULES), default='affected')
-    parser.add_argument('--output', type=Path, default=ROOT / 'artifacts/local-t2')
-    args = parser.parse_args(argv)
-    output = args.output
+    output = ROOT / 'artifacts/local-t2'
+    if browser_socket := os.environ.get('MDM_T2_PLATFORM_BROWSER_SOCKET'):
+        output = ROOT / 'artifacts/platform-browser-t2' / Path(browser_socket).parent.name
+        print('Platform SSO T2 report: '+str(output), flush=True)
     require(not output.is_symlink(), 'T2 output directory cannot be a symlink')
     (output / 'result.json').unlink(missing_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--module', choices=('affected', 'all', *MODULES), default='affected')
+    args = parser.parse_args(argv)
     try:
         if args.module == 'affected':
             from ci import select_impact
