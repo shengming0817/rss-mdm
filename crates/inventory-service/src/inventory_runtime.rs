@@ -478,6 +478,20 @@ impl ProjectionWait {
             rss_projection::Stop::Failed(error) => Err(error),
         }
     }
+    fn schedule(
+        self,
+        tenant: uuid::Uuid,
+        now: Instant,
+        retries: &mut BTreeMap<uuid::Uuid, Instant>,
+    ) -> Instant {
+        if self == Self::Blocked {
+            let due = now + IDLE;
+            retries.insert(tenant, due);
+            return due;
+        }
+        retries.remove(&tenant);
+        if self == Self::Ready { now } else { now + IDLE }
+    }
 }
 
 #[derive(Default)]
@@ -653,7 +667,7 @@ impl InventoryRuntime {
             match self.deliver_slice(original, &mut state.scan, token).await {
                 Ok(pass) => {
                     state.retry = None;
-                    tracing::debug!(target:"rss_mdm.inventory_wait",%tenant,epoch,at_us=self.clock.now.now().saturating_duration_since(self.clock.origin).as_micros() as u64,acked=pass.acked,examined=pass.examined,admitted_bytes=pass.bytes,"Inventory delivery slice");
+                    tracing::debug!(target:"rss_mdm.inventory_wait",%tenant,epoch,at_us=self.clock.now.now().saturating_duration_since(self.clock.origin).as_micros() as u64,wait_us=pass.next.saturating_duration_since(self.clock.now.now()).as_micros() as u64,acked=pass.acked,examined=pass.examined,admitted_bytes=pass.bytes,"Inventory delivery slice");
                     pass.next
                 }
                 Err(phase) => {
@@ -668,10 +682,12 @@ impl InventoryRuntime {
             }
         };
         let delivery_failed = state.retry.is_some() || state.scan.failed();
-        self.scans
-            .lock()
-            .expect("inventory scan positions")
-            .insert(key, state);
+        if state.retry.is_some() || !state.scan.is_idle() {
+            self.scans
+                .lock()
+                .expect("inventory scan positions")
+                .insert(key, state);
+        }
         self.record_fault(key, delivery_failed);
         if token.is_cancelled() {
             return Ok(IDLE);
@@ -693,26 +709,10 @@ impl InventoryRuntime {
                 .projection_retry
                 .lock()
                 .expect("projection retry");
-            match result {
-                Ok(ProjectionWait::Ready) => {
-                    retries.remove(&tenant);
-                    now
-                }
-                Ok(ProjectionWait::Idle) => {
-                    retries.remove(&tenant);
-                    now + IDLE
-                }
-                Ok(ProjectionWait::Blocked) | Err(_) => {
-                    if let Err(phase) = result {
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({"event":"mdm_projection_deferred","tenant":tenant,"phase":phase})
-                        );
-                    }
-                    retries.insert(tenant, now + IDLE);
-                    now + IDLE
-                }
-            }
+            result.unwrap_or_else(|phase| {
+                eprintln!("{}",serde_json::json!({"event":"mdm_projection_deferred","tenant":tenant,"phase":phase}));
+                ProjectionWait::Blocked
+            }).schedule(tenant, now, &mut retries)
         };
         Ok(delivery_next
             .min(projection_next)

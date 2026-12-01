@@ -124,6 +124,18 @@ async fn until_trace(
     .await
     .context("Inventory worker never reported the required outcome")?
 }
+// A promotion takes an incompatible lock on the product execution row.
+async fn assert_epoch_held(h: &Harness) -> Result<()> {
+    let mut promotion = h.c.operator.begin().await?;
+    let err = sqlx::query("SELECT epoch FROM rss_transactional_messaging.tenant_epoch WHERE tenant_id=$1::uuid FOR UPDATE NOWAIT")
+        .bind(h.c.tenant.to_string()).fetch_one(&mut *promotion).await.expect_err("a concurrent epoch promotion must wait");
+    ensure!(
+        err.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03"),
+        "unexpected fence result: {err}"
+    );
+    promotion.rollback().await?;
+    Ok(())
+}
 #[tokio::test]
 #[ignore = "T2: without notifications healthy heads drain past oversize and locked streams under the original fence"]
 async fn fair_drain_and_idle() -> Result<()> {
@@ -175,6 +187,7 @@ async fn fair_drain_and_idle() -> Result<()> {
         source == 1 && downstream == 1,
         "held source {source}, waiting Observation {downstream}"
     );
+    assert_epoch_held(&h).await?;
     let rss = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()?;
@@ -207,6 +220,17 @@ async fn fair_drain_and_idle() -> Result<()> {
         .filter_map(|r| r["started_us"].as_u64())
         .collect();
     ensure!(healthy_attempts.len() == healthy.len());
+    let advancing = initial
+        .iter()
+        .filter(|r| r["tenant"] == tenant && r["acked"] == 1)
+        .collect::<Vec<_>>();
+    ensure!(advancing.len() >= healthy.len() - 1);
+    ensure!(
+        advancing[..healthy.len() - 1]
+            .iter()
+            .all(|r| r["wait_us"] == 0),
+        "an eligible successor was scheduled after an idle wait"
+    );
     // The first worker has drained all healthy heads by itself. Start a peer while its
     // next slow attempt is inside Observation. The peer must encounter the same source lock.
     crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, pid, "").await?;
@@ -285,17 +309,48 @@ async fn fair_drain_and_idle() -> Result<()> {
     let run:Uuid=sqlx::query_scalar("UPDATE mdm_access.collection_runs SET deadline=clock_timestamp()+interval '1 second' WHERE tenant_id=$1::uuid AND id=(SELECT collection_run FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2) RETURNING id")
         .bind(&tenant).bind(task).fetch_one(&mut *tx).await?;
     tx.commit().await?;
+    let name = format!("expiry_{}", run.simple());
+    let gate = i64::from_be_bytes(run.as_bytes()[..8].try_into()?);
+    let mut hold = h.c.operator.begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock($1)")
+        .bind(gate)
+        .fetch_one(&mut *hold)
+        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION public.{name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock({gate}::bigint); RETURN NEW; END $$;
+        CREATE TRIGGER {name} BEFORE UPDATE ON mdm_access.collection_runs FOR EACH ROW WHEN (NEW.id='{run}' AND NEW.reason='timeout') EXECUTE FUNCTION public.{name}()")))
+        .execute(&h.c.operator).await?;
     notify.notify_one();
-    timeout(Duration::from_secs(4), async {
-        loop {
-            if sqlx::query_scalar::<_,bool>("SELECT reason IS NOT DISTINCT FROM 'timeout' FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=$2")
-                .bind(&tenant).bind(run).fetch_one(&h.c.operator).await? {return Ok::<_,anyhow::Error>(());}
-            sleep(Duration::from_millis(20)).await;
-        }
-    }).await.context("earliest known expiry before idle fallback")??;
+    timeout(
+        Duration::from_secs(4),
+        crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, pid, ""),
+    )
+    .await
+    .context("known expiry before idle fallback")??;
     let new = dataset_report(&h, false, "z-good", value()).await?.0;
     notify.notify_one();
     drained(&h, &[new]).await?;
+    let timed_out = || {
+        sqlx::query_scalar::<_,bool>("SELECT reason IS NOT DISTINCT FROM 'timeout' FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(&tenant).bind(run).fetch_one(&h.c.operator)
+    };
+    ensure!(
+        !timed_out().await?,
+        "blocked expiry completed before independent healthy delivery"
+    );
+    hold.rollback().await?;
+    timeout(Duration::from_secs(15), async {
+        while !timed_out().await? {
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("expiry resumed after contention")??;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON mdm_access.collection_runs; DROP FUNCTION public.{name}()"
+    )))
+    .execute(&h.c.operator)
+    .await?;
     ensure!(stack.shutdown().join().await?.is_clean());
     let ordered:bool=sqlx::query_scalar("SELECT bool_and(previous IS NULL OR sequence>previous) FROM (SELECT sequence,lag(sequence) OVER(PARTITION BY scope ORDER BY log_position) previous FROM rss_observation.batches WHERE tenant_id=$1::uuid AND applicable) s")
         .bind(&tenant).fetch_one(&h.c.operator).await?;
@@ -370,6 +425,7 @@ async fn recover_original_ack() -> Result<()> {
         let (original, _) = worker(&h, policy, access).await?;
         crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, blocker, "COMMIT")
             .await?;
+        assert_epoch_held(&h).await?;
         armed.cancel();
         hold.rollback().await?;
         relay.await??;

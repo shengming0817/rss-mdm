@@ -11,6 +11,7 @@ const CONTENTION: Duration = Duration::from_millis(100);
 pub(super) struct Scan {
     after: String,
     progressed: bool,
+    expiry_retry: Option<Instant>,
     blocked: BTreeMap<Uuid, Pause>,
 }
 struct Pause {
@@ -29,7 +30,13 @@ enum Attempt {
 impl Attempt {
     fn storage(error: DeliveryError, phase: WorkerFailure) -> Self {
         match error {
-            DeliveryError::CommitUnknown => Self::Unknown,
+            DeliveryError::CommitUnknown => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"mdm_inventory_ack_deferred","phase":phase,"commitUnknown":true})
+                );
+                Self::Unknown
+            }
             DeliveryError::Temporary => Self::Deferred,
             DeliveryError::Permanent(_) => Self::Failed(phase),
         }
@@ -37,8 +44,14 @@ impl Attempt {
 }
 
 impl Scan {
+    pub(super) fn is_idle(&self) -> bool {
+        self.after.is_empty()
+            && self.blocked.is_empty()
+            && self.expiry_retry.is_none()
+            && !self.progressed
+    }
     pub(super) fn failed(&self) -> bool {
-        self.blocked.values().any(|pause| pause.failed)
+        self.expiry_retry.is_some() || self.blocked.values().any(|pause| pause.failed)
     }
     fn end_sweep(&mut self) -> bool {
         self.after.clear();
@@ -70,13 +83,8 @@ impl InventoryRuntime {
     ) -> Result<Pass, WorkerFailure> {
         let now = || self.clock.now.now();
         let started = now();
-        let expiry = self
-            .delivery
-            .expire_timed(binding)
-            .await
-            .map_err(|_| WorkerFailure::PendingReports)?;
-        let expiry = expiry.and_then(|d| started.checked_add(d));
         let deadline = self.clock.deadline();
+        let expiry = self.expiry_wake(binding, scan, deadline, token).await;
         let policy = self.clock.policy;
         let mut pass = Pass {
             acked: 0,
@@ -88,12 +96,16 @@ impl InventoryRuntime {
             && !token.is_cancelled()
             && now() < deadline.instant()
         {
-            let Some(head) = self
-                .delivery
-                .next_head(binding, &scan.after)
-                .await
-                .map_err(|_| WorkerFailure::PendingReports)?
+            let Some(candidate) = admit(
+                deadline,
+                token,
+                self.delivery.next_head(binding, &scan.after),
+            )
+            .await
             else {
+                break;
+            };
+            let Some(head) = candidate.map_err(|_| WorkerFailure::PendingReports)? else {
                 // A successful sweep can expose successors behind the cursor.
                 // An entire unsuccessful sweep sleeps even when it spanned many slices.
                 if scan.end_sweep() {
@@ -168,6 +180,44 @@ impl InventoryRuntime {
         Ok(pass)
     }
 
+    async fn expiry_wake(
+        &self,
+        binding: ExecutionBinding,
+        scan: &mut Scan,
+        deadline: Deadline,
+        token: &CancellationToken,
+    ) -> Option<Instant> {
+        let started = self.clock.now.now();
+        if let Some(at) = scan.expiry_retry.filter(|at| *at > started) {
+            return Some(at);
+        }
+        let hint = admit(deadline, token, self.delivery.next_expiry(binding)).await?;
+        let result = match hint {
+            Ok(Some(ms)) if ms <= 0 => {
+                if token.is_cancelled() || self.clock.now.now() >= deadline.instant() {
+                    return Some(started);
+                }
+                self.delivery.expire_due(binding, deadline).await
+            }
+            other => other.map(|ms| ms.map(|n| Duration::from_millis(n as u64))),
+        };
+        match result {
+            Ok(delay) => {
+                scan.expiry_retry = None;
+                delay.and_then(|d| started.checked_add(d))
+            }
+            Err(_) => {
+                let retry = self.clock.now.now() + IDLE;
+                scan.expiry_retry = Some(retry);
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"mdm_inventory_expiry_deferred","tenant":binding.tenant().to_string()})
+                );
+                Some(retry)
+            }
+        }
+    }
+
     async fn deliver_head(
         &self,
         binding: ExecutionBinding,
@@ -175,33 +225,45 @@ impl InventoryRuntime {
         deadline: Deadline,
         token: &CancellationToken,
     ) -> Attempt {
-        let mut tx = match self.delivery.execution(binding).await {
-            Ok(tx) => tx,
-            Err(e) => return Attempt::storage(e, WorkerFailure::ReportAuthority),
+        let mut tx = match admit(deadline, token, self.delivery.execution(binding)).await {
+            Some(Ok(tx)) => tx,
+            Some(Err(e)) => return Attempt::storage(e, WorkerFailure::ReportAuthority),
+            None => return Attempt::Deferred,
         };
         let protected = self.clock.now.now();
-        let admission = self.delivery.lock_head(&mut tx, binding, head).await;
+        let admission = admit(
+            deadline,
+            token,
+            self.delivery.lock_head(&mut tx, binding, head),
+        )
+        .await;
         let outcome = match admission {
-            Ok(Some(report))
+            Some(Ok(Some(report)))
                 if !token.is_cancelled() && self.clock.now.now() < deadline.instant() =>
             {
                 match self.submit(binding, &report, deadline).await {
-                    Ok(()) => self.delivery.acknowledge(tx, &report).await.map_or_else(
-                        |e| Attempt::storage(e, WorkerFailure::DeliveryProgress),
-                        |()| Attempt::Acknowledged,
-                    ),
+                    Ok(()) => self
+                        .delivery
+                        .acknowledge(tx, &report, deadline)
+                        .await
+                        .map_or_else(
+                            |e| Attempt::storage(e, WorkerFailure::DeliveryProgress),
+                            |()| Attempt::Acknowledged,
+                        ),
                     Err(outcome) => {
-                        let _ = tx.rollback().await;
+                        let _ =
+                            tokio::time::timeout_at(deadline.instant().into(), tx.rollback()).await;
                         outcome
                     }
                 }
             }
-            Ok(_) => {
-                let _ = tx.rollback().await;
+            Some(Ok(_)) => {
+                let _ = tokio::time::timeout_at(deadline.instant().into(), tx.rollback()).await;
                 Attempt::Busy
             }
-            Err(e) => {
-                let _ = tx.rollback().await;
+            None => Attempt::Deferred,
+            Some(Err(e)) => {
+                let _ = tokio::time::timeout_at(deadline.instant().into(), tx.rollback()).await;
                 Attempt::storage(e, WorkerFailure::PendingReports)
             }
         };
@@ -246,9 +308,34 @@ impl InventoryRuntime {
 
 fn observation_error(error: rss_observation::Error, phase: WorkerFailure) -> Attempt {
     use rss_observation::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::CommitUnknown
+            | ErrorKind::Storage
+            | ErrorKind::Deadline
+            | ErrorKind::RollbackFailed
+    ) {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"mdm_inventory_delivery_deferred","phase":phase,"kind":format!("{:?}",error.kind())})
+        );
+    }
     match error.kind() {
         ErrorKind::CommitUnknown => Attempt::Unknown,
         ErrorKind::Storage | ErrorKind::Deadline | ErrorKind::RollbackFailed => Attempt::Deferred,
         _ => Attempt::Failed(phase),
+    }
+}
+
+/// Only read-side admissions can be dropped on shutdown. Owners settle admitted writes.
+async fn admit<T>(
+    deadline: Deadline,
+    token: &CancellationToken,
+    read: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! { biased;
+        () = token.cancelled() => None,
+        () = tokio::time::sleep_until(deadline.instant().into()) => None,
+        value = read => Some(value)
     }
 }

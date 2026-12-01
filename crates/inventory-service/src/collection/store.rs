@@ -453,7 +453,7 @@ pub enum DeliveryError {
 }
 fn acknowledgement_error(error: sqlx::Error, committing: bool) -> DeliveryError {
     match error {
-        sqlx::Error::Io(_) => {
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
             if committing {
                 DeliveryError::CommitUnknown
             } else {
@@ -521,27 +521,32 @@ impl Delivery {
         tx.rollback().await.map_err(db)?;
         Ok(row.map(|(scope, id, charge)| DeliveryHead { scope, id, charge }))
     }
-    pub(crate) async fn expire_timed(
+    /// Database clock hint. The caller can cancel this read before admitting a write.
+    pub(crate) async fn next_expiry(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
-    ) -> Result<Option<std::time::Duration>, Error> {
-        let profile = self.profile();
+    ) -> Result<Option<i64>, Error> {
         let tenant = binding.tenant().to_string();
-        let tenant = tenant.as_str();
-        let mut hint = self.database.begin_read(tenant).await?;
-        let delay_ms: Option<i64> =
-            sqlx::query_scalar(crate::storage_profile::sql(profile).next_collection_expiry)
-                .bind(tenant)
+        let mut hint = self.database.begin_read(&tenant).await?;
+        let delay_ms =
+            sqlx::query_scalar(crate::storage_profile::sql(self.profile()).next_collection_expiry)
+                .bind(&tenant)
                 .bind(binding.epoch().get())
                 .fetch_one(&mut *hint)
                 .await
                 .map_err(db)?;
         hint.rollback().await.map_err(db)?;
-        match delay_ms {
-            None => return Ok(None),
-            Some(ms) if ms > 0 => return Ok(Some(std::time::Duration::from_millis(ms as u64))),
-            _ => {}
-        }
+        Ok(delay_ms)
+    }
+
+    pub(crate) async fn expire_due(
+        &self,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        deadline: rss_request_context::Deadline,
+    ) -> Result<Option<std::time::Duration>, Error> {
+        let profile = self.profile();
+        let tenant = binding.tenant().to_string();
+        let tenant = tenant.as_str();
         let audit = rss_mdm_audit_integration::RequestAudit::new(
             rss_mdm_audit_integration::Origin::Background,
             profile,
@@ -550,7 +555,7 @@ impl Delivery {
             rss_mdm_audit_integration::AuditIntent::Management,
         );
         audit.identify_service("service:inventory-delivery");
-        let budget = rss_mdm_audit_integration::budget::AuditBudget::retirement(None);
+        let budget = rss_mdm_audit_integration::budget::AuditBudget::retirement(Some(deadline));
         let attempt = self
             .audit_store
             .write(
@@ -645,6 +650,7 @@ impl Delivery {
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         report: &DurableReport,
+        deadline: rss_request_context::Deadline,
     ) -> Result<(), DeliveryError> {
         let scope = report
             .scope
@@ -653,22 +659,28 @@ impl Delivery {
         let digest = fingerprint(&report.batch, &report.scope).map_err(DeliveryError::Permanent)?;
         let id = Uuid::parse_str(report.batch.id().as_str())
             .map_err(|_| DeliveryError::Permanent(corrupt()))?;
-        let changed = sqlx::query(crate::storage_profile::sql(self.profile()).ack_delivery_head)
-            .bind(Uuid::from_bytes(report.scope.tenant().octets()))
-            .bind(report.expected_epoch.get())
-            .bind(scope)
-            .bind(id)
-            .bind(report.batch.sequence() as i64)
-            .bind(digest)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| acknowledgement_error(e, false))?
-            .rows_affected();
+        let cutoff = deadline.instant().into();
+        let changed = tokio::time::timeout_at(
+            cutoff,
+            sqlx::query(crate::storage_profile::sql(self.profile()).ack_delivery_head)
+                .bind(Uuid::from_bytes(report.scope.tenant().octets()))
+                .bind(report.expected_epoch.get())
+                .bind(scope)
+                .bind(id)
+                .bind(report.batch.sequence() as i64)
+                .bind(digest)
+                .execute(&mut *tx),
+        )
+        .await
+        .map_err(|_| DeliveryError::Temporary)?
+        .map_err(|e| acknowledgement_error(e, false))?
+        .rows_affected();
         if changed != 1 {
             return Err(DeliveryError::Permanent(corrupt()));
         }
-        tx.commit()
+        tokio::time::timeout_at(cutoff, tx.commit())
             .await
+            .map_err(|_| DeliveryError::CommitUnknown)?
             .map_err(|e| acknowledgement_error(e, true))
     }
 }

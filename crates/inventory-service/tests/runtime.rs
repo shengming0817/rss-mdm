@@ -85,6 +85,7 @@ fn expiry_and_absence_never_manufacture_projection_evidence() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods, reason = "test monotonic origin")]
 fn projection_schedule_uses_the_stop_even_without_new_effects() {
     use rss_projection::{Position, Stop};
     assert_eq!(
@@ -103,6 +104,27 @@ fn projection_schedule_uses_the_stop_even_without_new_effects() {
         ProjectionWait::from_stop(&blocked),
         Ok(ProjectionWait::Blocked)
     );
+    // A payload larger than the production page ceiling is rejected by RSS before
+    // it becomes an event. Exercise the host's scheduling contract at this seam.
+    let now = std::time::Instant::now();
+    let tenant = uuid::Uuid::nil();
+    let mut retries = BTreeMap::new();
+    for (stop, wait, recorded) in [
+        (&blocked, IDLE, true),
+        (&Stop::EventLimit, Duration::ZERO, false),
+        (&Stop::CaughtUp, IDLE, false),
+    ] {
+        assert_eq!(
+            ProjectionWait::from_stop(stop)
+                .unwrap()
+                .schedule(tenant, now, &mut retries),
+            now + wait
+        );
+        assert_eq!(
+            retries.get(&tenant).copied(),
+            recorded.then_some(now + wait)
+        );
+    }
     let failed = Stop::Failed(rss_projection::Error::new(
         rss_projection::ErrorKind::CommitUnknown,
     ));
