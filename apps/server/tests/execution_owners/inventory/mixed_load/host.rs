@@ -6,20 +6,87 @@ use std::{
     process::Stdio,
 };
 use tokio::process::{Child, Command};
+pub(super) struct AgentClient {
+    client: reqwest::Client,
+    provider: Value,
+}
+impl AgentClient {
+    pub(super) async fn open(h: &Harness) -> Result<Self> {
+        use crate::assembly::registration_installation_t2::support;
+        use sha2::{Digest, Sha256};
+        let native = crate::native_identity_t2_support::seed(&h.c, "windows").await?;
+        let material = support::materials(&h.c, &native, Uuid::new_v4(), Uuid::new_v4()).await?;
+        support::publish_agent_trust(&h.c, native.trust).await?;
+        let provider = json!({"purpose":"agent","issuer":format!("{:x}",Sha256::digest(native.root)),
+            "origin":"https://localhost","tls_root_file":h.c.inputs.directory.join("task-trust-ca/ca.pem"),
+            "provisioner":"rss-agent","kid":"task-trust","provisioner_key_file":material.directory.join("provider.pk8")});
+        let der:String=sqlx::query_scalar("SELECT certificate_chain->>0 FROM mdm_access.certificate_issuances WHERE tenant_id=$1::uuid AND credential=$2")
+            .bind(h.c.tenant.to_string()).bind(h.p.credential()).fetch_one(&h.c.operator).await?;
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{der}\n-----END CERTIFICATE-----\n");
+        let cert: String = url::form_urlencoded::byte_serialize(pem.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in [
+            ("host", "agent.example.test"),
+            ("x-rss-public-origin", "https://agent.example.test"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-rss-client-cert", cert.as_str()),
+        ] {
+            headers.insert(name, value.parse()?);
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .default_headers(headers)
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        Ok(Self { client, provider })
+    }
+    pub(super) async fn claim(
+        &self,
+        host: &Host,
+        input: &w::TaskClaimRequest,
+    ) -> Result<w::TaskClaimResponse> {
+        let response = self
+            .client
+            .post(format!(
+                "http://{}/api/v1/agent/runtime/tasks/claim",
+                host.address
+            ))
+            .json(input)
+            .send()
+            .await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        ensure!(
+            status.is_success(),
+            "host Agent claim {status}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
 pub(super) struct Host {
     child: Child,
+    address: std::net::SocketAddr,
     pub(super) pid: u32,
     log: PathBuf,
     pub(super) budget: u32,
     pub(super) application: String,
 }
 impl Host {
-    pub(super) async fn start(c: &Context, dir: &std::path::Path) -> Result<Self> {
+    pub(super) async fn start(
+        c: &Context,
+        dir: &std::path::Path,
+        agent: &AgentClient,
+    ) -> Result<Self> {
         let port = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = port.local_addr()?;
         let id = Uuid::new_v4();
         let mut cfg =
             crate::host_t2_support::configuration(&c.inputs, &c.profile, addr, id).await?;
+        cfg["agent_pki"] = json!({"mode":"step_ca","endpoint":{"origin":"https://agent.example.test"},"lifetime":{"mode":"development","days":1}});
+        cfg["device_pki"] = json!([agent.provider]);
         cfg["background"]["planning_concurrency"] = json!(2);
         cfg["background"]["device_concurrency"] = json!(2);
         cfg["inventory_runtime"]["pass_seconds"] = json!(110);
@@ -78,6 +145,7 @@ impl Host {
         .context("host readiness")??;
         Ok(Self {
             child,
+            address: addr,
             pid,
             log,
             budget,

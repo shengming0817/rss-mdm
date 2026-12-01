@@ -198,7 +198,7 @@ MODULES = {
                 'apps/server/tests/support/command_runtime.rs', 'apps/server/tests/task_trust/support.rs',
                 'hack/task_trust_materials.py')),
     'task.composition': dict(prefix='assembly::execution_owners_t2::composition::', profiles=('shared','residual_reads'),
-        inputs=('crates/agent-wire/src/identity.rs', 'crates/script-service/*', 'crates/inventory-service/src/collection/*',
+        inputs=('crates/policy-postgres/src/store.rs', 'crates/policy-postgres/src/storage_profile.rs', 'crates/query-postgres/src/lib.rs', 'crates/agent-wire/src/identity.rs', 'crates/script-service/*', 'crates/inventory-service/src/collection/*',
                 'crates/inventory-service/schema/*', 'crates/agent-channel/*',
                 'crates/device-service/src/control/capacity.rs', 'crates/task-state/*', 'crates/recovery-observation/*',
                 'crates/device-service/src/control/actions/history.rs', 'crates/device-service/src/control/unmanage.rs',

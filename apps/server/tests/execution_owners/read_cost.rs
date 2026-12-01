@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 use tracing_subscriber::prelude::*;
 
 #[derive(Clone, Default)]
-struct Reads(Arc<Mutex<BTreeMap<String, [u64; 2]>>>);
+struct Reads(Arc<Mutex<BTreeMap<String, [u64; 3]>>>);
 #[derive(Default)]
 struct Sample {
     stage: String,
@@ -35,6 +35,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Reads {
             let total = all.entry(sample.stage).or_default();
             total[0] += sample.rows;
             total[1] += sample.bytes;
+            total[2] += 1;
         }
     }
 }
@@ -43,7 +44,7 @@ pub(super) async fn measure<T>(
     route: &str,
     name: &str,
     attempt: impl std::future::Future<Output = Result<T>>,
-) -> Result<(T, BTreeMap<String, [u64; 2]>)> {
+) -> Result<(T, BTreeMap<String, [u64; 3]>)> {
     // nextest runs each T2 case in a process. The HTTP gateway spawns the
     // authorized operation, so its observer must also cover the spawned task.
     static PROCESS: std::sync::OnceLock<Reads> = std::sync::OnceLock::new();
@@ -74,9 +75,15 @@ pub(super) async fn measure<T>(
     marker("end").await?;
     let value = result?;
     let counts = std::mem::take(&mut *reads.0.lock().unwrap());
+    let residual = match route {
+        "operations" => "operations.classified",
+        "self_service" => "self_service.qualified",
+        _ => anyhow::bail!("unknown residual route {route}"),
+    };
+    let calls = counts.get(residual).map_or(0, |v| v[2]);
     eprintln!(
         "directory_read {}",
-        json!({"sample":sample,"trial":name,"elapsed_us":elapsed,"stage_rows_bytes":counts})
+        json!({"sample":sample,"trial":name,"elapsed_us":elapsed,"stage_rows_bytes_calls":counts,"residual_calls":calls})
     );
     Ok((value, counts))
 }

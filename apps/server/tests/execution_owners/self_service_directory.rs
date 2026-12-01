@@ -2,6 +2,20 @@
 use super::*;
 use rss_mdm_agent_channel as agent;
 use tower::ServiceExt;
+async fn publish(c: &Context, ids: &[Uuid], visible: &[Uuid]) -> Result<()> {
+    let mut tx = command::seed_transaction(c).await?;
+    for &id in ids {
+        let name = if visible.contains(&id) {
+            "Directory Install"
+        } else {
+            "Sentinel"
+        };
+        sqlx::query("UPDATE mdm_policy.policies SET definition=jsonb_set(definition,'{selfService}',$3) WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(id)
+            .bind(json!({"access":{"kind":"device"},"published":true,"allowAi":false,"riskLevel":2,"presentation":{"displayName":name,"category":"Tools","description":"","prerequisites":"","sideEffects":"","keywords":[]}})).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
 #[tokio::test]
 #[ignore = "T2: authenticated Agent HTTP directory derives the real public row and preserves eligibility/paging"]
 #[expect(
@@ -17,19 +31,9 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
         ids.push(h.policy(&format!("catalog-{n}")).await?.0);
     }
     ids.sort_unstable();
-    // Only the last candidate matches; both policy versions and sort ties are real.
+    // Matches on both sides of seven empty pages exercise continuation across sort ties.
     let policy = *ids.last().unwrap();
-    let mut tx = command::seed_transaction(&h.c).await?;
-    for &id in &ids {
-        let name = if id == policy {
-            "Directory Install"
-        } else {
-            "Sentinel"
-        };
-        sqlx::query("UPDATE mdm_policy.policies SET definition=jsonb_set(definition,'{selfService}',$3) WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(id)
-            .bind(json!({"access":{"kind":"device"},"published":true,"allowAi":false,"riskLevel":2,"presentation":{"displayName":name,"category":"Tools","description":"","prerequisites":"","sideEffects":"","keywords":[]}})).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
+    publish(&h.c, &ids, &[ids[0], policy]).await?;
     let announcement = w::TaskClaimRequest::new(
         Uuid::new_v4(),
         vec![w::ExecutorProfile::PowerShell7],
@@ -132,10 +136,45 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
     let router = router.layer(axum::Extension(gateway.request_origin(
         crate::assembly::registration_installation_t2::support::AGENT_ORIGIN.into(),
     )));
-    let certificate: String = sqlx::query_scalar("SELECT certificate_chain->>0 FROM mdm_access.certificate_issuances WHERE tenant_id=$1::uuid AND credential=$2")
-        .bind(h.c.tenant.to_string()).bind(h.p.credential()).fetch_one(&h.c.operator).await?;
-    let pem = format!("-----BEGIN CERTIFICATE-----\n{certificate}\n-----END CERTIFICATE-----\n");
-    let evidence = gateway.client_certificate(&pem)?;
+    let (other_device, grant) = material::seed_registration(&h.c).await?;
+    let other = material::authenticated_agent(
+        &h.c,
+        grant,
+        &other_device,
+        vec![w::Capability::TaskExecuteV1],
+    )
+    .await?;
+    h.delivery
+        .claim(&other, &announcement, &request(&h.c))
+        .await?;
+    let foreign = Harness::open_in("residual_reads").await?;
+    crate::assembly::registration_installation_t2::support::publish_agent_trust(
+        &foreign.c,
+        n.trust.clone(),
+    )
+    .await?;
+    let (foreign_id, _) = foreign.policy("foreign-catalog").await?;
+    publish(&foreign.c, &[foreign_id], &[foreign_id]).await?;
+    foreign
+        .delivery
+        .claim(&foreign.p, &announcement, &request(&foreign.c))
+        .await?;
+    let cert = |c: &Context, principal: &rss_mdm_registration_service::DevicePrincipal| {
+        let db = c.operator.clone();
+        let tenant = c.tenant.to_string();
+        let credential = principal.credential();
+        let gateway = &gateway;
+        async move {
+            let der: String = sqlx::query_scalar("SELECT certificate_chain->>0 FROM mdm_access.certificate_issuances WHERE tenant_id=$1::uuid AND credential=$2")
+                .bind(tenant).bind(credential).fetch_one(&db).await?;
+            Ok::<_, anyhow::Error>(gateway.client_certificate(&format!(
+                "-----BEGIN CERTIFICATE-----\n{der}\n-----END CERTIFICATE-----\n"
+            ))?)
+        }
+    };
+    let evidence = cert(&h.c, &h.p).await?;
+    let other_evidence = cert(&h.c, &other).await?;
+    let foreign_evidence = cert(&foreign.c, &foreign.p).await?;
     for fields in [None, Some("policyId,capability")] {
         let mut q = url::form_urlencoded::Serializer::new(String::new());
         q.append_pair("source", "human").append_pair(
@@ -167,7 +206,10 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
             assert!(page["items"][0].get("task").is_none());
         }
     }
-    let fetch = |source: &str, filter: &str, cursor: Option<&str>| {
+    let fetch = |evidence: &rss_mdm_certificate::ClientCertificateEvidence,
+                 source: &str,
+                 filter: &str,
+                 cursor: Option<&str>| {
         let mut q = url::form_urlencoded::Serializer::new(String::new());
         q.extend_pairs([
             ("source", source),
@@ -213,7 +255,7 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
                 &h.c,
                 "self_service",
                 &format!("{source}-{n}"),
-                fetch(source, &filter, input),
+                fetch(&evidence, source, &filter, input),
             )
             .await?;
             assert_eq!(status, 200, "{page}");
@@ -224,20 +266,31 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
             assert_eq!(reads["policy.routing"][0], 1);
             assert_eq!(reads["policy.snapshot"][0], if eligible { 2 } else { 1 });
             let items = page["items"].as_array().unwrap();
-            assert_eq!(items.len(), usize::from(eligible && n + 1 == ids.len()));
+            assert_eq!(
+                items.len(),
+                usize::from(eligible && (n == 0 || n + 1 == ids.len()))
+            );
             found.extend(
                 items
                     .iter()
                     .filter_map(|v| v["policyId"].as_str().map(str::to_owned)),
             );
             if n == 1 {
-                let (_, again) = fetch(source, &filter, input).await?;
+                for other in [&other_evidence, &foreign_evidence] {
+                    assert_eq!(fetch(other, source, &filter, input).await?.0, 409);
+                }
+                let (_, again) = fetch(&evidence, source, &filter, input).await?;
                 assert_eq!(again["items"], page["items"]);
                 assert_eq!(again["nextCursor"], page["nextCursor"]);
                 assert_eq!(
-                    fetch(if eligible { "ai" } else { "human" }, &filter, input)
-                        .await?
-                        .0,
+                    fetch(
+                        &evidence,
+                        if eligible { "ai" } else { "human" },
+                        &filter,
+                        input
+                    )
+                    .await?
+                    .0,
                     409
                 );
             }
@@ -247,12 +300,43 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
         assert_eq!(
             found,
             if eligible {
-                vec![policy.to_string()]
+                vec![ids[0].to_string(), policy.to_string()]
             } else {
                 vec![]
             }
         );
     }
+    for (principal, expected) in [
+        (&other_evidence, vec![]),
+        (&foreign_evidence, vec![foreign_id.to_string()]),
+    ] {
+        let mut cursor = None::<String>;
+        let mut found = Vec::new();
+        for _ in 0..=ids.len() {
+            let (status, page) = fetch(
+                principal,
+                "human",
+                "displayName=='Directory Install'",
+                cursor.as_deref(),
+            )
+            .await?;
+            assert_eq!(status, 200, "{page}");
+            found.extend(
+                page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v["policyId"].as_str().unwrap().to_owned()),
+            );
+            cursor = page["nextCursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none());
+        assert_eq!(found, expected);
+    }
+    foreign.close().await?;
     let response = router
         .oneshot(
             axum::http::Request::builder()

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from pathlib import Path
 import uuid
+import xml.etree.ElementTree as ET
 
 from build_run import lock_file
 from dev_environment import Environment, private
@@ -23,12 +24,22 @@ def profiles(modules):
     return sorted({profile for module in modules for profile in MODULES[module]['profiles']})
 
 
-def residual_cpu(container, since, modules):
+def residual_cpu(container, since, junit):
     """PostgreSQL ShowUsage reports getrusage deltas for each completed executor."""
     needles = {'operations': 'WITH batch AS(SELECT value AS document FROM jsonb_array_elements(',
                'self_service': 'SELECT row FROM jsonb_array_elements('}
-    stages = {stage for stage, owner in [('operations', 'execution.directory'),
-                                         ('self_service', 'task.composition')] if owner in modules}
+    routes = {'scoped_pages_and_statistics_charge_only_eligible_history': 'operations',
+              'authenticated_self_service_filters_typed_fields_and_business_search': 'self_service'}
+    expected = {}
+    for case in ET.parse(junit).iter('testcase'):
+        if route := routes.get(case.attrib['name'].split('::')[-1]):
+            trials = [json.loads(line.removeprefix('directory_read '))
+                      for line in case.findtext('system-err', '').splitlines() if line.startswith('directory_read ')]
+            require(trials, 'no Rust measurement receipts for ' + route)
+            for trial in trials:
+                key = trial['sample']
+                require(key not in expected, 'duplicate Rust trial ' + key)
+                expected[key] = (route, trial['residual_calls'])
     # The fixture emits server-side markers immediately around each authenticated
     # request. Unmeasured requests and concurrent directories use disjoint windows.
     active, samples, usage = {}, {}, {}
@@ -58,21 +69,27 @@ def residual_cpu(container, since, modules):
                         require(cpu is not None and pid is not None, 'executor CPU missing for trial ' + trial)
                         samples[trial]['executors'].append([int(pid), *cpu])
         require(process.wait() == 0, 'PostgreSQL executor evidence unavailable')
-    require(not active and all(any(v['route'] == route and v['executors'] for v in samples.values())
-                               for route in stages), 'missing residual predicate CPU samples')
+    require(not active, 'unfinished CPU windows: ' + str(active))
+    require(samples.keys() == expected.keys(), 'unmatched CPU trial UUIDs: ' + str(samples.keys() ^ expected.keys()))
+    for trial, (route, calls) in expected.items():
+        sample = samples[trial]
+        actual = len(sample['executors'])
+        require(sample['route'] == route and actual == calls,
+                f'{route} trial {trial}: expected {calls} executors, observed {actual}')
     return dict(kind='postgres-executor', fields=['backendPid','userUs','systemUs','elapsedUs'], samples=samples)
 
 
 @contextmanager
-def prepared(root, modules, binary, command, resources):
+def prepared(root, modules, binary, command, resources, junit):
     nginx_modules = sorted({'telemetry.query', 'device_access.foundation'}.intersection(modules))
     if nginx_modules:
         binary_path = shutil.which('nginx')
         require(binary_path is not None, f'{", ".join(nginx_modules)} requires nginx on the host PATH')
         version = subprocess.run([binary_path, '-v'], capture_output=True, text=True, check=True)
         resources.append(dict(kind='nginx', identity=version.stderr.strip(), action='host-loopback'))
-    environment = Environment(root, group='foundation-capacity-t2' if 'inventory_mixed' in profiles(modules) else 'foundation-t2')
-    if 'inventory_mixed' in profiles(modules):
+    group = 'foundation-capacity-t2' if 'inventory_mixed' in profiles(modules) else 'foundation-t2'
+    environment = Environment(root, group=group)
+    if group == 'foundation-capacity-t2':
         # Two complete hosts plus the producer, observer and gated transactions.
         environment.extra = {'MDM_PG_MAX_CONNECTIONS': '512'}
     environment.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -154,7 +171,7 @@ def prepared(root, modules, binary, command, resources):
                 if present:
                     expected = dict(system=system, oid=present, schema=schema, installation=installation)
                     require(marker.is_file() and json.loads(marker.read_text()) == expected,
-                            'incompatible foundation database; explicitly reset the environment')
+                            f"incompatible foundation database in {group}; reset with make dev ACTION=reset DEV_ARGS='--group {group}'")
                 else:
                     environment.sql('CREATE DATABASE ' + name + ' OWNER mdm_owner TEMPLATE template0;')
                     created.append(name)
@@ -193,7 +210,7 @@ def prepared(root, modules, binary, command, resources):
             since = str(int(time.time()))
             yield inputs
             if 'residual_reads' in values:
-                resources.append(residual_cpu(environment.container(), since, modules))
+                resources.append(residual_cpu(environment.container(), since, junit))
         finally:
             cleanup_errors = []
             for name in created:

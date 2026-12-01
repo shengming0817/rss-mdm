@@ -159,14 +159,29 @@ pub(super) async fn gate(h: &Harness) -> Result<(sqlx::Transaction<'static, sqlx
     Ok((tx, pid))
 }
 
+// Database-clock lower bound from the row trigger (tuple already locked) to the
+// matching durable commit. Transaction age also includes time waiting for the test gate.
+pub(super) async fn writer_times(
+    observer: &sqlx::PgPool,
+    batch: &str,
+    start: &str,
+    lsn: &str,
+) -> Result<Value> {
+    let (age,hold):(i64,i64)=sqlx::query_as("SELECT (extract(epoch FROM committed.at)*1000000-$1::text::numeric*1000000)::bigint,(extract(epoch FROM committed.at-f.locked_at)*1000000)::bigint FROM public.trial_fields f JOIN pg_get_wal_records_info($2::text::pg_lsn,pg_current_wal_flush_lsn()) w ON w.xid=f.xmin CROSS JOIN LATERAL (SELECT split_part(w.description,';',1)::timestamptz AS at) committed WHERE f.batch=$3 AND w.resource_manager='Transaction' AND w.record_type='COMMIT'")
+        .bind(start).bind(lsn).bind(batch).fetch_one(observer).await?;
+    ensure!(age >= hold && hold >= 0);
+    Ok(json!({"transaction_us":age,"payload_row_lock_to_commit_us":hold}))
+}
 pub(super) async fn sizes(h: &Harness, r: &Report) -> Result<Value> {
     let (items,array_bytes):(i64,i64)=sqlx::query_as("SELECT count(*),sum(item_bytes)::bigint FROM mdm.inventory i JOIN mdm.array_items a ON(a.tenant_id,a.version)=(i.tenant_id,i.value_version) WHERE i.tenant_id=$1::uuid AND i.batch_id=$2").bind(h.c.tenant.to_string()).bind(&r.batch).fetch_one(&h.c.operator).await?;
     ensure!(items > 0 && array_bytes >= r.value_bytes as i64);
+    let chunks:Vec<i64>=sqlx::query_scalar("SELECT a.bind_bytes FROM public.trial_arrays a JOIN mdm.inventory i ON (i.tenant_id,i.value_version)=(a.tenant,a.version) WHERE i.tenant_id=$1::uuid AND i.batch_id=$2 ORDER BY a.bind_bytes DESC").bind(h.c.tenant.to_string()).bind(&r.batch).fetch_all(&h.c.operator).await?;
+    ensure!(chunks.len() == usize::try_from(items)?.div_ceil(128));
     // The near-limit array occupies its own field group. Count the PG binary
     // array headers, per-value lengths and fixed bind sizes in fields.rs.
     let fields:i64=sqlx::query_scalar("SELECT (max(17*4+6*20+2*16+2*8+octet_length(journal)+octet_length(generation)+octet_length(scope)+octet_length(coverage)+octet_length(batch_id)+octet_length(source)+octet_length(epoch))*$3+sum(6*4+8+octet_length(field)+octet_length(field_scope)+octet_length(state)+coalesce(octet_length(value),0)+coalesce(octet_length(value_version),0)))::bigint FROM mdm.inventory WHERE tenant_id=$1::uuid AND batch_id=$2").bind(h.c.tenant.to_string()).bind(&r.batch).bind(if items==LARGE as i64 {2i64} else {1}).fetch_one(&h.c.operator).await?;
     Ok(
         json!({"tenant":h.c.tenant.to_string(),"batch":r.batch,"reference_bytes":r.canonical,"progress_document_bytes":r.progress,
-        "decoded_change_bytes":r.body,"input_value_bytes":r.value_bytes,"normalized_items":items,"normalized_bytes":array_bytes,"field_bind_bytes":fields}),
+        "decoded_change_bytes":r.body,"input_value_bytes":r.value_bytes,"normalized_items":items,"normalized_bytes":array_bytes,"field_bind_bytes":fields,"array_bind_bytes_per_statement":chunks}),
     )
 }

@@ -14,7 +14,7 @@ const CASE: &str = "assembly::execution_owners_t2::inventory::mixed_load::mixed_
 const LARGE: usize = 248; // 15.5 MiB of values under the product's 16 MiB encoded value budget.
 
 mod host;
-use host::{Host, rss, sample};
+use host::{AgentClient, Host, rss, sample};
 mod report;
 use report::*;
 async fn group_scope(h: &Harness) -> Result<(Uuid, Uuid)> {
@@ -49,7 +49,13 @@ async fn business_latency(h: &Harness, (group, scope): (Uuid, Uuid), from: Insta
     Ok(())
 }
 
-async fn command_latency(h: &Harness, version: Uuid) -> Result<()> {
+async fn command_latency(
+    h: &Harness,
+    version: Uuid,
+    host: &Host,
+    agent: &AgentClient,
+    phase: &str,
+) -> Result<()> {
     let id = Uuid::new_v4();
     ensure!(matches!(
         h.admit(version, id).await?,
@@ -63,7 +69,7 @@ async fn command_latency(h: &Harness, version: Uuid) -> Result<()> {
                 vec![w::ExecutorProfile::PowerShell7],
                 context(),
             )?;
-            if let Some(offer) = h.delivery.claim(&h.p, &claim, &request(&h.c)).await?.task() {
+            if let Some(offer) = agent.claim(host, &claim).await?.task() {
                 ensure!(offer.payload.task_id() == id);
                 return Ok::<_, anyhow::Error>((offer.clone(), start.elapsed().as_micros()));
             }
@@ -88,7 +94,7 @@ async fn command_latency(h: &Harness, version: Uuid) -> Result<()> {
     .await?;
     eprintln!(
         "inventory_command {}",
-        json!({"tenant":h.c.tenant.to_string(),"accepted_to_offer_us":elapsed})
+        json!({"tenant":h.c.tenant.to_string(),"accepted_to_offer_us":elapsed,"host":host.application,"phase":phase})
     );
     Ok(())
 }
@@ -106,6 +112,7 @@ async fn peer_report(
     incumbent: &Host,
     peer: &Harness,
     new_tenant: bool,
+    peer_items: usize,
 ) -> Result<(Report, sqlx::Transaction<'static, sqlx::Postgres>, String)> {
     // Direct initial discovery of the new tenant to a second process. The
     // incumbent caches claims, including fenced claims, until restart.
@@ -117,7 +124,7 @@ async fn peer_report(
             .context("new peer's first projection")?;
     }
     let (gate, blocker) = gate(peer).await?;
-    let b = report(peer, 1, new_tenant).await?;
+    let b = report(peer, peer_items, new_tenant).await?;
     let (pid, _) = crate::authority_t2_support::wait_for_blocked_attempt(
         observer,
         blocker,
@@ -138,13 +145,14 @@ async fn peer_report(
 async fn peer_effects(
     peer: &Harness,
     b: &Report,
-    business: Option<(Uuid, (Uuid, Uuid))>,
+    business: Option<(Uuid, (Uuid, Uuid), &AgentClient)>,
     release: Instant,
+    host: &Host,
 ) -> Result<()> {
-    if let Some((version, group)) = business {
+    if let Some((version, group, agent)) = business {
         let commands = async {
             for _ in 0..5 {
-                command_latency(peer, version).await?;
+                command_latency(peer, version, host, agent, "blocked_peer").await?;
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -167,8 +175,8 @@ async fn trial(
     h: &Harness,
     peer: &Harness,
     items: usize,
-    mixed: bool,
-    business: Option<(Uuid, (Uuid, Uuid))>,
+    peer_items: Option<usize>,
+    business: Option<(Uuid, (Uuid, Uuid), &AgentClient)>,
 ) -> Result<()> {
     use crate::authority_t2_support::{blocked_attempt, wait_for_blocked_attempt};
     let offsets = hosts
@@ -178,9 +186,6 @@ async fn trial(
     let base = rss(hosts).await?;
     let (stop, sampler) = sample(hosts);
     let observer = h.c.inputs.pool(&h.c.profile, "postgres").await?;
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_walinspect")
-        .execute(&observer)
-        .await?;
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
         .fetch_one(&observer)
         .await?;
@@ -199,9 +204,9 @@ async fn trial(
         .find(|host| host.application == writer)
         .context("unknown projection writer")?;
     let mut writers = vec![writer];
-    let b = if mixed {
+    let b = if let Some(peer_items) = peer_items {
         let (report, gate, writer) =
-            peer_report(&observer, incumbent, peer, business.is_some()).await?;
+            peer_report(&observer, incumbent, peer, business.is_some(), peer_items).await?;
         second = Some(gate);
         writers.push(writer);
         Some(report)
@@ -219,7 +224,7 @@ async fn trial(
     if let (Some(gate_b), Some(b)) = (second, b.as_ref()) {
         gate_b.rollback().await?;
         let release = Instant::now();
-        peer_effects(peer, b, business, release).await?;
+        peer_effects(peer, b, business, release, hosts.last().unwrap()).await?;
         peer_us = Some(release.elapsed().as_micros());
         ensure!(
             blocked_attempt(&observer, pid, "INSERT INTO mdm.inventory").await?
@@ -227,12 +232,11 @@ async fn trial(
             "slow projection completed before healthy tenant"
         );
     }
-    let lock_us = locked.elapsed().as_micros();
+    let gate_us = locked.elapsed().as_micros();
     gate_a.rollback().await?;
     settled(h, &a).await?;
     let settled_us = start.elapsed().as_micros();
-    // Match the actual projection writer's commit record to the field row.
-    let tx_us:i64=sqlx::query_scalar("SELECT (extract(epoch FROM split_part(w.description,';',1)::timestamptz)*1000000-$1::text::numeric*1000000)::bigint FROM pg_get_wal_records_info($2::text::pg_lsn,pg_current_wal_flush_lsn()) w JOIN mdm.inventory i ON i.xmin=w.xid WHERE i.tenant_id=$3::uuid AND i.batch_id=$4 AND w.resource_manager='Transaction' AND w.record_type='COMMIT' LIMIT 1").bind(wait.1).bind(lsn).bind(h.c.tenant.to_string()).bind(&a.batch).fetch_one(&observer).await?;
+    let timing = writer_times(&observer, &a.batch, &wait.1, &lsn).await?;
     stop.cancel();
     let (samples, peak) = sampler.await??;
     let waits = hosts
@@ -252,7 +256,7 @@ async fn trial(
     }
     eprintln!(
         "inventory_mixed {}",
-        json!({"hosts":hosts.len(),"simultaneous_blocked_tasks":reports.len(),"writers":writers,"pool_waits":waits,"active_clients":client_counts,"rss_base":base,"rss_held":held,"rss_peak":peak,"rss_samples":samples,"seal_us":sealed,"slow_settled_us":settled_us,"joint_peer_business_us":peer_us,"lock_observed_us":lock_us,"projection_tx_us":tx_us,"reports":reports})
+        json!({"hosts":hosts.len(),"simultaneous_blocked_tasks":reports.len(),"writers":writers,"pool_waits":waits,"active_clients":client_counts,"rss_base":base,"rss_held":held,"rss_peak":peak,"rss_samples":samples,"seal_us":sealed,"slow_settled_us":settled_us,"joint_peer_business_us":peer_us,"observed_test_gate_us":gate_us,"writer":timing,"reports":reports})
     );
     observer.close().await;
     Ok(())
@@ -260,7 +264,7 @@ async fn trial(
 
 // Seal before startup so the same tenant has a genuine mixed page and no
 // enqueue hint can reach the next worker. The writer xid identifies its atomic effects.
-async fn queued_page(h: &Harness, dir: &std::path::Path) -> Result<()> {
+async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) -> Result<()> {
     let mut reports = Vec::new();
     for items in [1, LARGE, 1] {
         reports.push(report(h, items, false).await?);
@@ -269,15 +273,58 @@ async fn queued_page(h: &Harness, dir: &std::path::Path) -> Result<()> {
     let batches: Vec<_> = reports.iter().map(|r| r.batch.as_str()).collect();
     let queued:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=ANY($2) AND delivery_pending").bind(h.c.tenant.to_string()).bind(ids.as_slice()).fetch_one(&h.c.operator).await?;
     ensure!(queued == 3);
-    let hot = Host::start(&h.c, dir).await?;
+    let observer = h.c.inputs.pool(&h.c.profile, "postgres").await?;
+    let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+        .fetch_one(&observer)
+        .await?;
+    let (first_gate, first_blocker) = gate(h).await?;
+    let middle = &reports[1].batch;
+    sqlx::query("INSERT INTO public.trial_hold VALUES ($1)")
+        .bind(middle)
+        .execute(&observer)
+        .await?;
+    let mut large_gate = observer.begin().await?;
+    let blocker = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM public.trial_hold WHERE batch=$1 FOR UPDATE",
+    )
+    .bind(middle)
+    .fetch_one(&mut *large_gate)
+    .await?;
+    let hot = Host::start(&h.c, dir, agent).await?;
+    crate::authority_t2_support::wait_for_blocked_attempt(
+        &observer,
+        first_blocker,
+        "INSERT INTO mdm.inventory",
+    )
+    .await?;
+    let base = rss(&[&hot]).await?;
+    let (stop, sampler) = sample(&[&hot]);
+    first_gate.rollback().await?;
+    let (writer, started) = crate::authority_t2_support::wait_for_blocked_attempt(
+        &observer,
+        blocker,
+        "INSERT INTO mdm.inventory",
+    )
+    .await?;
+    ensure!(application(&observer, writer).await? == hot.application);
+    let held = rss(&[&hot]).await?;
+    large_gate.rollback().await?;
     for report in &reports {
         settled(h, report).await?;
     }
     let groups:Vec<i64>=sqlx::query_scalar("SELECT count(DISTINCT document->>'batch_id') FROM mdm.inventory_history WHERE tenant_id=$1::uuid AND document->>'batch_id'=ANY($2) GROUP BY xmin::text ORDER BY 1 DESC").bind(h.c.tenant.to_string()).bind(batches.as_slice()).fetch_all(&h.c.operator).await?;
     ensure!(groups == [3], "mixed report effects by writer: {groups:?}");
+    stop.cancel();
+    let (samples, peak) = sampler.await??;
+    let waits = hot.waits(0)?;
+    ensure!(waits["projection_checkout_us"]["n"].as_u64().unwrap_or(0) > 0);
+    let timing = writer_times(&observer, middle, &started, &lsn).await?;
+    let chunks:Vec<i64>=sqlx::query_scalar("SELECT bind_bytes FROM public.trial_arrays WHERE xmin=(SELECT xmin FROM public.trial_fields WHERE batch=$1) ORDER BY bind_bytes DESC").bind(middle).fetch_all(&observer).await?;
+    ensure!(chunks.len() == 4 && samples > 0);
+    observer.close().await;
     eprintln!(
         "inventory_queued_page {}",
-        json!({"reports":queued,"reports_by_writer":groups,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
+        json!({"reports":queued,"reports_by_writer":groups,"rss_before_large":base,"rss_large_locked":held,"rss_peak":peak,"samples":samples,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
     );
     hot.stop().await
 }
@@ -329,6 +376,12 @@ async fn mixed_host_capacity() -> Result<()> {
     );
     let (_, version) = c.policy("mixed-delivery").await?;
     let group = group_scope(&c).await?;
+    let observer = a.c.inputs.pool(&a.c.profile, "postgres").await?;
+    sqlx::raw_sql(include_str!("mixed_load/observation.sql"))
+        .execute(&observer)
+        .await?;
+    observer.close().await;
+    let agent = AgentClient::open(&c).await?;
     let started = Instant::now();
     let first = report(&a, 1, false).await?;
     let mut backlog = vec![first];
@@ -336,7 +389,7 @@ async fn mixed_host_capacity() -> Result<()> {
         backlog.push(report(&a, 1, false).await?);
     }
     let other = report(&b, 1, false).await?;
-    let host = Host::start(&a.c, dir.path()).await?;
+    let host = Host::start(&a.c, dir.path(), &agent).await?;
     let drain = async {
         for (n, r) in backlog.iter().enumerate() {
             settled(&a, r).await?;
@@ -348,10 +401,11 @@ async fn mixed_host_capacity() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     tokio::try_join!(drain, settled(&b, &other))?;
-    trial(&[&host], &a, &b, 1, false, None).await?;
-    trial(&[&host], &a, &b, LARGE, false, None).await?;
-    trial(&[&host], &a, &b, LARGE, true, None).await?;
-    let peer = Host::start(&a.c, dir.path()).await?;
+    trial(&[&host], &a, &b, 1, None, None).await?;
+    trial(&[&host], &a, &b, LARGE, None, None).await?;
+    trial(&[&host], &a, &b, LARGE, Some(1), None).await?;
+    trial(&[&host], &a, &b, LARGE, Some(LARGE), None).await?;
+    let peer = Host::start(&a.c, dir.path(), &agent).await?;
     let available =
         crate::installation::connection_budget(&mut *a.c.operator.acquire().await?).await?;
     let other_clients:i64=sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE backend_type='client backend' AND application_name NOT LIKE 'mixed-%'").fetch_one(&a.c.operator).await?;
@@ -363,9 +417,20 @@ async fn mixed_host_capacity() -> Result<()> {
         "inventory_connections {}",
         json!({"per_host":[host.budget,peer.budget],"other_clients":other_clients,"available":available})
     );
-    trial(&[&host, &peer], &a, &c, LARGE, true, Some((version, group))).await?;
+    for _ in 0..5 {
+        command_latency(&c, version, &peer, &agent, "baseline").await?;
+    }
+    trial(
+        &[&host, &peer],
+        &a,
+        &c,
+        LARGE,
+        Some(LARGE),
+        Some((version, group, &agent)),
+    )
+    .await?;
     tokio::try_join!(host.stop(), peer.stop())?;
-    queued_page(&a, dir.path()).await?;
+    queued_page(&a, dir.path(), &agent).await?;
     c.close().await?;
     b.close().await?;
     a.close().await

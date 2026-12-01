@@ -20,7 +20,12 @@ fn filter(term: &str) -> String {
     )
 }
 
-async fn http_samples(http: &Http, prefix: &str, size: usize) -> Result<Vec<Sample>> {
+async fn http_samples(
+    http: &Http,
+    prefix: &str,
+    size: usize,
+    page_budget: usize,
+) -> Result<Vec<Sample>> {
     let mut samples = Vec::new();
     for term in [
         "égrappe σ %_\\",
@@ -41,7 +46,7 @@ async fn http_samples(http: &Http, prefix: &str, size: usize) -> Result<Vec<Samp
             .collect();
         let expression = filter(term);
         let mut cursor = None::<String>;
-        for page_number in 0..expected.len().div_ceil(LIMIT).max(1) {
+        for page_number in 0..expected.len().div_ceil(LIMIT).max(1).min(page_budget) {
             let start = page_number * LIMIT;
             let end = expected.len().min(start + LIMIT);
             let mut pairs = vec![
@@ -179,9 +184,27 @@ pub(super) async fn exercise(hot: &Context, cold: &Context, http: &Http) -> Resu
         cookie: format!("__Host-identity-session={}", secret.expose()),
         csrf: secret.csrf(),
     };
-    let hot_pages = http_samples(http, "bench-directory-", 50_000).await?;
-    let cold_pages = http_samples(&peer, "cold-directory-", 128).await?;
-    compare_plans(hot, cold, &hot_pages, &cold_pages).await
+    let full = std::env::var("RSS_MDM_RESOURCE_INDEX_TRIAL").as_deref() == Ok("1");
+    let clock = crate::clock::monotonic();
+    let started = clock.now();
+    let hot_pages = http_samples(
+        http,
+        "bench-directory-",
+        50_000,
+        if full { usize::MAX } else { 2 },
+    )
+    .await?;
+    let cold_pages = http_samples(&peer, "cold-directory-", 128, usize::MAX).await?;
+    let http_us = clock.now().saturating_duration_since(started).as_micros();
+    let start_plans = clock.now();
+    if full {
+        compare_plans(hot, cold, &hot_pages, &cold_pages).await?;
+    }
+    eprintln!(
+        "resource_trial {}",
+        json!({"full":full,"http_us":http_us,"plan_and_write_us":clock.now().saturating_duration_since(start_plans).as_micros()})
+    );
+    Ok(())
 }
 
 async fn compare_plans(
