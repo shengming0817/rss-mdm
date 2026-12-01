@@ -256,14 +256,20 @@ pub(crate) async fn cancel_queued(c: &Context, id: uuid::Uuid) -> Result<()> {
 
 pub(crate) async fn await_projection(c: &Context, id: uuid::Uuid, group: &str) -> Result<()> {
     let source = format!("dispatch.{id}");
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let wait = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let settled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_transactional_messaging.inbox WHERE tenant_id=$1::uuid AND message_id=$2 AND consumer_group=$3 AND disposition IS NOT NULL)")
                 .bind(c.tenant.to_string()).bind(&source).bind(group).fetch_one(&c.operator).await?;
             if settled { return Ok::<_, sqlx::Error>(()); }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-    }).await??;
+    }).await;
+    if wait.is_err() {
+        let state: (String, i32) = sqlx::query_as("SELECT status,retry_count FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2")
+            .bind(c.tenant.to_string()).bind(&source).fetch_one(&c.operator).await?;
+        anyhow::bail!("timed out waiting for {group} on {source}, source state {state:?}");
+    }
+    wait??;
     Ok(())
 }
 

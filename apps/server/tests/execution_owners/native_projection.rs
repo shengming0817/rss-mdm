@@ -71,7 +71,7 @@ async fn observed_unenrolled(h: &Harness) -> Result<()> {
     let key = field.key;
     let mut tx = command::seed_transaction(c).await?;
     rss_mdm_inventory_postgres::publish_field_in(&mut tx, c.tenant, 0, &field).await?;
-    let coverage = CollectionDefinition::new(
+    let definition = CollectionDefinition::new(
         key.as_str(),
         1,
         Source::AgentBuiltin,
@@ -79,8 +79,9 @@ async fn observed_unenrolled(h: &Harness) -> Result<()> {
             definition: field,
             scope: CollectionScope::Device,
         }],
-    )?
-    .coverage()?;
+    )?;
+    rss_mdm_inventory_postgres::register_collection_in(&mut tx, c.tenant, &definition).await?;
+    let coverage = definition.coverage()?;
     let scope = rss_mdm_registration_service::device::scope_dataset(
         StorageProfile::Mdm,
         c.tenant,
@@ -100,10 +101,10 @@ async fn observed_unenrolled(h: &Harness) -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
-async fn queue_enrollment(h: &Harness) -> Result<Uuid> {
+async fn queue_enrollment(h: &Harness, scope: Uuid) -> Result<Uuid> {
     let organization = Uuid::from_bytes(h.c.tenant.octets());
     let schedule = super::super::mixed::interval();
-    let definition = serde_json::from_value(json!({"scope":h.scope,"action":{
+    let definition = serde_json::from_value(json!({"scope":scope,"action":{
         "kind":"request_mdm_enrollment","organization":organization,"schedule":schedule,"runLifetimeSeconds":300}}))?;
     let frozen = Published::Enrollment {
         action: Box::new(FrozenEnrollment {
@@ -133,13 +134,14 @@ async fn queue_enrollment(h: &Harness) -> Result<Uuid> {
         context(),
     )?;
     h.delivery.claim(&h.p, &input, &request(&h.c)).await?;
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT id FROM mdm_registration_tasks.runs WHERE tenant_id=$1::uuid AND policy_version=$2",
     )
     .bind(h.c.tenant.to_string())
     .bind(version)
-    .fetch_one(&h.c.operator)
-    .await?)
+    .fetch_optional(&h.c.operator)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Enrollment did not admit policy version {version}"))
 }
 
 // The product normally appends independent runs. Supply ordered versions of those same
@@ -160,7 +162,7 @@ async fn order_runs(h: &Harness, ids: [Uuid; 2]) -> Result<()> {
     for id in ids {
         let name = format!("enrollment.{id}");
         let payload:Vec<u8> = sqlx::query_scalar("DELETE FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2 AND status='pending' RETURNING payload")
-            .bind(h.c.tenant.to_string()).bind(&name).fetch_one(&mut *tx).await?;
+            .bind(h.c.tenant.to_string()).bind(&name).fetch_optional(&mut *tx).await?.ok_or_else(|| anyhow::anyhow!("missing pending Enrollment source {name}"))?;
         let message = PendingMessage::new(MessageEnvelope::new(
             MessageId::parse(&name)?,
             MessageMetadata::new(
@@ -230,11 +232,12 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
     for (host, credentials, enrollment_accepted) in
         [(&h, &owner, false), (&peer, &peer_owner, true)]
     {
-        observed_unenrolled(host).await?;
-        let enrollment = queue_enrollment(host).await?;
         let native = queue_credential(&host.c, credentials).await?;
+        observed_unenrolled(host).await?;
+        let scope = planning::published(&host.c, &host.object).await?.scope;
+        let enrollment = queue_enrollment(host, scope).await?;
         if !enrollment_accepted {
-            let second = queue_enrollment(host).await?;
+            let second = queue_enrollment(host, scope).await?;
             order_runs(host, [enrollment, second]).await?;
             successor = Some(second);
             let mut tx = command::seed_transaction(&host.c).await?;

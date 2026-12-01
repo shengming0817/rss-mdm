@@ -640,7 +640,13 @@ pub(in crate::assembly) async fn native_observation(
     )
     .await?;
     let evidence = rss_mdm_inventory::channel::AgentEvidence {
-        catalog_digest: [0; 32],
+        catalog_digest: owner::agent_install::detection_on(
+            &mut tx,
+            tenant,
+            ReportSource::MdmWindows,
+        )
+        .await?
+        .digest()?,
         provisioned: false,
         checked_identities,
         identity: "".into(),
