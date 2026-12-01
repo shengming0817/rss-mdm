@@ -211,6 +211,13 @@ pub(super) async fn verify(
         .bind(serde_json::to_value(&profile.execution_context)?)
         .execute(&mut *tx).await?;
     tx.commit().await?;
+    let access_run = Box::pin(admit_pending_access(
+        c,
+        agent,
+        &binding,
+        profile.execution_context.clone(),
+    ))
+    .await?;
     let protection = protection(c, "old")?;
     let eligibility = Arc::new(pg::recovery::eligibility::AccessEligibility { admission: None });
     let materials = pg::recovery::AccessMaterials::new(protection.clone(), eligibility.clone());
@@ -349,6 +356,7 @@ pub(super) async fn verify(
     );
     Box::pin(verify_access_recovery(
         c,
+        access_run,
         agent,
         &binding,
         protection.clone(),
@@ -472,6 +480,7 @@ async fn directory_da_target_isolation(
 )]
 async fn verify_access_recovery(
     c: &Context,
+    id: Uuid,
     agent: &DevicePrincipal,
     binding: &access::Binding,
     protection: Arc<recovery::Protection>,
@@ -549,39 +558,12 @@ async fn verify_access_recovery(
     )
     .await
     .context("prepare the RSS credential execution owner and frozen run")?;
-    directory_da_target_isolation(c, binding, agent, credential_id).await?;
-    let request = rss_mdm_audit_integration::RequestAudit::new(
-        rss_mdm_audit_integration::Origin::Request,
-        StorageProfile::Da,
-        c.execution(),
-        "agent_claim",
-        rss_mdm_audit_integration::AuditIntent::Management,
-    );
-    let context: serde_json::Value = sqlx::query_scalar(
-        "SELECT execution_context FROM mdm_agent.bindings WHERE tenant_id=$1 AND device=$2",
-    )
-    .bind(binding.tenant)
-    .bind(agent.device().into_uuid())
-    .fetch_one(&c.operator)
-    .await?;
-    let input = w::TaskClaimRequest::new(Uuid::new_v4(), vec![], serde_json::from_value(context)?)?;
-    execution::transaction::run(
-        &audit,
-        &runtime,
-        c.execution(),
-        &request,
-        (&service, agent, &input, &request),
-        |(owner, agent, input, request), tx| {
-            Box::pin(async move {
-                owner.agent_prepare_in(tx, agent).await?;
-                owner.agent_admit_in(tx, agent, input, request).await
-            })
-        },
-    )
-    .await?;
-    let id:Uuid=sqlx::query_scalar("SELECT id FROM rss_da.access_runs WHERE tenant_id=$1 AND device=$2 AND access_binding->>'id'=$3 AND da_target IS NULL")
-        .bind(binding.tenant).bind(agent.device().into_uuid()).bind(binding.id.to_string()).fetch_one(&c.operator).await?;
-    Box::pin(check_agent_projection(c, id, credential_id)).await?;
+    directory_da_target_isolation(c, binding, agent, credential_id)
+        .await
+        .context("verify DA task directory before dispatch")?;
+    Box::pin(check_agent_projection(c, id, credential_id))
+        .await
+        .context("check the registered DA projections")?;
     // Diagnostic lookup uses the actual DA authority and the original frozen registration.
     let account = c
         .account(&[rss_mdm_authorization_service::Permission::OperationRead])
@@ -1292,6 +1274,56 @@ async fn retire_credential(
         },
     )
     .await
+}
+
+/// Poll while the binding still awaits application. A subsequent poll of its applied revision
+/// must not create another access run.
+async fn admit_pending_access(
+    c: &Context,
+    agent: &DevicePrincipal,
+    binding: &access::Binding,
+    context: w::SoftwareExecutionContext,
+) -> Result<Uuid> {
+    use access::execution;
+    let r = Box::pin(crate::command_runtime_t2_support::Prepared::open(c, |_| {})).await?;
+    let app = Box::pin(crate::assembly::access_execution::assemble(
+        r.storage.discovery_pool.clone(),
+        r.storage.runtime.clone(),
+        c.execution(),
+        r.storage.audit.clone(),
+        r.protection.clone(),
+        Some(protection(c, "old")?),
+        r.storage.reconcile.clone(),
+        r.storage.worker_budget.clone(),
+        true,
+    ))
+    .await?;
+    let request = rss_mdm_audit_integration::RequestAudit::new(
+        rss_mdm_audit_integration::Origin::Request,
+        StorageProfile::Da,
+        c.execution(),
+        "agent_claim",
+        rss_mdm_audit_integration::AuditIntent::Management,
+    );
+    let input = w::TaskClaimRequest::new(Uuid::new_v4(), vec![], context)?;
+    execution::transaction::run(
+        &r.storage.audit,
+        &r.storage.runtime,
+        c.execution(),
+        &request,
+        (&app.service, agent, input, &request),
+        |(owner, agent, input, request), tx| {
+            Box::pin(async move {
+                owner.agent_prepare_in(tx, agent).await?;
+                owner.agent_admit_in(tx, agent, input, request).await
+            })
+        },
+    )
+    .await?;
+    let id:Uuid=sqlx::query_scalar("SELECT id FROM rss_da.access_runs WHERE tenant_id=$1 AND device=$2 AND access_binding->>'id'=$3 AND da_target IS NULL")
+        .bind(binding.tenant).bind(agent.device().into_uuid()).bind(binding.id.to_string()).fetch_one(&c.operator).await.context("poll must enqueue access run for pending binding revision")?;
+    r.close().await?;
+    Ok(id)
 }
 
 async fn check_agent_projection(c: &Context, access: Uuid, credential: Uuid) -> Result<()> {

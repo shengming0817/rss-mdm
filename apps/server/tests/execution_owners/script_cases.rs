@@ -385,6 +385,22 @@ async fn pending_script_preserves_original_offer() -> Result<()> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    assert_eq!(h.claim().await?.payload.task_id(), accepted.run_id);
+    // A poll that skipped a pending run retains its cursor. Finish that scan, then revisit its head.
+    let mut offered = None;
+    for _ in 0..2 {
+        let response = h
+            .delivery
+            .claim(
+                &h.p,
+                &announce(vec![w::ExecutorProfile::PowerShell7])?,
+                &request(&h.c),
+            )
+            .await?;
+        if let Some(task) = response.task() {
+            offered = Some(task.payload.task_id());
+            break;
+        }
+    }
+    assert_eq!(offered, Some(accepted.run_id));
     h.close().await
 }

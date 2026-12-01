@@ -320,7 +320,7 @@ MODULES = {
                 'crates/management-http/src/telemetry*','crates/agent-wire/tests/fixtures/telemetry-v1-vectors.json',
                 'hack/task_trust_materials.py','hack/t2_telemetry.py')),
     'foundation.lifecycle': dict(
-        prefix='foundation_t2::lifecycle::', profiles=('lifecycle','installation','installation_shared','installation_partial'),
+        prefix='foundation_t2::lifecycle::', profiles=('lifecycle','installation','installation_shared','installation_partial','installation_command_split'),
         inputs=('crates/work-page/*', 'apps/server/src/lifecycle.rs', 'apps/server/src/identity.rs',
                 'apps/server/src/database.rs', 'apps/server/src/owner_storage.rs',
                 'apps/server/src/worker_wake.rs', 'apps/server/src/scheduler.rs',

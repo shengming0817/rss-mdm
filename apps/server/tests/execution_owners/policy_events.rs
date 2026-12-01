@@ -403,9 +403,10 @@ async fn original_parent_receipt_and_member_progress() -> Result<()> {
             &h.a.resources.storage.runtime,
             binding,
             &request(&h.c),
-            (&h.a.collections, binding),
-            |(service, binding), tx| {
+            (&h.a.collections, binding, &h.audit, request(&h.c)),
+            |(service, binding, audit, request), tx| {
                 Box::pin(async move {
+                    audit.prepare_in(tx, request, &[]).await?;
                     rss_mdm_inventory_service::collection::execution::recovery::recover_one(
                         *binding, service, tx, native_id,
                     )
@@ -417,12 +418,16 @@ async fn original_parent_receipt_and_member_progress() -> Result<()> {
         .await?;
         Ok(())
     };
-    recover().await?;
+    recover()
+        .await
+        .map_err(|e| anyhow::anyhow!("native prepare without current capabilities: {e:#}"))?;
     let waiting:bool=sqlx::query_scalar("SELECT native_delivery='queued' AND collection_run IS NULL FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(native_id).fetch_one(&h.c.operator).await?;
     assert!(waiting);
     sqlx::query("INSERT INTO mdm_windows.capabilities(tenant_id,device,protocol_epoch,os_version,edition,session,observed_at) SELECT tenant_id,id,epoch,$3,$4,1,extract(epoch FROM clock_timestamp())::bigint FROM mdm_access.devices WHERE tenant_id=$1::uuid AND id=$2")
         .bind(h.c.tenant.to_string()).bind(native_device.into_uuid()).bind(version).bind(edition).execute(&h.c.operator).await?;
-    recover().await?;
+    recover().await.map_err(|e| {
+        anyhow::anyhow!("native prepare after restoring current capabilities: {e:#}")
+    })?;
     let prepared:bool=sqlx::query_scalar("SELECT gateway_accepted AND native_delivery='prepared' AND collection_run IS NOT NULL FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2")
         .bind(h.c.tenant.to_string()).bind(native_id).fetch_one(&h.c.operator).await?;
     assert!(

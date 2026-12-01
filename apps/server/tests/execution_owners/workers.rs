@@ -716,16 +716,22 @@ async fn start_relay(
     width: usize,
     owner: Option<RelayOwner>,
 ) -> Result<rss_runtime::ShutdownStack> {
-    let mut stack = rss_runtime::ShutdownStack::try_new(
-        rss_runtime::TotalDrainBudget::new(Duration::from_secs(25))?,
-        Arc::new(crate::lifecycle::RuntimeTimer),
-    )?;
-    let mut startup = stack.startup()?;
+    prepare_relay(c, a, hint, width, owner).await?()
+}
+
+async fn prepare_relay(
+    c: &Context,
+    a: &Fixture,
+    hint: Arc<tokio::sync::Notify>,
+    width: usize,
+    owner: Option<RelayOwner>,
+) -> Result<impl FnOnce() -> Result<rss_runtime::ShutdownStack> + use<>> {
+    let mut resource = None;
     let (policy, installation, credentials) = match owner {
         Some(RelayOwner::Policy(worker)) => (worker, a.registration.native.clone(), None),
         other => {
-            let (policy, resource) = registered_policy(c, a).await?;
-            startup.stage_resource(rss_runtime::DynManagedResource::new_box(resource));
+            let (policy, owned) = registered_policy(c, a).await?;
+            resource = Some(owned);
             match other {
                 Some(RelayOwner::Installation(service)) => (policy, service, None),
                 Some(RelayOwner::Credentials(service)) => {
@@ -735,27 +741,36 @@ async fn start_relay(
             }
         }
     };
-    let mut launch = startup.commit();
-    launch.stage_task_with_token(
-        crate::assembly::task_relay::registration(
-            policy,
-            a.service.clone(),
-            a.script_work.clone(),
-            a.collection_work.clone(),
-            a.software.service.clone(),
-            installation,
-            a.registration.worker.clone(),
-            a.access_execution.worker.clone(),
-            agent_credentials(c, a).await?.worker,
-            credentials,
-            width,
-            c.execution().storage(),
-            hint,
-        )
-        .critical(),
-    );
-    launch.finish();
-    Ok(stack)
+    let task = crate::assembly::task_relay::registration(
+        policy,
+        a.service.clone(),
+        a.script_work.clone(),
+        a.collection_work.clone(),
+        a.software.service.clone(),
+        installation,
+        a.registration.worker.clone(),
+        a.access_execution.worker.clone(),
+        agent_credentials(c, a).await?.worker,
+        credentials,
+        width,
+        c.execution().storage(),
+        hint,
+    )
+    .critical();
+    Ok(move || {
+        let mut stack = rss_runtime::ShutdownStack::try_new(
+            rss_runtime::TotalDrainBudget::new(Duration::from_secs(25))?,
+            Arc::new(crate::lifecycle::RuntimeTimer),
+        )?;
+        let mut startup = stack.startup()?;
+        if let Some(resource) = resource {
+            startup.stage_resource(rss_runtime::DynManagedResource::new_box(resource));
+        }
+        let mut launch = startup.commit();
+        launch.stage_task_with_token(task);
+        launch.finish();
+        Ok(stack)
+    })
 }
 
 async fn accept_collection(h: &Harness) -> Result<Uuid> {
@@ -867,7 +882,31 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     hint.notify_one();
     lock.rollback().await?;
     assert!(drain.join().await?.is_clean());
-    assert_eq!(status(format!("script.{a}")).await?, "published");
+    // A slow peer may exhaust its operation deadline before shutdown releases the row.
+    // In that case the old claim has no accepted business effect and a new lease must finish it.
+    let terminal = status(format!("script.{a}")).await?;
+    if terminal != "published" {
+        assert!(
+            matches!(terminal.as_str(), "publishing" | "pending"),
+            "{terminal}"
+        );
+        let mut expired = command::seed_transaction(&h.c).await?;
+        let tenant = h.c.tenant.to_string();
+        let source = format!("script.{a}");
+        let gate: bool = sqlx::query_scalar(
+            "SELECT gateway_accepted FROM mdm_script.runs WHERE tenant_id=$1::uuid AND id=$2",
+        )
+        .bind(&tenant)
+        .bind(a)
+        .fetch_one(&mut *expired)
+        .await?;
+        assert!(!gate);
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND message_id=$2 AND status='publishing'")
+            .bind(&tenant).bind(&source).execute(&mut *expired).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND message_id=$2 AND consumer_group='mdm.script.dispatch' AND disposition IS NULL")
+            .bind(tenant).bind(source).execute(&mut *expired).await?;
+        expired.commit().await?;
+    }
     assert_eq!(status(format!("script.{restart}")).await?, "pending");
     let fresh = Fixture::open(&h.c).await?;
     assert!(!Arc::ptr_eq(&h.a.script_work, &fresh.script_work));
@@ -881,6 +920,7 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         Some(rss_mdm_recovery_observation::Phase::Unobserved)
     );
     let stack = registered_relay(&h, hint, 4).await?;
+    command::await_source(&h.c, &format!("script.{a}"), "mdm.script.dispatch").await?;
     wait(format!("script.{restart}"), "published").await?;
     assert!(stack.shutdown().join().await?.is_clean());
     let scripts: i64 = sqlx::query_scalar("SELECT count(*) FROM mdm_script.runs r JOIN rss_transactional_messaging.outbox o

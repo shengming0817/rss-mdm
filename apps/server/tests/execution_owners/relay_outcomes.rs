@@ -138,7 +138,15 @@ async fn script_projection_recovers_original_outcome() -> Result<()> {
     let source = format!("script.{id}");
     let group = "mdm.script.dispatch";
     let before = h.c.audit_count("mdm.business", &id.to_string()).await?;
-    let standby = Fixture::open(&h.c).await?;
+    let standby = Fixture::open(&h.c)
+        .await
+        .map_err(|e| anyhow::anyhow!("open fresh fault fixture: {e:#}"))?;
+    // Install both host resource graphs before the fault fixture places a trigger on Audit.
+    // The readiness probe on fresh Audit stores must see the real installation.
+    let launches = std::cell::RefCell::new(std::collections::VecDeque::from([
+        prepare_relay(&h.c, &h.a, Arc::default(), 1, None).await?,
+        prepare_relay(&h.c, &standby, Arc::default(), 1, None).await?,
+    ]));
     command::check_uncommitted_with(
         &h.c,
         &format!("script:{id}:dispatch"),
@@ -157,7 +165,11 @@ async fn script_projection_recovers_original_outcome() -> Result<()> {
                 } else {
                     (&standby, rss_reconcile::ErrorKind::CommitUnknown)
                 };
-            let stack = start_relay(&h.c, fixture, Arc::default(), 1, None).await?;
+            let stack = launches
+                .borrow_mut()
+                .pop_front()
+                .expect("one fresh registered host per injected outcome")(
+            )?;
             let seen = tokio::time::timeout(Duration::from_secs(15), async {
                 while fixture.script_work.health().relay
                     != Some(rss_mdm_recovery_observation::Phase::Failed(kind))
@@ -179,12 +191,16 @@ async fn script_projection_recovers_original_outcome() -> Result<()> {
     )
     .await?;
     standby.close().await?;
-    let fresh = Fixture::open(&h.c).await?;
+    let fresh = Fixture::open(&h.c)
+        .await
+        .map_err(|e| anyhow::anyhow!("open fresh fault fixture: {e:#}"))?;
     fresh
         .script_work
         .inject_projection_fault(Fault::CommitUnknownAfterAck)?;
     let hint = Arc::new(tokio::sync::Notify::new());
-    let stack = start_relay(&h.c, &fresh, hint.clone(), 1, None).await?;
+    let stack = start_relay(&h.c, &fresh, hint.clone(), 1, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("register restarted relay: {e:#}"))?;
     command::wait_for_run_projection(&h.c, "mdm_script.runs", id, "script", group, true).await?;
     assert!(accepted(&h, id).await?);
     hint.notify_one();

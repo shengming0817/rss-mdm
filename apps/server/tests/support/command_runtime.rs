@@ -443,11 +443,6 @@ pub(crate) async fn queue_run_source(
     use rss_transactional_messaging::message::*;
     use sha2::{Digest, Sha256};
     let (domain, prefix, contract) = match table {
-        "mdm_recovery_tasks.runs" => (
-            "mdm.recovery.credentials.v1",
-            "credential",
-            "mdm.credential-dispatch",
-        ),
         "rss_da.credential_runs" => (
             "da.recovery.credentials.v1",
             "credential",
