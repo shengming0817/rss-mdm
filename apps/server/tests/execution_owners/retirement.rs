@@ -287,19 +287,12 @@ async fn cleanup_waits_for_script_and_agent_collection() -> Result<()> {
     );
     Box::pin(step(&h, retirement)).await?;
     assert_eq!(state(&h, retirement).await?.0, "unenroll");
-    for (_, claim) in
+    assert!(
         h.a.service
-            .claim_relay(h.c.execution(), std::num::NonZeroUsize::new(2).unwrap())
-            .await
-            .into_result()?
-    {
-        assert!(
-            claim
-                .await
-                .kind(|_| rss_reconcile::ErrorKind::Transient)
-                .is_none()
-        );
-    }
+            .project_batch(h.c.execution(), vec![(); 2])
+            .await?
+            > 0
+    );
     let offer = h.claim().await?;
     assert!(matches!(offer.payload, w::TaskPayload::Unmanage(_)));
     h.event(&offer, w::TaskEvent::Received).await?;

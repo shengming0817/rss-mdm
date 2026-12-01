@@ -86,6 +86,142 @@ async fn check_create(
     evidence(c, id, 1).await
 }
 
+async fn check_projection(c: &Context, fixture: &Fixture, id: Uuid) -> Result<()> {
+    let service = &fixture.service;
+    let source = format!("dispatch.{id}");
+    let group = "mdm.device-control.dispatch";
+    let state = async || -> Result<(String, bool)> {
+        Ok(sqlx::query_as("SELECT c.status,o.gateway_accepted FROM mdm_devices.control_operations o
+            JOIN rss_device_command.commands c ON c.tenant_id=o.tenant_id AND c.command_id=o.id::text
+            WHERE o.tenant_id=$1::uuid AND o.id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?)
+    };
+    let before = c.audit_count("mdm.business", &id.to_string()).await?;
+    command::check_uncommitted_with(
+        c,
+        &format!("command:{id}:dispatch"),
+        |fault| Ok(service.inject_projection_fault(fault)?),
+        async |_| {
+            assert_eq!(service.project_batch(c.execution(), vec![()]).await?, 0);
+            assert_eq!(state().await?, ("queued".into(), false));
+            assert_eq!(
+                c.audit_count("mdm.business", &id.to_string()).await?,
+                before
+            );
+            command::check_projection_receipt(c, &source, group, false).await?;
+            assert_eq!(service.project_batch(c.execution(), vec![()]).await?, 0);
+            command::expire_projection_leases(c, &source, group).await
+        },
+    )
+    .await?;
+    let fresh = Fixture::open(c).await?;
+    fresh
+        .service
+        .inject_projection_fault(PgTransactionFault::CommitUnknownAfterAck)?;
+    assert_eq!(
+        fresh.service.project_batch(c.execution(), vec![()]).await?,
+        0
+    );
+    assert_eq!(
+        fresh.service.health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Failed(
+            rss_reconcile::ErrorKind::CommitUnknown
+        ))
+    );
+    assert_eq!(state().await?, ("published".into(), true));
+    command::check_projection_receipt(c, &source, group, true).await?;
+    fresh.service.verify_relay().await;
+    service.verify_relay().await;
+    assert_eq!(
+        fresh.service.health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Healthy)
+    );
+    assert_eq!(
+        service.health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Healthy)
+    );
+    assert_eq!(service.project_batch(c.execution(), vec![()]).await?, 0);
+    assert_eq!(
+        c.audit_count("mdm.business", &id.to_string()).await?,
+        before + 1
+    );
+    fresh.close().await
+}
+
+async fn independent_dispatches(c: &Context, fixture: &Fixture) -> Result<()> {
+    use rss_mdm_authorization_service::Permission;
+    use rss_mdm_device_service::control::device_control::Action;
+    let account = c.account(&[Permission::DeviceControl]).await?;
+    let proof = c.authenticate(&account).await?;
+    let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    for id in ids {
+        let device = windows_control_device(c).await?;
+        let input = Input {
+            operation_id: id,
+            deadline: time::OffsetDateTime::now_utc().unix_timestamp() + 300,
+            action: Action::Restart {},
+        };
+        fixture
+            .service
+            .create_control(&proof, &device, &input, &c.request(&proof)?)
+            .await?;
+    }
+    let [blocked, mismatch, healthy] = ids;
+    let name = format!("projection_permission_{}", blocked.simple());
+    let install = format!("CREATE FUNCTION public.{name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture projection permission' USING ERRCODE='42501'; END $$;
+        CREATE TRIGGER {name} BEFORE UPDATE OF gateway_accepted ON mdm_devices.control_operations FOR EACH ROW WHEN (NEW.id='{blocked}') EXECUTE FUNCTION public.{name}()");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(install))
+        .execute(&c.operator)
+        .await?;
+    let checked = async {
+        sqlx::query("UPDATE mdm_devices.control_operations SET dispatch_fingerprint=$3 WHERE tenant_id=$1::uuid AND id=$2")
+            .bind(c.tenant.to_string()).bind(mismatch).bind([0u8;32].as_slice()).execute(&c.operator).await?;
+        for _ in 0..3 {
+            fixture.service.project_batch(c.execution(),vec![();3]).await?;
+        }
+        command::check_projection_receipt(c, &format!("dispatch.{healthy}"), "mdm.device-control.dispatch", true).await?;
+        command::check_projection_receipt(c, &format!("dispatch.{blocked}"), "mdm.device-control.dispatch", false).await?;
+        let (outbox,inbox,captured): (String,String,bool) = sqlx::query_as(
+            "SELECT o.status,i.disposition,EXISTS(SELECT FROM rss_transactional_messaging.consumer_dead_letter d
+                WHERE d.tenant_id=i.tenant_id AND d.message_id=i.message_id AND d.consumer_group=i.consumer_group)
+             FROM rss_transactional_messaging.inbox i JOIN rss_transactional_messaging.outbox o USING(tenant_id,message_id)
+             WHERE i.tenant_id=$1::uuid AND i.message_id=$2 AND i.consumer_group='mdm.device-control.dispatch'")
+            .bind(c.tenant.to_string()).bind(format!("dispatch.{mismatch}")).fetch_one(&c.operator).await?;
+        assert_eq!((outbox.as_str(),inbox.as_str(),captured), ("dead_letter","rejected_invariant",true));
+        for id in [blocked,mismatch] {
+            let status: (String,bool) = sqlx::query_as("SELECT c.status,o.gateway_accepted FROM mdm_devices.control_operations o JOIN rss_device_command.commands c ON c.tenant_id=o.tenant_id AND c.command_id=o.id::text WHERE o.tenant_id=$1::uuid AND o.id=$2")
+                .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+            assert_eq!(status,("queued".into(),false));
+        }
+        Ok::<_,anyhow::Error>(())
+    }.await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON mdm_devices.control_operations; DROP FUNCTION public.{name}()"
+    )))
+    .execute(&c.operator)
+    .await?;
+    checked?;
+    command::expire_projection_leases(
+        c,
+        &format!("dispatch.{blocked}"),
+        "mdm.device-control.dispatch",
+    )
+    .await?;
+    assert_eq!(
+        fixture
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?,
+        1
+    );
+    command::check_projection_receipt(
+        c,
+        &format!("dispatch.{blocked}"),
+        "mdm.device-control.dispatch",
+        true,
+    )
+    .await
+}
+
 #[tokio::test]
 #[ignore = "T2: device command, receipt, outbox and audit settle on the original transaction"]
 async fn device_creation_settles_with_its_audit_and_receipt() -> Result<()> {
@@ -101,7 +237,12 @@ async fn device_creation_settles_with_its_audit_and_receipt() -> Result<()> {
         deadline: time::OffsetDateTime::now_utc().unix_timestamp() + 300,
         action: Action::Wipe { confirmed: true },
     };
-    let checked = check_create(&c, &fixture, &proof, &device, &input).await;
+    let checked = async {
+        check_create(&c, &fixture, &proof, &device, &input).await?;
+        check_projection(&c, &fixture, input.operation_id).await?;
+        independent_dispatches(&c, &fixture).await
+    }
+    .await;
     fixture.close().await?;
     c.close().await;
     checked

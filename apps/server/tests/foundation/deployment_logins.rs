@@ -198,7 +198,7 @@ pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) 
                         distinct.validate_transaction(tx).is_err(),
                         "another pool using the same login accepted this transaction"
                     );
-                    let (_, store) = crate::assembly::host_storage::bind_command_in(
+                    let store = crate::assembly::host_storage::bind_command_in(
                         same,
                         tx,
                         rss_device_command_postgres::CommandClock::Postgres,
