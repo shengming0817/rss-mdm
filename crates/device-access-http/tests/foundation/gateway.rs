@@ -1,5 +1,7 @@
 //! Exercise the shipped Nginx upstream configuration against a real standalone DA.
 use super::*;
+#[path = "broker_capacity.rs"]
+mod capacity;
 use std::path::Path;
 use tokio::process::Command;
 
@@ -155,10 +157,10 @@ pub(super) async fn broker(
                 &app,
             ],
         )
-        .await
+        .await?;
+        // One independent Broker start, and exactly one challenge for both retries.
+        assert_eq!(challenges().await? - before, 2);
+        capacity::verify(c, material, binding, &app).await
     })
-    .await?;
-    // One independent Broker start, and exactly one challenge for both retries.
-    assert_eq!(challenges().await? - before, 2);
-    Ok(())
+    .await
 }

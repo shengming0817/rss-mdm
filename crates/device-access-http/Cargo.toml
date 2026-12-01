@@ -54,6 +54,7 @@ path = "tests/foundation.rs"
 name = "report_retention_ledger"
 path = "tests/report_retention_ledger.rs"
 [dev-dependencies]
+rss-audit-core.workspace = true
 rss-ledger-postgres.workspace = true
 rss-projection.workspace = true
 rss-observation.workspace = true
