@@ -180,8 +180,22 @@ pub(super) async fn verify(
     fill(c, original, foreign, "preparing", 2).await?;
 
     let ids = [Uuid::new_v4(), Uuid::new_v4()];
-    let (left, right) =
-        tokio::try_join!(a.begin(ids[0], binding, app), a.begin(ids[1], binding, app))?;
+    // Compare the original preparation and the committed failure at the actual row transition.
+    // Both documents carry the public deadline; the column governs capacity and cleanup.
+    sqlx::raw_sql("CREATE FUNCTION public.check_broker_failure_deadline() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'queue overflow changed the preparation deadline'; END $$;
+        CREATE TRIGGER check_broker_failure_deadline BEFORE UPDATE ON rss_da.brokers FOR EACH ROW
+        WHEN (OLD.phase='preparing' AND NEW.phase='failed' AND
+          (NEW.expires_at<>OLD.expires_at OR (NEW.document->>'expiresAt')::bigint IS DISTINCT FROM OLD.expires_at))
+        EXECUTE FUNCTION public.check_broker_failure_deadline()").execute(&c.operator).await?;
+    let responses = tokio::try_join!(a.begin(ids[0], binding, app), a.begin(ids[1], binding, app));
+    sqlx::raw_sql(
+        "DROP TRIGGER check_broker_failure_deadline ON rss_da.brokers;
+        DROP FUNCTION public.check_broker_failure_deadline()",
+    )
+    .execute(&c.operator)
+    .await?;
+    let (left, right) = responses?;
     let mut queued = None;
     let mut rejected = None;
     for (id, response) in ids.into_iter().zip([left, right]) {
@@ -216,6 +230,8 @@ pub(super) async fn verify(
         "operation_conflict",
     )
     .await?;
+    clock(c, rejected, true).await?;
+    assert_eq!(a.status(rejected).await?["phase"], "expired");
     // The independent source still starts a challenge while A's tenant waiting pool is full.
     b.begin(Uuid::new_v4(), binding, app)
         .await?

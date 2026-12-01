@@ -220,9 +220,7 @@ async fn begin(
                         .await?;
                     return Err(match admission {
                         RetryAdmission::Queued => error.into(),
-                        RetryAdmission::QueueFull => {
-                            crate::identity::ChallengeError::BrokerWaitQueueFull
-                        }
+                        RetryAdmission::QueueFull => Error::BrokerWaitQueueFull.into(),
                     });
                 }
                 Err(error) => return Err(error.into()),

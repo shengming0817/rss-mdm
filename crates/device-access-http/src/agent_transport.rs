@@ -38,9 +38,10 @@ impl IntoResponse for AgentError {
             Error::CommitUnknown | Error::RollbackFailed => wire::ErrorCode::OperationUnknown,
             Error::NotFound | Error::OperationNotFound => wire::ErrorCode::ReportNotFound,
             Error::Unsupported => wire::ErrorCode::UnsupportedCapability,
-            Error::Unavailable | Error::RegistrationLimit | Error::Classified(_) => {
-                wire::ErrorCode::ServiceUnavailable
-            }
+            Error::Unavailable
+            | Error::BrokerWaitQueueFull
+            | Error::RegistrationLimit
+            | Error::Classified(_) => wire::ErrorCode::ServiceUnavailable,
         };
         let mut response = (
             rss_mdm_http_contract::agent::status_for(code),
