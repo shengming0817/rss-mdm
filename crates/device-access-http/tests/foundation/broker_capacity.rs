@@ -120,12 +120,14 @@ async fn error(response: Response, status: u16, code: &str) -> Result<()> {
     Ok(())
 }
 
-async fn clear_source(c: &Context, source: &str) -> Result<()> {
-    sqlx::query("DELETE FROM identity_authority.attempts WHERE tenant_id=$1 AND key=$2")
+async fn expire_source(c: &Context, source: &str) -> Result<()> {
+    let mut tx = c.seed().await?;
+    sqlx::query("UPDATE identity_authority.attempts SET expires_at=clock_timestamp() WHERE tenant_id=$1 AND key=$2")
         .bind(Uuid::from_bytes(c.tenant.octets()))
         .bind(source)
-        .execute(&c.operator)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -171,7 +173,7 @@ pub(super) async fn verify(
     .await?
     .rows_affected();
     assert_eq!(changed, 1);
-    clear_source(c, "s:::1").await?;
+    expire_source(c, "s:::1").await?;
     let original = Uuid::new_v4();
     error(a.begin(original, binding, app).await?, 429, "rate_limited").await?;
     fill(c, original, tenant, "retryable", 1022).await?;
@@ -277,8 +279,8 @@ pub(super) async fn verify(
     assert_eq!(waiting["expiresAt"], deadline);
 
     clock(c, seeds[0], true).await?;
-    clear_source(c, "s:127.0.0.1").await?;
-    clear_source(c, "s:::1").await?;
+    expire_source(c, "s:127.0.0.1").await?;
+    expire_source(c, "s:::1").await?;
     let (resume, new) = tokio::try_join!(
         a.begin(original, binding, app),
         b.begin(fresh, binding, app)
