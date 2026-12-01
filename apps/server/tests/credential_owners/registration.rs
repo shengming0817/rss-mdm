@@ -4,7 +4,47 @@ use rss_mdm_agent_wire::runtime as w;
 #[tokio::test]
 #[ignore = "T2: explicit DA delivery authorization and RSS material custody across distinct real endpoints"]
 async fn access_binding_requires_current_device_authority() -> Result<()> {
-    let c = Context::open("da_embedded", &[]).await?;
+    let profile = "da_embedded";
+    let root = tempfile::tempdir()?;
+    let mut inputs = crate::authority_t2_support::Inputs::load()?;
+    let mut admin = inputs.database(profile, "postgres");
+    let (runtime, tenant) = Box::pin(crate::foundation_t2::shared_da_installation(
+        &root.path().canonicalize()?,
+        &admin,
+    ))
+    .await?;
+    let config: crate::config::Config = serde_json::from_value(runtime.clone())?;
+    anyhow::ensure!(config.command_database.user == config.identity.database.user);
+    admin.name = config.access_database.name.clone();
+    inputs.installation = crate::migration::Installation {
+        audit_mode: config.audit.mode(),
+        instance_id: config.identity.instance_id.clone(),
+        target: config.storage_binding.target,
+        lineage: config.storage_binding.lineage,
+    };
+    inputs.databases.insert(
+        profile.into(),
+        [
+            ("postgres".into(), admin),
+            ("mdm_access".into(), config.access_database),
+            ("mdm_command_runtime".into(), config.command_database),
+            ("mdm_identity_runtime".into(), config.identity.database),
+            (
+                "da_access".into(),
+                config.device_access.context("installed DA")?.database,
+            ),
+        ]
+        .into(),
+    );
+    let operator = inputs.pool(profile, "postgres").await?;
+    let c = Context::connect(
+        profile,
+        inputs,
+        operator,
+        rss_request_context::TenantId::parse(&tenant.to_string())?,
+        &config.audit,
+    )
+    .await?;
     let (device, grant) = material::seed_registration(&c).await?;
     let p = material::authenticated_agent(
         &c,
@@ -51,7 +91,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
             .await?;
     assert_eq!(before, after);
     // Keep the full proof's nested async state off the test thread's stack.
-    Box::pin(delivery_lifecycle(&c, &p, &device))
+    Box::pin(delivery_lifecycle(&c, &p, runtime))
         .await
         .context("prove delivery between distinct DA and Agent registrations")?;
     c.close().await;
@@ -67,7 +107,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
 async fn delivery_lifecycle(
     c: &Context,
     agent: &rss_mdm_registration_service::DevicePrincipal,
-    _agent_device: &rss_mdm_agent_wire::DeviceId,
+    runtime: serde_json::Value,
 ) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use rss_mdm_device_access_postgres::delivery;
@@ -133,7 +173,7 @@ async fn delivery_lifecycle(
     assert!(delivery::resolve_on(&mut tx, agent).await.is_err());
     tx.rollback().await?;
     let anchor = DaRegistration { device: *device };
-    Box::pin(embedded_status(c, &anchor, *agent.device()))
+    Box::pin(embedded_status(c, &anchor, *agent.device(), runtime))
         .await
         .context("embedded DA management HTTP")?;
     Box::pin(super::da_authorization::authorize(c, agent, &anchor))
@@ -182,6 +222,7 @@ async fn embedded_status(
     c: &Context,
     da: &rss_mdm_registration_service::device::endpoints::DaRegistration,
     agent: rss_mdm_agent_wire::DeviceId,
+    mut config: serde_json::Value,
 ) -> Result<()> {
     use rss_mdm_authorization_service::{Permission, credential::RequestCredential};
     let allowed = c.account(&[Permission::OperationRead]).await?;
@@ -195,9 +236,7 @@ async fn embedded_status(
     let allowed = cookie(&allowed)?;
     let denied = cookie(&denied)?;
     let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-    let mut config =
-        crate::host_t2_support::configuration(&c.inputs, &c.profile, address, Uuid::new_v4())
-            .await?;
+    config["listen"] = serde_json::json!(address);
     let provider = provider::Provider::new(&c.inputs.directory).await?;
     let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let origin = format!("https://localhost:{}", address.port());
@@ -399,6 +438,13 @@ async fn embedded_step_up(
         .await?;
     assert_eq!(saved["revision"], 2);
     assert_eq!(saved["operationId"], input["operationId"]);
+    let targeted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND binding_id=$2 AND da_target IS NOT NULL AND access_binding->>'operationId'=$3)")
+        .bind(&tenant).bind(binding.id).bind(input["operationId"].as_str().unwrap())
+        .fetch_one(&c.operator).await?;
+    assert!(
+        targeted,
+        "management persisted the targeted account revision"
+    );
     Ok(())
 }
 

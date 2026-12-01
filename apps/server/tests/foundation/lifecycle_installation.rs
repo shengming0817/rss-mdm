@@ -199,9 +199,6 @@ async fn verify_rejected_inputs(root: &Path, installation_input: &Value) -> Resu
         "mdm_group_runtime",
         "pg_deployment",
         " ",
-        installation_input["database"]["identity"]["user"]
-            .as_str()
-            .context("Identity login")?,
         installation_input["database"]["access"]["user"]
             .as_str()
             .context("Access login")?,
@@ -234,6 +231,29 @@ async fn verify_rejected_inputs(root: &Path, installation_input: &Value) -> Resu
         "an invalid pool budget cannot bind the installation"
     );
     Ok(())
+}
+
+pub(crate) async fn shared_da_installation(
+    root: &Path,
+    administrator: &crate::config::Database,
+) -> Result<(Value, Uuid)> {
+    let installed = Box::pin(fresh(
+        root,
+        administrator,
+        [
+            "inventory_login",
+            "da_service",
+            "group_login",
+            "asset_login",
+            "da_service",
+            "access_login",
+        ],
+    ))
+    .await?;
+    Ok((
+        maintenance::desired(root, installed.first.host_id)?,
+        installed.first.tenant_id,
+    ))
 }
 
 async fn fresh(
