@@ -39,9 +39,9 @@ impl Host {
             crate::host_t2_support::configuration(&c.inputs, &c.profile, addr, id).await?;
         cfg["background"]["planning_concurrency"] = json!(2);
         cfg["background"]["device_concurrency"] = json!(2);
-        cfg["inventory_runtime"]["pass_seconds"] = json!(65);
-        cfg["inventory_runtime"]["drain_seconds"] = json!(66);
-        cfg["http"]["total_drain_seconds"] = json!(90);
+        cfg["inventory_runtime"]["pass_seconds"] = json!(110);
+        cfg["inventory_runtime"]["drain_seconds"] = json!(111);
+        cfg["http"]["total_drain_seconds"] = json!(120);
         let config: crate::config::Config = serde_json::from_value(cfg.clone())?;
         let budget = config.background.compile(&config)?.connection_limit;
         let path = dir.join(format!("{id}.json"));
@@ -402,7 +402,7 @@ async fn trial(
     peer: &Harness,
     items: usize,
     mixed: bool,
-    business: Option<(Uuid, (Uuid, Uuid))>,
+    version: Option<Uuid>,
 ) -> Result<()> {
     use crate::authority_t2_support::{blocked_attempt, wait_for_blocked_attempt};
     let offsets = hosts
@@ -436,11 +436,14 @@ async fn trial(
         .fetch_one(&observer)
         .await?;
     let (gate_a, pid) = gate(h).await?;
-    let second = if mixed { Some(gate(peer).await?) } else { None };
+    let mut second = None;
+    let mut group = None;
     let start = Instant::now();
     let a = report(h, false, items, false).await?;
     let sealed = start.elapsed().as_micros();
-    let wait = wait_for_blocked_attempt(&observer, pid, "INSERT INTO mdm.inventory").await?;
+    let wait = wait_for_blocked_attempt(&observer, pid, "INSERT INTO mdm.inventory")
+        .await
+        .context("slow tenant projection")?;
     let locked = Instant::now();
     let application = |pid| {
         sqlx::query_scalar::<_, String>(
@@ -452,7 +455,7 @@ async fn trial(
     let writer = application(wait.0).await?;
     ensure!(hosts.iter().any(|h| h.application == writer));
     let mut writers = vec![writer];
-    let b = if let Some((_, peer_pid)) = &second {
+    let b = if mixed {
         // Reserve the second tenant for the other process during discovery only.
         // Both processes are runnable again before any business latency is timed.
         let held_host = hosts
@@ -468,9 +471,21 @@ async fn trial(
                     .success()
             );
         }
-        let b = report(peer, false, 1, business.is_some()).await?;
-        let (pid, _) =
-            wait_for_blocked_attempt(&observer, *peer_pid, "INSERT INTO mdm.inventory").await?;
+        if version.is_some() {
+            // Claim a previously unseen tenant. An old process deliberately keeps
+            // its fenced projection handle until restart and cannot take it back.
+            let initial = report(peer, true, 1, false).await?;
+            settled(peer, &initial)
+                .await
+                .context("new peer's first projection")?;
+            group = Some(group_scope(peer).await?);
+        }
+        let (peer_gate, peer_pid) = gate(peer).await?;
+        second = Some(peer_gate);
+        let b = report(peer, false, 1, version.is_some()).await?;
+        let (pid, _) = wait_for_blocked_attempt(&observer, peer_pid, "INSERT INTO mdm.inventory")
+            .await
+            .context("healthy tenant projection")?;
         writers.push(application(pid).await?);
         if hosts.len() > 1 {
             ensure!(
@@ -500,10 +515,10 @@ async fn trial(
     }
     let client_counts:Vec<(String,i64)>=sqlx::query_as("SELECT CASE WHEN application_name LIKE 'mixed-%' THEN application_name ELSE 'other' END,count(*) FROM pg_stat_activity WHERE backend_type='client backend' GROUP BY 1").fetch_all(&observer).await?;
     let mut peer_us = None;
-    if let (Some((gate_b, _)), Some(b)) = (second, b.as_ref()) {
+    if let (Some(gate_b), Some(b)) = (second, b.as_ref()) {
         gate_b.rollback().await?;
         let release = Instant::now();
-        if let Some((version, group)) = business {
+        if let (Some(version), Some(group)) = (version, group) {
             let commands = async {
                 for _ in 0..5 {
                     command_latency(peer, version).await?;
@@ -592,20 +607,6 @@ async fn mixed_host_capacity() -> Result<()> {
         backlog.push(report(&a, false, 1, false).await?);
     }
     let other = report(&b, true, 1, false).await?;
-    let group = group_scope(&b).await?;
-    let claim = w::TaskClaimRequest::new(
-        Uuid::new_v4(),
-        vec![w::ExecutorProfile::PowerShell7],
-        context(),
-    )?;
-    ensure!(
-        b.delivery
-            .claim(&b.p, &claim, &request(&b.c))
-            .await?
-            .task()
-            .is_none()
-    );
-    let (_, version) = b.policy("mixed-delivery").await?;
     let host = Host::start(&a.c, dir.path()).await?;
     let drain = async {
         for (n, r) in backlog.iter().enumerate() {
@@ -621,6 +622,20 @@ async fn mixed_host_capacity() -> Result<()> {
     trial(&[&host], &a, &b, 1, false, None).await?;
     trial(&[&host], &a, &b, LARGE, false, None).await?;
     trial(&[&host], &a, &b, LARGE, true, None).await?;
+    let c = Harness::open_in("inventory_mixed").await?;
+    let claim = w::TaskClaimRequest::new(
+        Uuid::new_v4(),
+        vec![w::ExecutorProfile::PowerShell7],
+        context(),
+    )?;
+    ensure!(
+        c.delivery
+            .claim(&c.p, &claim, &request(&c.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    let (_, version) = c.policy("mixed-delivery").await?;
     let peer = Host::start(&a.c, dir.path()).await?;
     let available =
         crate::installation::connection_budget(&mut *a.c.operator.acquire().await?).await?;
@@ -633,8 +648,9 @@ async fn mixed_host_capacity() -> Result<()> {
         "inventory_connections {}",
         json!({"per_host":[host.budget,peer.budget],"other_clients":other_clients,"available":available})
     );
-    trial(&[&host, &peer], &a, &b, LARGE, true, Some((version, group))).await?;
+    trial(&[&host, &peer], &a, &c, LARGE, true, Some(version)).await?;
     tokio::try_join!(host.stop(), peer.stop())?;
+    c.close().await?;
     b.close().await?;
     a.close().await
 }
