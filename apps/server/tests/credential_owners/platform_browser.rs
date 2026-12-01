@@ -65,18 +65,13 @@ impl Fixture {
         );
         Ok(())
     }
-    pub(super) async fn verify(
-        &self,
-        c: &Context,
-        browser: browser::Browser<'_>,
-        protocol: &str,
-        peer: &reqwest::Client,
-        registration: &da::Registration,
-        principal: Uuid,
-    ) -> Result<()> {
-        let tenant = registration.tenant;
-        let base = browser.base;
-        let client = browser.client;
+    async fn public_ingress(&self, browser: &Browser<'_>) -> Result<()> {
+        let Browser {
+            base,
+            client,
+            tenant,
+            ..
+        } = browser;
         let association: Value = read_response(
             client
                 .get(format!("{base}/.well-known/apple-app-site-association"))
@@ -99,6 +94,22 @@ impl Fixture {
             .send()
             .await?;
         crate::host_t2_support::reject(unknown, 401, "invalid_identity").await?;
+        Ok(())
+    }
+
+    pub(super) async fn verify(
+        &self,
+        c: &Context,
+        browser: browser::Browser<'_>,
+        protocol: &str,
+        peer: &reqwest::Client,
+        registration: &da::Registration,
+        principal: Uuid,
+    ) -> Result<()> {
+        let tenant = registration.tenant;
+        let base = browser.base;
+        let client = browser.client;
+        self.public_ingress(&browser).await?;
         let login = wire::LoginConfiguration {
             authentication: wire::AuthenticationMode::SecureEnclave,
             password_provider: None,
@@ -191,6 +202,28 @@ impl Fixture {
         browser::browser_session(&browser, binding.id, principal, &source, &user, token)
             .await
             .context("exchange native proof for the employee Identity session")?;
-        Ok(())
+        paired_browser(&browser, binding.id).await
     }
+}
+
+// A paired consumer can exercise the same installed host while its enrolled device is live.
+// Only public request coordinates cross this local test socket.
+async fn paired_browser(browser: &browser::Browser<'_>, binding: Uuid) -> Result<()> {
+    let Some(path) = std::env::var_os("MDM_T2_PLATFORM_BROWSER_SOCKET") else {
+        return Ok(());
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let coordinates = json!({"upstream": browser.base, "origin": browser.origin,
+                             "tenant": browser.tenant, "bindingId": binding});
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let mut socket = tokio::net::UnixStream::connect(path).await?;
+        socket.write_all(coordinates.to_string().as_bytes()).await?;
+        socket.shutdown().await?;
+        anyhow::ensure!(
+            socket.read_u8().await? == 1,
+            "paired Platform SSO browser did not pass"
+        );
+        Ok(())
+    })
+    .await?
 }

@@ -310,6 +310,19 @@ pub(super) async fn browser_session(
         .send()
         .await?
         .error_for_status()?;
+    assert_eq!(
+        complete().header("cookie", &cookie).send().await?.status(),
+        401
+    );
+    check_issued_session(c, response, expected_principal).await
+}
+
+async fn check_issued_session(
+    c: &Browser<'_>,
+    response: reqwest::Response,
+    expected_principal: Uuid,
+) -> Result<SessionSecret> {
+    let client = c.client;
     let cookies = response
         .headers()
         .get_all("set-cookie")
@@ -331,10 +344,6 @@ pub(super) async fn browser_session(
     let secret = SessionSecret::parse(issued.to_owned())?;
     let body: Value = response.json().await?;
     assert_eq!(body["csrfToken"], secret.csrf());
-    assert_eq!(
-        complete().header("cookie", &cookie).send().await?.status(),
-        401
-    );
     let checked: Value = read_response(
         client
             .get(format!(
