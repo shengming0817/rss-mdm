@@ -339,6 +339,43 @@ impl Window<'_> {
         Ok(())
     }
 }
+async fn publication_lock(
+    c: &Context,
+    owners: &Owners,
+    store: &rss_mdm_group_postgres::GroupStore,
+    id: Uuid,
+    upper: &AssetCut,
+    changed: bool,
+    sample: &str,
+) -> Result<()> {
+    let gid = rss_mdm_group::GroupId::parse(&id.to_string())?;
+    let clock = crate::clock::monotonic();
+    let start = clock.now();
+    let (covered, lower) = group::transaction::inspect(
+        &owners.storage.runtime,
+        c.execution(),
+        (store, &owners.groups, upper, gid),
+        |(store, groups, upper, gid), tx| {
+            Box::pin(async move {
+                let current =
+                    group::transaction::checked(store.lock_reference_target_in(tx, *gid).await?)?;
+                let clock = crate::clock::monotonic();
+                let held = clock.now();
+                let covered = groups.group_covers_in(tx, &current, upper).await?;
+                Ok((covered, clock.now().saturating_duration_since(held)))
+            })
+        },
+    )
+    .await?;
+    assert_eq!(covered, !changed);
+    eprintln!(
+        "frozen_lock {}",
+        json!({"trial":"coverage","sample":sample,
+        "held_lower_us":lower.as_micros(),"transaction_upper_us":clock.now().saturating_duration_since(start).as_micros()})
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "T2: frozen asset decisions with a private PostgreSQL history"]
 async fn frozen_decisions_with_long_history() -> Result<()> {
@@ -373,6 +410,12 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
             ])
             .await?;
         let rules = create_rules(c, &owners, &account, fanout).await?;
+        let store = rss_mdm_group_postgres::GroupStore::new(
+            owners.storage.runtime.clone(),
+            c.execution(),
+            group::transaction::deadline(),
+        )
+        .await?;
         sqlx::raw_sql("ANALYZE mdm.asset_changes; ANALYZE mdm_assets.group_fields")
             .execute(&c.operator)
             .await?;
@@ -418,6 +461,9 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
                     (events, matching, matching > 0),
                 )
                 .await?;
+            if long {
+                publication_lock(c, &owners, &store, rules[0].id, &to, matching > 0, &name).await?;
+            }
             if case == "rare" {
                 window
                     .check(
