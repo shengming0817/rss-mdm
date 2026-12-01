@@ -66,31 +66,8 @@ pub(super) async fn upload_and_publish(
         "platform":"windows","architecture":"x86_64","key":"msi","declaration":{"kind":"software","definition":definition}
     }]})).await?;
 
-    let upload = Uuid::new_v4();
     let digest = Digest::of(BYTES).bytes();
-    let path = format!(
-        "{resource}/content?version=1&variant=msi&platform=windows&architecture=x86_64&artifact=app-msi&operation={upload}"
-    );
-    let response = browser
-        .request(Method::POST, &path)
-        .header("content-type", "application/octet-stream")
-        .header("idempotency-key", upload.to_string())
-        .body(BYTES)
-        .send()
-        .await?;
-    ensure!(
-        response.status().as_u16() == 201,
-        "upload: {} {}",
-        response.status(),
-        response.text().await?
-    );
-    let receipt = read(browser, &format!("{resource}/content/operations/{upload}")).await?;
-    ensure!(
-        receipt["committed"] == true
-            && receipt["sha256"] == json!(digest)
-            && receipt["reference"] == "app-msi",
-        "{receipt}"
-    );
+    upload_content(browser, &resource, &digest).await?;
 
     let version = read(browser, &resource).await?;
     let targets = read(browser, &format!("{root}/software/publication-targets")).await?;
@@ -155,6 +132,35 @@ pub(super) async fn upload_and_publish(
         &bytes[..] == BYTES,
         "published content changed after cleanup"
     );
+    Ok(())
+}
+
+async fn upload_content(browser: &mut Browser, resource: &str, digest: &[u8; 32]) -> Result<()> {
+    let upload = Uuid::new_v4();
+    let path = format!(
+        "{resource}/content?version=1&variant=msi&platform=windows&architecture=x86_64&artifact=app-msi&operation={upload}"
+    );
+    let response = browser
+        .request(Method::POST, &path)
+        .header("content-type", "application/octet-stream")
+        .header("idempotency-key", upload.to_string())
+        .body(BYTES)
+        .send()
+        .await?;
+    ensure!(
+        response.status().as_u16() == 201,
+        "upload: {} {}",
+        response.status(),
+        response.text().await?
+    );
+    let receipt = read(browser, &format!("{resource}/content/operations/{upload}")).await?;
+    ensure!(
+        receipt["committed"] == true
+            && receipt["sha256"] == json!(digest)
+            && receipt["reference"] == "app-msi",
+        "{receipt}"
+    );
+
     Ok(())
 }
 
