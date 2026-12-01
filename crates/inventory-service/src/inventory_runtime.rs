@@ -15,7 +15,6 @@ use rss_runtime::{
     ManagedResource, ManagedTask, ManagedTaskRegistration, ShutdownError, TaskStatus,
 };
 use rss_transactional_messaging::fence::{Epoch, ExecutionBinding, StorageIdentity};
-use sha2::{Digest, Sha256};
 use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -28,7 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+mod delivery;
 pub mod diagnostics;
+use delivery::{IDLE, Scan};
+use std::collections::{BTreeMap, BTreeSet};
 /// Resource bounds for this owner, compiled by the host before opening pools.
 #[derive(Clone, Copy)]
 pub struct Policy {
@@ -209,12 +211,14 @@ impl rss_projection::Timer for Clock {
 pub struct Readiness {
     initialized: AtomicBool,
     stopping: AtomicBool,
+    failed: std::sync::Mutex<BTreeSet<(uuid::Uuid,i64)>>,
+    projection_retry: std::sync::Mutex<BTreeMap<uuid::Uuid,Instant>>,
     task: OnceLock<TaskStatus>,
 }
 impl Readiness {
     pub fn health(&self) -> diagnostics::Health {
         diagnostics::Health {
-            initialized: self.initialized.load(Ordering::Acquire),
+            initialized: self.initialized.load(Ordering::Acquire) && self.failed.lock().expect("inventory faults").is_empty() && self.projection_retry.lock().expect("projection retry").is_empty(),
             stopping: self.stopping.load(Ordering::Acquire),
             task: self.task.get().map(TaskStatus::current),
         }
@@ -453,7 +457,27 @@ impl ProjectionHandles {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProjectionWait { Ready, Idle, Blocked }
+impl ProjectionWait {
+    fn from_stop(stop: &rss_projection::Stop) -> Result<Self,&rss_projection::Error> {
+        match stop {
+            rss_projection::Stop::EventLimit => Ok(Self::Ready),
+            rss_projection::Stop::CaughtUp => Ok(Self::Idle),
+            rss_projection::Stop::PayloadBudget {..} => Ok(Self::Blocked),
+            rss_projection::Stop::Failed(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DeliveryState {
+    scan: Scan,
+    retry: Option<Instant>,
+}
 pub struct InventoryRuntime {
+    scans: std::sync::Mutex<BTreeMap<(uuid::Uuid,i64),DeliveryState>>,
+
     observation: Arc<Observation<Clock>>,
     projection: Arc<Projection>,
     delivery: crate::collection::store::Delivery,
@@ -487,6 +511,7 @@ impl InventoryRuntime {
             observation,
             projection,
             delivery: crate::collection::store::Delivery::new(access, audit_store),
+            scans: Default::default(),
             storage,
             expected_epoch,
 
@@ -521,124 +546,12 @@ impl InventoryRuntime {
             })
         })
     }
-    async fn deliver(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        report: &DurableReport,
-        deadline: Deadline,
-    ) -> Result<bool, WorkerFailure> {
-        if report.scope().tenant() != binding.tenant() || report.expected_epoch() != binding.epoch()
-        {
-            return Err(WorkerFailure::ReportAuthority);
-        }
-        // Keep the source execution lock through Observation I/O and the original ACK.
-        // Observation owns its own commit/receipt; a source rollback cannot undo that fact.
-        let mut tx = self
-            .delivery
-            .execution(binding)
-            .await
-            .map_err(|_| WorkerFailure::ReportAuthority)?;
-        let authority = ReportAuthority(report);
-        let lifecycle = LifecycleGrant::verify(&authority, report.scope().clone())
-            .map_err(|_| WorkerFailure::ReportAuthority)?;
-        let verified =
-            VerifiedBatch::verify(&authority, report.scope().clone(), report.batch().clone())
-                .map_err(|_| WorkerFailure::ReportAuthority)?;
-        let activated = self
-            .observation
-            .activate(
-                &lifecycle,
-                None,
-                &rss_observation::Policy::new(86400, 3600, 3600).expect("fixed policy"),
-                deadline,
-            )
-            .await;
-        if let Err(error) = activated {
-            if observation_deferred(&error, "activate") {
-                return Ok(false);
-            }
-            return Err(WorkerFailure::ObservationActivate);
-        }
-        // RSS confirms HistoryExpired only for an already accepted, fingerprint-identical batch.
-        if let Err(error) = self.observation.receive(&verified, deadline).await
-            && error.kind() != rss_observation::ErrorKind::HistoryExpired
-        {
-            if observation_deferred(&error, "receive") {
-                return Ok(false);
-            }
-            return Err(WorkerFailure::ObservationReceive);
-        }
-        // A lost product acknowledgement is resolved by replaying the same verified batch.
-        match self.delivery.delivered_on(&mut tx, report).await {
-            Ok(()) => match tx.commit().await {
-                Ok(()) => Ok(true),
-                Err(_) => {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({"event":"mdm_inventory_ack_deferred","commitUnknown":true})
-                    );
-                    Ok(false)
-                }
-            },
-            Err(crate::collection::store::DeliveryError::Permanent(_)) => {
-                Err(WorkerFailure::DeliveryProgress)
-            }
-            Err(_) => Ok(false),
-        }
-    }
-
-    async fn deliver_pending(
-        &self,
-        reports: Vec<DurableReport>,
-        deadline: Deadline,
-        token: &CancellationToken,
-    ) -> Result<bool, WorkerFailure> {
-        let pending_count = reports.len();
-        for report in reports {
-            if deadline.remaining(self.clock.now.now()).is_none() {
-                return Ok(false);
-            }
-            if token.is_cancelled() {
-                return Ok(false);
-            }
-            match self
-                .deliver(
-                    ExecutionBinding::new(
-                        self.storage,
-                        report.scope().tenant(),
-                        report.expected_epoch(),
-                    ),
-                    &report,
-                    deadline,
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => return Ok(false),
-                Err(phase) => {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "event":"mdm_inventory_delivery_failure",
-                            "phase":phase,
-                            "reportId":report.batch().id().as_str(),
-                            "source":report.scope().source().as_str(),
-                            "stream":stream_correlation(report.scope()),
-                            "pendingCount":pending_count,
-                        })
-                    );
-                    return Err(phase);
-                }
-            }
-        }
-        Ok(true)
-    }
     async fn work(
         self: &Arc<Self>,
         token: &CancellationToken,
         notify: &tokio::sync::Notify,
     ) -> Result<(), WorkerFailure> {
-        let idle = Duration::from_secs(5);
+        let idle = IDLE;
         rss_mdm_work_page::run_grouped(
             std::num::NonZeroUsize::new(2).unwrap(),
             idle,
@@ -646,7 +559,7 @@ impl InventoryRuntime {
             notify,
             (
                 |(tenant, _)| tenant,
-                |after| async move { self.delivery.scopes(after).await.map_err(|_| ()) },
+                |after| self.discover(after),
             ),
             |(tenant, epoch)| {
                 let owner = self.clone();
@@ -658,13 +571,9 @@ impl InventoryRuntime {
                         slot = owner.long_operations.acquire() => slot.expect("live access pool"),
                     };
                     tracing::debug!(target:"rss_mdm.inventory_wait", permit_us=owner.clock.now.now().saturating_duration_since(started).as_micros() as u64, "Inventory dispatch permit");
-                    owner
-                        .work_scope(tenant, epoch, &stop)
-                        .await
-                        .map_err(|phase| {
-                            eprintln!("inventory work for {tenant} deferred: {phase}")
-                        })?;
-                    Ok(idle)
+                    owner.work_scope(tenant, epoch, &stop).await.map_err(|phase| {
+                        eprintln!("inventory work for {tenant} deferred: {phase}")
+                    })
                 }
             },
             |failed| self.readiness.initialized.store(!failed, Ordering::Release),
@@ -673,55 +582,82 @@ impl InventoryRuntime {
         Ok(())
     }
 
-    async fn work_scope(
-        &self,
-        tenant: uuid::Uuid,
-        epoch: i64,
-        token: &CancellationToken,
-    ) -> Result<(), WorkerFailure> {
-        let tenant_id =
-            TenantId::parse(&tenant.to_string()).map_err(|_| WorkerFailure::ReportAuthority)?;
-        let original = ExecutionBinding::new(
-            self.storage,
-            tenant_id,
-            Epoch::new(epoch).map_err(|_| WorkerFailure::ReportAuthority)?,
-        );
-        let delivered = async {
-            self.delivery
-                .expire_timed(original)
-                .await
-                .map_err(|_| WorkerFailure::PendingReports)?;
-            let deadline = self.clock.deadline();
-            let reports = self
-                .delivery
-                .pending_reports(
-                    original,
-                    self.clock.policy.delivery,
-                    self.clock.policy.delivery_bytes,
-                )
-                .await
-                .map_err(|_| WorkerFailure::PendingReports)?;
-            self.deliver_pending(reports, deadline, token).await
-        }
-        .await;
-        if let Err(phase) = delivered {
-            eprintln!(
-                "{}",
-                serde_json::json!({"event":"mdm_inventory_delivery_deferred","tenant":tenant,"phase":phase})
-            );
-        }
-        if token.is_cancelled() {
-            return Ok(());
-        }
+    async fn discover(&self, after: Option<(uuid::Uuid,i64)>) -> Result<Vec<(uuid::Uuid,i64)>,()> {
+        let rows = self.delivery.scopes(after).await.map_err(|_| ())?;
+        let last = rows.last().copied();
+        // Forget retired bindings in the interval actually covered by this durable page.
+        let visible = |key: &(uuid::Uuid,i64)| after.is_some_and(|a| *key <= a)
+            || last.is_some_and(|end| *key > end) || rows.binary_search(key).is_ok();
+        self.scans.lock().expect("inventory scan positions").retain(|key,_| visible(key));
+        self.readiness.failed.lock().expect("inventory faults").retain(visible);
+        self.readiness.projection_retry.lock().expect("projection retry").retain(|tenant,_|
+            after.is_some_and(|a| *tenant <= a.0) || last.is_some_and(|b| *tenant >= b.0)
+            || rows.binary_search_by_key(tenant,|key|key.0).is_ok());
+        Ok(rows)
+    }
+
+    async fn work_scope(&self, tenant: uuid::Uuid, epoch:i64, token:&CancellationToken) -> Result<Duration,WorkerFailure> {
+        let tenant_id = TenantId::parse(&tenant.to_string()).map_err(|_|WorkerFailure::ReportAuthority)?;
+        let original = ExecutionBinding::new(self.storage,tenant_id,Epoch::new(epoch).map_err(|_|WorkerFailure::ReportAuthority)?);
+        let key = (tenant,epoch);
+        // work-page admits only one operation per tenant. Take the cursor across awaits.
+        let mut state = self.scans.lock().expect("inventory scan positions").remove(&key).unwrap_or_default();
+        let now = self.clock.now.now();
+        let delivery_next = if let Some(at) = state.retry.filter(|at| *at>now) {
+            at
+        } else {
+            match self.deliver_slice(original, &mut state.scan, token).await {
+                Ok(pass) => {
+                    state.retry=None;
+                    tracing::debug!(target:"rss_mdm.inventory_wait",%tenant,epoch,acked=pass.acked,examined=pass.examined,admitted_bytes=pass.bytes,"Inventory delivery slice");
+                    pass.next
+                }
+                Err(phase) => {
+                    eprintln!("{}",serde_json::json!({"event":"mdm_inventory_delivery_deferred","tenant":tenant,"phase":phase}));
+                    let at=self.clock.now.now()+IDLE;
+                    state.retry=Some(at);
+                    at
+                }
+            }
+        };
+        let delivery_failed = state.retry.is_some() || state.scan.failed();
+        self.scans.lock().expect("inventory scan positions").insert(key,state);
+        self.record_fault(key,delivery_failed);
+        if token.is_cancelled() {return Ok(IDLE);}
+        let retry=self.readiness.projection_retry.lock().expect("projection retry").get(&tenant).copied();
+        let projection_next= if let Some(at)=retry.filter(|at| *at>self.clock.now.now()) {
+            at
+        } else {
+            let result = self.project(tenant, tenant_id, token).await;
+            let now=self.clock.now.now();
+            let mut retries=self.readiness.projection_retry.lock().expect("projection retry");
+            match result {
+                Ok(ProjectionWait::Ready) => { retries.remove(&tenant); now }
+                Ok(ProjectionWait::Idle) => { retries.remove(&tenant); now+IDLE }
+                Ok(ProjectionWait::Blocked) | Err(_) => {
+                    if let Err(phase)=result {eprintln!("{}",serde_json::json!({"event":"mdm_projection_deferred","tenant":tenant,"phase":phase}));}
+                    retries.insert(tenant,now+IDLE); now+IDLE
+                }
+            }
+        };
+        Ok(delivery_next.min(projection_next).saturating_duration_since(self.clock.now.now()))
+    }
+
+    fn record_fault(&self,key:(uuid::Uuid,i64),failed:bool) {
+        let mut faults=self.readiness.failed.lock().expect("inventory faults");
+        if failed {faults.insert(key);} else {faults.remove(&key);}
+    }
+
+    async fn project(&self, tenant: uuid::Uuid, tenant_id: TenantId, token: &CancellationToken) -> Result<ProjectionWait,WorkerFailure> {
         // A new projection operation may consume already committed facts from an older
         // execution. Its authorization does not rebind any unfinished collection run.
         let current = ExecutionBinding::new(self.storage, tenant_id, self.expected_epoch);
         let guard = tokio::select! { biased;
-            () = token.cancelled() => return Ok(()),
+            () = token.cancelled() => return Ok(ProjectionWait::Idle),
             guard = self.delivery.execution(current) => guard.map_err(|_| WorkerFailure::ReportAuthority)?,
         };
         if token.is_cancelled() {
-            return Ok(());
+            return Ok(ProjectionWait::Idle);
         }
         let drain = CancellationToken::new();
         // Discovery groups all epochs of a tenant together. Keep the first claim
@@ -760,7 +696,7 @@ impl InventoryRuntime {
             }
         };
         if token.is_cancelled() {
-            return Ok(());
+            return Ok(ProjectionWait::Idle);
         }
         let deadline = self.clock.deadline();
         let control = Control::new(
@@ -797,7 +733,6 @@ impl InventoryRuntime {
             self.clock.policy,
             self.clock.now.now() >= deadline.instant(),
         );
-        let result = report.into_result();
         if let Some(latest) = self
             .latest_projection
             .lock()
@@ -809,24 +744,14 @@ impl InventoryRuntime {
         // The source guard also covers duplicate-event checkpoint advancement, which
         // intentionally skips the application effect. It has no writes to commit.
         let _ = guard.rollback().await;
-        match result {
-            Ok(report) if report.applied > 0 => eprintln!(
-                "{}",
-                serde_json::json!({"event":"mdm_inventory_progress","tenant":tenant,"applied":report.applied})
-            ),
-            Ok(_) => {}
-            Err(error) => {
-                // Keep the claim, including when fenced. Retaking every pass would
-                // repeatedly evict another running process and lose ownership semantics.
-                self.readiness.initialized.store(false, Ordering::Release);
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"event":"mdm_projection_deferred","tenant":tenant,"kind":format!("{:?}",error.kind()),"sqlstate":error.diagnostic().and_then(|d|d.sqlstate())})
-                );
-                return Err(WorkerFailure::ProjectionRun);
-            }
+        tracing::debug!(target:"rss_mdm.inventory_wait",%tenant,applied=report.applied,duplicates=report.duplicates,filtered=report.filtered,stop=?report.stop,"Inventory projection slice");
+        if report.applied > 0 {
+            eprintln!("{}",serde_json::json!({"event":"mdm_inventory_progress","tenant":tenant,"applied":report.applied}));
         }
-        delivered.map(|_| ())
+        ProjectionWait::from_stop(&report.stop).map_err(|error| {
+            eprintln!("{}",serde_json::json!({"event":"mdm_projection_deferred","tenant":tenant,"kind":format!("{:?}",error.kind()),"sqlstate":error.diagnostic().and_then(|d| d.sqlstate())}));
+            WorkerFailure::ProjectionRun
+        })
     }
     async fn projection_handles(
         &self,
@@ -988,32 +913,6 @@ impl InventoryRuntime {
             result = work => result,
         }
     }
-}
-
-fn stream_correlation(scope: &Scope) -> String {
-    let encoded = scope.encode().unwrap_or_else(|_| "invalid-scope".into());
-    Sha256::digest(encoded.as_bytes())[..12]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn observation_deferred(error: &rss_observation::Error, phase: &str) -> bool {
-    use rss_observation::ErrorKind;
-    let retry = matches!(
-        error.kind(),
-        ErrorKind::Storage
-            | ErrorKind::Deadline
-            | ErrorKind::CommitUnknown
-            | ErrorKind::RollbackFailed
-    );
-    if retry {
-        eprintln!(
-            "{}",
-            serde_json::json!({"event":"mdm_inventory_delivery_deferred","phase":phase,"kind":format!("{:?}",error.kind())})
-        );
-    }
-    retry
 }
 
 #[cfg(test)]
