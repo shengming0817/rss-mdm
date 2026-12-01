@@ -57,7 +57,7 @@ def run():
             password_file=str(inputs/'database-password'),ca_file=str(inputs/'postgres-ca.crt')),
             **{slot: dict(user=os.environ['MDM_' + slot.upper() + '_LOGIN'])
                for slot in ('identity', 'access', 'inventory', 'command', 'scope_group', 'asset_input', 'publication', 'content')}),
-        audit_mode='plain',content_storage=os.environ.get('MDM_CONTENT_STORAGE','volume'),
+        audit_mode='plain',
         request_slots=int(os.environ['MDM_HTTP_REQUEST_SLOTS']),
         buffered_body_bytes=int(os.environ['MDM_HTTP_BUFFERED_BODY_BYTES']),
         external_calls=external_calls(),
