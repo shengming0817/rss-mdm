@@ -47,9 +47,9 @@ done
 for name in database-password platform-password administrator-password; do openssl rand -hex 24 > "$name"; done
 ```
 
-首次安装时，`database.inventory`、`database.command`、`database.scope_group` 和 `database.asset_input` 分别配置 Inventory/Group 写入、命令、Scope 接收 Group 事件以及资产输入接收连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。四个连接使用同一产品数据库，Identity、Access 和其他独立服务沿用各自的凭据。
+首次安装时，`database.identity`、`database.access`、`database.inventory`、`database.command`、`database.scope_group` 和 `database.asset_input` 分别配置 Identity 运行、Access、Inventory/Group 写入、命令、Scope 接收 Group 事件以及资产输入接收连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。这些连接使用同一产品数据库。共用登录的服务持有其承担的所有权限组，各服务分别持有自己的连接池。
 
-Compose 部署通过 `MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置这四个名称。默认使用四个独立账号。需要共用时，把对应变量设为相同名称。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
+Compose 部署通过 `MDM_IDENTITY_LOGIN`、`MDM_ACCESS_LOGIN`、`MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置登录名，默认各自独立。Identity、Access、Inventory 支持全分离、任意两者共用和三者共用。Inventory 与 Command、Scope Group、Asset Input 的既有组合也可按需共用。将需要共用的变量设为同一名称。Command 的 Agent 任务写入范围和请求载荷权限要求它与 Identity、Access 使用不同登录。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
 
 候选归档通过 `docker load -i server.oci.tar`、`docker load -i installer.oci.tar` 和 `docker load -i identity-ui.image.tar` 导入。按 candidate.json 的固定镜像选择设置环境；Compose 使用当前 Docker context，无宿主 socket 路径准备：
 
@@ -246,24 +246,26 @@ Identity callback 固定 `/api/v1/identity/oidc/callback`，其它 API 保留后
 | 连接用途 | 固定角色 |
 |---|---|
 | 迁移及 Device Access | `mdm_owner`、`da_owner`、`da_access` |
-| 身份及租户 | `mdm_identity_maintenance`、`mdm_identity_runtime`、`mdm_identity_provisioning`、`mdm_tenant_registry` |
-| 主服务及业务 | `mdm_access`、`mdm_runtime`、`mdm_scope_runtime`、`mdm_policy_runtime`、`mdm_resource_runtime`、`mdm_software_runtime` |
+| 身份及租户 | `mdm_identity_maintenance`、`mdm_identity_provisioning`、`mdm_tenant_registry` |
+| 主服务及业务 | `mdm_runtime`、`mdm_scope_runtime`、`mdm_policy_runtime`、`mdm_resource_runtime`、`mdm_software_runtime` |
 | 内容、遥测、调度与投递 | `mdm_content_runtime`、`mdm_telemetry_runtime`、`mdm_scheduler_runtime`、`mdm_wns_runtime`、`mdm_software_driver`、`mdm_webhook_operator` |
 
-下面四个 NOLOGIN 权限组按实际部署登录授权。对每个不同的新登录执行一次 `CREATE ROLE <实际登录> LOGIN INHERIT`，通过 `\password <实际登录>` 设置其私有密码文件中的密码。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
+下面六个 NOLOGIN 权限组按实际部署登录授权。对每个不同的新登录执行一次 `CREATE ROLE <实际登录> LOGIN INHERIT`，通过 `\password <实际登录>` 设置其私有密码文件中的密码。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
 
 | 首装配置 | 授予实际登录的权限组 |
 |---|---|
+| `database.identity` | `mdm_identity_runtime` |
+| `database.access` | `mdm_access` |
 | `database.inventory` | `mdm_inventory_runtime` |
 | `database.command` | `mdm_command_runtime` |
 | `database.scope_group` | `mdm_scope_group_consumer` |
 | `database.asset_input` | `mdm_asset_ingress_consumer` |
 
-对每一行执行 `GRANT <权限组> TO <实际登录> WITH INHERIT TRUE`。同一登录承接多行时逐项授权。为每个登录执行 `GRANT CONNECT ON DATABASE <目标库> TO <实际登录>` 和 `ALTER ROLE <实际登录> SET default_transaction_isolation TO 'read committed'`。将占位符替换为正确引用的 PostgreSQL 标识符。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
+对每一行执行 `GRANT <权限组> TO <实际登录> WITH INHERIT TRUE`。同一登录承接多行时逐项授权，遵循上述入口组合约束。为每个登录执行 `GRANT CONNECT ON DATABASE <目标库> TO <实际登录>` 和 `ALTER ROLE <实际登录> SET default_transaction_isolation TO 'read committed'`。将占位符替换为正确引用的 PostgreSQL 标识符。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
 
 Audit 与 Ledger 的组件 SQL 分别由 `mdm_audit_owner`、`mdm_ledger_owner` 安装，两个 owner 均为 NOLOGIN、NOSUPERUSER、NOBYPASSRLS。管理员须对目标数据库执行 `audit-roles.sql` 中的 CREATE 授权。实际业务运行角色只取得组件表 SELECT 和固定追加函数 EXECUTE；业务状态、操作回执与最终审计共同提交。Plain 默认安装不创建 Ledger schema，显式 Ledger 才安装和授予其能力。
 
-`migrate` 分别使用 `mdm_owner` 和 `da_owner` 安装各自数据；`initialize` / `recover-password` 使用 mdm_identity_maintenance；`initialize-authorization` 配置显式指定 `profile:"mdm"`，使用 mdm_access 初始化宿主唯一授权来源；`serve` 只使用对应运行角色。安装会检查产品业务接缝的权限，以及 Identity 的存储身份、结构和部署角色安全属性。Identity 业务授权由 PostgreSQL 在实际操作时核验；存储核验成功不证明主体共享、建账或维护操作已获授权。部署方须为实际登录授予对应操作所需的权限。
+`migrate` 分别使用 `mdm_owner` 和 `da_owner` 安装各自数据；`initialize` / `recover-password` 使用 mdm_identity_maintenance；`initialize-authorization` 配置显式指定 `profile:"mdm"`，使用 Access 配置的实际登录初始化宿主唯一授权来源；`serve` 只使用对应运行角色。安装会检查产品业务接缝的权限，以及 Identity 的存储身份、结构和部署角色安全属性。Identity 业务授权由 PostgreSQL 在实际操作时核验；存储核验成功不证明主体共享、建账或维护操作已获授权。部署方须为实际登录授予对应操作所需的权限。
 
 新安装输入含 `database`（`mdm_owner`）、`device_access_database`（`da_owner`）和 `installation`；installation 只固定 instance_id、target、lineage 和 audit_mode（plain 或 ledger，与运行配置 audit.mode 一致）。安装创建唯一保留管理租户及 epoch=1，不创建账户、密码或权限；重放只核稳定安装身份、保留管理租户绑定、完整当前 schema、产品运行权限及 Identity 存储准入条件，不比较租户全集，不改租户 epoch。安装按 audit mode 授予实际业务与 Identity 写角色权限，模式不能随重放改变。
 
@@ -289,7 +291,7 @@ create/update/delete 的 operation_id 共用一个全局命名空间。同一操
 
 账户初始化、授权初始化和 serve 在后续工作前，通过受限数据库能力核验安装身份、当前期望 epoch 和租户状态，并提交永久 used 标记。标记不改变元数据版本，后续初始化或启动失败也不会恢复可删除性。删除与首次使用共用安装锁；先删除则使用被拒绝，先声明使用则删除返回 InUse。运行角色仅有该固定函数 EXECUTE，不能直接更新租户表。
 
-账户初始化输入另含 tenant_id、expected_epoch、principal_id、login、password_file；授权初始化沿用 user.tenantId，并显式提供 `expectedEpoch` 和 `profile:"mdm"`，使用 `mdm_access` 初始化宿主唯一授权来源，DA 同样读取此来源。账户与授权初始化分别使用各自受限角色，从数据库核验登记及当前 epoch。日常账户与 IdP 管理使用受保护 HTTP 接口。
+账户初始化输入另含 tenant_id、expected_epoch、principal_id、login、password_file；授权初始化沿用 user.tenantId，并显式提供 `expectedEpoch` 和 `profile:"mdm"`，使用 Access 配置的实际登录初始化宿主唯一授权来源，DA 同样读取此来源。账户与授权初始化分别使用各自受限角色，从数据库核验登记及当前 epoch。日常账户与 IdP 管理使用受保护 HTTP 接口。
 
 通过 `tenant-list` 找到 `management=true` 的唯一管理租户。部署方沿用现有 `initialize` 配置，把 tenant_id 填为该 ID、expected_epoch 填 1，显式创建初始账户；随后用同一账户执行 `initialize-authorization`，其 user.tenantId 也填该 ID。初始规则授予租户 CRUD、创建租户管理员、账户管理与授权读写，不授予设备业务权限。
 

@@ -12,7 +12,9 @@ make ci-plan CI_BASE=origin/develop
 
 `make ci` 运行当前影响范围的快速检查并编译/发现测试，不启动真实依赖。`make t2 MODULE=affected` 按直接输入执行已登记的 owner 证明，`MODULE=all` 执行全部活跃登记，`MODULE=foundation.tenants`、`MODULE=task_trust` 等选择专项。`make ci-full` 在同一构建租约中组合快速检查与活跃 T2。入口直接检查当前工作区，无需预先提交源码。
 
-当前证明由 `hack/t2_registry.py` 登记载体、直接输入和资源需求，Rust 函数由 nextest 实际发现。每例在 owner 内建立最小合法前态，测试之间没有运行顺序或输出依赖。普通授权/租户/Task Trust 案例共享兼容的可写库，以独立主体和租户隔离；权限故障、空库恢复和宿主连接观察使用专属库。执行复用现有 Compose PG/TLS、生产角色及迁移，不调用完整产品初始化。Task Trust 的签名证明复用环境级真实 CA/CRL，并验证材料有效期；案例只签发所需隔离设备证书。环境位于 `artifacts/dev-environment/foundation-t2`，`make dev ACTION=reset DEV_ARGS='--group foundation-t2'` 显式清理不兼容或不再需要的环境；准备失败不会自动换库重跑。
+当前证明由 `hack/t2_registry.py` 登记载体、直接输入和资源需求，Rust 函数由 nextest 实际发现。每例在 owner 内建立最小合法前态，测试之间没有运行顺序或输出依赖。普通授权/租户/Task Trust 案例共享兼容的可写库，以独立主体和租户隔离；权限故障、空库恢复和宿主连接观察使用专属库。执行复用现有 Compose PG/TLS、生产角色及迁移，不调用完整产品初始化。Task Trust 的签名证明复用环境级真实 CA/CRL，并验证材料有效期；案例只签发所需隔离设备证书。环境位于 `artifacts/dev-environment/foundation-t2`，`make dev ACTION=reset DEV_ARGS='--group foundation-t2'` 显式清理不兼容或不再需要的环境；包含 Inventory 混合负载的运行使用独立的 `foundation-capacity-t2` 组，其重置命令为 `make dev ACTION=reset DEV_ARGS='--group foundation-capacity-t2'`。
+
+Resource 的常规目录 T2 复用现有 50,000 行 keyset 夹具，检查子串语义、租户边界和前两页。`RSS_MDM_RESOURCE_INDEX_TRIAL=1 make t2 MODULE=directory.query` 额外遍历全部子串结果，并在可回滚事务中对照正式角色的执行计划、GIN 大小与写入 WAL。JUnit 分别记录 HTTP 和计划／写入对照耗时。
 
 发现、执行日志、JUnit、资源动作和当前源码状态写入 `artifacts/local-t2`，CI 组合执行写入其自有 `t2` 子目录。显式模块零发现、漏跑、业务失败和清理失败均阻断；合法 affected 空选择记录 `skipped/no-modules-selected`。共享环境按数据库实际代际、schema 清单、角色输入和有效 TLS 材料核对后复用，专属库在 finally 中清理。
 

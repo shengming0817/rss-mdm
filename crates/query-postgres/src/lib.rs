@@ -314,6 +314,37 @@ pub fn observe_rows(
     Ok(bytes)
 }
 
+/// Record hydration cell sizes only when the query observation is subscribed.
+pub fn observe_hydration(
+    stage: &'static str,
+    rows: &[sqlx::postgres::PgRow],
+) -> std::result::Result<(), sqlx::Error> {
+    if tracing::enabled!(target:"rss_mdm.query_read",tracing::Level::DEBUG) {
+        observe_rows(stage, rows)?;
+    }
+    Ok(())
+}
+
+/// Measure the UTF-8 JSON input to a residual predicate only when its observation is consumed.
+pub fn observe_json_batch(stage: &'static str, rows: &[Value]) {
+    if tracing::enabled!(target: "rss_mdm.query_read", tracing::Level::DEBUG) {
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0 += data.len();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        serde_json::to_writer(&mut count, rows)
+            .expect("JSON values write to an infallible counter");
+        tracing::debug!(target:"rss_mdm.query_read",stage,rows=rows.len(),payload_bytes=count.0,"residual predicate JSON input");
+    }
+}
+
 /// Record a provider's narrow work/input measurement, without values or identities.
 /// Owners choose independent limits and translate rejection to their capacity error.
 pub fn within_budget(

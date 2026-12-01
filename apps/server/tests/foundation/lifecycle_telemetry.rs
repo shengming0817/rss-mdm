@@ -268,7 +268,7 @@ pub(super) async fn exercise(
     unavailable["backend"]["writer"]["password_file"] = json!(bad);
     let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":unavailable}});
     ensure!(
-        configure::run(serde_json::from_value(request)?)
+        Box::pin(configure::run(serde_json::from_value(request)?))
             .await
             .is_err(),
         "physical credentials must qualify before acceptance"
@@ -284,7 +284,7 @@ pub(super) async fn exercise(
         let mut wrong = resources[1]["configuration"].clone();
         wrong["backend"]["prepare"][field] = json!(invalid);
         let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":wrong}});
-        let error = configure::run(serde_json::from_value(request)?)
+        let error = Box::pin(configure::run(serde_json::from_value(request)?))
             .await
             .err()
             .context("invalid prepare capacity accepted")?;
@@ -303,7 +303,7 @@ pub(super) async fn exercise(
         .chain(resources.iter().map(|r| &r["configuration"]))
     {
         let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":settings}});
-        let receipt = configure::run(serde_json::from_value(request)?).await?;
+        let receipt = Box::pin(configure::run(serde_json::from_value(request)?)).await?;
         ensure!(receipt.deployment_required);
         runtime = maintenance::desired(root, first.host_id)?;
     }
@@ -720,7 +720,7 @@ pub(super) async fn exercise(
         .await
         .context("install dedicated Timescale")?;
     let config_request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,"expected_revision":runtime["runtime_binding"]["revision"],"change":{"kind":"telemetry","settings":dedicated["configuration"]}});
-    configure::run(serde_json::from_value(config_request)?)
+    Box::pin(configure::run(serde_json::from_value(config_request)?))
         .await
         .context("configure dedicated host resource")?;
     runtime = maintenance::desired(root, first.host_id)?;

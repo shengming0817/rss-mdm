@@ -1,4 +1,4 @@
-SELECT current_user IN('mdm_identity_runtime','da_identity_runtime') AND session_user=current_user
+SELECT session_user=current_user
 AND NOT EXISTS(SELECT FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))
 AND NOT pg_has_role(current_user,'da_owner','MEMBER')
 AND has_schema_privilege(current_user,'rss_da','USAGE')

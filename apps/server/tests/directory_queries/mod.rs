@@ -7,6 +7,7 @@ mod materials;
 mod metadata;
 mod owners;
 mod seed;
+mod substring;
 use crate::authority_t2_support::Context;
 use anyhow::{Context as _, Result};
 use rss_mdm_authorization_service::{self as access, Permission as P};
@@ -475,6 +476,7 @@ async fn public_business_fields_reach_objects_beyond_the_first_page() -> Result<
         assert_eq!(status,200,"{body}");
         assert_eq!(body["items"],json!([]));
         seed::collection_semantics(&c).await?;
+        substring::exercise(&c, &peer, &http).await?;
         seed::execution_plans(&c).await?;
         assert_eq!(http.selected("/resources", "kind==software;presentation.name=icontains=éclair").await?["id"], fixtures.resource);
         let (_, first) = http.get("/resources", &[("filter","presentation.category==Tools"),("limit","1")]).await?;
