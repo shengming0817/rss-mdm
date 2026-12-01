@@ -362,6 +362,13 @@ pub async fn verify_standalone_access(
 ) -> Result<(), sqlx::Error> {
     rss_mdm_install_support::verify_manifest(c, DA, &standalone_units(ledger)).await?;
     verify_standalone_catalog(c).await?;
+    let can_use: bool = sqlx::query_scalar("SELECT has_function_privilege(current_user,'identity_authority.share_subject(uuid)','EXECUTE') AND has_table_privilege(current_user,'rss_da.report_history','INSERT')")
+        .fetch_one(&mut *c).await?;
+    if !can_use {
+        return Err(sqlx::Error::Protocol(
+            "DA report intake or subject permissions missing".into(),
+        ));
+    }
     let contracts = standalone_access_contracts(ledger);
     if !rss_mdm_install_support::access_admission::verify(c, "da_access", &contracts).await? {
         return Err(sqlx::Error::Protocol(

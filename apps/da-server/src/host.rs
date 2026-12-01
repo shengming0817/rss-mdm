@@ -301,6 +301,24 @@ pub async fn assemble(
             .map_err(|_| Error::AdmissionAt("Identity Audit"))?,
     );
 
+    // Asset reads run in the Identity session transaction.
+    {
+        use sqlx::Connection;
+        let mut identity = sqlx::PgConnection::connect_with(&config.identity_database.options()?)
+            .await
+            .map_err(|_| Error::AdmissionAt("Identity login"))?;
+        let admitted: bool = sqlx::query_scalar("SELECT has_table_privilege(current_user,'rss_da.inventory_assets','SELECT') AND has_table_privilege(current_user,'identity_authority.sessions','INSERT')")
+            .fetch_one(&mut identity).await.map_err(|_| Error::AdmissionAt("Identity runtime permissions"))?;
+        if !admitted {
+            return Err(Error::AdmissionAt("Identity runtime permissions"));
+        }
+        if config.platform_sso.is_some() {
+            rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut identity)
+                .await
+                .map_err(|_| Error::AdmissionAt("Platform SSO permissions"))?;
+        }
+        identity.close().await.map_err(|_| Error::Storage)?;
+    }
     let platform = da::Runtime::prepare(&config.browser.origin);
 
     let mut clients: BTreeMap<
