@@ -220,6 +220,12 @@ async fn fair_drain_and_idle() -> Result<()> {
         .filter_map(|r| r["started_us"].as_u64())
         .collect();
     ensure!(healthy_attempts.len() == healthy.len());
+    ensure!(
+        healthy_attempts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] < 5_000_000),
+        "observed an idle interval between eligible healthy heads: {healthy_attempts:?}"
+    );
     let advancing = initial
         .iter()
         .filter(|r| r["tenant"] == tenant && r["acked"] == 1)
@@ -357,6 +363,78 @@ async fn fair_drain_and_idle() -> Result<()> {
     ensure!(ordered);
     h.close().await
 }
+#[tokio::test]
+#[ignore = "T2: a blocked expiry hint leaves two independently eligible stream heads the shared byte allowance"]
+async fn hint_timeout_keeps_the_shared_byte_budget() -> Result<()> {
+    let h = Harness::open_in("inventory_capacity").await?;
+    let (trace, _subscriber) = capture()?;
+    let tenant = h.c.tenant.to_string();
+    let first = dataset_report(&h, true, "budget-a", value()).await?.0;
+    let second = dataset_report(&h, false, "budget-b", value()).await?.0;
+    super::super::retirement::native(&h, None).await?;
+    let name = format!("hint_{}", first.simple());
+    let gate = i64::from_be_bytes(first.as_bytes()[..8].try_into()?);
+    let mut hold = h.c.operator.begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock($1)")
+        .bind(gate)
+        .fetch_one(&mut *hold)
+        .await?;
+    // Delay only this tenant's metadata SELECT. Source admission and exact ACK keep their normal roles.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION public.{name}() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN
+        IF strpos(current_query(), 'min(deadline)') > 0 THEN PERFORM pg_advisory_xact_lock({gate}::bigint); END IF; RETURN true; END $$;
+        CREATE POLICY {name} ON mdm_access.collection_runs AS RESTRICTIVE FOR SELECT TO mdm_access USING (tenant_id <> '{tenant}'::uuid OR public.{name}())")))
+        .execute(&h.c.operator).await?;
+    let mut policy = h.a.resources.config.inventory_runtime.clone();
+    let sizes = [charge(&h, first).await?, charge(&h, second).await?];
+    let bytes = sizes[0].max(sizes[1]);
+    ensure!(sizes[0] + sizes[1] > bytes);
+    policy.delivery_bytes = bytes as u64;
+    policy.delivery_batch = 2;
+    policy.pass_seconds = 2;
+    let (stack, _) = worker(&h, &policy, h.c.database.inventory()).await?;
+    crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, pid, "min(deadline)")
+        .await?;
+    drained(&h, &[first, second]).await?;
+    let rows = frames(&trace)?;
+    let events: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            r["tenant"] == tenant
+                && (r["acked"].is_number()
+                    || r["deferred_report"].is_string()
+                    || r["outcome"] == "Acknowledged")
+        })
+        .collect();
+    let at = events
+        .iter()
+        .position(|r| r["deferred_report"].is_string())
+        .context("second eligible stream must exhaust the shared byte allowance")?;
+    ensure!(at > 0 && at + 3 < events.len());
+    ensure!(
+        events[at]["admitted_bytes"].as_i64().unwrap()
+            + events[at]["next_charge"].as_i64().unwrap()
+            > bytes
+    );
+    ensure!(events[at - 1]["outcome"] == "Acknowledged" && events[at + 1]["acked"] == 1);
+    ensure!(
+        events[at + 2]["report"] == events[at]["deferred_report"]
+            && events[at + 2]["outcome"] == "Acknowledged"
+            && events[at + 3]["acked"] == 1
+    );
+    ensure!(
+        events[at + 2]["at_us"].as_u64().unwrap() - events[at - 1]["at_us"].as_u64().unwrap()
+            < 5_000_000
+    );
+    hold.rollback().await?;
+    ensure!(stack.shutdown().join().await?.is_clean());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP POLICY {name} ON mdm_access.collection_runs; DROP FUNCTION public.{name}()"
+    )))
+    .execute(&h.c.operator)
+    .await?;
+    h.close().await
+}
+
 pub(super) async fn drop_commit_reply(
     listener: TcpListener,
     db: crate::config::Database,
