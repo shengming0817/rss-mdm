@@ -342,7 +342,7 @@ impl AssetPage<'_> {
                     .await??;
                 match step {
                     std::ops::ControlFlow::Break(delta) => {
-                        return Ok(evaluation::EvaluationStep::Pending(delta));
+                        return Ok(evaluation::EvaluationStep::Pending(Box::new(delta)));
                     }
                     std::ops::ControlFlow::Continue(complete) => complete,
                 }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// One bounded evaluation step. The task owner persists progress or results in its transaction.
 pub enum EvaluationStep {
-    Pending(EvaluationDelta),
+    Pending(Box<EvaluationDelta>),
     Ready(super::filter::FactPage),
 }
 
