@@ -22,7 +22,7 @@ pub async fn retire_in(
     sqlx::query("UPDATE rss_da.agent_delivery SET enabled=false,revision=revision+1 WHERE tenant_id=$1::uuid AND agent_device=$2 AND enabled").bind(tenant).bind(device.into_uuid()).execute(&mut *c).await?;
     let mut after = Uuid::nil();
     loop {
-        let rows = sqlx::query("SELECT id, state AS state FROM rss_da.access_runs AS a WHERE tenant_id = CAST($1 AS uuid) AND device = $2 AND id > $3 AND (state ->> 'execution' IN ('not_started', 'running', 'waiting_reboot', 'unknown') AND state ->> 'cancellation' = 'none') AND EXISTS (SELECT 1 FROM mdm_access.devices AS r WHERE (r.tenant_id, r.id) = (a.tenant_id, a.device) AND (r.state <> 'active' OR (EXISTS (SELECT 1 FROM mdm_access.devices AS d WHERE (d.tenant_id, d.id) = (r.tenant_id, r.id) AND d.retirement IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM mdm_devices.retirement_work AS w WHERE (w.tenant_id, w.execution) = (a.tenant_id, a.id))))) ORDER BY id LIMIT 64").bind(tenant).bind(device.into_uuid()).bind(after).fetch_all(&mut *c).await?;
+        let rows = sqlx::query("SELECT id, state AS state FROM rss_da.access_runs AS a WHERE a.da_target IS NULL AND tenant_id = CAST($1 AS uuid) AND device = $2 AND id > $3 AND (state ->> 'execution' IN ('not_started', 'running', 'waiting_reboot', 'unknown') AND state ->> 'cancellation' = 'none') AND EXISTS (SELECT 1 FROM mdm_access.devices AS r WHERE (r.tenant_id, r.id) = (a.tenant_id, a.device) AND (r.state <> 'active' OR (EXISTS (SELECT 1 FROM mdm_access.devices AS d WHERE (d.tenant_id, d.id) = (r.tenant_id, r.id) AND d.retirement IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM mdm_devices.retirement_work AS w WHERE (w.tenant_id, w.execution) = (a.tenant_id, a.id))))) ORDER BY id LIMIT 64").bind(tenant).bind(device.into_uuid()).bind(after).fetch_all(&mut *c).await?;
         let count = rows.len();
         for row in rows {
             let id: Uuid = row.try_get("id")?;
@@ -76,7 +76,7 @@ pub async fn progress_on(
     tenant: &str,
     devices: &[rss_mdm_agent_wire::DeviceId],
 ) -> Result<(bool, Option<Uuid>)> {
-    let row: (bool, Option<Uuid>) = sqlx::query_as("SELECT count(*) > 0, ((array_agg(t.id ORDER BY t.id) FILTER (WHERE t.state ->> 'execution' = 'unknown')))[1] FROM rss_da.access_runs AS t WHERE t.tenant_id = CAST($1 AS uuid) AND t.device = ANY($2) AND t.state ->> 'execution' IN ('running', 'waiting_reboot', 'unknown')")
+    let row: (bool, Option<Uuid>) = sqlx::query_as("SELECT count(*) > 0, ((array_agg(t.id ORDER BY t.id) FILTER (WHERE t.state ->> 'execution' = 'unknown')))[1] FROM rss_da.access_runs AS t WHERE t.da_target IS NULL AND t.tenant_id = CAST($1 AS uuid) AND t.device = ANY($2) AND t.state ->> 'execution' IN ('running', 'waiting_reboot', 'unknown')")
         .bind(tenant).bind(devices.iter().map(|id| id.into_uuid()).collect::<Vec<_>>()).fetch_one(c).await?;
     Ok(row)
 }

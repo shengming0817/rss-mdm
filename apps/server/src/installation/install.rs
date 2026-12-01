@@ -796,6 +796,7 @@ async fn initialize_platform(
     )
     .await
     .map_err(|_| Error::Storage)?;
+    verify_da_deployment(input, journal).await?;
     if saved.receipt.stage == Stage::Prepared {
         saved.receipt.stage = Stage::Database;
         journal.save("installation.json", saved)?;
@@ -830,6 +831,58 @@ async fn initialize_platform(
         journal.save("installation.json", saved)?;
     }
     rss_request_context::TenantId::parse(&management).map_err(invalid)
+}
+
+/// Inspect the installed grants using the same ordinary logins as the configured consumers.
+async fn verify_da_deployment(input: &Input, journal: &Journal) -> Result<()> {
+    use rss_mdm_install_support::StorageProfile;
+
+    let storage = |error: sqlx::Error| {
+        tracing::error!(%error, "DA deployment database verification failed");
+        Error::Storage
+    };
+    let connect = |user: &str| input.database(user)?.options().map_err(invalid);
+    let mut da = sqlx::PgConnection::connect_with(&connect("da_access")?)
+        .await
+        .map_err(storage)?;
+    crate::migration::device_access::verify_access(&mut da, &input.audit(journal)?)
+        .await
+        .map_err(storage)?;
+    da.close().await.map_err(storage)?;
+
+    let mut identity = sqlx::PgConnection::connect_with(&connect(&input.database.identity.user)?)
+        .await
+        .map_err(storage)?;
+    rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut identity)
+        .await
+        .map_err(storage)?;
+    identity.close().await.map_err(storage)?;
+
+    let mut command = sqlx::PgConnection::connect_with(&connect(&input.database.command.user)?)
+        .await
+        .map_err(storage)?;
+    rss_mdm_device_access_postgres::device_access::execution::verify_storage(&mut command)
+        .await
+        .map_err(storage)?;
+    for profile in [StorageProfile::Mdm, StorageProfile::Da] {
+        rss_mdm_recovery_credentials::verify_agent_authority(profile, &mut command)
+            .await
+            .map_err(storage)?;
+    }
+    command.close().await.map_err(storage)?;
+
+    let mut reader = sqlx::PgConnection::connect_with(&connect(&input.database.access.user)?)
+        .await
+        .map_err(storage)?;
+    let admitted: bool = sqlx::query_scalar(rss_mdm_timeline_service::ACCESS_ADMISSION_SQL)
+        .fetch_one(&mut reader)
+        .await
+        .map_err(storage)?;
+    reader.close().await.map_err(storage)?;
+    if !admitted {
+        return Err(Error::Storage);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -219,7 +219,7 @@ impl Plan {
 
 pub async fn load(tx: &mut PgTransaction<'_>, delivery: Uuid) -> Result<Plan> {
     let tenant = tx.tenant_id().to_string();
-    let value:serde_json::Value=tx.with_connection(move|c|Box::pin(async move{sqlx::query_scalar("SELECT access_binding FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2").bind(tenant).bind(delivery).fetch_one(c).await})).await?;
+    let value:serde_json::Value=tx.with_connection(move|c|Box::pin(async move{sqlx::query_scalar("SELECT access_binding FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=$2").bind(tenant).bind(delivery).fetch_one(c).await})).await?;
     let binding: access::Binding = stored(serde_json::from_value(value))?;
     stored(binding.validate())?;
     Ok(Plan {
@@ -434,7 +434,7 @@ pub(crate) async fn reconcile_in(
         };
         let t = tenant;
         let outstanding:bool=tx.with_connection(move|c|Box::pin(async move{
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rss_da.access_runs WHERE tenant_id=$1 AND access_binding->>'id'=$2 AND state->>'execution' IN ('running','unknown','waiting_reboot'))").bind(t).bind(id.to_string()).fetch_one(c).await
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1 AND access_binding->>'id'=$2 AND state->>'execution' IN ('running','unknown','waiting_reboot'))").bind(t).bind(id.to_string()).fetch_one(c).await
         })).await?;
         if outstanding {
             match current_binding_run_in(tx, &binding).await? {
@@ -447,7 +447,7 @@ pub(crate) async fn reconcile_in(
         // Started and uncertain attempts remain the authoritative recovery coordinate.
         let revision = binding.revision;
         let renewal: Option<i64> = tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar("SELECT CASE WHEN count(*)=count(*) FILTER(WHERE deadline<=$4 AND state->>'execution'='not_started' AND state->>'startedAt' IS NULL) THEN count(*) ELSE NULL END FROM rss_da.access_runs WHERE tenant_id=$1 AND access_binding->>'id'=$2 AND (access_binding->>'revision')::bigint=$3")
+            sqlx::query_scalar("SELECT CASE WHEN count(*)=count(*) FILTER(WHERE deadline<=$4 AND state->>'execution'='not_started' AND state->>'startedAt' IS NULL) THEN count(*) ELSE NULL END FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1 AND access_binding->>'id'=$2 AND (access_binding->>'revision')::bigint=$3")
                 .bind(tenant).bind(id.to_string()).bind(revision).bind(now).fetch_one(c).await
         })).await?;
         let Some(renewal) = renewal else {
@@ -495,7 +495,7 @@ async fn current_binding_run_in(
 ) -> Result<Option<Uuid>> {
     let tenant = tx.tenant_id().to_string();
     let binding = binding.clone();
-    Ok(tx.with_connection(move|c|Box::pin(async move{sqlx::query_scalar("SELECT id FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND access_binding->>'id'=$2 AND (access_binding->>'revision')::bigint=$3 AND policy_version=$4 ORDER BY created_at DESC,id DESC LIMIT 1").bind(tenant).bind(binding.id.to_string()).bind(binding.revision).bind(binding.policy_version).fetch_optional(c).await})).await?)
+    Ok(tx.with_connection(move|c|Box::pin(async move{sqlx::query_scalar("SELECT id FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND access_binding->>'id'=$2 AND (access_binding->>'revision')::bigint=$3 AND policy_version=$4 ORDER BY created_at DESC,id DESC LIMIT 1").bind(tenant).bind(binding.id.to_string()).bind(binding.revision).bind(binding.policy_version).fetch_optional(c).await})).await?)
 }
 
 pub(crate) async fn finish_in(

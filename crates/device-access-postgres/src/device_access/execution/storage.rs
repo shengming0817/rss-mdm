@@ -38,8 +38,8 @@ pub async fn read_run(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<Run> {
 async fn run_in(tx: &mut PgTransaction<'_>, id: Uuid, lock: bool) -> Result<Run> {
     let tenant = tx.tenant_id().to_string();
     let row=tx.with_connection(move|c|Box::pin(async move {
-        if lock { sqlx::query("SELECT id FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2 FOR UPDATE").bind(&tenant).bind(id).fetch_optional(&mut *c).await?; }
-        sqlx::query("SELECT * FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2").bind(tenant).bind(id).fetch_optional(c).await
+        if lock { sqlx::query("SELECT id FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=$2 FOR UPDATE").bind(&tenant).bind(id).fetch_optional(&mut *c).await?; }
+        sqlx::query("SELECT * FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=$2").bind(tenant).bind(id).fetch_optional(c).await
     })).await?.ok_or(Error::NotFound)?;
     Ok(Run {
         id,
@@ -75,7 +75,7 @@ pub async fn save_run(
         .transpose()
         .map_err(|_| Error::Invariant)?;
     let changed=tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("UPDATE rss_da.access_runs SET state=$3,result=$4 WHERE tenant_id=$1::uuid AND id=$2 AND (state IS DISTINCT FROM $3 OR result IS DISTINCT FROM $4)").bind(tenant).bind(id).bind(state).bind(result).execute(c).await
+        sqlx::query("UPDATE rss_da.access_runs SET state=$3,result=$4 WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=$2 AND (state IS DISTINCT FROM $3 OR result IS DISTINCT FROM $4)").bind(tenant).bind(id).bind(state).bind(result).execute(c).await
     })).await?;
     if changed.rows_affected() > 0 {
         wake::run_in(reconcile, tx, id).await?;
@@ -110,7 +110,7 @@ pub async fn owned_ids_on(
     tenant: rss_request_context::TenantId,
     ids: &[Uuid],
 ) -> std::result::Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=ANY($2)")
+    sqlx::query_scalar("SELECT id FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=ANY($2)")
         .bind(tenant.to_string())
         .bind(ids)
         .fetch_all(c)
@@ -122,7 +122,7 @@ pub async fn active_count_on(
     device: &rss_mdm_agent_wire::DeviceId,
     now: i64,
 ) -> std::result::Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND device=$2 AND state->>'execution' IN('not_started','running','unknown','waiting_reboot') AND (deadline>$3 OR state->>'startedAt' IS NOT NULL) AND state->>'cancellation'<>'confirmed'").bind(tenant.to_string()).bind(device.into_uuid()).bind(now).fetch_one(c).await
+    sqlx::query_scalar("SELECT count(*) FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND device=$2 AND state->>'execution' IN('not_started','running','unknown','waiting_reboot') AND (deadline>$3 OR state->>'startedAt' IS NOT NULL) AND state->>'cancellation'<>'confirmed'").bind(tenant.to_string()).bind(device.into_uuid()).bind(now).fetch_one(c).await
 }
 
 pub async fn lock_device(
@@ -138,7 +138,7 @@ pub async fn association_on(
     id: Uuid,
 ) -> std::result::Result<Option<(rss_mdm_agent_wire::DeviceId, Option<Uuid>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT device,NULL::uuid FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2",
+        "SELECT device,NULL::uuid FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=$2",
     )
     .bind(tenant)
     .bind(id)

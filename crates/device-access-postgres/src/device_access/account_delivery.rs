@@ -707,7 +707,7 @@ impl Run {
         mut state: RunState,
     ) -> Result<(), Error> {
         state.cancel();
-        sqlx::query("UPDATE rss_da.access_runs SET state=$3 WHERE tenant_id=$1 AND id=$2")
+        sqlx::query("UPDATE rss_da.access_runs SET state=$3 WHERE tenant_id=$1 AND id=$2 AND da_target IS NOT NULL")
             .bind(tenant)
             .bind(id)
             .bind(sqlx::types::Json(state))
@@ -788,7 +788,7 @@ impl Run {
                 .result(input.attempt_id, false)
                 .map_err(|_| Error::Conflict)?;
             // The device established absence. Keep earlier Unknown in immutable history only.
-            sqlx::query("UPDATE rss_da.access_runs SET result=NULL WHERE tenant_id=$1 AND id=$2")
+            sqlx::query("UPDATE rss_da.access_runs SET result=NULL WHERE tenant_id=$1 AND id=$2 AND da_target IS NOT NULL")
                 .bind(self.binding.tenant)
                 .bind(self.id)
                 .execute(&mut *c)
@@ -877,7 +877,7 @@ impl Run {
         } else if let Some((id, mut state)) = cleanup {
             if self.journal.uid_conflict {
                 state.execution = Execution::Failed;
-                sqlx::query("UPDATE rss_da.access_runs SET state=$3,da_journal=jsonb_set(da_journal-'awaiting_create','{cleanup_conflict}','true') WHERE tenant_id=$1 AND id=$2")
+                sqlx::query("UPDATE rss_da.access_runs SET state=$3,da_journal=jsonb_set(da_journal-'awaiting_create','{cleanup_conflict}','true') WHERE tenant_id=$1 AND id=$2 AND da_target IS NOT NULL")
                     .bind(b.tenant).bind(id).bind(sqlx::types::Json(state)).execute(&mut *c).await.map_err(db)?;
             } else if matches!(
                 result.effect,
@@ -886,7 +886,7 @@ impl Run {
                 Self::confirm_no_cleanup(c, b.tenant, id, state).await?;
             }
         }
-        sqlx::query("UPDATE rss_da.access_runs SET result=$3 WHERE tenant_id=$1 AND id=$2")
+        sqlx::query("UPDATE rss_da.access_runs SET result=$3 WHERE tenant_id=$1 AND id=$2 AND da_target IS NOT NULL")
             .bind(b.tenant)
             .bind(self.id)
             .bind(sqlx::types::Json(result))
@@ -1173,7 +1173,7 @@ impl Service {
                 let row=sqlx::query(
                     "SELECT r.id,r.state,r.result,live.revision>$4 AS superseded,COALESCE((r.da_journal->>'received')::boolean,false) AS issued
                      FROM rss_da.bindings live LEFT JOIN LATERAL (
-                         SELECT id,state,result,da_journal FROM rss_da.access_runs WHERE tenant_id=live.tenant_id AND binding_id=live.id
+                         SELECT id,state,result,da_journal FROM rss_da.access_runs WHERE da_target IS NOT NULL AND tenant_id=live.tenant_id AND binding_id=live.id
                          AND access_binding->>'operationId'=$3 AND (access_binding->>'revision')::bigint=$4 ORDER BY created_at DESC,id DESC LIMIT 1
                      ) r ON true WHERE live.tenant_id=$1 AND live.id=$2"
                 ).bind(b.tenant).bind(b.id).bind(id.to_string()).bind(b.revision)

@@ -88,8 +88,8 @@ impl Service {
                 .with_activity(&super::activity::run(&run,rss_mdm_audit_integration::activity::ActivityPhase::Dispatched))?;
             let tenant=tx.tenant_id().to_string();let id=id.to_string();let fingerprint=fingerprint.clone();
             let old=tx.with_connection(move|c|Box::pin(async move{
-                let old=sqlx::query_scalar::<_,bool>("SELECT gateway_accepted FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3 FOR UPDATE").bind(&tenant).bind(&id).bind(&fingerprint).fetch_optional(&mut *c).await?;
-                if old==Some(false){sqlx::query("UPDATE rss_da.access_runs SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2::uuid").bind(tenant).bind(id).execute(c).await?;}
+                let old=sqlx::query_scalar::<_,bool>("SELECT gateway_accepted FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3 FOR UPDATE").bind(&tenant).bind(&id).bind(&fingerprint).fetch_optional(&mut *c).await?;
+                if old==Some(false){sqlx::query("UPDATE rss_da.access_runs SET gateway_accepted=true WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=$2::uuid").bind(tenant).bind(id).execute(c).await?;}
                 Ok(old)
             })).await?.ok_or(Error::Unavailable)?;
             if old{audit.management_result(rss_mdm_audit_integration::ManagementResult::Replayed);}

@@ -61,7 +61,7 @@ pub(crate) async fn occurrence_available_in(
     let tenant = tx.tenant_id().to_string();
     let device = target.device;
     let occurrence = occurrence.to_owned();
-    let exists=tx.with_connection(move|c|Box::pin(async move{sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND policy_version=$2 AND device=$3 AND occurrence=$4)").bind(tenant).bind(version).bind(device.into_uuid()).bind(occurrence).fetch_one(c).await})).await?;
+    let exists=tx.with_connection(move|c|Box::pin(async move{sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND policy_version=$2 AND device=$3 AND occurrence=$4)").bind(tenant).bind(version).bind(device.into_uuid()).bind(occurrence).fetch_one(c).await})).await?;
     Ok(!exists
         && service
             .capacity

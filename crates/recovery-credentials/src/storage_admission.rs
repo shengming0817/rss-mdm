@@ -43,6 +43,14 @@ pub async fn verify_agent_authority(
     c: &mut sqlx::PgConnection,
 ) -> Result<(), sqlx::Error> {
     let sql = crate::storage_profile::sql(profile);
+    let valid: bool = sqlx::query_scalar(sql.task_admission)
+        .fetch_one(&mut *c)
+        .await?;
+    if !valid {
+        return Err(sqlx::Error::Protocol(
+            "credential task deployment grants".into(),
+        ));
+    }
     let body = crate::task_relations_sql(profile)
         .split_once(sql.agent_authority_header)
         .expect("owner function")

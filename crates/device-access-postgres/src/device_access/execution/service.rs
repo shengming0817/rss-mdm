@@ -31,32 +31,6 @@ impl Transactions {
         audit_store: Arc<rss_mdm_audit_integration::AuditStore>,
         materials: Arc<Materials>,
     ) -> std::result::Result<Self, Error> {
-        runtime
-            .local_tx(probe, transaction::deadline(), |tx| {
-                Box::pin(async move {
-                    tx.with_connection(|c| {
-                        Box::pin(async move {
-                            let valid: bool = sqlx::query_scalar(include_str!("admission.sql"))
-                                .fetch_one(c)
-                                .await?;
-                            if !valid {
-                                return Err(sqlx::Error::Protocol("task owner admission".into()));
-                            }
-                            Ok(())
-                        })
-                    })
-                    .await
-                })
-            })
-            .await
-            .fold(
-                |_| Ok(()),
-                |_| Err(Error::Unavailable),
-                |_| Err(Error::Unavailable),
-                |_| Err(Error::RollbackFailed),
-                |_| Err(Error::CommitUnknown),
-                |_| Err(Error::Unavailable),
-            )?;
         let reconcile_messaging = Box::pin(rss_reconcile_postgres::PgMessagingStore::new(
             runtime.clone(),
             probe,

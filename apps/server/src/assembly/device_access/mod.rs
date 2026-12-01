@@ -99,14 +99,6 @@ pub(crate) async fn open(
         )
         .await?,
     );
-    let mut c = pool.acquire().await.map_err(crate::database::db)?;
-    super::super::migration::device_access::verify_runtime(&mut c)
-        .await
-        .map_err(crate::database::db)?;
-    crate::migration::device_access::verify_access(&mut c, &config.audit)
-        .await
-        .map_err(crate::database::db)?;
-    drop(c);
     let evidence = Arc::new(
         rss_mdm_device_access_postgres::evidence::Authorities::new(
             d.deployment_authorities
@@ -241,25 +233,12 @@ pub(crate) async fn open(
     })
 }
 /// Product composition retains platform-session rechecks even when enrollment is disabled.
-pub(crate) async fn identity_platform(
+pub(crate) fn identity_platform(
     config: &crate::config::Config,
-) -> Result<Arc<rss_mdm_device_access_postgres::platform_sso::bridge::Verifier>, Error> {
-    use sqlx::Connection;
-    let invalid = || Error::Configuration(ConfigIssue::DeviceAccess);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let mut connection = sqlx::PgConnection::connect_with(&config.identity.database.options()?)
-            .await
-            .map_err(|_| invalid())?;
-        let result =
-            rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut connection).await;
-        connection.close().await.map_err(|_| invalid())?;
-        result.map_err(|_| invalid())
-    })
-    .await
-    .map_err(|_| invalid())??;
-    Ok(Arc::new(
+) -> Arc<rss_mdm_device_access_postgres::platform_sso::bridge::Verifier> {
+    Arc::new(
         rss_mdm_device_access_postgres::platform_sso::bridge::Verifier::new(&config.product_origin),
-    ))
+    )
 }
 
 pub(crate) fn browser(

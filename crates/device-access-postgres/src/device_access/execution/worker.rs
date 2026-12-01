@@ -434,7 +434,7 @@ async fn pending_in(
         .and_then(|s| Uuid::parse_str(s).ok())
     {
         return Ok(tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rss_da.access_runs t WHERE tenant_id=$1::uuid AND id=$2 AND (state->>'execution' IN('not_started','running') AND state->>'cancellation'<>'confirmed'))")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rss_da.access_runs t WHERE t.da_target IS NULL AND tenant_id=$1::uuid AND id=$2 AND (state->>'execution' IN('not_started','running') AND state->>'cancellation'<>'confirmed'))")
                 .bind(tenant).bind(id).fetch_one(c).await
         })).await?);
     }
@@ -540,6 +540,6 @@ impl Worker {
             .as_str()
             .strip_prefix("access.")
             .and_then(|id| Uuid::parse_str(id).ok());
-        rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
+        rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM rss_da.access_runs WHERE da_target IS NULL AND tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
     }
 }

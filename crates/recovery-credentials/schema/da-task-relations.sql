@@ -1,5 +1,5 @@
 BEGIN;
-ALTER TABLE rss_da.credential_runs ADD COLUMN da_execution jsonb, ADD COLUMN da_received_at bigint, ADD COLUMN da_permit_until bigint NOT NULL DEFAULT 0, ADD COLUMN da_escrow_digest bytea CHECK(octet_length(da_escrow_digest)=32);
+ALTER TABLE rss_da.credential_runs ADD COLUMN da_received_at bigint, ADD COLUMN da_permit_until bigint NOT NULL DEFAULT 0, ADD COLUMN da_escrow_digest bytea CHECK(octet_length(da_escrow_digest)=32);
 CREATE UNIQUE INDEX credential_da_unfinished ON rss_da.credential_runs(tenant_id,device)
  WHERE da_execution IS NOT NULL AND state IN ('"accepted"'::jsonb,'"pending_application"'::jsonb);
 ALTER POLICY tenant ON rss_da.credential_runs TO da_owner;
@@ -28,7 +28,7 @@ CREATE FUNCTION rss_da.credential_save_retired_run(p_device uuid,p_run uuid,p_pr
  WITH changed AS (
  UPDATE rss_da.credential_runs a SET state=p_state
  WHERE a.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid
- AND a.device=p_device AND a.id=p_run AND a.state=p_previous
+ AND a.da_execution IS NULL AND a.device=p_device AND a.id=p_run AND a.state=p_previous
  AND a.state->>'execution' IN ('not_started','running','waiting_reboot','unknown')
  AND a.state->>'cancellation'='none'
  AND p_state=jsonb_set(p_previous,'{cancellation}',to_jsonb(CASE WHEN p_previous->>'execution'='not_started' THEN 'confirmed'::text ELSE 'requested'::text END))

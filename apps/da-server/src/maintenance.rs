@@ -112,6 +112,32 @@ Ok(())
         _ => Err(Error::Lifecycle),
     }
 }
+/// Asset reads and optional Platform SSO run in the Identity session transaction.
+pub(crate) async fn identity_admission(config: &Config) -> Result<()> {
+    use sqlx::Connection;
+    let mut identity = sqlx::PgConnection::connect_with(&config.identity_database.options()?)
+        .await
+        .map_err(|_| Error::AdmissionAt("Identity login"))?;
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT has_schema_privilege(current_user,'rss_da','USAGE')
+            AND has_table_privilege(current_user,'identity_authority.sessions','INSERT')
+            AND has_table_privilege(current_user,assets,'SELECT')
+            AND (current_user::text=$1 OR (
+                NOT has_any_column_privilege(current_user,assets,'INSERT,UPDATE,REFERENCES')
+                AND NOT has_table_privilege(current_user,assets,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')))
+         FROM (SELECT 'rss_da.inventory_assets'::regclass AS assets) a")
+        .bind(&config.inventory_database.user)
+        .fetch_one(&mut identity).await.map_err(|_| Error::AdmissionAt("Identity runtime permissions"))?;
+    if !admitted {
+        return Err(Error::AdmissionAt("Identity runtime permissions"));
+    }
+    if config.platform_sso.is_some() {
+        rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut identity)
+            .await
+            .map_err(|_| Error::AdmissionAt("Platform SSO permissions"))?;
+    }
+    identity.close().await.map_err(|_| Error::Storage)
+}
 /// Assemble without binding network listeners;
 // teardown uses the same resource owner as serving.
 pub async fn diagnose(config: Config) -> Result<()> {
@@ -132,6 +158,22 @@ pub async fn diagnose(config: Config) -> Result<()> {
                         compiled.identity.startup,
                     )
                     .map_err(|_| Error::Configuration)?;
+                    tokio::time::timeout_at(cutoff.instant().into(), async {
+                        use sqlx::Connection;
+                        let mut c = sqlx::PgConnection::connect_with(&config.database.options()?)
+                            .await
+                            .map_err(|_| Error::Storage)?;
+                        rss_mdm_device_access_runtime::installation::verify_standalone_access(
+                            &mut c,
+                            config.audit.ledger(),
+                        )
+                        .await
+                        .map_err(|_| Error::AdmissionAt("deployed Access permissions"))?;
+                        c.close().await.map_err(|_| Error::Storage)?;
+                        identity_admission(&config).await
+                    })
+                    .await
+                    .map_err(|_| Error::Lifecycle)??;
                     tokio::time::timeout_at(
                         cutoff.instant().into(),
                         host::assemble(&config, &compiled, cutoff, |r| startup.stage_resource(r)),
