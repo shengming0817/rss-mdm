@@ -2,6 +2,37 @@
 use super::*;
 use std::collections::BTreeSet;
 impl Compliance {
+    /// The captured build's input cut, before later equivalent heads are considered at publication.
+    pub(super) async fn dirty_group_inputs(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        groups: &[GroupInput],
+    ) -> Result<BTreeSet<Uuid>> {
+        let cuts: Vec<_> = groups
+            .iter()
+            .filter_map(|g| {
+                g.asset_cut
+                    .as_ref()
+                    .map(|cut| serde_json::json!({"id":g.id, "cut":cut.to_json()}))
+            })
+            .collect();
+        if cuts.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let tenant = tx.tenant_id().to_string();
+        let dirty: Vec<Uuid> = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar(include_str!("capture-dirty.sql"))
+                        .bind(tenant)
+                        .bind(Value::Array(cuts))
+                        .fetch_all(c)
+                        .await
+                })
+            })
+            .await?;
+        Ok(dirty.into_iter().collect())
+    }
     pub(crate) async fn inputs_current(
         &self,
         tx: &mut PgTransaction<'_>,

@@ -1,6 +1,8 @@
 //! Compliance persistence. Every operation borrows the host tenant transaction.
 //! No worker, transaction settlement or audit producer lives here.
 pub mod directory;
+mod results;
+pub use results::{RESULT_PAGE_SIZE, ResultPage};
 pub mod tasks;
 use rss_mdm_compliance::{Assessment, Definition};
 use rss_request_context::TenantId;
@@ -172,30 +174,6 @@ pub async fn publish(
     tenant(c, t).await?;
     Ok(sqlx::query("UPDATE mdm_compliance.rules SET current_run=$4::uuid WHERE tenant_id=$1::uuid AND id=$2::uuid AND revision=$3 AND desired=$4::uuid AND enabled")
  .bind(t.to_string()).bind(id.to_string()).bind(revision).bind(task.to_string()).execute(c).await?.rows_affected()==1)
-}
-/// Append immutable per-device evidence. Host job progress is committed atomically.
-pub async fn result<F: Serialize>(
-    c: &mut PgConnection,
-    t: TenantId,
-    task: Uuid,
-    device: &rss_mdm_agent_wire::DeviceId,
-    document: &Assessment<F>,
-) -> Result<()> {
-    tenant(c, t).await?;
-    document.validate().map_err(|_| corrupt())?;
-    sqlx::query(
-        "INSERT INTO mdm_compliance.results(tenant_id,task,rule_id,rule_revision,device,evaluated_at,document) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7::jsonb)",
-    )
-    .bind(t.to_string())
-    .bind(task.to_string())
-    .bind(document.rule_id.to_string())
-    .bind(document.rule_version)
-    .bind(device.into_uuid())
-    .bind(document.evaluated_at)
-    .bind(serde_json::to_string(document).map_err(|_| corrupt())?)
-    .execute(c)
-    .await?;
-    Ok(())
 }
 /// Read one result from a specific immutable run.
 pub async fn result_at<F: DeserializeOwned>(

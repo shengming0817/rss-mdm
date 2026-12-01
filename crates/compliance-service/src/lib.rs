@@ -80,6 +80,10 @@ impl Compliance {
     }
     async fn lock_rule(&self, tx: &mut PgTransaction<'_>, id: Uuid) -> Result<()> {
         let key = format!("{}:compliance:{id}", tx.tenant_id());
+        Self::lock_key(tx, key).await
+    }
+
+    async fn lock_key(tx: &mut PgTransaction<'_>, key: String) -> Result<()> {
         tx.with_connection(move |c| {
             Box::pin(async move {
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,3032))")
@@ -318,16 +322,7 @@ impl Compliance {
         rss_mdm_inventory_service::collection::resource_authoring::fence_in(tx).await?;
         if request.expected_revision == 0 {
             let key = format!("{}:compliance-catalog", tx.tenant_id());
-            tx.with_connection(move |c| {
-                Box::pin(async move {
-                    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,3032))")
-                        .bind(key)
-                        .execute(c)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .await?;
+            Self::lock_key(tx, key).await?;
         }
         self.lock_rule(tx, id).await?;
         let t = tx.tenant_id();
@@ -372,13 +367,6 @@ impl Compliance {
             }
         }
         let groups = request.input.groups();
-        for id in &groups {
-            let g = checked_input(rss_mdm_group::GroupId::parse(&id.to_string()))?;
-            let group = checked(self.groups.lock_reference_target_in(tx, g).await?)?;
-            if group.asset_context != rss_mdm_group::AssetContext::Endpoint {
-                return Err(Error::Malformed.into());
-            }
-        }
         let revision = i64::try_from(request.expected_revision)
             .ok()
             .and_then(|v| v.checked_add(1))
@@ -391,6 +379,18 @@ impl Compliance {
             current_run: old.and_then(|r| r.current_run),
             definition: request.input.clone(),
         };
+        let captured = if rule.enabled {
+            Some(self.capture(tx, &rule, candidate).await?)
+        } else {
+            let locked = checked(self.groups.lock_reference_targets_in(tx, &groups).await?)?;
+            if locked
+                .iter()
+                .any(|g| g.asset_context != rss_mdm_group::AssetContext::Endpoint)
+            {
+                return Err(Error::Malformed.into());
+            }
+            None
+        };
         let row = rule.clone();
         let stored = tx
             .with_connection(move |c| {
@@ -400,8 +400,8 @@ impl Compliance {
         if !stored {
             return Err(Error::Malformed.into());
         }
-        let task = if rule.enabled {
-            Some(self.enqueue(tx, &rule, candidate).await?)
+        let task = if let Some(input) = captured {
+            Some(self.enqueue_captured(tx, &input).await?)
         } else {
             None
         };

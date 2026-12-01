@@ -189,20 +189,39 @@ impl Window<'_> {
         let to = to.to_json();
         let mut tx = begin(c, &self.pool, false).await?;
         self.coverage(sample, &mut tx, &to, fixed_dirty).await?;
-        for (entry, sql) in [
-            ("publish", owner_sql!("group-service/src/group-dirty.sql")),
-            (
+        let publish = owner_sql!("group-service/src/group-dirty.sql");
+        for g in self.rules {
+            let rows = sample
+                .query(&mut tx, "publish", publish, args![&tenant, &from, g.id])
+                .await?;
+            assert_eq!(rows[0].try_get::<bool, _>(0)?, live_dirty);
+        }
+        let groups: Vec<_> = self
+            .rules
+            .iter()
+            .map(|g| serde_json::json!({"id":g.id,"cut":from}))
+            .collect();
+        let dirty = sample
+            .query(
+                &mut tx,
                 "capture",
                 owner_sql!("compliance-service/src/capture-dirty.sql"),
-            ),
-        ] {
-            for g in self.rules {
-                let rows = sample
-                    .query(&mut tx, entry, sql, args![&tenant, &from, g.id])
-                    .await?;
-                assert_eq!(rows[0].try_get::<bool, _>(0)?, live_dirty);
-            }
-        }
+                args![&tenant, Value::Array(groups)],
+            )
+            .await?;
+        let mut actual = dirty
+            .iter()
+            .map(|row| row.try_get::<Uuid, _>(0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut expected: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|_| live_dirty)
+            .map(|g| g.id)
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
         let rows = sample
             .query(
                 &mut tx,

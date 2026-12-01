@@ -159,7 +159,7 @@ impl Scopes {
                     definition_revision: run.definition_revision,
                     previous_resolution: head.resolution,
                 };
-                if self.projection.advance_in(tx, &publication).await? {
+                if self.projection.advance_in(tx, &publication, &input).await? {
                     self.store.phase_in(tx, id, "ready").await?;
                 }
                 Ok(())
@@ -359,6 +359,13 @@ impl Scopes {
                 })
                 .await?
             };
+            // An endpoint contributes only its own registrations. Association rows can
+            // contribute other endpoint IDs, so the projection probes those separately.
+            if input.object != object_key
+                || matches!(object_key,rss_mdm_agent_wire::ObjectRef::Endpoint(id) if input.members.iter().any(|member| member.device != id))
+            {
+                return Err(Error::Unavailable(Failure::Storage).into());
+            }
             members.push(SourceMember {
                 object: object_key,
                 unknown,
