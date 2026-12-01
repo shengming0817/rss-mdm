@@ -86,6 +86,15 @@ async fn facts(c: &Context, count: i32, field: &str, device: Uuid) -> Result<()>
     Ok(())
 }
 
+async fn publish_initial(c: &Context, owners: &Owners, id: Uuid) -> Result<()> {
+    let initial: Option<Uuid> = sqlx::query_scalar("SELECT id FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND target=$2 AND kind='group' AND NOT completed")
+        .bind(c.tenant.to_string()).bind(id).fetch_optional(&c.operator).await?;
+    if let Some(task) = initial {
+        owners.settle(c, task).await?;
+    }
+    Ok(())
+}
+
 struct Frozen {
     id: Uuid,
     rule: Uuid,
@@ -105,6 +114,7 @@ async fn create_rules(
             {"kind":"predicate","field":"custom.asset.ready","op":"eq","value":{"kind":"boolean","value":true}}}),
         )?;
         let id = owners.create(c, &proof, Some(condition)).await?;
+        publish_initial(c, owners, id).await?;
         let rule = asset_inputs::put_rule(c, owners, account, id).await?;
         let input: Value = sqlx::query_scalar("SELECT j.input FROM mdm_compliance.rules r JOIN mdm_compliance.runs j ON(j.tenant_id,j.id)=(r.tenant_id,r.desired) WHERE r.tenant_id=$1::uuid AND r.id=$2")
             .bind(c.tenant.to_string()).bind(rule).fetch_one(&c.operator).await?;
@@ -311,7 +321,8 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
     ] {
         let device = Uuid::from_u128(3411);
         asset_inputs::definition(c).await?;
-        facts(c, history, "custom.asset.unrelated", device).await?;
+        facts(c, history / 2, "custom.asset.unrelated", device).await?;
+        facts(c, history - history / 2, "custom.asset.ready", device).await?;
         let owners = Owners::open(c).await?;
         let account = c
             .account(&[

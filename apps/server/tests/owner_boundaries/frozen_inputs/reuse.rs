@@ -132,12 +132,14 @@ pub(super) async fn exercise(
     let mut members = Vec::new();
     for _ in 0..if long { 96 } else { 2 } {
         let id = owners.create(c, &proof, None).await?;
+        publish_initial(c, owners, id).await?;
         members.push(json!({"kind":"group","groupId":id,"op":"member_of"}));
     }
     let criteria = serde_json::from_value(
         json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"or","children":members}}),
     )?;
     let group = owners.create(c, &proof, Some(criteria)).await?;
+    publish_initial(c, owners, group).await?;
     let cut = asset_inputs::cut(c).await?;
     let task = competing_starts(c, owners, &proof, group, &cut).await?;
     let (body,covered,authority,base):(Vec<u8>,i64,Value,i64)=sqlx::query_as("SELECT b.input,(j.input->>'covered_inputs')::bigint,j.input->'authority',g.calculation_revision
