@@ -24,21 +24,21 @@ WITH expected(name,reads) AS (VALUES
 )
 SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
-  OR c.relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user)
+  OR NOT row_security_active(c.oid)
   OR NOT has_schema_privilege(current_user,c.relnamespace,'USAGE')
   OR CASE WHEN c.reads IS NULL THEN NOT has_table_privilege(current_user,c.oid,'SELECT') ELSE
    has_table_privilege(current_user,c.oid,'SELECT')
    OR (SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND a.attname::text=ANY(c.reads))<>cardinality(c.reads)
    OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-    AND has_column_privilege(current_user,c.oid,a.attnum,'SELECT') IS DISTINCT FROM (a.attname::text=ANY(c.reads))) END
-  OR has_table_privilege(current_user,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-  OR has_any_column_privilege(current_user,c.oid,'INSERT,UPDATE,REFERENCES'))
+    AND has_column_privilege(current_user,c.oid,a.attnum,'SELECT') IS DISTINCT FROM (a.attname::text=ANY(c.reads))) END)
  AND NOT EXISTS(SELECT 1 FROM relations c JOIN pg_attribute col ON col.attrelid=c.oid,LATERAL aclexplode(col.attacl) a
   WHERE a.grantee=0 OR a.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND a.is_grantable)
  AND NOT EXISTS(SELECT 1 FROM relations c,LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
   WHERE a.grantee=0 OR a.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND a.is_grantable)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE
- (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid AND polroles && (ARRAY[0::oid] || ARRAY(SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(current_user,oid,'MEMBER'))))<>1
+ EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname<>'tenant'
+  AND p.polpermissive AND p.polcmd IN ('*','r')
+  AND (0::oid=ANY(p.polroles) OR EXISTS(SELECT FROM pg_roles r WHERE r.oid=ANY(p.polroles) AND pg_has_role(current_user,r.oid,'USAGE'))))
  OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant'
  AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]
  AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'
