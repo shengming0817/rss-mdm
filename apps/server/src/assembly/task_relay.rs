@@ -162,12 +162,39 @@ async fn settle<E>(
     futures::future::join_all(work).await.into_iter().sum()
 }
 
+macro_rules! batch {
+    (projection, $owner:ident, $binding:ident, $slots:ident) => {
+        $owner.project_batch($binding, $slots).await
+    };
+    (relay, $owner:ident, $binding:ident, $slots:ident) => {{
+        let started = $owner.relay_mark();
+        let limit = NonZeroUsize::new($slots.len()).expect("admitted heads");
+        let claims = match $owner.claim_relay($binding, limit).await.into_result() {
+            Ok(claims) => {
+                $owner.observe_claim($binding, started, Ok(()));
+                claims
+            }
+            Err(error) => {
+                let error = Arc::new(error);
+                $owner.observe_claim($binding, started, Err(error.clone()));
+                return Err(error);
+            }
+        };
+        Ok(settle(claims, $slots, |message, attempt| {
+            $owner.observe_relay(message, started, attempt)
+        })
+        .await)
+    }};
+}
 // The owners retain their concrete error types, epoch validation and scope health.
 macro_rules! owner {
     ($name:ident, $owner:ty) => {
-        owner!($name, $owner, |_: &$owner| stringify!($name));
+        owner!($name, $owner, |_: &$owner| stringify!($name), relay);
     };
     ($name:ident, $owner:ty, $identity:expr) => {
+        owner!($name, $owner, $identity, relay);
+    };
+    ($name:ident, $owner:ty, $identity:expr, $mode:ident) => {
         pub(super) async fn $name(relay: &Arc<Relay>, owner: Arc<$owner>) {
             let source = owner.clone();
             let stop = relay.stop.clone();
@@ -188,24 +215,7 @@ macro_rules! owner {
                             if stop.is_cancelled() {
                                 return Ok(0);
                             }
-                            let started = owner.relay_mark();
-                            let limit = NonZeroUsize::new(slots.len()).expect("admitted heads");
-                            let claims = match owner.claim_relay(binding, limit).await.into_result()
-                            {
-                                Ok(claims) => {
-                                    owner.observe_claim(binding, started, Ok(()));
-                                    claims
-                                }
-                                Err(error) => {
-                                    let error = Arc::new(error);
-                                    owner.observe_claim(binding, started, Err(error.clone()));
-                                    return Err(error);
-                                }
-                            };
-                            Ok(settle(claims, slots, |message, attempt| {
-                                owner.observe_relay(message, started, attempt)
-                            })
-                            .await)
+                            batch!($mode, owner, binding, slots)
                         }
                     },
                 )
@@ -213,7 +223,12 @@ macro_rules! owner {
         }
     };
 }
-owner!(device, rss_mdm_device_service::control::Service);
+owner!(
+    device,
+    rss_mdm_device_service::control::Service,
+    |_| "device",
+    projection
+);
 owner!(policy, rss_mdm_policy_service::worker::PolicyWork);
 owner!(script, rss_mdm_script_service::worker::Worker);
 owner!(
@@ -222,7 +237,9 @@ owner!(
 );
 owner!(
     software,
-    rss_mdm_software_service::deployment::SoftwareService
+    rss_mdm_software_service::deployment::SoftwareService,
+    |_| "software",
+    projection
 );
 owner!(
     installation,

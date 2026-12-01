@@ -1,8 +1,6 @@
 use super::*;
 use rss_mdm_audit_integration::Fact;
-use rss_mdm_audit_integration::activity::ActivityDelivery;
 use rss_reconcile::{ActualState, DesiredState, ReconcileDiff, ReconcileStep, Reconciler};
-use rss_transactional_messaging::outbox::OutboxRelayStore;
 use sqlx::Row;
 use std::sync::Mutex;
 
@@ -82,15 +80,6 @@ fn diagnostic(event: rss_reconcile::Observation) {
         serde_json::json!({"event":"mdm_command_recovery_failure","phase":phase,"target":target,"reason":format!("{:?}",error.kind())})
     );
 }
-fn permanent(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Unavailable(Failure::CommandInvariant | Failure::NativeInputIntegrity)
-            | Error::Malformed
-            | Error::Forbidden
-            | Error::Unauthorized
-    )
-}
 impl Service {
     pub fn registration(
         self: Arc<Self>,
@@ -168,120 +157,6 @@ impl Service {
                 .map(|_| ())
                 .map_err(|e| failure(e.clone()).kind()),
         );
-    }
-    pub async fn claim_relay(
-        &self,
-        execution: rss_transactional_messaging::fence::ExecutionBinding,
-        limit: std::num::NonZeroUsize,
-    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
-        Vec<(
-            rss_transactional_messaging::outbox::OutboxMessage,
-            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
-        )>,
-        rss_transactional_messaging::outbox::OutboxFailure,
-    > {
-        let claims = self
-            .outbox
-            .claim_partition_heads(execution, limit, deadline())
-            .await;
-        claims.map(|claims| {
-            claims
-                .into_iter()
-                .map(|claim| {
-                    (
-                        rss_transactional_messaging::outbox::OutboxMessage::new(
-                            execution,
-                            PgOutboxStore::<()>::message(&claim),
-                        ),
-                        self.relay_claim(execution, claim),
-                    )
-                })
-                .collect()
-        })
-    }
-    async fn relay_claim(
-        &self,
-        execution: rss_transactional_messaging::fence::ExecutionBinding,
-        claim: rss_transactional_messaging_postgres::PgOutboxClaim,
-    ) -> rss_mdm_work_page::relay::Attempt<Error> {
-        use rss_transactional_messaging::transaction::LocalTxAttempt;
-        let message = PgOutboxStore::<()>::message(&claim);
-        let action = message.message_id().as_str().starts_with("action.");
-        let id = message
-            .message_id()
-            .as_str()
-            .strip_prefix(if action { "action." } else { "dispatch." })
-            .and_then(|s| Uuid::parse_str(s).ok());
-        let business = match id {
-            Some(id) => {
-                if action {
-                    self.accept_action_dispatch(
-                        execution,
-                        id,
-                        message.fingerprint().as_bytes().to_vec(),
-                    )
-                    .await
-                } else {
-                    self.accept_dispatch(execution, id, message.fingerprint().as_bytes().to_vec())
-                        .await
-                }
-            }
-            None => LocalTxAttempt::not_started(Error::Unavailable(Failure::CommandInvariant)),
-        };
-        rss_mdm_work_page::relay::settle(&self.outbox, claim, business, permanent, deadline()).await
-    }
-    pub async fn accept_dispatch(
-        &self,
-        execution: rss_transactional_messaging::fence::ExecutionBinding,
-        id: Uuid,
-        fingerprint: Vec<u8>,
-    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<(), Error> {
-        let audit = RequestAudit::new(
-            rss_mdm_audit_integration::Origin::Background,
-            rss_mdm_audit_integration::StorageProfile::Mdm,
-            execution,
-            "command_dispatch",
-            rss_mdm_audit_integration::AuditIntent::Management,
-        );
-        audit.owned_operation(
-            rss_mdm_audit_integration::operation::OperationOwner::DeviceControl,
-            id,
-            "command_dispatch",
-            rss_mdm_audit_integration::AuditIntent::Management,
-        );
-        audit.identify_service("command-dispatch");
-        let result=rss_mdm_audit_integration::command_transaction::Transaction::<crate::control::transaction::Fault>::run_attempt(&self.transactions.audit_store,&self.transactions.runtime,execution,&audit,crate::control::transaction::deadline(),(self,id,fingerprint,&audit),|ctx,tx|Box::pin(async move {
-            let (service,id,fingerprint,audit) = ctx;
-            service.transactions.audit_store.prepare_in(tx,audit,&[]).await?;
-            let operation_id=*id;
-            let tenant=tx.tenant_id().to_string();let id=id.to_string();let fingerprint=fingerprint.clone();
-            let old=tx.with_connection(move|c|Box::pin(async move {
-                let old=sqlx::query_scalar::<_,bool>("SELECT gateway_accepted FROM mdm_devices.control_operations WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3 FOR UPDATE").bind(&tenant).bind(&id).bind(&fingerprint).fetch_optional(&mut *c).await?;
-                if old==Some(false) {sqlx::query("UPDATE mdm_devices.control_operations SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2::uuid").bind(tenant).bind(id).execute(c).await?;}
-                Ok(old)
-            })).await?.ok_or(Error::Unavailable(Failure::CommandStorage))?;
-            if old {audit.management_result(rss_mdm_audit_integration::ManagementResult::Replayed);}
-            if !old {
-                let operation=storage::load(tx,&service.transactions.protection,operation_id).await?;
-                let mut activity=crate::control::timeline::native_activity(&operation,service.transactions.required_command(tx,&operation).await?.status(),rss_mdm_audit_integration::activity::ActivityPhase::Dispatched);
-                activity.delivery=Some(ActivityDelivery::Dispatched);
-                let fact=Fact::business(audit, rss_mdm_audit_integration::operation::OperationOwner::DeviceControl, &format!("command:{}:dispatch",operation.id), 200, "success", None)?.with_activity(&activity)?;
-                service.transactions.audit_store.append_in(tx, &fact).await?;
-                if matches!(&operation.request.task, crate::control::Task::Windows { .. }) {
-                    crate::control::worker_wake::notify_in(tx, crate::control::worker_wake::Work::WindowsPush).await?;
-                }
-            }
-            if !old { crate::control::worker_wake::notify_in(tx, crate::control::worker_wake::Work::Apple).await?; }
-            Ok(())
-        })).await;
-        audit.finalize(
-            result
-                .as_ref()
-                .into_result()
-                .err()
-                .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
-        );
-        result
     }
 }
 async fn device(
@@ -838,61 +713,5 @@ impl Service {
         .map_err(|_| Error::Unavailable(Failure::CommandStorage));
         self.record_relay_health(&result);
         result
-    }
-    pub fn relay_check(
-        &self,
-    ) -> Option<(
-        rss_mdm_work_page::relay::Check<'_>,
-        &rss_transactional_messaging_postgres::PgRuntime,
-        &rss_transactional_messaging_postgres::PgOutboxStore<()>,
-    )> {
-        Some((
-            self.readiness.relay_check()?,
-            &self.transactions.runtime,
-            &self.outbox,
-        ))
-    }
-    pub fn relay_mark(&self) -> u128 {
-        self.readiness.relay_mark()
-    }
-    pub fn observe_claim(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        started: u128,
-        outcome: std::result::Result<
-            (),
-            std::sync::Arc<
-                rss_transactional_messaging::transaction::LocalTxFailure<
-                    rss_transactional_messaging::outbox::OutboxFailure,
-                >,
-            >,
-        >,
-    ) {
-        self.readiness.relay_claim(binding, started, outcome);
-    }
-    pub fn observe_relay(
-        &self,
-        message: &rss_transactional_messaging::outbox::OutboxMessage,
-        started: u128,
-        attempt: &rss_mdm_work_page::relay::Attempt<Error>,
-    ) {
-        self.readiness.relay_attempt(
-            message,
-            started,
-            attempt.diagnostic(|e| failure(e.clone()).kind()),
-        );
-    }
-    pub async fn verify_relay(&self) {
-        let Some((probe, runtime, store)) = self.relay_check() else {
-            return;
-        };
-        let action = probe.message.id.as_str().starts_with("action.");
-        let id = probe
-            .message
-            .id
-            .as_str()
-            .strip_prefix(if action { "action." } else { "dispatch." })
-            .and_then(|id| Uuid::parse_str(id).ok());
-        rss_mdm_work_page::relay::verify(probe, runtime, store, if action { "SELECT gateway_accepted FROM mdm_devices.unmanage_runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3" } else { "SELECT gateway_accepted FROM mdm_devices.control_operations WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3" }, id).await;
     }
 }

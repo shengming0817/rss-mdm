@@ -61,7 +61,7 @@ pub(super) async fn admit(
 }
 
 use crate::Error;
-use rss_transactional_messaging_postgres::{PgError, PgOutboxStore, PgRuntime};
+use rss_transactional_messaging_postgres::{PgError, PgRuntime};
 use std::{sync::Arc, time::Duration};
 /// Shared physical command resources; no business service is retained here.
 pub(crate) struct Storage {
@@ -221,24 +221,10 @@ pub async fn bind_command_in(
     clock: rss_device_command_postgres::CommandClock,
     supersede_batch: rss_device_command::BatchLimit,
     domain: rss_transactional_messaging::message::MessagingDomain,
-) -> std::result::Result<(Arc<PgOutboxStore<()>>, rss_device_command_postgres::PgStore), PgError> {
+) -> std::result::Result<rss_device_command_postgres::PgStore, PgError> {
     runtime.validate_transaction(tx)?;
-    let budget = rss_transactional_messaging::policy::DeliveryBudget::new(
-        Duration::from_secs(60),
-        Duration::from_secs(6),
-        Duration::from_secs(6),
-        Duration::from_secs(6),
-    )
-    .map_err(|_| sqlx::Error::Protocol("command delivery budget".into()))?;
-    let outbox = Arc::new(PgOutboxStore::new(runtime, domain, budget)?);
-    let store = rss_device_command_postgres::PgStore::new(
-        tx,
-        outbox.writer().clone(),
-        clock,
-        supersede_batch,
-    )
-    .await?;
-    Ok((outbox, store))
+    let writer = rss_transactional_messaging_postgres::PgOutboxWriter::new(runtime, domain);
+    rss_device_command_postgres::PgStore::new(tx, writer, clock, supersede_batch).await
 }
 
 pub async fn bind_native_key(
