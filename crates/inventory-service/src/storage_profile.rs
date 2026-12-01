@@ -154,7 +154,7 @@ CREATE FUNCTION "###, $asset_reader, r###"(p_devices uuid[],p_fields text[],p_cu
 RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
 WITH context AS (
  SELECT nullif(current_setting('rss.tenant_id',true),'')::uuid AS tenant
- WHERE cardinality(p_devices)<=1024 AND cardinality(p_fields)<=1024 AND (p_cut IS NULL OR (p_cut->>'tenant')::uuid=nullif(current_setting('rss.tenant_id',true),'')::uuid)
+ WHERE (p_cut IS NULL OR (p_cut->>'tenant')::uuid=nullif(current_setting('rss.tenant_id',true),'')::uuid)
 ), catalog AS MATERIALIZED (
  SELECT field,definition FROM (
   SELECT DISTINCT ON(field) field,definition FROM mdm.field_versions
@@ -222,7 +222,8 @@ WITH context AS (
 )
 SELECT CASE
  WHEN NOT EXISTS(SELECT FROM context) THEN jsonb_build_object('error','context')
- WHEN (SELECT count(*) FROM sources)>2000 OR (SELECT count(*) FROM datasets)>4096
+ WHEN cardinality(p_devices)>1024 OR cardinality(p_fields)>1024
+   OR (SELECT count(*) FROM sources)>2000 OR (SELECT count(*) FROM datasets)>4096
    OR (SELECT count(*) FROM observed)>131072 OR (SELECT count(*) FROM manual)>131072 THEN jsonb_build_object('error','sources')
  WHEN p_array_roots IS NOT NULL THEN jsonb_build_object('devices',coalesce((SELECT jsonb_agg(device ORDER BY device)
   FROM (SELECT s.device FROM observed o JOIN sources s USING(scope) WHERE o.has_version

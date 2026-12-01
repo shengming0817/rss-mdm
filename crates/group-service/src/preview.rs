@@ -99,12 +99,15 @@ impl Groups {
                     };
                     let cut = snapshot.as_ref().map_or(candidate, |s| &s.asset_cut);
                     request.criteria.validate()?;
-                    let catalog = assets::catalog_at_in(tx, proof.binding().tenant(), cut).await?;
+                    let frozen = s
+                        .asset_reader()
+                        .at_in(tx, cut, &assets::ReadScope::all())
+                        .await?;
                     let rule = criteria::rule(
                         proof.binding().tenant(),
                         Uuid::new_v4(),
                         &request.criteria.criteria,
-                        &catalog,
+                        frozen.catalog(),
                     )?;
                     let current_catalog = assets::catalog_in(tx, proof.binding().tenant()).await?;
                     assets::filter::require_current_rule(&current_catalog, &rule)?;
@@ -126,6 +129,7 @@ impl Groups {
                             PreviewInput {
                                 request,
                                 cut,
+                                frozen: &frozen,
                                 snapshot: snapshot.as_ref(),
                                 rule: &rule,
                                 sources: &sources,
@@ -229,6 +233,7 @@ impl Groups {
         let PreviewInput {
             request,
             cut,
+            frozen,
             snapshot,
             rule,
             sources,
@@ -241,42 +246,28 @@ impl Groups {
         let mut scanned = 0usize;
         let mut limit = 64;
         let version = snapshot.map_or_else(|| cut.input_version(), ObjectSnapshot::group_input);
+        let mut pages = self.condition_pages(frozen, snapshot, None, &request.criteria, rule)?;
         while work_left(budget) && scanned < SCAN_OBJECTS {
             let attempt = if progress.is_some() {
                 1
             } else {
                 limit.min(SCAN_OBJECTS - scanned)
             };
-            let page = self
-                .condition_page_in(
-                    tx,
-                    crate::input::ConditionPageRequest {
-                        as_of: at.unix_seconds(),
-                        cut,
-                        snapshot,
-                        condition: &request.criteria,
-                        rule,
-                        after,
-                        limit: attempt,
-                        selected: None,
-                        progress: progress.clone(),
-                    },
-                )
+            let page = pages
+                .read_in(tx, after, attempt, at.unix_seconds(), progress.take())
                 .await;
             let page = match page {
                 Err(Fault::Request(Error::Unavailable(
                     Failure::AssetBytesLimit | Failure::AssetSourceLimit,
                 ))) if attempt > 1 => {
-                    scanned += attempt;
                     limit = (attempt / 2).max(1);
                     continue;
                 }
                 result => result?,
             };
-            scanned += page.inspected;
             let mut facts = match page.evaluation {
                 EvaluationStep::Pending(next) => {
-                    assets::evaluation::EvaluationProgress::apply(&mut progress, next)?;
+                    progress = Some(next.resume());
                     continue;
                 }
                 EvaluationStep::Ready(facts) => facts,
@@ -323,6 +314,9 @@ impl Groups {
                 }
                 result => stored(result)?,
             };
+            // Every probe and retry begins at this cursor and is bounded by the
+            // remaining distinct objects. Charge the prefix only as it advances.
+            scanned += page.count;
             progress = None;
             after = evaluated
                 .objects
@@ -353,6 +347,7 @@ impl Groups {
 struct PreviewInput<'a> {
     request: &'a Request,
     cut: &'a rss_mdm_inventory::AssetCut,
+    frozen: &'a assets::planning::FrozenSnapshot,
     snapshot: Option<&'a ObjectSnapshot>,
     rule: &'a rss_mdm_group::Rule,
     sources: &'a [GroupSource],

@@ -166,12 +166,9 @@ impl Compliance {
             frozen.catalog(),
         )?;
         let selection = input.definition.criteria.selection();
-        let (cap, progress) = self.evaluation(tx, task).await?;
-        let mut limit = if progress.is_some() {
-            1
-        } else {
-            cap.unwrap_or(32)
-        };
+        let (cap, mut progress) = self.evaluation(tx, task).await?;
+        let resumed = progress.is_some();
+        let mut limit = if resumed { 1 } else { cap.unwrap_or(32) };
         let initial = limit;
         let id = task.to_string();
         let version = input.asset_cut.input_version();
@@ -184,14 +181,16 @@ impl Compliance {
                 ))
             })
             .transpose()?;
+        let mut pages = frozen.pages(
+            rss_mdm_inventory_service::assets::planning::PageSource::Endpoints,
+            Some((&rule, selection)),
+        )?;
         let (page, facts, evaluated) = loop {
-            let page = match frozen
+            let page = match pages
                 .page_in(
                     tx,
-                    rss_mdm_inventory_service::assets::planning::PageSource::Endpoints,
                     cursor.map(rss_mdm_agent_wire::ObjectRef::Endpoint),
                     limit,
-                    Some((&rule, selection)),
                 )
                 .await
             {
@@ -207,7 +206,7 @@ impl Compliance {
                 result => result?,
             };
             let facts = match page
-                .condition_inputs_in(tx, progress.clone(), input.evaluated_at, selection, &rule)
+                .condition_inputs_in(tx, progress.take(), input.evaluated_at, selection, &rule)
                 .await
             {
                 Err(rss_mdm_inventory_service::transaction::Fault::Request(
@@ -259,7 +258,7 @@ impl Compliance {
         if limit < initial {
             self.save_page_limit(tx, task, limit).await?;
         }
-        if progress.is_some() {
+        if resumed {
             self.clear_evaluation(tx, task).await?;
         }
         let targets = self

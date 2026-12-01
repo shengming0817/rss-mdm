@@ -57,7 +57,7 @@ const ADMIN: &[P] = &[
 ];
 
 #[tokio::test]
-#[ignore = "T2: fixed-cut version references split only at actual array objects; repeated member channels share one endpoint"]
+#[ignore = "T2: fixed-cut endpoint and two-member association pages split only at actual array objects"]
 async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
     use rss_mdm_inventory_service::assets::{self, planning::SnapshotReader};
     let c = Context::open("shared", &[]).await?;
@@ -67,6 +67,16 @@ async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
         objects.push(planning::endpoint(&c).await?);
     }
     objects.sort_by_key(|o| o.members[0].device);
+    let mut pairs = Vec::new();
+    for object in &objects {
+        let agent = fixture::agent_endpoint(&c).await?;
+        pairs.push(rss_mdm_inventory_service::objects::DeviceObject {
+            object: rss_mdm_agent_wire::ObjectRef::Association(object.object.uuid()),
+            association_version: Some(1),
+            verified: true,
+            members: vec![object.members[0].clone(), agent.members[0].clone()],
+        });
+    }
     for i in [2, 3] {
         facts(&c, &objects[i], &def, vec![installation("editor", "1")]).await?;
     }
@@ -78,6 +88,20 @@ async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
     let budget =
         rss_mdm_audit_integration::budget::AuditBudget::new(std::time::Duration::from_secs(10));
     let cut = assets::cut::capture(&c.audit, c.tenant, &budget).await?;
+    let snapshot = Uuid::new_v4();
+    let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    let over_limit: Value = sqlx::query_scalar(
+        "SELECT mdm_assets.read_snapshot('{}'::uuid[],array_fill('field'::text,ARRAY[1025]),$1,'{\"kind\":\"device\"}'::jsonb,NULL::text[])"
+    ).bind(cut.to_json()).fetch_one(&mut *tx).await?;
+    assert_eq!(over_limit["error"], "sources");
+    sqlx::query("INSERT INTO mdm_devices.object_cuts(expected_epoch,tenant_id,id,asset_cut,through) VALUES(current_setting('rss.execution_epoch')::bigint,$1::uuid,$2,$3,1)")
+        .bind(c.tenant.to_string()).bind(snapshot).bind(cut.to_json()).execute(&mut *tx).await?;
+    for pair in &pairs {
+        sqlx::query("INSERT INTO mdm_devices.object_versions(tenant_id,object_kind,object_id,revision,input,devices) VALUES($1::uuid,1,$2,1,$3,$4)")
+            .bind(c.tenant.to_string()).bind(pair.object.uuid()).bind(serde_json::to_value(pair)?)
+            .bind(pair.members.iter().map(|m| m.device.into_uuid()).collect::<Vec<_>>()).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     // This later report must not split the frozen leading prefix.
     facts(&c, &objects[0], &def, vec![installation("later", "1")]).await?;
     let condition: assets::InventoryCondition = serde_json::from_value(
@@ -91,10 +115,10 @@ async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
     rss_mdm_group_service::transaction::inspect(
         &owner.runtime,
         c.execution(),
-        (reader, cut, condition, objects),
+        (reader, cut, condition, objects, pairs, snapshot),
         |ctx, tx| {
             Box::pin(async move {
-                let (reader, cut, condition, objects) = ctx;
+                let (reader, cut, condition, objects, pairs, snapshot) = ctx;
                 let scope = assets::ReadScope {
                     devices: Some(objects.iter().map(|o| o.members[0].device).collect()),
                     ..assets::ReadScope::all()
@@ -107,17 +131,12 @@ async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
                     frozen.catalog(),
                 )?;
                 let plan = Some((&rule, condition.selection()));
+                let mut pages = frozen.pages(assets::planning::PageSource::Endpoints, plan)?;
                 let mut cursor = None;
                 let mut offset = 0;
                 for n in [2, 1, 1, 2] {
-                    let page = frozen
-                        .page_in(
-                            tx,
-                            assets::planning::PageSource::Endpoints,
-                            cursor.map(rss_mdm_agent_wire::ObjectRef::Endpoint),
-                            64,
-                            plan,
-                        )
+                    let page = pages
+                        .page_in(tx, cursor.map(rss_mdm_agent_wire::ObjectRef::Endpoint), 64)
                         .await?;
                     assert_eq!(page.count(), n);
                     assert_eq!(page.more, offset + n < objects.len());
@@ -132,34 +151,130 @@ async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
                         assert_eq!(row.scalars.device, expected.members[0].device);
                     }
                     cursor = page.devices().last().map(|d| d.scalars.device);
-                    for object in &objects[offset..offset + n] {
-                        let associated = frozen.object_in(tx, object.clone(), true).await?;
-                        let assets::evaluation::EvaluationStep::Ready(facts) = associated
-                            .condition_inputs_in(tx, None, 1, condition.selection(), &rule)
-                            .await?
-                        else {
-                            panic!("association should finish")
-                        };
-                        assert_eq!(facts.objects.len(), 1);
-                    }
                     offset += n;
                 }
                 assert_eq!(offset, objects.len());
+                let reader_scope = assets::ReadScope {
+                    devices: Some(
+                        pairs
+                            .iter()
+                            .flat_map(|o| o.members.iter().map(|m| m.device))
+                            .collect(),
+                    ),
+                    ..assets::ReadScope::all()
+                };
+                let frozen = reader.at_in(tx, cut, &reader_scope).await?;
+                let snapshot = rss_mdm_inventory_service::objects::ObjectSnapshot {
+                    id: *snapshot,
+                    asset_cut: cut.clone(),
+                    version: cut.input_version(),
+                };
+                let reader = rss_mdm_device_service::planning::PlanningObjects;
+                let mut after = None;
+                offset = 0;
+                let mut pages = frozen.pages(
+                    assets::planning::PageSource::Associated {
+                        reader: &reader,
+                        snapshot: &snapshot,
+                        selected: None,
+                    },
+                    plan,
+                )?;
+                for n in [2, 1, 1, 2] {
+                    let page = pages.page_in(tx, after, 64).await?;
+                    assert_eq!(page.count(), n);
+                    assert_eq!(page.devices().len(), n * 2);
+                    let assets::evaluation::EvaluationStep::Ready(facts) = page
+                        .condition_inputs_in(tx, None, 1, condition.selection(), &rule)
+                        .await?
+                    else {
+                        panic!("small association arrays should finish")
+                    };
+                    let result = rule
+                        .evaluate_page(
+                            &rss_mdm_group::PageInput {
+                                tenant: tx.tenant_id(),
+                                id: "associations",
+                                version: &cut.input_version(),
+                                dictionary_version: rss_mdm_inventory::DICTIONARY,
+                                coverage: &facts.coverage,
+                                objects: &facts.objects,
+                                after: None,
+                            },
+                            rss_contract::Timepoint::try_from(1).unwrap(),
+                        )
+                        .unwrap();
+                    for (index, decision) in result.objects.iter().enumerate() {
+                        assert_eq!(decision.key.id(), pairs[offset + index].object);
+                        assert_eq!(
+                            decision.decision == rss_mdm_group::Decision::Match,
+                            [2, 3].contains(&(offset + index))
+                        );
+                        after = Some(decision.key.id());
+                    }
+                    offset += n;
+                }
+                assert_eq!(offset, pairs.len());
                 Ok(())
             })
         },
     )
     .with_subscriber(tracing_subscriber::registry().with(counts.clone()))
     .await?;
-    assert_eq!(counts.get("summary_reads"), 10);
-    assert_eq!(counts.get("summary_devices"), 12);
-    assert_eq!(counts.get("indexed_devices"), 6);
-    assert_eq!(counts.get("member_edges"), 6);
-    assert_eq!(counts.get("scope_digests"), 10);
+    assert_eq!(counts.get("probe_devices"), 18);
+    assert_eq!(counts.get("summary_reads"), 8);
+    assert_eq!(counts.get("summary_devices"), 18);
+    assert_eq!(counts.get("indexed_devices"), 12);
+    assert_eq!(counts.get("member_edges"), 12);
+    assert_eq!(counts.get("scope_digests"), 8);
     eprintln!(
-        "sparse fixture: 12 completed objects, 10 summary calls, {} metadata device visits",
+        "sparse fixture: 12 completed objects, 8 summary calls, {} metadata device visits",
         counts.get("probe_devices")
     );
+    c.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: Group preview reaches the last matching device across alternating sparse array pages"]
+async fn group_preview_reaches_a_late_sparse_match() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let account = c.account(ADMIN).await?;
+    let proof = c.authenticate(&account).await?;
+    let owners = super::owner_boundaries_t2::Owners::open(&c).await?;
+    let definition = definitions(&c).await?;
+    let mut devices = Vec::new();
+    for _ in 0..72 {
+        devices.push(planning::endpoint(&c).await?);
+    }
+    devices.sort_by_key(|o| o.object);
+    for i in (1..devices.len()).step_by(2) {
+        let id = if i + 1 == devices.len() {
+            "late"
+        } else {
+            "other"
+        };
+        facts(&c, &devices[i], &definition, vec![installation(id, "1")]).await?;
+    }
+    let request = serde_json::from_value(json!({
+        "assetContext":"endpoint",
+        "criteria":{"selector":{"kind":"device"},"quantifier":"one","criteria":{
+            "kind":"predicate","field":"device.software.installations.id","op":"contains_any",
+            "values":[{"kind":"string","value":"late"}]
+        }}
+    }))?;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    let counts = counters::Counts::default();
+    let result = owners
+        .groups
+        .preview(&proof, &request, &c.request(&proof)?)
+        .with_subscriber(tracing_subscriber::registry().with(counts.clone()))
+        .await?;
+    assert_eq!(result.items, vec![devices.last().unwrap().object]);
+    assert!(result.scan_complete);
+    assert_eq!(counts.get("summary_devices"), devices.len() as u64);
+    assert_eq!(counts.get("probe_devices"), devices.len() as u64);
     c.close().await;
     Ok(())
 }

@@ -3,71 +3,62 @@ use super::*;
 use assets::evaluation::{EvaluationProgress, EvaluationStep};
 use rss_mdm_inventory_service::objects::ObjectSnapshot;
 
-pub(crate) struct ConditionPageRequest<'a> {
-    pub cut: &'a rss_mdm_inventory::AssetCut,
-    pub as_of: i64,
-    pub snapshot: Option<&'a ObjectSnapshot>,
-    pub condition: &'a criteria::Condition,
-    pub rule: &'a rss_mdm_group::Rule,
-    pub after: Option<rss_mdm_agent_wire::ObjectRef>,
-    pub limit: usize,
-    pub selected: Option<Vec<rss_mdm_agent_wire::ObjectRef>>,
-    pub progress: Option<EvaluationProgress>,
+pub(crate) struct ConditionPages<'a> {
+    pages: assets::planning::FrozenPages<'a>,
+    rule: &'a rss_mdm_group::Rule,
+    selection: assets::ConditionSelection<'a>,
 }
 
 pub(crate) struct ConditionPage {
     pub evaluation: EvaluationStep,
     pub count: usize,
     pub more: bool,
-    pub inspected: usize,
 }
 
 impl Groups {
-    pub(crate) async fn condition_page_in(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        request: ConditionPageRequest<'_>,
-    ) -> Result<ConditionPage> {
-        let ConditionPageRequest {
-            cut,
-            as_of,
-            snapshot,
-            condition,
-            rule,
-            after,
-            limit,
-            selected,
-            progress,
-        } = request;
-        let mut authorization = assets::ReadScope::all();
-        if snapshot.is_none() {
-            authorization.devices = selected
-                .as_ref()
-                .map(|ids| ids.iter().copied().map(endpoint).collect::<Result<_>>())
-                .transpose()?;
-        }
-        let frozen = self.asset_reader().at_in(tx, cut, &authorization).await?;
-        let selection = condition.selection();
-        let plan = Some((rule, selection));
+    pub(crate) fn condition_pages<'a>(
+        &'a self,
+        frozen: &'a assets::planning::FrozenSnapshot,
+        snapshot: Option<&'a ObjectSnapshot>,
+        selected: Option<&'a [rss_mdm_agent_wire::ObjectRef]>,
+        condition: &'a criteria::Condition,
+        rule: &'a rss_mdm_group::Rule,
+    ) -> Result<ConditionPages<'a>> {
         let source = match snapshot {
             Some(snapshot) => assets::planning::PageSource::Associated {
                 reader: self.objects.as_ref(),
                 snapshot,
-                selected: selected.as_deref(),
+                selected,
             },
             None => assets::planning::PageSource::Endpoints,
         };
-        let page = frozen.page_in(tx, source, after, limit, plan).await?;
+        let selection = condition.selection();
+        Ok(ConditionPages {
+            pages: frozen.pages(source, Some((rule, selection)))?,
+            rule,
+            selection,
+        })
+    }
+}
+impl ConditionPages<'_> {
+    pub(crate) async fn read_in(
+        &mut self,
+        tx: &mut PgTransaction<'_>,
+        after: Option<rss_mdm_agent_wire::ObjectRef>,
+        limit: usize,
+        as_of: i64,
+        progress: Option<EvaluationProgress>,
+    ) -> Result<ConditionPage> {
+        let page = self.pages.page_in(tx, after, limit).await?;
         let count = page.count();
         let more = page.more;
         let evaluation = page
-            .condition_inputs_in(tx, progress, as_of, selection, rule)
+            .condition_inputs_in(tx, progress, as_of, self.selection, self.rule)
             .await?;
         Ok(ConditionPage {
             evaluation,
             count,
             more,
-            inspected: page.inspected,
         })
     }
 }

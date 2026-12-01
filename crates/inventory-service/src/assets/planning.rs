@@ -4,7 +4,7 @@ use super::*;
 use sqlx::Row;
 
 mod page;
-pub use page::{AssetPage, FrozenSnapshot, PageSource};
+pub use page::{AssetPage, FrozenPages, FrozenSnapshot, PageSource};
 #[derive(Clone)]
 pub struct SnapshotReader {
     pub(super) profile: rss_mdm_install_support::StorageProfile,
@@ -305,54 +305,48 @@ impl AssetPage<'_> {
         if !versions.is_empty() && objects.len() > 1 {
             return Err(Error::Conflict.into());
         }
-        let progress = if versions.is_empty() && progress.is_none() {
-            evaluation::EvaluationProgress::new(String::new())
-        } else {
-            let binding = digest(&(
-                "inventory-evaluation-v1",
-                tx.tenant_id().to_string(),
-                cut,
-                &ids,
-                selection,
-                rule.view().version,
-                as_of,
-                authorization,
-                &scopes,
-                associated,
-                &prepared,
-            ))?;
-            let mut progress =
-                progress.unwrap_or_else(|| evaluation::EvaluationProgress::new(binding.clone()));
-            if progress.binding != binding {
-                return Err(Error::Conflict.into());
-            }
-            let wanted = evaluation::operands(rule)?;
-            let tenant = tx.tenant_id();
+        let progress =
+            if versions.is_empty() && progress.is_none() {
+                evaluation::EvaluationProgress::new(String::new())
+            } else {
+                let binding = digest(&(
+                    "inventory-evaluation-v1",
+                    tx.tenant_id().to_string(),
+                    cut,
+                    &ids,
+                    selection,
+                    rule.view().version,
+                    as_of,
+                    authorization,
+                    &scopes,
+                    associated,
+                    &prepared,
+                ))?;
+                let progress = progress
+                    .unwrap_or_else(|| evaluation::EvaluationProgress::new(binding.clone()));
+                if progress.binding != binding {
+                    return Err(Error::Conflict.into());
+                }
+                let wanted = evaluation::operands(rule)?;
+                let tenant = tx.tenant_id();
 
-            let (ready, progress) = tx
-                .with_connection_context(&mut (catalog,), move |(catalog,), c| {
-                    Box::pin(async move {
-                        Ok(async {
-                            let ready = evaluation::advance_on(
-                                c,
-                                tenant,
-                                &versions,
-                                catalog,
-                                &wanted,
-                                &mut progress,
+                let step = tx
+                    .with_connection_context(&mut (catalog,), move |(catalog,), c| {
+                        Box::pin(async move {
+                            Ok(evaluation::advance_on(
+                                c, tenant, &versions, catalog, &wanted, progress,
                             )
-                            .await?;
-                            Ok::<_, crate::transaction::Fault>((ready, progress))
-                        }
-                        .await)
+                            .await)
+                        })
                     })
-                })
-                .await??;
-            if let Some(delta) = ready {
-                return Ok(evaluation::EvaluationStep::Pending(delta));
-            }
-            progress
-        };
+                    .await??;
+                match step {
+                    std::ops::ControlFlow::Break(delta) => {
+                        return Ok(evaluation::EvaluationStep::Pending(delta));
+                    }
+                    std::ops::ControlFlow::Continue(complete) => complete,
+                }
+            };
         let mut contexts = BTreeMap::new();
         for (scope, scoped) in scopes.into_iter().zip(prepared) {
             let scope_key = digest(&scope)?;

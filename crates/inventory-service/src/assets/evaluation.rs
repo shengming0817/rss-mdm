@@ -13,15 +13,21 @@ pub enum EvaluationStep {
 
 /// A single changed immutable version in this task's transaction.
 pub struct EvaluationDelta {
-    binding: String,
+    previous: EvaluationProgress,
     version: String,
     state: ArrayProgress,
 }
 impl EvaluationDelta {
+    pub fn resume(self) -> EvaluationProgress {
+        let mut progress = self.previous;
+        progress.arrays.insert(self.version, self.state);
+        progress
+    }
+
     pub fn encode(&self) -> std::result::Result<(String, String, String), serde_json::Error> {
         let state = serde_json::to_string(&self.state)?;
         tracing::trace!(target:"asset_evaluation", serialized_versions=1u64, state_parameter_bytes=state.len(), "checkpoint write");
-        Ok((self.binding.clone(), self.version.clone(), state))
+        Ok((self.previous.binding.clone(), self.version.clone(), state))
     }
 }
 
@@ -36,7 +42,6 @@ pub type ReadEarlier =
     for<'a> fn(&'a mut sqlx::PgConnection, TenantId, Uuid, String) -> EarlierRows<'a>;
 
 /// An in-memory preview owns its whole prefix. A durable task initially decodes only its tail.
-#[derive(Clone)]
 pub struct EvaluationProgress {
     pub(super) binding: String,
     arrays: BTreeMap<String, ArrayProgress>,
@@ -73,15 +78,6 @@ impl EvaluationProgress {
                 "incomplete evaluation checkpoint".into(),
             )),
         }
-    }
-
-    pub fn apply(saved: &mut Option<Self>, delta: EvaluationDelta) -> Result<()> {
-        let p = saved.get_or_insert_with(|| Self::new(delta.binding.clone()));
-        if p.binding != delta.binding {
-            return Err(Error::Conflict.into());
-        }
-        p.arrays.insert(delta.version, delta.state);
-        Ok(())
     }
 }
 fn decode_state(raw: &str) -> std::result::Result<ArrayProgress, sqlx::Error> {
@@ -215,8 +211,8 @@ pub(super) async fn advance_on(
     expected: &BTreeMap<String, (FieldKey, ArrayValue)>,
     catalog: &Catalog,
     operands: &Operands,
-    progress: &mut EvaluationProgress,
-) -> Result<Option<EvaluationDelta>> {
+    mut progress: EvaluationProgress,
+) -> Result<std::ops::ControlFlow<EvaluationDelta, EvaluationProgress>> {
     let next = if let Some((v, tail)) = progress.arrays.last_key_value() {
         let (field, value) = expected.get(v).ok_or(Error::Conflict)?;
         validate_entry(tenant, *field, value, tail, catalog, operands)?;
@@ -267,8 +263,8 @@ pub(super) async fn advance_on(
         }
         entry.scan = chunk.state;
         if !entry.scan.verified() || expected.last_key_value().is_some_and(|(v, _)| v != version) {
-            return Ok(Some(EvaluationDelta {
-                binding: progress.binding.clone(),
+            return Ok(std::ops::ControlFlow::Break(EvaluationDelta {
+                previous: progress,
                 version: version.clone(),
                 state: entry,
             }));
@@ -293,7 +289,7 @@ pub(super) async fn advance_on(
             return Err(Error::Conflict.into());
         }
     }
-    Ok(None)
+    Ok(std::ops::ControlFlow::Continue(progress))
 }
 pub(super) fn array_state(
     state: &ArrayState,

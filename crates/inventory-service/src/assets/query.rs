@@ -127,21 +127,17 @@ impl AssetService {
         let condition = rule
             .as_ref()
             .zip(q.criteria.as_ref().map(|c| c.selection()));
-        let (cap, progress) = self.evaluation(tx, task).await?;
-        let mut limit = if progress.is_some() {
-            1
-        } else {
-            cap.unwrap_or(128)
-        };
+        let (cap, mut progress) = self.evaluation(tx, task).await?;
+        let resumed = progress.is_some();
+        let mut limit = if resumed { 1 } else { cap.unwrap_or(128) };
         let initial = limit;
+        let mut pages = frozen.pages(super::planning::PageSource::Endpoints, condition)?;
         let (page, decisions) = loop {
-            let page = match frozen
+            let page = match pages
                 .page_in(
                     tx,
-                    super::planning::PageSource::Endpoints,
                     after.map(rss_mdm_agent_wire::ObjectRef::Endpoint),
                     limit,
-                    condition,
                 )
                 .await
             {
@@ -166,7 +162,7 @@ impl AssetService {
                 let snapshot = page
                     .condition_inputs_in(
                         tx,
-                        progress.clone(),
+                        progress.take(),
                         *as_of,
                         q.criteria.as_ref().expect("condition").selection(),
                         rule,
@@ -190,7 +186,7 @@ impl AssetService {
                         return Ok(());
                     }
                     crate::assets::evaluation::EvaluationStep::Ready(facts) => {
-                        if progress.is_some() {
+                        if resumed {
                             self.clear_evaluation(tx, task).await?;
                         }
                         facts

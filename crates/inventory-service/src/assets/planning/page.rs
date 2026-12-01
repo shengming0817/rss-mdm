@@ -17,7 +17,6 @@ pub struct AssetPage<'a> {
     pub(super) base_scope: CollectionScope,
     pub(super) associated: Option<Vec<DeviceObject>>,
     pub more: bool,
-    pub inspected: usize,
 }
 impl AssetPage<'_> {
     pub fn devices(&self) -> &[DeviceSummary] {
@@ -43,6 +42,7 @@ pub enum PageSource<'a> {
     },
 }
 
+#[derive(Clone)]
 enum Candidate {
     Endpoint(DeviceId),
     Associated(DeviceObject),
@@ -216,61 +216,38 @@ impl FrozenSnapshot {
         Ok(roots.into_iter().collect())
     }
 
-    pub async fn page_in(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        source: PageSource<'_>,
-        after: Option<ObjectRef>,
-        limit: usize,
-        condition: Option<(&Rule, ConditionSelection<'_>)>,
-    ) -> Result<AssetPage<'_>> {
-        if !(1..=1024).contains(&limit) {
-            return Err(Error::Malformed.into());
-        }
-        let plan = condition
+    pub fn pages<'a>(
+        &'a self,
+        source: PageSource<'a>,
+        condition: Option<(&'a Rule, ConditionSelection<'a>)>,
+    ) -> Result<FrozenPages<'a>> {
+        let arrays = condition
             .map(|(rule, selection)| {
                 self.array_roots(rule, selection)
                     .map(|roots| (rule, selection, roots))
             })
             .transpose()?
-            .filter(|(_, _, roots)| limit > 1 && !roots.is_empty());
-        let first_limit = if plan.is_some() { 1 } else { limit };
-        let (mut rows, mut more) = source.candidates(self, tx, after, first_limit).await?;
-        let mut inspected = rows.len();
-        if let Some((rule, selection, roots)) = plan
-            && more
-            && let Some(head) = rows.first()
-        {
-            let ids = device_ids(&rows);
-            if self
-                .array_devices_in(tx, &ids, &roots, rule, selection)
-                .await?
-                .is_empty()
-            {
-                let (mut rest, following) = source
-                    .candidates(self, tx, Some(head.key()), limit - 1)
-                    .await?;
-                inspected += rest.len();
-                more = following;
-                if !rest.is_empty() {
-                    let refs = self
-                        .array_devices_in(tx, &device_ids(&rest), &roots, rule, selection)
-                        .await?;
-                    if let Some(i) = rest
-                        .iter()
-                        .position(|row| row.devices().any(|id| refs.contains(&id)))
-                    {
-                        rest.truncate(i);
-                        more = true;
-                    }
-                    rows.extend(rest);
-                }
-            }
-        }
+            .filter(|(_, _, roots)| !roots.is_empty());
+        Ok(FrozenPages {
+            snapshot: self,
+            source,
+            arrays,
+            candidates: Default::default(),
+            after: None,
+            more: true,
+        })
+    }
+
+    async fn materialize_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        rows: Vec<Candidate>,
+        more: bool,
+        associated: bool,
+    ) -> Result<AssetPage<'_>> {
         let ids = device_ids(&rows);
-        let (scope, associated) = match source {
-            PageSource::Endpoints => (self.authorization.collection_scope.clone(), None),
-            PageSource::Associated { .. } => (
+        let (scope, associated) = if associated {
+            (
                 CollectionScope::Device,
                 Some(
                     rows.into_iter()
@@ -280,10 +257,11 @@ impl FrozenSnapshot {
                         })
                         .collect(),
                 ),
-            ),
+            )
+        } else {
+            (self.authorization.collection_scope.clone(), None)
         };
-        self.read_in(tx, &ids, scope, associated, more, inspected)
-            .await
+        self.read_in(tx, &ids, scope, associated, more).await
     }
 
     /// The software owner already selected this single frozen object.
@@ -306,7 +284,6 @@ impl FrozenSnapshot {
             CollectionScope::Device,
             associated.then(|| vec![object]),
             false,
-            1,
         )
         .await
     }
@@ -317,7 +294,6 @@ impl FrozenSnapshot {
         base_scope: CollectionScope,
         associated: Option<Vec<DeviceObject>>,
         more: bool,
-        inspected: usize,
     ) -> Result<AssetPage<'_>> {
         self.authorize(ids)?;
         let devices = self
@@ -330,7 +306,112 @@ impl FrozenSnapshot {
             base_scope,
             associated,
             more,
-            inspected,
         })
+    }
+}
+
+/// A request-local, bounded lookahead tied to one immutable source, rule and authority.
+/// Repeating the cursor (retry or pending chunk) keeps its candidates and array flags.
+pub struct FrozenPages<'a> {
+    snapshot: &'a FrozenSnapshot,
+    source: PageSource<'a>,
+    arrays: Option<(&'a Rule, ConditionSelection<'a>, Vec<String>)>,
+    candidates: std::collections::VecDeque<(Candidate, bool)>,
+    after: Option<ObjectRef>,
+    more: bool,
+}
+impl<'a> FrozenPages<'a> {
+    pub async fn page_in(
+        &mut self,
+        tx: &mut PgTransaction<'_>,
+        after: Option<ObjectRef>,
+        limit: usize,
+    ) -> Result<AssetPage<'a>> {
+        self.snapshot.reader.check_in(tx, &self.snapshot.cut)?;
+        if !(1..=1024).contains(&limit) {
+            return Err(Error::Malformed.into());
+        }
+        if self.after != after {
+            if let Some(i) = self
+                .candidates
+                .iter()
+                .position(|(row, _)| Some(row.key()) == after)
+            {
+                self.candidates.drain(..=i);
+            } else {
+                self.candidates.clear();
+                self.more = true;
+            }
+            self.after = after;
+        }
+        if self.candidates.is_empty() && self.more {
+            self.fill_in(tx, limit).await?;
+        }
+        let prefix = self
+            .candidates
+            .iter()
+            .take(limit)
+            .take_while(|(_, array)| !array)
+            .count();
+        let count = prefix.max(1).min(self.candidates.len());
+        let rows = self
+            .candidates
+            .iter()
+            .take(count)
+            .map(|(row, _)| row.clone())
+            .collect();
+        self.snapshot
+            .materialize_in(
+                tx,
+                rows,
+                self.more || self.candidates.len() > count,
+                matches!(self.source, PageSource::Associated { .. }),
+            )
+            .await
+    }
+
+    async fn fill_in(&mut self, tx: &mut PgTransaction<'_>, limit: usize) -> Result<()> {
+        let snapshot = self.snapshot;
+        let plan = self.arrays.as_ref().filter(|_| limit > 1);
+        let first_limit = if plan.is_some() { 1 } else { limit };
+        let (rows, mut more) = self
+            .source
+            .candidates(snapshot, tx, self.after, first_limit)
+            .await?;
+        let mut window: std::collections::VecDeque<_> =
+            rows.into_iter().map(|row| (row, false)).collect();
+        if let Some((rule, selection, roots)) = plan
+            && more
+            && let Some((head, has_array)) = window.front_mut()
+        {
+            let ids: Vec<_> = head
+                .devices()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            *has_array = !snapshot
+                .array_devices_in(tx, &ids, roots, rule, *selection)
+                .await?
+                .is_empty();
+            if !*has_array {
+                let (rest, following) = self
+                    .source
+                    .candidates(snapshot, tx, Some(head.key()), limit - 1)
+                    .await?;
+                more = following;
+                if !rest.is_empty() {
+                    let refs = snapshot
+                        .array_devices_in(tx, &device_ids(&rest), roots, rule, *selection)
+                        .await?;
+                    window.extend(rest.into_iter().map(|row| {
+                        let has_array = row.devices().any(|id| refs.contains(&id));
+                        (row, has_array)
+                    }));
+                }
+            }
+        }
+        self.candidates = window;
+        self.more = more;
+        Ok(())
     }
 }
