@@ -70,7 +70,7 @@ pub(super) async fn measure<T>(
     let clock = crate::clock::monotonic();
     let start = clock.now();
     let result = attempt.await;
-    let elapsed = clock.now().duration_since(start).as_micros();
+    let elapsed = clock.now().saturating_duration_since(start).as_micros();
     marker("end").await?;
     let value = result?;
     let counts = std::mem::take(&mut *reads.0.lock().unwrap());

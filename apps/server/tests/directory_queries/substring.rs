@@ -56,7 +56,7 @@ async fn http_samples(http: &Http, prefix: &str, size: usize) -> Result<Vec<Samp
             let clock = crate::clock::monotonic();
             let started = clock.now();
             let (status, body) = http.get("/resources", &pairs).await?;
-            let elapsed = clock.now().duration_since(started).as_micros();
+            let elapsed = clock.now().saturating_duration_since(started).as_micros();
             anyhow::ensure!(status == 200, "resource HTTP {status}: {body}");
             let ids: Vec<_> = body["items"]
                 .as_array()
@@ -181,6 +181,15 @@ pub(super) async fn exercise(hot: &Context, cold: &Context, http: &Http) -> Resu
     };
     let hot_pages = http_samples(http, "bench-directory-", 50_000).await?;
     let cold_pages = http_samples(&peer, "cold-directory-", 128).await?;
+    compare_plans(hot, cold, &hot_pages, &cold_pages).await
+}
+
+async fn compare_plans(
+    hot: &Context,
+    cold: &Context,
+    hot_pages: &[Sample],
+    cold_pages: &[Sample],
+) -> Result<()> {
     let mut tx = seed_transaction(hot).await?;
     for candidate in [false, true] {
         if candidate {
@@ -195,8 +204,8 @@ pub(super) async fn exercise(hot: &Context, cold: &Context, http: &Http) -> Resu
         sqlx::query("SET LOCAL ROLE mdm_resource_runtime")
             .execute(&mut *tx)
             .await?;
-        read_plans(hot, &mut tx, &hot_pages, candidate).await?;
-        read_plans(cold, &mut tx, &cold_pages, candidate).await?;
+        read_plans(hot, &mut tx, hot_pages, candidate).await?;
+        read_plans(cold, &mut tx, cold_pages, candidate).await?;
         sqlx::raw_sql("RESET ROLE; SAVEPOINT write_sample")
             .execute(&mut *tx)
             .await?;

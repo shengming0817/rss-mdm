@@ -6,315 +6,17 @@
 )]
 use super::*;
 use anyhow::{Context as _, Result, ensure};
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::{BufRead, BufReader},
-    path::PathBuf,
-    process::Stdio,
-    time::Duration,
-};
-use tokio::{
-    process::{Child, Command},
-    time::{Instant, sleep, timeout},
-};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::time::{Instant, sleep, timeout};
 
 const HOST_CONFIG: &str = "RSS_MDM_T2_MIXED_HOST";
 const CASE: &str = "assembly::execution_owners_t2::inventory::mixed_load::mixed_host_capacity";
 const LARGE: usize = 248; // 15.5 MiB of values under the product's 16 MiB encoded value budget.
 
-struct Host {
-    child: Child,
-    pid: u32,
-    log: PathBuf,
-    budget: u32,
-    application: String,
-}
-impl Host {
-    async fn start(c: &Context, dir: &std::path::Path) -> Result<Self> {
-        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = port.local_addr()?;
-        let id = Uuid::new_v4();
-        let mut cfg =
-            crate::host_t2_support::configuration(&c.inputs, &c.profile, addr, id).await?;
-        cfg["background"]["planning_concurrency"] = json!(2);
-        cfg["background"]["device_concurrency"] = json!(2);
-        cfg["inventory_runtime"]["pass_seconds"] = json!(110);
-        cfg["inventory_runtime"]["drain_seconds"] = json!(111);
-        cfg["http"]["total_drain_seconds"] = json!(120);
-        let config: crate::config::Config = serde_json::from_value(cfg.clone())?;
-        let budget = config.background.compile(&config)?.connection_limit;
-        let path = dir.join(format!("{id}.json"));
-        std::fs::write(&path, serde_json::to_vec(&cfg)?)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let log = dir.join(format!("{id}.log"));
-        drop(port);
-        let mut child = Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                CASE,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(HOST_CONFIG, path)
-            .env("PGAPPNAME", format!("mixed-{id}"))
-            .stdout(Stdio::null())
-            .stderr(File::create(&log)?)
-            .kill_on_drop(true)
-            .spawn()?;
-        let pid = child.id().context("host PID")?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()?;
-        timeout(Duration::from_secs(60), async {
-            loop {
-                ensure!(
-                    child.try_wait()?.is_none(),
-                    "host exited before readiness: {}",
-                    std::fs::read_to_string(&log)?
-                );
-                if let Ok(response) = client
-                    .get(format!("http://{addr}/readyz"))
-                    .header("host", "mdm.example.test")
-                    .header("x-rss-public-origin", "https://mdm.example.test")
-                    .header("x-forwarded-for", "127.0.0.1")
-                    .send()
-                    .await
-                    && response.status().is_success()
-                {
-                    break;
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("host readiness")??;
-        Ok(Self {
-            child,
-            pid,
-            log,
-            budget,
-            application: format!("mixed-{id}"),
-        })
-    }
-    fn log_size(&self) -> Result<u64> {
-        Ok(std::fs::metadata(&self.log)?.len())
-    }
-    fn waits(&self, from: u64) -> Result<Value> {
-        use std::io::{Seek, SeekFrom};
-        let mut file = File::open(&self.log)?;
-        file.seek(SeekFrom::Start(from))?;
-        let mut checkout = Vec::new();
-        let mut permit = Vec::new();
-        for line in BufReader::new(file).lines() {
-            if let Ok(v) = serde_json::from_str::<Value>(&line?) {
-                if let Some(seconds) = v["fields"]["acquired_after_secs"].as_f64() {
-                    checkout.push((seconds * 1e6).round() as u64);
-                }
-                if let Some(us) = v["fields"]["permit_us"].as_u64() {
-                    permit.push(us);
-                }
-            }
-        }
-        let quantiles = |mut values: Vec<u64>| {
-            values.sort_unstable();
-            json!({"n":values.len(),"p50":values.get(values.len()/2),"p95":values.get(values.len()*95/100),"max":values.last()})
-        };
-        Ok(
-            json!({"host":self.application,"projection_checkout_us":quantiles(checkout),"dispatch_permit_us":quantiles(permit)}),
-        )
-    }
-    async fn stop(mut self) -> Result<()> {
-        ensure!(
-            Command::new("kill")
-                .args(["-TERM", &self.pid.to_string()])
-                .status()
-                .await?
-                .success()
-        );
-        ensure!(
-            timeout(Duration::from_secs(80), self.child.wait())
-                .await??
-                .success(),
-            "unclean host shutdown"
-        );
-        Ok(())
-    }
-}
-
-async fn resident(pid: u32) -> Result<u64> {
-    let output = Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .await?;
-    ensure!(output.status.success(), "host RSS unavailable");
-    Ok(std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()? * 1024)
-}
-
-struct Report {
-    id: Uuid,
-    batch: String,
-    canonical: usize,
-    progress: usize,
-    body: usize,
-    value_bytes: usize,
-}
-fn fields() -> Result<[FieldDefinition; 2]> {
-    let make = |key: &str, value_type, searchable| {
-        Ok::<_, anyhow::Error>(FieldDefinition {
-            key: FieldKey::parse(key)?,
-            version: 1,
-            value_type,
-            nullable: false,
-            manual: false,
-            sources: [(Source::AgentScript, 0)].into(),
-            platforms: [Platform::Windows].into(),
-            sensitivity: Sensitivity::Standard,
-            unit: None,
-            searchable,
-            item_key: None,
-            time_series: None,
-        })
-    };
-    Ok([
-        make("custom.load.ready", ValueType::Boolean, true)?,
-        make(
-            "custom.load.payload",
-            ValueType::Array {
-                items: Box::new(ValueType::String {
-                    max_length: 65536,
-                    allow_empty: false,
-                }),
-                max_items: LARGE as u32,
-            },
-            false,
-        )?,
-    ])
-}
-
-async fn register(h: &Harness) -> Result<()> {
-    let tenant = h.c.tenant;
-    let device = *h.p.device();
-    let mut tx = command::seed_transaction(&h.c).await?;
-    let [flag, payload] = fields()?;
-    for field in [&flag, &payload] {
-        ensure!(rss_mdm_inventory_postgres::publish_field_in(&mut tx, tenant, 0, field).await?);
-    }
-    sqlx::query("INSERT INTO mdm_access.report_sources(tenant_id,device,source,epoch,enabled) VALUES($1::uuid,$2,'agent.script',$3,true)").bind(tenant.to_string()).bind(device.into_uuid()).bind(Uuid::new_v4()).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn report(h: &Harness, items: usize, ready: bool) -> Result<Report> {
-    let now = now();
-    let id = Uuid::new_v4();
-    let mut tx = command::seed_transaction(&h.c).await?;
-    let tenant = h.c.tenant;
-    let device = *h.p.device();
-    let [flag, payload] = fields()?;
-    let width = if items == LARGE { 65536 } else { 8 };
-    let value = Scalar::Array(
-        (0..items)
-            .map(|i| Scalar::String(format!("{id}-{i}").chars().cycle().take(width).collect()))
-            .collect(),
-    );
-    let inputs = BTreeMap::from([
-        (
-            flag.key,
-            NativeValue::Value(CollectedValue::Value(Scalar::Boolean(ready))),
-        ),
-        (
-            payload.key,
-            NativeValue::Value(CollectedValue::Value(value)),
-        ),
-    ]);
-    let definition = CollectionDefinition::new(
-        "mixed-load",
-        1,
-        Source::AgentScript,
-        [flag, payload]
-            .into_iter()
-            .map(|definition| CollectionField {
-                definition,
-                scope: CollectionScope::Device,
-            })
-            .collect(),
-    )?;
-    let task = Uuid::new_v4();
-    enterprise::start_in(&mut tx, tenant, device, task, id, definition.clone(), now).await?;
-    let progress = CollectionProgress::native(definition, inputs, now)?;
-    let body = progress
-        .body()?
-        .context("complete native snapshot")?
-        .changes()
-        .iter()
-        .filter_map(|v| v.value())
-        .map(<[u8]>::len)
-        .sum::<usize>();
-    ensure!(body >= items * width, "native value was rejected");
-    enterprise::accept_in(
-        &mut tx,
-        tenant,
-        enterprise::Report {
-            device,
-            task,
-            attempt: id,
-            progress,
-            now,
-            observed_at: now,
-            project: true,
-            trusted: true,
-        },
-    )
-    .await?;
-    let (canonical,progress):(i32,i32)=sqlx::query_as("SELECT octet_length(r.batch),octet_length(p.document) FROM mdm_access.collection_runs r JOIN mdm.collection_results p ON p.tenant_id=r.tenant_id AND p.run=r.id::text WHERE r.tenant_id=$1::uuid AND r.id=$2").bind(tenant.to_string()).bind(id).fetch_one(&mut *tx).await?;
-    let run = rss_mdm_inventory_service::collection::store::read_on(
-        rss_mdm_install_support::StorageProfile::Mdm,
-        &mut tx,
-        &tenant.to_string(),
-        id,
-    )
-    .await?;
-    let batch = run
-        .batch()
-        .context("sealed batch")?
-        .id()
-        .as_str()
-        .to_owned();
-    tx.commit().await?;
-    Ok(Report {
-        id,
-        batch,
-        canonical: canonical as usize,
-        progress: progress as usize,
-        body,
-        value_bytes: items * width,
-    })
-}
-
-async fn progress(h: &Harness, r: &Report) -> Result<(bool, bool)> {
-    Ok(sqlx::query_as("SELECT NOT delivery_pending,EXISTS(SELECT FROM mdm.inventory_history h WHERE h.tenant_id=r.tenant_id AND h.document->>'batch_id'=$3) FROM mdm_access.collection_runs r WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(r.id).bind(&r.batch).fetch_one(&h.c.operator).await?)
-}
-async fn settled(h: &Harness, r: &Report) -> Result<()> {
-    timeout(Duration::from_secs(75), async {
-        while progress(h, r).await? != (true, true) {
-            sleep(Duration::from_millis(25)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("report settlement")?
-}
-async fn gate(h: &Harness) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
-    let mut tx = command::seed_transaction(&h.c).await?;
-    let pid=sqlx::query_scalar("SELECT pg_backend_pid() FROM mdm.inventory WHERE tenant_id=$1::uuid AND field='custom.load.payload' FOR UPDATE").bind(h.c.tenant.to_string()).fetch_one(&mut *tx).await?;
-    Ok((tx, pid))
-}
-
+mod host;
+use host::{Host, rss, sample};
+mod report;
+use report::*;
 async fn group_scope(h: &Harness) -> Result<(Uuid, Uuid)> {
     use crate::assembly::owner_boundaries_t2 as groups;
     use rss_mdm_authorization_service::Permission as P;
@@ -391,18 +93,75 @@ async fn command_latency(h: &Harness, version: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn sizes(h: &Harness, r: &Report) -> Result<Value> {
-    let (items,array_bytes):(i64,i64)=sqlx::query_as("SELECT count(*),sum(item_bytes)::bigint FROM mdm.inventory i JOIN mdm.array_items a ON(a.tenant_id,a.version)=(i.tenant_id,i.value_version) WHERE i.tenant_id=$1::uuid AND i.batch_id=$2").bind(h.c.tenant.to_string()).bind(&r.batch).fetch_one(&h.c.operator).await?;
-    ensure!(items > 0 && array_bytes >= r.value_bytes as i64);
-    // The near-limit array occupies its own field group. Count the PG binary
-    // array headers, per-value lengths and fixed bind sizes in fields.rs.
-    let fields:i64=sqlx::query_scalar("SELECT (max(17*4+6*20+2*16+2*8+octet_length(journal)+octet_length(generation)+octet_length(scope)+octet_length(coverage)+octet_length(batch_id)+octet_length(source)+octet_length(epoch))*$3+sum(6*4+8+octet_length(field)+octet_length(field_scope)+octet_length(state)+coalesce(octet_length(value),0)+coalesce(octet_length(value_version),0)))::bigint FROM mdm.inventory WHERE tenant_id=$1::uuid AND batch_id=$2").bind(h.c.tenant.to_string()).bind(&r.batch).bind(if items==LARGE as i64 {2i64} else {1}).fetch_one(&h.c.operator).await?;
+async fn application(observer: &sqlx::PgPool, pid: i32) -> Result<String> {
     Ok(
-        json!({"tenant":h.c.tenant.to_string(),"batch":r.batch,"reference_bytes":r.canonical,"progress_document_bytes":r.progress,
-        "decoded_change_bytes":r.body,"input_value_bytes":r.value_bytes,"normalized_items":items,"normalized_bytes":array_bytes,"field_bind_bytes":fields}),
+        sqlx::query_scalar("SELECT application_name FROM pg_stat_activity WHERE pid=$1")
+            .bind(pid)
+            .fetch_one(observer)
+            .await?,
     )
 }
-
+async fn peer_report(
+    observer: &sqlx::PgPool,
+    incumbent: &Host,
+    peer: &Harness,
+    new_tenant: bool,
+) -> Result<(Report, sqlx::Transaction<'static, sqlx::Postgres>, String)> {
+    // Direct initial discovery of the new tenant to a second process. The
+    // incumbent caches claims, including fenced claims, until restart.
+    if new_tenant {
+        incumbent.signal("-STOP").await?;
+        let initial = report(peer, 1, false).await?;
+        settled(peer, &initial)
+            .await
+            .context("new peer's first projection")?;
+    }
+    let (gate, blocker) = gate(peer).await?;
+    let b = report(peer, 1, new_tenant).await?;
+    let (pid, _) = crate::authority_t2_support::wait_for_blocked_attempt(
+        observer,
+        blocker,
+        "INSERT INTO mdm.inventory",
+    )
+    .await
+    .context("healthy tenant projection")?;
+    let writer = application(observer, pid).await?;
+    if new_tenant {
+        incumbent.signal("-CONT").await?;
+        ensure!(
+            incumbent.application != writer,
+            "independent projection writers required"
+        );
+    }
+    Ok((b, gate, writer))
+}
+async fn peer_effects(
+    peer: &Harness,
+    b: &Report,
+    business: Option<(Uuid, (Uuid, Uuid))>,
+    release: Instant,
+) -> Result<()> {
+    if let Some((version, group)) = business {
+        let commands = async {
+            for _ in 0..5 {
+                command_latency(peer, version).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(
+            settled(peer, b),
+            business_latency(peer, group, release),
+            commands
+        )?;
+    } else {
+        settled(peer, b).await?;
+    }
+    Ok(())
+}
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "keep the measured lock, release and commit boundaries in chronological order"
+)]
 async fn trial(
     hosts: &[&Host],
     h: &Harness,
@@ -416,25 +175,8 @@ async fn trial(
         .iter()
         .map(|host| host.log_size())
         .collect::<Result<Vec<_>>>()?;
-    let mut base = Vec::new();
-    for host in hosts {
-        base.push(resident(host.pid).await?);
-    }
-    let pids: Vec<_> = hosts.iter().map(|host| host.pid).collect();
-    let stop = tokio_util::sync::CancellationToken::new();
-    let sample_stop = stop.clone();
-    let sampler = tokio::spawn(async move {
-        let mut peak = vec![0; pids.len()];
-        let mut samples = 0;
-        loop {
-            for (i, pid) in pids.iter().enumerate() {
-                peak[i] = peak[i].max(resident(*pid).await?);
-            }
-            samples += 1;
-            tokio::select! {_=sample_stop.cancelled()=>break,_=sleep(Duration::from_millis(25))=>{}}
-        }
-        Ok::<_, anyhow::Error>((samples, peak))
-    });
+    let base = rss(hosts).await?;
+    let (stop, sampler) = sample(hosts);
     let observer = h.c.inputs.pool(&h.c.profile, "postgres").await?;
     sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_walinspect")
         .execute(&observer)
@@ -451,61 +193,18 @@ async fn trial(
         .await
         .context("slow tenant projection")?;
     let locked = Instant::now();
-    let application = |pid| {
-        sqlx::query_scalar::<_, String>(
-            "SELECT application_name FROM pg_stat_activity WHERE pid=$1",
-        )
-        .bind(pid)
-        .fetch_one(&observer)
-    };
-    let writer = application(wait.0).await?;
-    ensure!(hosts.iter().any(|h| h.application == writer));
+    let writer = application(&observer, wait.0).await?;
+    let incumbent = hosts
+        .iter()
+        .find(|host| host.application == writer)
+        .context("unknown projection writer")?;
     let mut writers = vec![writer];
     let b = if mixed {
-        // Reserve the second tenant for the other process during discovery only.
-        // Both processes are runnable again before any business latency is timed.
-        let held_host = hosts
-            .iter()
-            .find(|h| h.application == writers[0])
-            .context("projection writer")?;
-        if hosts.len() > 1 {
-            ensure!(
-                Command::new("kill")
-                    .args(["-STOP", &held_host.pid.to_string()])
-                    .status()
-                    .await?
-                    .success()
-            );
-        }
-        if business.is_some() {
-            // Claim a previously unseen tenant. An old process deliberately keeps
-            // its fenced projection handle until restart and cannot take it back.
-            let initial = report(peer, 1, false).await?;
-            settled(peer, &initial)
-                .await
-                .context("new peer's first projection")?;
-        }
-        let (peer_gate, peer_pid) = gate(peer).await?;
-        second = Some(peer_gate);
-        let b = report(peer, 1, business.is_some()).await?;
-        let (pid, _) = wait_for_blocked_attempt(&observer, peer_pid, "INSERT INTO mdm.inventory")
-            .await
-            .context("healthy tenant projection")?;
-        writers.push(application(pid).await?);
-        if hosts.len() > 1 {
-            ensure!(
-                Command::new("kill")
-                    .args(["-CONT", &held_host.pid.to_string()])
-                    .status()
-                    .await?
-                    .success()
-            );
-            ensure!(
-                writers[0] != writers[1],
-                "independent projection writers required"
-            );
-        }
-        Some(b)
+        let (report, gate, writer) =
+            peer_report(&observer, incumbent, peer, business.is_some()).await?;
+        second = Some(gate);
+        writers.push(writer);
+        Some(report)
     } else {
         None
     };
@@ -514,30 +213,13 @@ async fn trial(
         pending == (true, false),
         "reference should be durable before field write"
     );
-    let mut held = Vec::new();
-    for host in hosts {
-        held.push(resident(host.pid).await?);
-    }
+    let held = rss(hosts).await?;
     let client_counts:Vec<(String,i64)>=sqlx::query_as("SELECT CASE WHEN application_name LIKE 'mixed-%' THEN application_name ELSE 'other' END,count(*) FROM pg_stat_activity WHERE backend_type='client backend' GROUP BY 1").fetch_all(&observer).await?;
     let mut peer_us = None;
     if let (Some(gate_b), Some(b)) = (second, b.as_ref()) {
         gate_b.rollback().await?;
         let release = Instant::now();
-        if let Some((version, group)) = business {
-            let commands = async {
-                for _ in 0..5 {
-                    command_latency(peer, version).await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            tokio::try_join!(
-                settled(peer, b),
-                business_latency(peer, group, release),
-                commands
-            )?;
-        } else {
-            settled(peer, b).await?;
-        }
+        peer_effects(peer, b, business, release).await?;
         peer_us = Some(release.elapsed().as_micros());
         ensure!(
             blocked_attempt(&observer, pid, "INSERT INTO mdm.inventory").await?
@@ -574,6 +256,30 @@ async fn trial(
     );
     observer.close().await;
     Ok(())
+}
+
+// Seal before startup so the same tenant has a genuine mixed page and no
+// enqueue hint can reach the next worker. The writer xid identifies its atomic effects.
+async fn queued_page(h: &Harness, dir: &std::path::Path) -> Result<()> {
+    let mut reports = Vec::new();
+    for items in [1, LARGE, 1] {
+        reports.push(report(h, items, false).await?);
+    }
+    let ids: Vec<_> = reports.iter().map(|r| r.id).collect();
+    let batches: Vec<_> = reports.iter().map(|r| r.batch.as_str()).collect();
+    let queued:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=ANY($2) AND delivery_pending").bind(h.c.tenant.to_string()).bind(ids.as_slice()).fetch_one(&h.c.operator).await?;
+    ensure!(queued == 3);
+    let hot = Host::start(&h.c, dir).await?;
+    for report in &reports {
+        settled(h, report).await?;
+    }
+    let groups:Vec<i64>=sqlx::query_scalar("SELECT count(DISTINCT document->>'batch_id') FROM mdm.inventory_history WHERE tenant_id=$1::uuid AND document->>'batch_id'=ANY($2) GROUP BY xmin::text ORDER BY 1 DESC").bind(h.c.tenant.to_string()).bind(batches.as_slice()).fetch_all(&h.c.operator).await?;
+    ensure!(groups == [3], "mixed report effects by writer: {groups:?}");
+    eprintln!(
+        "inventory_queued_page {}",
+        json!({"reports":queued,"reports_by_writer":groups,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
+    );
+    hot.stop().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -636,7 +342,7 @@ async fn mixed_host_capacity() -> Result<()> {
             settled(&a, r).await?;
             eprintln!(
                 "inventory_backlog {}",
-                json!({"tenant":a.c.tenant.to_string(),"completed":n+1,"queued":8-n-1,"elapsed_us":started.elapsed().as_micros()})
+                json!({"tenant":a.c.tenant.to_string(),"completed":n+1,"remaining_to_check":8-n-1,"elapsed_us":started.elapsed().as_micros()})
             );
         }
         Ok::<_, anyhow::Error>(())
@@ -659,6 +365,7 @@ async fn mixed_host_capacity() -> Result<()> {
     );
     trial(&[&host, &peer], &a, &c, LARGE, true, Some((version, group))).await?;
     tokio::try_join!(host.stop(), peer.stop())?;
+    queued_page(&a, dir.path()).await?;
     c.close().await?;
     b.close().await?;
     a.close().await

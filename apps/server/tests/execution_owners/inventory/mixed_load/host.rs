@@ -1,0 +1,170 @@
+use super::*;
+use std::{
+    fs::File,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::Stdio,
+};
+use tokio::process::{Child, Command};
+pub(super) struct Host {
+    child: Child,
+    pub(super) pid: u32,
+    log: PathBuf,
+    pub(super) budget: u32,
+    pub(super) application: String,
+}
+impl Host {
+    pub(super) async fn start(c: &Context, dir: &std::path::Path) -> Result<Self> {
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = port.local_addr()?;
+        let id = Uuid::new_v4();
+        let mut cfg =
+            crate::host_t2_support::configuration(&c.inputs, &c.profile, addr, id).await?;
+        cfg["background"]["planning_concurrency"] = json!(2);
+        cfg["background"]["device_concurrency"] = json!(2);
+        cfg["inventory_runtime"]["pass_seconds"] = json!(110);
+        cfg["inventory_runtime"]["drain_seconds"] = json!(111);
+        cfg["http"]["total_drain_seconds"] = json!(120);
+        let config: crate::config::Config = serde_json::from_value(cfg.clone())?;
+        let budget = config.background.compile(&config)?.connection_limit;
+        let path = dir.join(format!("{id}.json"));
+        std::fs::write(&path, serde_json::to_vec(&cfg)?)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let log = dir.join(format!("{id}.log"));
+        drop(port);
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                CASE,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HOST_CONFIG, path)
+            .env("PGAPPNAME", format!("mixed-{id}"))
+            .stdout(Stdio::null())
+            .stderr(File::create(&log)?)
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().context("host PID")?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        timeout(Duration::from_secs(60), async {
+            loop {
+                ensure!(
+                    child.try_wait()?.is_none(),
+                    "host exited before readiness: {}",
+                    std::fs::read_to_string(&log)?
+                );
+                if let Ok(response) = client
+                    .get(format!("http://{addr}/readyz"))
+                    .header("host", "mdm.example.test")
+                    .header("x-rss-public-origin", "https://mdm.example.test")
+                    .header("x-forwarded-for", "127.0.0.1")
+                    .send()
+                    .await
+                    && response.status().is_success()
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("host readiness")??;
+        Ok(Self {
+            child,
+            pid,
+            log,
+            budget,
+            application: format!("mixed-{id}"),
+        })
+    }
+    pub(super) fn log_size(&self) -> Result<u64> {
+        Ok(std::fs::metadata(&self.log)?.len())
+    }
+    pub(super) fn waits(&self, from: u64) -> Result<Value> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = File::open(&self.log)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut checkout = Vec::new();
+        let mut permit = Vec::new();
+        for line in BufReader::new(file).lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(&line?) {
+                if let Some(seconds) = v["fields"]["acquired_after_secs"].as_f64() {
+                    checkout.push((seconds * 1e6).round() as u64);
+                }
+                if let Some(us) = v["fields"]["permit_us"].as_u64() {
+                    permit.push(us);
+                }
+            }
+        }
+        let quantiles = |mut values: Vec<u64>| {
+            values.sort_unstable();
+            json!({"n":values.len(),"p50":values.get(values.len()/2),"p95":values.get(values.len()*95/100),"max":values.last()})
+        };
+        Ok(
+            json!({"host":self.application,"projection_checkout_us":quantiles(checkout),"dispatch_permit_us":quantiles(permit)}),
+        )
+    }
+    pub(super) async fn signal(&self, signal: &str) -> Result<()> {
+        ensure!(
+            Command::new("kill")
+                .args([signal, &self.pid.to_string()])
+                .status()
+                .await?
+                .success()
+        );
+        Ok(())
+    }
+    pub(super) async fn stop(mut self) -> Result<()> {
+        self.signal("-TERM").await?;
+        ensure!(
+            timeout(Duration::from_secs(80), self.child.wait())
+                .await??
+                .success(),
+            "unclean host shutdown"
+        );
+        Ok(())
+    }
+}
+
+async fn resident(pid: u32) -> Result<u64> {
+    let output = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .await?;
+    ensure!(output.status.success(), "host RSS unavailable");
+    Ok(std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()? * 1024)
+}
+
+pub(super) async fn rss(hosts: &[&Host]) -> Result<Vec<u64>> {
+    let mut current = Vec::new();
+    for host in hosts {
+        current.push(resident(host.pid).await?);
+    }
+    Ok(current)
+}
+type Peaks = tokio::task::JoinHandle<Result<(usize, Vec<u64>)>>;
+pub(super) fn sample(hosts: &[&Host]) -> (tokio_util::sync::CancellationToken, Peaks) {
+    let pids: Vec<_> = hosts.iter().map(|host| host.pid).collect();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let sample_stop = stop.clone();
+    let sampler = tokio::spawn(async move {
+        let mut peak = vec![0; pids.len()];
+        let mut samples = 0;
+        loop {
+            for (i, pid) in pids.iter().enumerate() {
+                peak[i] = peak[i].max(resident(*pid).await?);
+            }
+            samples += 1;
+            tokio::select! {_=sample_stop.cancelled()=>break,_=sleep(Duration::from_millis(25))=>{}}
+        }
+        Ok::<_, anyhow::Error>((samples, peak))
+    });
+    (stop, sampler)
+}
