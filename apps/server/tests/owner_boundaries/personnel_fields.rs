@@ -41,8 +41,6 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
     let denied = c
         .account(&[P::InventoryRead, P::GroupRead, P::Enrollment])
         .await?;
-    let proof = c.authenticate(&account).await?;
-    let denied = c.authenticate(&denied).await?;
     let owners = Owners::open(&c).await?;
     let endpoint = planning::endpoint(&c).await?;
     let group = Uuid::new_v4();
@@ -63,6 +61,8 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
         max_age: 3600u32.try_into()?,
     };
     while refresh.advance(c.execution()).await? {}
+    let proof = c.authenticate(&account).await?;
+    let denied = c.authenticate(&denied).await?;
     let principal = condition(
         "registration_user",
         "principal_id",
@@ -155,6 +155,7 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
         .bind(c.tenant.to_string()).bind(&issuer.digest).bind(serde_json::to_vec(issuer)?).bind(meta.not_after).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO mdm_pki.certificates(tenant_id,purpose,fingerprint,issuer,serial,device,not_after,certificate,verification_version,verification_trust,verification_start,verification_end) SELECT tenant_id,purpose,sha256($2::bytea),encode($3,'hex'),$4,$5,$6,$2,1,sha256(body),$7,$6 FROM mdm_pki.trust WHERE tenant_id=$1::uuid AND purpose='agent'")
         .bind(c.tenant.to_string()).bind(&certificate).bind(meta.issuer.as_slice()).bind(rss_mdm_device_trust::serial(&meta.serial)).bind(agent.into_uuid()).bind(meta.not_after).bind(meta.not_before).execute(&mut *tx).await?;
+    let proof = c.authenticate(&account).await?;
     sqlx::query("INSERT INTO mdm_access.current_users(tenant_id,device,revision,session_reference,confirmed_at) VALUES($1::uuid,$2,1,$3,extract(epoch FROM statement_timestamp())::bigint)")
         .bind(c.tenant.to_string()).bind(agent.into_uuid()).bind(serde_json::to_value(proof.session()?.reference()?)?).execute(&mut *tx).await?;
     sqlx::query("UPDATE mdm_access.user_groups SET document=jsonb_set(document,'{members}','[]'),revision=revision+1 WHERE tenant_id=$1::uuid AND id=$2")
@@ -163,6 +164,7 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
         .bind(c.tenant.to_string()).execute(&mut *tx).await?;
     tx.commit().await?;
     while refresh.advance(c.execution()).await? {}
+    let proof = c.authenticate(&account).await?;
     assert!(
         owners
             .groups

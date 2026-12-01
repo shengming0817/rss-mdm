@@ -280,6 +280,24 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
     rolled.rollback().await?;
     let absent:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND revision=$2) AND NOT EXISTS(SELECT FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id LIKE '%:'||$2::text)").bind(c.tenant.to_string()).bind(rolled_id).fetch_one(&c.operator).await?;
     assert!(absent);
+    let after_rollback = cut(&c).await?;
+    group::transaction::inspect(
+        &owners.storage.runtime,
+        c.execution(),
+        (&reader, &after, &after_rollback),
+        |(reader, old, new), tx| {
+            Box::pin(async move {
+                assert!(
+                    reader
+                        .changed_devices_in(tx, old, new, &[], None, 1000)
+                        .await?
+                        .is_empty()
+                );
+                Ok(())
+            })
+        },
+    )
+    .await?;
     let mut batch = crate::command_runtime_t2_support::seed_transaction(&c).await?;
     // Legal owner transitions in one source transaction cross the real 1000-event boundary.
     for enabled in (0..1001).map(|n| n % 2 == 0) {

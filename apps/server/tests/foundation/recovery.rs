@@ -44,12 +44,15 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
         .into_iter()
         .find(|f| f.key.as_str() == "device.os.name")
         .expect("builtin field");
+    let before_device = Uuid::new_v4();
+    let restored_device = Uuid::new_v4();
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
         .bind(tenant.to_string())
         .execute(&mut *tx)
         .await?;
     rss_mdm_inventory_postgres::publish_field_in(&mut tx, tenant, 0, &field).await?;
+    device_event(&mut tx, tenant, before_device).await?;
     tx.commit().await?;
     let frozen = rss_mdm_inventory_postgres::capture_asset_cut(&pool, tenant).await?;
     let operation_id = Uuid::new_v4();
@@ -73,6 +76,7 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
         .execute(&mut *tx)
         .await?;
     rss_mdm_inventory_postgres::publish_field_in(&mut tx, tenant, 1, &field).await?;
+    device_event(&mut tx, tenant, restored_device).await?;
     tx.commit().await?;
     let current = rss_mdm_inventory_postgres::capture_asset_cut(&pool, tenant).await?;
     let mut tx = pool.begin().await?;
@@ -83,7 +87,7 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
     let counts:(i64,i64)=sqlx::query_as("WITH old AS MATERIALIZED(SELECT * FROM mdm.asset_cut_context($2)),new AS MATERIALIZED(SELECT * FROM mdm.asset_cut_context($3)) SELECT count(*) FILTER(WHERE mdm.asset_visible($2,e.revision)),count(*) FILTER(WHERE coalesce((SELECT CASE WHEN e.source_epoch=epoch THEN pg_visible_in_snapshot(e.writer_xid,visibility) ELSE e.source_epoch=ANY(ancestors) END FROM new),false) AND NOT coalesce((SELECT CASE WHEN e.source_epoch=epoch THEN pg_visible_in_snapshot(e.writer_xid,visibility) ELSE e.source_epoch=ANY(ancestors) END FROM old),false)) FROM mdm.asset_changes e WHERE e.tenant_id=$1::uuid").bind(tenant.to_string()).bind(frozen.to_json()).bind(current.to_json()).fetch_one(&mut *tx).await?;
     assert_eq!(
         counts,
-        (1, 1),
+        (2, 2),
         "old fixed inputs stay immutable while the successor cut includes the restored baseline and new facts"
     );
     tx.rollback().await?;
@@ -104,18 +108,26 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
         &runtime,
         inputs.installation.execution(tenant, 1)?,
         (reader, frozen, current),
-        |(reader, old, new), tx| {
+        move |(reader, old, new), tx| {
             Box::pin(async move {
                 assert!(reader.covers_cut_in(tx, old, new).await?);
                 assert!(!reader.covers_cut_in(tx, new, old).await?);
                 let roots = ["device.os.name".to_owned()];
                 assert!(reader.catalog_changed_in(tx, old, new, &roots).await?);
                 assert!(!reader.catalog_changed_in(tx, old, old, &roots).await?);
+                let keys = reader
+                    .changed_devices_in(tx, old, new, &[], None, 1000)
+                    .await?;
+                assert_eq!(
+                    keys.iter().map(|k| k.into_uuid()).collect::<Vec<_>>(),
+                    vec![restored_device]
+                );
                 Ok(())
             })
         },
     )
     .await?;
+    verify_history_admission(&inputs, tenant, &pool).await?;
     runtime.close().await;
     pool.close().await;
     assert_ne!(epoch, before);
@@ -132,5 +144,53 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
         .bind(operation).fetch_one(&mut connection).await?;
     assert_eq!(state, (epoch, epoch, 1));
     connection.close().await?;
+    Ok(())
+}
+
+async fn device_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: rss_request_context::TenantId,
+    device: Uuid,
+) -> Result<()> {
+    sqlx::query("INSERT INTO mdm.asset_changes(tenant_id,revision,source_epoch,writer_xid,kind,identity,fields,expected_epoch)
+        SELECT $1::uuid,nextval('mdm.asset_event_ids'),id,pg_current_xact_id(),'device',jsonb_build_object('device',$2::uuid),'{}'::text[],1
+        FROM mdm.asset_epochs WHERE active").bind(tenant.to_string()).bind(device).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn verify_history_admission(
+    inputs: &Inputs,
+    tenant: rss_request_context::TenantId,
+    operator: &sqlx::PgPool,
+) -> Result<()> {
+    let runtime = crate::identity::open_runtime(
+        &inputs.database("recovery", "mdm_inventory_runtime"),
+        &inputs.installation.target,
+        &inputs.installation.lineage,
+        2,
+    )
+    .await?;
+    let execution = inputs.installation.execution(tenant, 1)?;
+    let open = || {
+        rss_mdm_group_postgres::GroupStore::new(
+            runtime.clone(),
+            execution,
+            rss_mdm_group_service::transaction::deadline(),
+        )
+    };
+    open().await?;
+    sqlx::query(
+        "REVOKE EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) FROM mdm_scope_runtime",
+    )
+    .execute(operator)
+    .await?;
+    assert!(open().await.is_err());
+    sqlx::query(
+        "GRANT EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) TO mdm_scope_runtime",
+    )
+    .execute(operator)
+    .await?;
+    open().await?;
+    runtime.close().await;
     Ok(())
 }

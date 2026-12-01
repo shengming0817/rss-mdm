@@ -1,4 +1,5 @@
 //! Large fixed universes exercise the Group worker, sparse history and publication together.
+mod followup;
 use super::*;
 use crate::command_runtime_t2_support::seed_transaction;
 use rss_mdm_group::AssetContext;
@@ -27,7 +28,17 @@ async fn asset_rows(c: &Context, ids: &[Uuid], absent: bool) -> Result<()> {
     Ok(())
 }
 
-async fn device_cut(c: &Context, cut: &AssetCut, ids: &[Uuid], absent: bool) -> Result<Uuid> {
+async fn device_cut(c: &Context, cut: &AssetCut, ids: &[Uuid], absent: &[Uuid]) -> Result<Uuid> {
+    typed_device_cut(c, cut, ids, absent, Uuid::from_u128(2)).await
+}
+
+async fn typed_device_cut(
+    c: &Context,
+    cut: &AssetCut,
+    ids: &[Uuid],
+    absent: &[Uuid],
+    association: Uuid,
+) -> Result<Uuid> {
     let mut tx = seed_transaction(c).await?;
     let tenant = c.tenant.to_string();
     let base:i64=sqlx::query_scalar("SELECT coalesce((SELECT object_revision FROM mdm_devices.checkpoints WHERE tenant_id=$1::uuid),0)")
@@ -38,7 +49,7 @@ async fn device_cut(c: &Context, cut: &AssetCut, ids: &[Uuid], absent: bool) -> 
         CASE WHEN d=$4::uuid THEN 1 ELSE 0 END::smallint kind,
         CASE WHEN d=$4::uuid THEN $5::uuid ELSE d END id FROM unnest($2::uuid[]) WITH ORDINALITY src(d,ord)),
         versions AS (INSERT INTO mdm_devices.object_versions(tenant_id,object_kind,object_id,revision,input,devices)
-        SELECT $1::uuid,kind,id,$3+ord,CASE WHEN NOT $6 THEN jsonb_build_object(
+        SELECT $1::uuid,kind,id,$3+ord,CASE WHEN NOT (d=ANY($6::uuid[])) THEN jsonb_build_object(
         'object',jsonb_build_object('kind',CASE WHEN kind=1 THEN 'association' ELSE 'endpoint' END,'id',id),
         'associationVersion',CASE WHEN kind=1 THEN 1 END,'verified',true,
         'members',jsonb_build_array(jsonb_build_object('device',d,'channel','mdm'))) END,ARRAY[d] FROM keys
@@ -48,7 +59,7 @@ async fn device_cut(c: &Context, cut: &AssetCut, ids: &[Uuid], absent: bool) -> 
         INSERT INTO mdm_devices.object_changes(tenant_id,revision,object_kind,object_id,old_devices,new_devices,kind)
         SELECT tenant_id,revision,object_kind,object_id,CASE WHEN $3=0 THEN '{}'::uuid[] ELSE devices END,
         CASE WHEN input IS NULL THEN '{}'::uuid[] ELSE devices END,'identity_changed' FROM versions")
-        .bind(&tenant).bind(ids).bind(base).bind(Uuid::from_u128(2)).bind(Uuid::from_u128(1)).bind(absent)
+        .bind(&tenant).bind(ids).bind(base).bind(association).bind(Uuid::from_u128(1)).bind(absent)
         .execute(&mut *tx).await?;
     let snapshot = Uuid::new_v4();
     let through = base + ids.len() as i64 + 1;
@@ -212,7 +223,7 @@ async fn seed_universe(c: &Context, associated: bool) -> Result<(Vec<Uuid>, Uuid
     asset_rows(c, &universe, false).await?;
     universe.push(positive.into_uuid());
     if associated {
-        device_cut(c, &super::asset_inputs::cut(c).await?, &universe, false).await?;
+        device_cut(c, &super::asset_inputs::cut(c).await?, &universe, &[]).await?;
     }
     // Bulk loading creates an immediately queryable universe. Publish its planner
     // statistics before measuring real worker pages, as a settled deployment does.
@@ -267,7 +278,7 @@ async fn change_round(
     }
     let cut = super::asset_inputs::cut(c).await?;
     if associated {
-        device_cut(c, &cut, &touched, round == 2).await?;
+        device_cut(c, &cut, &touched, if round == 2 { &touched } else { &[] }).await?;
     }
     Ok(cut)
 }
@@ -541,7 +552,7 @@ async fn full_reasons_follow_frozen_inputs() -> Result<()> {
     owners.settle(&c, catalog).await?;
     let source = owners.create(&c, &proof, None).await?;
     let criteria = serde_json::from_value(
-        json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"group","groupId":source,"op":"not_member_of"}}),
+        json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"group","groupId":source,"op":"member_of"}}),
     )?;
     let edit = owners
         .groups
@@ -570,11 +581,8 @@ async fn full_reasons_follow_frozen_inputs() -> Result<()> {
         "rule_changed"
     );
     owners.settle(&c, changed).await?;
-    planning::endpoint(&c).await?;
-    let cut = super::asset_inputs::cut(&c).await?;
-    let task = start(&owners, &c, &proof, group, &cut, true, 1000).await?;
-    assert_eq!(reason(task).fetch_one(&c.operator).await?, "group_sources");
-    owners.settle(&c, task).await?;
+    followup::check_endpoint_source_change(&c, &owners, &proof, source, group, device.into_uuid())
+        .await?;
     drop(owners);
     c.close().await;
     Ok(())
