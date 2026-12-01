@@ -20,8 +20,14 @@ use uuid::Uuid;
 
 pub type Envelope = MessageEnvelope<Vec<u8>>;
 pub enum Decision {
-    Accept(Activity),
+    Accept(Box<Activity>),
     Reject(RejectKind),
+}
+
+impl Decision {
+    pub fn accept(activity: Activity) -> Self {
+        Self::Accept(Box::new(activity))
+    }
 }
 
 pub trait Owner: Send + Sync {

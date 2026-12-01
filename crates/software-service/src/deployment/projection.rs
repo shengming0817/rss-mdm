@@ -117,7 +117,7 @@ impl Owner for transactions::Transactions {
                     worker_wake::notify_in(tx, worker_wake::Work::WindowsPush).await?;
                 }
                 worker_wake::notify_in(tx, worker_wake::Work::Apple).await?;
-                Ok(Decision::Accept(activity))
+                Ok(Decision::accept(activity))
             }
             Dispatch::Action(id) => {
                 let run = actions::storage::read_run(tx, id)
@@ -151,7 +151,7 @@ impl Owner for transactions::Transactions {
                     )
                     .into());
                 }
-                Ok(Decision::Accept(actions::activity::run(
+                Ok(Decision::accept(actions::activity::run(
                     &run,
                     ActivityPhase::Dispatched,
                 )))
