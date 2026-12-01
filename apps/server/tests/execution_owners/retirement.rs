@@ -667,12 +667,15 @@ pub(super) async fn native_controls_in(
     )?;
     h.scope = planning::published(&h.c, &h.object).await?.scope;
     let account = h.c.account(&[Permission::DeviceWipe]).await?;
-    let proof = h.c.authenticate(&account).await?;
+    let mut proof = h.c.authenticate(&account).await?;
     let mut tx = command::seed_transaction(&h.c).await?;
     sqlx::query("INSERT INTO mdm_windows.capabilities (tenant_id, device, protocol_epoch, os_version, edition, session, observed_at) VALUES (CAST($1 AS uuid), $2, $3, '10.0.22631.0', 4, 1, CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS bigint))")
         .bind(h.c.tenant.to_string()).bind(native.device.into_uuid()).bind(native.epoch).execute(&mut *tx).await?;
     tx.commit().await?;
-    for n in ids {
+    for (index, n) in ids.enumerate() {
+        if index > 0 && index % 32 == 0 {
+            proof = h.c.authenticate(&account).await?;
+        }
         h.a.service
             .create_control(
                 &proof,

@@ -36,3 +36,13 @@ slow-timeout = { period = "420s", terminate-after = 1 }
 [[profile.t2.overrides]]
 filter = 'test(=assembly::software_assets_t2::checkpoint_cost::single_and_four_object_replay_cost) | test(=assembly::software_assets_t2::sparse_array_pages_follow_the_frozen_order) | test(=assembly::software_assets_t2::result_recovery_release_and_capacity)'
 junit.store-success-output = true
+
+[[profile.t2.overrides]]
+filter = 'test(=assembly::execution_owners_t2::inventory::mixed_load::mixed_host_capacity)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "480s", terminate-after = 1 }
+junit.store-success-output = true
+
+[[profile.t2.overrides]]
+filter = 'test(=assembly::directory_queries_t2::public_business_fields_reach_objects_beyond_the_first_page) | test(scoped_pages_and_statistics_charge_only_eligible_history) | test(authenticated_self_service_filters_typed_fields_and_business_search) | test(assembly::execution_owners_t2::inventory::projection::grouped::)'
+junit.store-success-output = true

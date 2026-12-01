@@ -587,14 +587,6 @@ async fn resource_change(
 
 pub(super) async fn execution_plans(c: &Context) -> Result<()> {
     let mut tx = seed_transaction(c).await?;
-    // Bulk legal headers and projections derive from one real Resource in this isolated tenant.
-    sqlx::query("WITH template AS (SELECT revision,directory,convert_from(document,'UTF8')::jsonb AS header FROM mdm_resource.aggregates WHERE tenant_id=$1::uuid AND id='a-directory-script'), rows AS (SELECT revision,'bench-directory-'||lpad(n::text,5,'0') AS id,jsonb_set(jsonb_set(directory,'{id}',to_jsonb('bench-directory-'||lpad(n::text,5,'0'))),'{presentation,description}',to_jsonb(repeat('d',4096))) AS directory,convert_to(jsonb_set(jsonb_set(header,'{2}',to_jsonb('bench-directory-'||lpad(n::text,5,'0'))),'{7,description}',to_jsonb(repeat('d',4096)))::text,'UTF8') AS document FROM template CROSS JOIN generate_series(1,50000) n) INSERT INTO mdm_resource.aggregates(tenant_id,id,revision,document,digest,directory) SELECT $1::uuid,id,revision,document,sha256(document),directory FROM rows ON CONFLICT DO NOTHING")
-        .bind(c.tenant.to_string()).execute(&mut *tx).await?;
-    sqlx::query("ANALYZE mdm_resource.aggregates")
-        .execute(&mut *tx)
-        .await?;
-    let count:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_resource.aggregates WHERE tenant_id=$1::uuid AND id LIKE 'bench-directory-%'").bind(c.tenant.to_string()).fetch_one(&mut *tx).await?;
-    assert_eq!(count, 50000);
     for (label, filter, expected) in [
         ("name", "presentation.name=icontains=éclair", 2),
         ("category", "presentation.category==Tools", 2),

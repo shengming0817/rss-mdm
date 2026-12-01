@@ -230,7 +230,7 @@ pub struct ObservationResource {
 impl ObservationResource {
     pub async fn open(options: PgConnectOptions, clock: Clock) -> Result<Self, Error> {
         let deadline = Deadline::at(clock.now.now() + clock.policy.startup);
-        let pool = pool(options, clock.policy.startup).await?;
+        let pool = pool(PgPoolOptions::new(), options, clock.policy.startup).await?;
         match Observation::new(pool.clone(), clock.clone(), deadline).await {
             Ok(store) => Ok(Self {
                 store: Arc::new(store),
@@ -269,7 +269,10 @@ impl ProjectionResource {
     ) -> Result<Self, Error> {
         let pool = control
             .run(async {
-                pool(options, clock.policy.startup)
+                let options_pool = if tracing::enabled!(target:"rss_mdm.inventory_wait",tracing::Level::DEBUG) {
+                    PgPoolOptions::new().acquire_time_level("debug".parse().expect("SQLx debug level"))
+                } else {PgPoolOptions::new()};
+                pool(options_pool,options, clock.policy.startup)
                     .await
                     .map_err(|_| rss_projection::Error::new(rss_projection::ErrorKind::Unavailable))
             })
@@ -321,10 +324,14 @@ impl ManagedResource for ProjectionResource {
         }
     }
 }
-async fn pool(options: PgConnectOptions, timeout: Duration) -> Result<PgPool, Error> {
+async fn pool(
+    builder: PgPoolOptions,
+    options: PgConnectOptions,
+    timeout: Duration,
+) -> Result<PgPool, Error> {
     tokio::time::timeout(
         timeout,
-        PgPoolOptions::new()
+        builder
             .max_connections(4)
             .acquire_timeout(timeout)
             .connect_with(options),
@@ -645,10 +652,12 @@ impl InventoryRuntime {
                 let owner = self.clone();
                 let stop = token.clone();
                 async move {
+                    let started=owner.clock.now.now();
                     let _slot = tokio::select! { biased;
                         () = stop.cancelled() => return Ok(idle),
                         slot = owner.long_operations.acquire() => slot.expect("live access pool"),
                     };
+                    tracing::debug!(target:"rss_mdm.inventory_wait", permit_us=owner.clock.now.now().saturating_duration_since(started).as_micros() as u64, "Inventory dispatch permit");
                     owner
                         .work_scope(tenant, epoch, &stop)
                         .await
