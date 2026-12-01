@@ -1294,8 +1294,6 @@ async fn retire_credential(
     .await
 }
 
-/// Add the real dispatch identity to the existing minimal pending-run baseline.
-
 async fn check_agent_projection(c: &Context, access: Uuid, credential: Uuid) -> Result<()> {
     use crate::command_runtime_t2_support as command;
     let mut cases = Vec::new();
