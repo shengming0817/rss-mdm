@@ -53,7 +53,8 @@ async fn report(c: &Context, m: &material::Material, device: &str) -> Result<()>
         }
     })
     .await?;
-    let token = material::administrator(c).await?;
+    let admin = Box::pin(accounts::Manager::new(c, &client)).await?;
+    let principal = admin.principal;
     let management = c.management_base();
     let base = format!("{device}/api/v1/da");
     let (r, peer) = activate_grant(
@@ -61,12 +62,15 @@ async fn report(c: &Context, m: &material::Material, device: &str) -> Result<()>
         &client,
         client
             .post(format!("{management}/grants"))
-            .bearer_auth(&token),
+            .header("cookie", &admin.cookie)
+            .header("origin", &c.browser_origin)
+            .header("x-csrf-token", &admin.csrf)
+            .header("x-identity-request", "1"),
         &base,
         1,
     )
     .await?;
-    let principal = Box::pin(accounts::bind_signed_in_principal(c, &client, &r)).await?;
+    Box::pin(accounts::bind_signed_in_principal(&admin, c, &client, &r)).await?;
     let report = da::StatusReport {
         identity: da::ReportIdentity {
             service_id: r.service_id,
@@ -105,8 +109,14 @@ async fn report(c: &Context, m: &material::Material, device: &str) -> Result<()>
     let url = format!("{management}/admin/devices/{}/inventory", r.device);
     let asset = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let view: Value =
-                material::success(client.get(&url).bearer_auth(&token).send().await?).await?;
+            let view: Value = material::success(
+                client
+                    .get(&url)
+                    .header("cookie", &admin.cookie)
+                    .send()
+                    .await?,
+            )
+            .await?;
             anyhow::ensure!(view["projection"]["state"] == "running");
             if let Some(asset) = view["assets"].as_array().and_then(|items| items.first()) {
                 return Ok::<_, anyhow::Error>(asset.clone());

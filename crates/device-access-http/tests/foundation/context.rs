@@ -311,7 +311,7 @@ async fn prepare(
     prepare_database(serde_json::from_value(request.clone())?).await?;
     prepare_database(serde_json::from_value(request)?).await?;
     // Independent retention approval is provisioned by the operator for its dedicated proof.
-    sqlx::raw_sql("ALTER ROLE da_observation_maintenance LOGIN PASSWORD 'da_observation_maintenance-fixture'; GRANT CONNECT ON DATABASE da_install TO da_observation_maintenance")
+    sqlx::raw_sql("ALTER ROLE da_observation_maintenance LOGIN PASSWORD 'da_observation_maintenance-fixture'; DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO da_observation_maintenance',current_database()); END $$")
         .execute(operator).await?;
     Ok(())
 }

@@ -162,9 +162,10 @@ def prepared(root, modules, binary, command, resources, junit):
                     values[profile] = {'postgres': dict(host='localhost', port=fresh.port(), name='postgres', user='postgres',
                         ca_file=str(fresh.root/'ca.crt'), password_file=str(fresh.root/'pg/pg-password'))}
                     if profile in ('da_split', 'da_shared'):
-                        fresh.sql('CREATE DATABASE da_install TEMPLATE template0')
+                        name = 't2_' + uuid.uuid4().hex
+                        fresh.sql('CREATE DATABASE ' + name + ' TEMPLATE template0')
                         admin = values[profile]['postgres']
-                        admin['name'] = 'da_install'
+                        admin['name'] = name
                         roles = ('da_owner', 'da_identity_maintenance', 'da_identity_provisioning',
                                  'da_observation_maintenance', 'da_access', 'da_identity_runtime', 'da_report_projection')
                         for role in roles:

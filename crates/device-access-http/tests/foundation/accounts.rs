@@ -9,14 +9,14 @@ use rss_mdm_device_access_postgres::device_access as access;
 use rss_mdm_recovery_credentials::tasks::device::{Action, Request, State, Status};
 use serde_json::{Value, json};
 
-struct Manager {
+pub(super) struct Manager {
     authenticator: tokio::sync::Mutex<Option<business::Authenticator>>,
-    principal: Uuid,
-    cookie: String,
-    csrf: String,
+    pub(super) principal: Uuid,
+    pub(super) cookie: String,
+    pub(super) csrf: String,
 }
 impl Manager {
-    async fn new(c: &Context, client: &reqwest::Client) -> Result<Self> {
+    pub(super) async fn new(c: &Context, client: &reqwest::Client) -> Result<Self> {
         let principal = material::seed_administrator(c, None).await?;
         let (cookie, csrf) = credentials::login(c, client, principal).await?;
         Ok(Self {
@@ -144,18 +144,18 @@ async fn put(
                 principal: employee,
             },
             intent: intent.clone(),
-            policy: policy,
+            policy,
         },
     };
     Box::pin(admin.change(c,client,r,binding,change,json!({"kind":"put","instance":r.service_id,"principal":employee,"account":intent,"policy":policy}))).await?;
     Ok((binding, op))
 }
 pub(super) async fn bind_signed_in_principal(
+    admin: &Manager,
     c: &Context,
     client: &reqwest::Client,
     r: &da::Registration,
-) -> Result<Uuid> {
-    let admin = Box::pin(Manager::new(c, client)).await?;
+) -> Result<()> {
     let mut tx = c.seed().await?;
     let policy = publish_binding_policy(&mut tx, r).await?;
     tx.commit().await?;
@@ -164,7 +164,7 @@ pub(super) async fn bind_signed_in_principal(
         authority: w::AccessWindowsAuthority::Local,
     };
     Box::pin(put(
-        &admin,
+        admin,
         c,
         client,
         r,
@@ -173,7 +173,7 @@ pub(super) async fn bind_signed_in_principal(
         policy.id,
     ))
     .await?;
-    Ok(admin.principal)
+    Ok(())
 }
 pub(super) async fn verify(
     c: &Context,
