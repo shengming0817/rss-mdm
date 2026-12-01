@@ -307,7 +307,12 @@ impl AgentTasks {
             sql.push_bind(tx.tenant_id().to_string()).push("::uuid AND state='enabled' AND definition->'selfService'->>'published'='true') candidates WHERE true");
             rss_mdm_query_postgres::prefilter(&mut sql,query,&*BINDINGS,|name|matches!(name,"policyId"|"policyRevision"|"policyVersion")).map_err(|_|Error::Malformed)?;
             rss_mdm_query_postgres::page(&mut sql,query,after.as_ref(),&*BINDINGS).map_err(|_|Error::Malformed)?;
-            let rows:Vec<Value>=tx.with_connection(move|c|Box::pin(async move{sql.build_query_scalar().fetch_all(c).await})).await?;
+            let rows:Vec<Value>=tx.with_connection(move|c|Box::pin(async move{
+                use sqlx::Row;
+                let rows=sql.build().fetch_all(c).await?;
+                rss_mdm_query_postgres::observe_rows("self_service.candidates",&rows)?;
+                rows.into_iter().map(|row|row.try_get(0)).collect()
+            })).await?;
             let page=query.unprojected_page(rows,&service.requests.cursor,&binding).map_err(|_|Error::Malformed)?;
             let now=rss_mdm_script_service::storage::now(tx).await.map_err(script_fault)?;
             let mut qualified=Vec::new();
@@ -316,6 +321,7 @@ impl AgentTasks {
                 if let Some(item)=describe_in(service,tx,p,proof,source,id,now).await? { qualified.push(json(&item)?); }
             }
             let mut sql=sqlx::QueryBuilder::new("SELECT row FROM jsonb_array_elements(");
+            rss_mdm_query_postgres::observe_json_batch("self_service.qualified",&qualified);
             sql.push_bind(Value::Array(qualified)).push("::jsonb) row WHERE true");
             rss_mdm_query_postgres::filter(&mut sql,query,&*BINDINGS).map_err(|_|Error::Malformed)?;
             rss_mdm_query_postgres::order(&mut sql,query,&*BINDINGS).map_err(|_|Error::Malformed)?;

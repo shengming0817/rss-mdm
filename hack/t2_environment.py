@@ -6,6 +6,8 @@ from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
+import re
+import time
 import shutil
 import subprocess
 from pathlib import Path
@@ -19,6 +21,31 @@ from verification_result import require
 def profiles(modules):
     from t2_registry import MODULES
     return sorted({profile for module in modules for profile in MODULES[module]['profiles']})
+
+
+def residual_cpu(container, since, modules):
+    """PostgreSQL ShowUsage reports getrusage deltas for each completed executor."""
+    needles = {'operations': 'WITH batch AS(SELECT value AS document FROM jsonb_array_elements(',
+               'self_service': 'SELECT row FROM jsonb_array_elements('}
+    stages = {stage: [] for stage, owner in [('operations', 'execution.directory'),
+                                             ('self_service', 'task.composition')] if owner in modules}
+    # Only export numeric usage, never SQL text or statement parameters.
+    with subprocess.Popen(['docker', 'logs', '--since', since, container],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+        usage = None
+        for line in process.stdout:
+            if 'LOG:  EXECUTOR STATISTICS' in line:
+                usage = None
+            elif match := re.search(r'!\s+([0-9.]+) s user, ([0-9.]+) s system, ([0-9.]+) s elapsed', line):
+                usage = tuple(round(float(v) * 1_000_000) for v in match.groups())
+            elif 'STATEMENT:' in line and usage is not None:
+                for stage in stages:
+                    if line.split('STATEMENT:', 1)[1].lstrip().startswith(needles[stage]):
+                        stages[stage].append(usage)
+                usage = None
+        require(process.wait() == 0, 'PostgreSQL executor evidence unavailable')
+    require(all(stages.values()), 'missing executed residual predicate CPU samples')
+    return dict(kind='postgres-executor', fields=['userUs','systemUs','elapsedUs'], samples=stages)
 
 
 @contextmanager
@@ -138,9 +165,18 @@ def prepared(root, modules, binary, command, resources):
                         private(marker, dict(system=system,
                             oid=environment.sql("SELECT oid FROM pg_database WHERE datname='" + name + "'"),
                             schema=schema, installation=installation))
-            manifest = directory / 'inputs.json'
+                if profile == 'residual_reads':
+                    environment.sql('ALTER DATABASE ' + name + ' SET log_executor_stats=on; '
+                                    'ALTER DATABASE ' + name + ' SET log_min_error_statement=log')
+            manifest = directory / 'inputs.json' 
             private(manifest, dict(installation=installation, databases=values, directory=str(directory)))
-            yield {'RSS_MDM_T2_ENV': str(manifest)}
+            inputs = {'RSS_MDM_T2_ENV': str(manifest)}
+            if 'inventory.collection' in modules:
+                inputs['RSS_MDM_T2_SERVER'] = str(binary)
+            since = str(int(time.time()))
+            yield inputs
+            if 'residual_reads' in values:
+                resources.append(residual_cpu(environment.container(), since, modules))
         finally:
             cleanup_errors = []
             for name in created:
