@@ -184,39 +184,10 @@ impl Window<'_> {
         let fixed_dirty = relevant != 0;
         let c = self.c;
         let tenant = c.tenant.to_string();
-        let group = self.rules[0].id;
         let from = self.from.to_json();
         let to = to.to_json();
         let mut tx = begin(c, &self.pool, false).await?;
-        let rows = sample
-            .query(
-                &mut tx,
-                "covered_inputs",
-                owner_sql!("group-service/src/covered-inputs.sql"),
-                args![&tenant, group],
-            )
-            .await?;
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].try_get::<i64, _>(0)? > 0);
-        let required: Value = rows[0].try_get(1)?;
-        let rows = sample
-            .query(
-                &mut tx,
-                "covers_cut",
-                owner_sql!("inventory-service/src/assets/planning/covers-cut.sql"),
-                args![&required, &to],
-            )
-            .await?;
-        assert!(rows[0].try_get::<bool, _>(0)?);
-        let rows = sample
-            .query(
-                &mut tx,
-                "group_covers",
-                owner_sql!("group-service/src/covered-group.sql"),
-                args![&tenant, &from, &to, group.to_string()],
-            )
-            .await?;
-        assert_eq!(rows[0].try_get::<bool, _>(0)?, fixed_dirty);
+        self.coverage(sample, &mut tx, &to, fixed_dirty).await?;
         for (entry, sql) in [
             ("publish", owner_sql!("group-service/src/group-dirty.sql")),
             (
@@ -240,6 +211,81 @@ impl Window<'_> {
             )
             .await?;
         assert!(!rows[0].try_get::<bool, _>(0)?);
+        self.compliance_freshness(sample, &mut tx, live_dirty)
+            .await?;
+        self.delta(sample, &mut tx, &to, events, relevant).await?;
+        tx.rollback().await?;
+        self.membership_freshness(sample, live_dirty).await
+    }
+
+    async fn membership_freshness(&self, sample: &Sample<'_>, live_dirty: bool) -> Result<()> {
+        let c = self.c;
+        let tenant = c.tenant.to_string();
+        let from = self.from.to_json();
+        let mut read = begin(c, &c.database.archive_pool(), true).await?;
+        for g in self.rules {
+            let rows = sample
+                .query(
+                    &mut read,
+                    "memberships",
+                    owner_sql!("group-service/src/group-dirty.sql"),
+                    args![&tenant, &from, g.id],
+                )
+                .await?;
+            assert_eq!(rows[0].try_get::<bool, _>(0)?, live_dirty);
+        }
+        read.rollback().await?;
+        Ok(())
+    }
+
+    async fn coverage(
+        &self,
+        sample: &Sample<'_>,
+        db: &mut PgConnection,
+        to: &Value,
+        fixed_dirty: bool,
+    ) -> Result<()> {
+        let tenant = self.c.tenant.to_string();
+        let group = self.rules[0].id;
+        let rows = sample
+            .query(
+                db,
+                "covered_inputs",
+                owner_sql!("group-service/src/covered-inputs.sql"),
+                args![&tenant, group],
+            )
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].try_get::<i64, _>(0)? > 0);
+        let required: Value = rows[0].try_get(1)?;
+        let rows = sample
+            .query(
+                db,
+                "covers_cut",
+                owner_sql!("inventory-service/src/assets/planning/covers-cut.sql"),
+                args![&required, to],
+            )
+            .await?;
+        assert!(rows[0].try_get::<bool, _>(0)?);
+        let rows = sample
+            .query(
+                db,
+                "group_covers",
+                owner_sql!("group-service/src/covered-group.sql"),
+                args![&tenant, self.from.to_json(), to, group.to_string()],
+            )
+            .await?;
+        assert_eq!(rows[0].try_get::<bool, _>(0)?, fixed_dirty);
+        Ok(())
+    }
+
+    async fn compliance_freshness(
+        &self,
+        sample: &Sample<'_>,
+        db: &mut PgConnection,
+        live_dirty: bool,
+    ) -> Result<()> {
+        let tenant = self.c.tenant.to_string();
         let inputs: Vec<_> = self.rules.iter().map(|g| &g.input).collect();
         let coordinates: Vec<_> = inputs.iter().map(|x| {
             let g = &x["groups"][0];
@@ -247,7 +293,7 @@ impl Window<'_> {
         }).collect();
         let current = sample
             .query(
-                &mut tx,
+                db,
                 "current_memberships",
                 owner_sql!("group-postgres/src/current-memberships.sql"),
                 args![&tenant, serde_json::to_string(&coordinates)?],
@@ -263,7 +309,7 @@ impl Window<'_> {
         assert_eq!(memberships.len(), self.rules.len());
         let rows = sample
             .query(
-                &mut tx,
+                db,
                 "inputs_current",
                 owner_sql!("compliance-service/src/inputs-current.sql"),
                 args![
@@ -281,21 +327,6 @@ impl Window<'_> {
             .map(|r| r.rule.to_string())
             .collect();
         assert_eq!(got, expected);
-        self.delta(sample, &mut tx, &to, events, relevant).await?;
-        tx.rollback().await?;
-        let mut read = begin(c, &c.database.archive_pool(), true).await?;
-        for g in self.rules {
-            let rows = sample
-                .query(
-                    &mut read,
-                    "memberships",
-                    owner_sql!("group-service/src/group-dirty.sql"),
-                    args![&tenant, &from, g.id],
-                )
-                .await?;
-            assert_eq!(rows[0].try_get::<bool, _>(0)?, live_dirty);
-        }
-        read.rollback().await?;
         Ok(())
     }
 

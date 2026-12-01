@@ -226,6 +226,11 @@ async fn verify_history_admission(
         .execute(operator)
         .await?;
     open().await?;
+    runtime.close().await;
+    verify_range_admission(inputs, operator).await
+}
+
+async fn verify_range_admission(inputs: &Inputs, operator: &sqlx::PgPool) -> Result<()> {
     let inventory = inputs.pool("recovery", "mdm_inventory_runtime").await?;
     let mut check = inventory.acquire().await?;
     rss_mdm_inventory_postgres::verify_asset_history(&mut check).await?;
@@ -263,6 +268,5 @@ async fn verify_history_admission(
             .is_err()
     );
     drift.rollback().await?;
-    runtime.close().await;
     Ok(())
 }

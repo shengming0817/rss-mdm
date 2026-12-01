@@ -88,52 +88,70 @@ impl Lookup<'_> {
         tx.commit().await?;
         let after = io(self.c).await?;
         if sample.long {
-            let mut tx = begin(self.c, pool, false).await?;
-            self.plan_mode(&mut tx).await?;
-            let candidates: i64 = sqlx::query_scalar("SELECT count(*) FROM mdm_group.member_runs b
-                JOIN mdm_assets.group_tasks j USING(tenant_id,id)
-                JOIN mdm_group.groups g ON (g.tenant_id,g.id)=(b.tenant_id,b.group_id)
-                WHERE b.tenant_id=$1::uuid AND b.group_id=$2 AND b.rule_version IS NOT DISTINCT FROM $3
-                  AND b.input_version=$4 AND j.kind='group' AND j.failure IS NULL
-                  AND (j.input->>'covered_inputs')::bigint=$5 AND j.input->'authority'=$6
-                  AND ((b.base_calculation=$7 AND b.phase IN('reading','diff','ready') AND ($8 OR NOT j.completed))
-                    OR ($8 AND b.id=g.member_set))")
-                .bind(self.c.tenant.to_string()).bind(self.group).bind(&self.build.rule_version)
-                .bind(version).bind(self.covered).bind(self.authority).bind(self.base).bind(automatic)
-                .fetch_one(&mut *tx).await?;
-            sample.query(&mut tx, "reuse", REUSE, args.clone()).await?;
-            // Separate diagnostic replay. Count each eligible request body decoded by the replay.
-            sqlx::raw_sql("CREATE FUNCTION pg_temp.frozen_decode(value bytea, enc name) RETURNS text
-              LANGUAGE plpgsql STABLE STRICT COST 1 AS $$ BEGIN
-                PERFORM set_config('trial.calls',(current_setting('trial.calls')::bigint+1)::text,true),
-                    set_config('trial.bytes',(current_setting('trial.bytes')::bigint+octet_length(value))::text,true);
-                RETURN convert_from(value,enc); END $$;
-              SET LOCAL trial.calls='0'; SET LOCAL trial.bytes='0'").execute(&mut *tx).await?;
-            let replay = REUSE.replace("convert_from(b.input,", "pg_temp.frozen_decode(b.input,");
-            assert_ne!(replay, REUSE);
-            let plan: Value = sqlx::query_scalar_with(
-                sqlx::AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {replay}")),
-                args.clone(),
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            let probe: Option<Uuid> = sqlx::query_scalar_with(sqlx::AssertSqlSafe(replay), args)
-                .fetch_optional(&mut *tx)
+            let (candidates, calls, bytes, plan) = self
+                .explain(sample, pool, version, automatic, args, expected)
                 .await?;
-            assert_eq!(probe, got);
-            let (calls,bytes):(i64,i64)=sqlx::query_as("SELECT current_setting('trial.calls')::bigint,current_setting('trial.bytes')::bigint").fetch_one(&mut *tx).await?;
-            assert!(
-                calls <= candidates,
-                "decoded beyond eligible runs in {}",
-                sample.name
-            );
             eprintln!(
                 "frozen_reuse {}",
                 json!({"sample":sample.name,"task":got,"structural_candidates":candidates,"query_us":us,"toast_hits":after.0-before.0,"toast_reads":after.1-before.1,"probe_calls":calls,"probe_bytes":bytes,"probe_plan":plan})
             );
-            tx.rollback().await?;
         }
         Ok(())
+    }
+    async fn explain(
+        &self,
+        sample: &Sample<'_>,
+        pool: &PgPool,
+        version: &str,
+        automatic: bool,
+        args: PgArguments,
+        expected: Option<Uuid>,
+    ) -> Result<(i64, i64, i64, Value)> {
+        let mut tx = begin(self.c, pool, false).await?;
+        self.plan_mode(&mut tx).await?;
+        let candidates: i64 = sqlx::query_scalar("SELECT count(*) FROM mdm_group.member_runs b
+            JOIN mdm_assets.group_tasks j USING(tenant_id,id)
+            JOIN mdm_group.groups g ON (g.tenant_id,g.id)=(b.tenant_id,b.group_id)
+            WHERE b.tenant_id=$1::uuid AND b.group_id=$2 AND b.rule_version IS NOT DISTINCT FROM $3
+              AND b.input_version=$4 AND j.kind='group' AND j.failure IS NULL
+              AND (j.input->>'covered_inputs')::bigint=$5 AND j.input->'authority'=$6
+              AND ((b.base_calculation=$7 AND b.phase IN('reading','diff','ready') AND ($8 OR NOT j.completed))
+                OR ($8 AND b.id=g.member_set))")
+            .bind(self.c.tenant.to_string()).bind(self.group).bind(&self.build.rule_version)
+            .bind(version).bind(self.covered).bind(self.authority).bind(self.base).bind(automatic)
+            .fetch_one(&mut *tx).await?;
+        sample.query(&mut tx, "reuse", REUSE, args.clone()).await?;
+        // Separate diagnostic replay. Count each eligible request body decoded by the replay.
+        sqlx::raw_sql("CREATE FUNCTION pg_temp.frozen_decode(value bytea, enc name) RETURNS text
+          LANGUAGE plpgsql STABLE STRICT COST 1 AS $$ BEGIN
+            PERFORM set_config('trial.calls',(current_setting('trial.calls')::bigint+1)::text,true),
+                set_config('trial.bytes',(current_setting('trial.bytes')::bigint+octet_length(value))::text,true);
+            RETURN convert_from(value,enc); END $$;
+          SET LOCAL trial.calls='0'; SET LOCAL trial.bytes='0'").execute(&mut *tx).await?;
+        let replay = REUSE.replace("convert_from(b.input,", "pg_temp.frozen_decode(b.input,");
+        assert_ne!(replay, REUSE);
+        let plan: Value = sqlx::query_scalar_with(
+            sqlx::AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {replay}")),
+            args.clone(),
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let probe: Option<Uuid> = sqlx::query_scalar_with(sqlx::AssertSqlSafe(replay), args)
+            .fetch_optional(&mut *tx)
+            .await?;
+        assert_eq!(probe, expected);
+        let (calls, bytes): (i64, i64) = sqlx::query_as(
+            "SELECT current_setting('trial.calls')::bigint,current_setting('trial.bytes')::bigint",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        assert!(
+            calls <= candidates,
+            "decoded beyond eligible runs in {}",
+            sample.name
+        );
+        tx.rollback().await?;
+        Ok((candidates, calls, bytes, plan))
     }
 }
 
