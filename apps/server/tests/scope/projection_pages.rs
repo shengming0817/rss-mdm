@@ -1,0 +1,214 @@
+//! Drive the real publication transaction from frozen target and exclusion snapshots.
+use super::*;
+use rss_mdm_agent_wire::DeviceId;
+use rss_mdm_scope::Reference;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::time::Instant;
+
+type PublishedRow = (String, Uuid, bool, bool, Value, i64);
+
+async fn stage_page(
+    c: &Context,
+    count: usize,
+) -> Result<(fixture::Published, Uuid, Vec<PublishedRow>)> {
+    let object = fixture::endpoint(c).await?;
+    let old = fixture::published(c, &object).await?;
+    let run = fixture::staged(c, &old, &object).await?;
+    let mut tx = crate::command_runtime_t2_support::seed_transaction(c).await?;
+    let tenant = c.tenant.to_string();
+    let mut input = old.input.clone();
+    let target = Uuid::new_v4();
+    let excluded = Uuid::new_v4();
+    input.definition.targets = [Reference::Group(target)].into();
+    input.definition.exclusions = [Reference::Group(excluded)].into();
+    input.sources.clear();
+    for id in [target, excluded] {
+        sqlx::query("INSERT INTO mdm_group.groups(tenant_id,id,kind,presentation,revision,member_version,member_count,asset_context) VALUES($1::uuid,$2,'static','{\"name\":\"page\",\"description\":\"\"}',1,0,0,'endpoint')")
+            .bind(&tenant).bind(id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO mdm_group.source_state(tenant_id,group_id,definition_version) VALUES($1::uuid,$2,1)")
+            .bind(&tenant).bind(id).execute(&mut *tx).await?;
+        let mut source = old.input.sources[0].clone();
+        source.reference = Reference::Group(id);
+        source.coordinates.definition_version = 1;
+        source.coordinates.authority_version = 0;
+        input.sources.push(source);
+    }
+    let mut facts = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..count {
+        let id = if i == 0 {
+            object.members[0].device
+        } else {
+            DeviceId::try_from(Uuid::from_u128(i as u128))?
+        };
+        let channel = if i % 2 == 0 { "mdm" } else { "agent" };
+        let member = json!({"device":id,"channel":channel});
+        let fact = json!({"object":{"kind":"endpoint","id":id},"associationVersion":null,"verified":true,"members":[member]});
+        facts.push(json!({"source":0,"id":id,"input":fact,"unknown":i%4==3}));
+        if matches!(i % 4, 1 | 2) {
+            facts.push(json!({"source":1,"id":id,"input":fact,"unknown":i%4==1}));
+        }
+        expected.push((
+            channel.to_owned(),
+            id.into_uuid(),
+            i % 4 == 0,
+            matches!(i % 4, 1 | 3),
+            member,
+            if i == 0 {
+                1
+            } else if i % 4 == 0 {
+                2
+            } else {
+                0
+            },
+        ));
+    }
+    expected.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    sqlx::query("UPDATE mdm_scope.scope_projection_runs SET phase='sources',next_entry=2,channel_hashes=jsonb_build_object('agent',repeat('0',64),'mdm',repeat('0',64)) WHERE tenant_id=$1::uuid AND id=$2").bind(&tenant).bind(run).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2")
+        .bind(&tenant)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM mdm_scope.scope_source_members WHERE tenant_id=$1::uuid AND run=$2")
+        .bind(&tenant)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO mdm_scope.scope_source_members(tenant_id,run,source,object_kind,object_id,input,unknown) SELECT $1::uuid,$2,source,0,id,input,unknown FROM jsonb_to_recordset($3) f(source int,id uuid,input jsonb,unknown bool)").bind(&tenant).bind(run).bind(Value::Array(facts)).execute(&mut *tx).await?;
+    let digest = Sha256::digest(serde_json::to_vec(&(
+        1u64,
+        &input.definition,
+        &input.sources,
+    ))?)
+    .to_vec();
+    sqlx::query("UPDATE mdm_scope.scope_runs SET phase='project',input=$3,fingerprint=$4 WHERE tenant_id=$1::uuid AND id=$2").bind(&tenant).bind(run).bind(serde_json::to_value(&input)?).bind(digest).execute(&mut *tx).await?;
+    sqlx::query("UPDATE mdm_scope.scope_versions SET definition=$3 WHERE tenant_id=$1::uuid AND id=$2 AND revision=1").bind(tenant).bind(old.scope).bind(serde_json::to_value(&input.definition)?).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok((old, run, expected))
+}
+
+async fn progress(c: &Context, run: Uuid) -> Result<(String, Option<String>, Option<Uuid>, Value)> {
+    Ok(sqlx::query_as("SELECT phase,projection_cursor_channel,projection_cursor,channel_hashes FROM mdm_scope.scope_projection_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(run).fetch_one(&c.operator).await?)
+}
+
+async fn exercise(c: &Context, s: &Scopes, count: usize, faults: bool) -> Result<()> {
+    let (old, run, expected) = stage_page(c, count).await?;
+    let start = Instant::now();
+    let mut pages = 0;
+    let mut advances = 0;
+    let mut page_times = Vec::new();
+    let mut page_sql = 0;
+    let mut total_sql = 0;
+    let mut hashes = json!({"agent":"0".repeat(64),"mdm":"0".repeat(64)});
+    let mut seen = 0;
+    loop {
+        let before = progress(c, run).await?;
+        if before.0 == "published" {
+            break;
+        }
+        if before.0 == "project" && faults && pages == 0 {
+            assert!(
+                advance(c.execution(), s, run, &old.cut, true)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(progress(c, run).await?, before);
+            let changed:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 AND (matched OR pending OR entry_revision<>0)").bind(c.tenant.to_string()).bind(run).fetch_one(&c.operator).await?;
+            assert_eq!(changed, 0);
+            let mut blocker = c.operator.begin().await?;
+            let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 ORDER BY channel,device LIMIT 1 FOR UPDATE").bind(c.tenant.to_string()).bind(run).fetch_one(&mut *blocker).await?;
+            let cancel = async {
+                tokio::time::timeout(std::time::Duration::from_secs(4),async {
+                    loop {
+                        let cancelled:Option<bool>=sqlx::query_scalar("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND datname=current_database()").bind(pid).fetch_optional(&c.operator).await?;
+                        if cancelled==Some(true) {break;}
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Ok::<_,sqlx::Error>(())
+                }).await??;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (cancelled, delivery) =
+                tokio::join!(advance(c.execution(), s, run, &old.cut, false), cancel);
+            blocker.rollback().await?;
+            delivery?;
+            assert!(cancelled.is_err());
+            assert_eq!(progress(c, run).await?, before);
+            s.runtime.inject_next_transaction_fault(
+                rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
+            );
+        }
+        let begin = Instant::now();
+        let (outcome, queries) =
+            crate::planning_t2_support::measured(advance(c.execution(), s, run, &old.cut, false))
+                .await;
+        if before.0 == "project" && faults && pages == 0 {
+            assert!(outcome.is_err());
+        } else {
+            outcome?;
+        }
+        advances += 1;
+        total_sql += queries;
+        anyhow::ensure!(advances <= count + 10, "publication stalled");
+        if before.0 == "project" {
+            let elapsed = begin.elapsed();
+            pages += 1;
+            page_times.push(elapsed.as_micros());
+            page_sql += queries;
+            let after = progress(c, run).await?;
+            let last = expected
+                .iter()
+                .position(|row| Some(&row.0) == after.1.as_ref() && Some(row.1) == after.2)
+                .unwrap()
+                + 1;
+            for row in &expected[seen..last] {
+                let bytes = serde_json::to_vec(&json!([row.1, row.2, row.3, row.4]))?;
+                let mut digest = Sha256::new();
+                digest.update(hashes[&row.0].as_str().unwrap().as_bytes());
+                digest.update((bytes.len() as u64).to_be_bytes());
+                digest.update(bytes);
+                hashes[&row.0] = json!(format!("{:x}", digest.finalize()));
+            }
+            assert_eq!(hashes, after.3);
+            seen = last;
+        }
+    }
+    let elapsed = start.elapsed();
+    let rows:Vec<PublishedRow>=sqlx::query_as("SELECT channel,device,matched,pending,target,entry_revision FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 ORDER BY channel,device").bind(c.tenant.to_string()).bind(run).fetch_all(&c.operator).await?;
+    assert_eq!(rows, expected);
+    assert_eq!(seen, count);
+    assert_eq!(snapshot(c, old.scope, run).await?.6, 1);
+    page_times.sort_unstable();
+    eprintln!(
+        "scope targets={count} advances={advances} project_pages={pages} total_sql={total_sql} project_sql={page_sql} page_p50_us={} page_max_us={} publication_ms={}",
+        page_times[pages / 2],
+        page_times[pages - 1],
+        elapsed.as_millis()
+    );
+    assert_eq!(pages, count.div_ceil(64));
+    Ok(())
+}
+#[tokio::test]
+#[ignore = "T2: mixed channel page boundaries, immutable hash, rollback and lost commit response"]
+async fn frozen_page_boundaries_and_recovery() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let s = open(&c).await?;
+    for count in [16, 63, 64, 65] {
+        exercise(&c, &s, count, count == 65).await?;
+    }
+    drop(s);
+    c.close().await;
+    Ok(())
+}
+#[tokio::test]
+#[ignore = "T2: 10,000 frozen channel targets through publication"]
+async fn ten_thousand_channel_targets() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let s = open(&c).await?;
+    exercise(&c, &s, 10_000, false).await?;
+    drop(s);
+    c.close().await;
+    Ok(())
+}

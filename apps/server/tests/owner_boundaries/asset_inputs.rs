@@ -1092,11 +1092,19 @@ async fn put_rule(
     account: &crate::authority_t2_support::Account,
     group: Uuid,
 ) -> Result<Uuid> {
+    put_target_rule(c, owners, account, json!({"kind":"groups","ids":[group]})).await
+}
+async fn put_target_rule(
+    c: &Context,
+    owners: &Owners,
+    account: &crate::authority_t2_support::Account,
+    target: serde_json::Value,
+) -> Result<Uuid> {
     let proof = c.authenticate(account).await?;
     let rule = Uuid::new_v4();
     owners.compliance.execute(&compliance::Command::Put { id:rule, request:Box::new(compliance::operation::Operation {
         operation_id:Uuid::new_v4(), expected_revision:0,
-        input:serde_json::from_value(json!({"presentation":{"name":"actual-inputs"},"severity":"low","enabled":true,"platform":"all","target":{"kind":"groups","ids":[group]},"criteria":{"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"predicate","field":"custom.asset.ready","op":"eq","value":{"kind":"boolean","value":true}}}}))?,
+        input:serde_json::from_value(json!({"presentation":{"name":"actual-inputs"},"severity":"low","enabled":true,"platform":"all","target":target,"criteria":{"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"predicate","field":"custom.asset.ready","op":"eq","value":{"kind":"boolean","value":true}}}}))?,
     })}, &c.request(&proof)?, &proof).await?;
     Ok(rule)
 }
@@ -2695,3 +2703,6 @@ async fn runtime_claim_recovery_observes_later_publication() -> Result<()> {
     c.close().await;
     Ok(())
 }
+
+#[path = "compliance_pages.rs"]
+mod compliance_pages;
