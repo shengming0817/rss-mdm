@@ -148,8 +148,10 @@ async fn bootstrap(
     State(s): State<AgentState>,
     AgentHeaders(headers): AgentHeaders,
     peer: Option<Extension<rss_mdm_certificate::ClientCertificateEvidence>>,
-    Extension(audit): Extension<RequestAudit>,
-    Extension(control): Extension<rss_axum::RequestControl>,
+    (Extension(audit), Extension(control)): (
+        Extension<RequestAudit>,
+        Extension<rss_axum::RequestControl>,
+    ),
     body: Result<Json<Bootstrap>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<rss_mdm_agent_wire::platform_sso::BootstrapResponse>, Error> {
     let p = principal(origin.as_ref().map(|v| &v.0), &s, &headers, peer, &audit).await?;
@@ -171,8 +173,10 @@ async fn register(
     State(s): State<AgentState>,
     AgentHeaders(headers): AgentHeaders,
     peer: Option<Extension<rss_mdm_certificate::ClientCertificateEvidence>>,
-    Extension(audit): Extension<RequestAudit>,
-    Extension(control): Extension<rss_axum::RequestControl>,
+    (Extension(audit), Extension(control)): (
+        Extension<RequestAudit>,
+        Extension<rss_axum::RequestControl>,
+    ),
     body: Result<
         Json<rss_mdm_agent_wire::platform_sso::Registration>,
         axum::extract::rejection::JsonRejection,
@@ -198,8 +202,10 @@ async fn revoke(
     Path(id): Path<Uuid>,
     AgentHeaders(headers): AgentHeaders,
     peer: Option<Extension<rss_mdm_certificate::ClientCertificateEvidence>>,
-    Extension(audit): Extension<RequestAudit>,
-    Extension(control): Extension<rss_axum::RequestControl>,
+    (Extension(audit), Extension(control)): (
+        Extension<RequestAudit>,
+        Extension<rss_axum::RequestControl>,
+    ),
     body: Result<
         Json<rss_mdm_agent_wire::platform_sso::Revocation>,
         axum::extract::rejection::JsonRejection,
