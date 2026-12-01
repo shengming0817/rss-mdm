@@ -1,1 +1,10 @@
-WITH asset_cut_2 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)) SELECT EXISTS(SELECT 1 FROM mdm.asset_changes c WHERE c.tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,c.source_epoch,c.writer_xid) FROM asset_cut_2),false) AND (c.kind IN('device','source','credential') OR EXISTS(SELECT 1 FROM mdm_assets.group_fields f WHERE f.tenant_id=c.tenant_id AND f.group_id=$3::uuid AND f.field=ANY(c.fields))))
+WITH lower_cut AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2))
+SELECT EXISTS(
+ SELECT FROM lower_cut k CROSS JOIN LATERAL mdm.asset_change_ranges(k.epoch,k.visibility,k.ancestors) r
+ JOIN mdm.asset_changes e ON e.tenant_id=$1::uuid AND e.source_epoch=r.event_epoch
+  AND e.writer_xid BETWEEN r.lo AND r.hi
+ WHERE NOT mdm.asset_context_contains(k.epoch,k.visibility,k.ancestors,e.source_epoch,e.writer_xid)
+   AND (e.kind IN ('device','source','credential') OR EXISTS(
+     SELECT FROM mdm_assets.group_fields f
+     WHERE f.tenant_id=e.tenant_id AND f.group_id=$3::uuid AND f.field=ANY(e.fields)))
+)

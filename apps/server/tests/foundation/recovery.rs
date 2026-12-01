@@ -84,6 +84,26 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
         .bind(tenant.to_string())
         .execute(&mut *tx)
         .await?;
+    for (lower, upper, expected) in [
+        (None, &frozen, true),
+        (Some(&frozen), &current, true),
+        (Some(&current), &frozen, false),
+        (Some(&current), &current, false),
+    ] {
+        let changed: bool = sqlx::query_scalar(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/group-service/src/identity-changed.sql"
+        )))
+        .bind(tenant.to_string())
+        .bind(lower.map(|c| c.to_json()))
+        .bind(upper.to_json())
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(
+            changed, expected,
+            "first publication and restored identity window"
+        );
+    }
     let counts:(i64,i64)=sqlx::query_as("WITH old AS MATERIALIZED(SELECT * FROM mdm.asset_cut_context($2)),new AS MATERIALIZED(SELECT * FROM mdm.asset_cut_context($3)) SELECT count(*) FILTER(WHERE mdm.asset_visible($2,e.revision)),count(*) FILTER(WHERE coalesce((SELECT CASE WHEN e.source_epoch=epoch THEN pg_visible_in_snapshot(e.writer_xid,visibility) ELSE e.source_epoch=ANY(ancestors) END FROM new),false) AND NOT coalesce((SELECT CASE WHEN e.source_epoch=epoch THEN pg_visible_in_snapshot(e.writer_xid,visibility) ELSE e.source_epoch=ANY(ancestors) END FROM old),false)) FROM mdm.asset_changes e WHERE e.tenant_id=$1::uuid").bind(tenant.to_string()).bind(frozen.to_json()).bind(current.to_json()).fetch_one(&mut *tx).await?;
     assert_eq!(
         counts,

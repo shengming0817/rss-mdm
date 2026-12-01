@@ -60,6 +60,12 @@ async fn verify_history(c: &mut sqlx::PgConnection, reader: bool) -> Result<(), 
             "s",
         ),
         (
+            "asset_change_ranges",
+            "mdm.asset_change_ranges(uuid,pg_snapshot,uuid[])",
+            "record",
+            "s",
+        ),
+        (
             "asset_context_contains",
             "mdm.asset_context_contains(uuid,pg_snapshot,uuid[],uuid,xid8)",
             "boolean",
@@ -89,8 +95,48 @@ async fn verify_history(c: &mut sqlx::PgConnection, reader: bool) -> Result<(), 
             .split("$$")
             .nth(1)
             .expect("owned body");
-        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure($1) AND p.prosecdef AND p.provolatile::text=$4 AND NOT p.proleakproof AND p.prorettype=to_regtype($2) AND p.proconfig=ARRAY['search_path=pg_catalog, mdm'] AND p.prosrc=$3 AND p.proowner=(SELECT relowner FROM pg_class WHERE oid='mdm.asset_epochs'::regclass) AND NOT pg_has_role(current_user,p.proowner,'MEMBER') AND has_function_privilege(current_user,p.oid,'EXECUTE') AND NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner AND (a.grantee=0 OR a.is_grantable OR a.privilege_type<>'EXECUTE' OR NOT EXISTS(SELECT FROM pg_roles r WHERE r.oid=a.grantee AND r.rolname IN('mdm_api','mdm_runtime','mdm_access','mdm_identity_runtime','mdm_inventory_runtime','mdm_scope_runtime','mdm_policy_runtime','mdm_resource_runtime','mdm_telemetry_runtime','mdm_command_runtime','da_api','da_runtime','da_access','da_identity_runtime','da_inventory_runtime','da_scope_runtime','da_policy_runtime','da_resource_runtime','da_telemetry_runtime','da_command_runtime')))))")
-            .bind(signature).bind(result).bind(source).bind(volatility).fetch_one(&mut *c).await?;
+        let readers: &[&str] = if name == "asset_change_ranges" {
+            &["mdm_access", "mdm_inventory_runtime"]
+        } else {
+            &[
+                "mdm_api",
+                "mdm_runtime",
+                "mdm_access",
+                "mdm_identity_runtime",
+                "mdm_inventory_runtime",
+                "mdm_scope_runtime",
+                "mdm_policy_runtime",
+                "mdm_resource_runtime",
+                "mdm_telemetry_runtime",
+                "mdm_command_runtime",
+                "da_api",
+                "da_runtime",
+                "da_access",
+                "da_identity_runtime",
+                "da_inventory_runtime",
+                "da_scope_runtime",
+                "da_policy_runtime",
+                "da_resource_runtime",
+                "da_telemetry_runtime",
+                "da_command_runtime",
+            ]
+        };
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure($1)
+             AND p.prosecdef AND p.provolatile::text=$4 AND NOT p.proleakproof
+             AND p.prorettype=to_regtype($2) AND p.proconfig=ARRAY['search_path=pg_catalog, mdm']
+             AND p.prosrc=$3 AND p.proowner=(SELECT relowner FROM pg_class WHERE oid='mdm.asset_epochs'::regclass)
+             AND NOT pg_has_role(current_user,p.proowner,'MEMBER')
+             AND has_function_privilege(current_user,p.oid,'EXECUTE') =
+                 (NOT $6 OR EXISTS(SELECT FROM pg_roles r WHERE r.rolname=ANY($5)
+                      AND pg_has_role(current_user,r.oid,'USAGE')))
+             AND NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+               WHERE a.grantee<>p.proowner AND (a.grantee=0 OR a.is_grantable
+                 OR a.privilege_type<>'EXECUTE' OR NOT EXISTS(
+                   SELECT FROM pg_roles r WHERE r.oid=a.grantee AND r.rolname=ANY($5)))))",
+        )
+        .bind(signature).bind(result).bind(source).bind(volatility)
+        .bind(readers).bind(name == "asset_change_ranges").fetch_one(&mut *c).await?;
         if !valid {
             return Err(sqlx::Error::Protocol("asset visibility contract".into()));
         }

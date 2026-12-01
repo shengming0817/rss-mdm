@@ -222,6 +222,30 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
     .await?;
     early.commit().await?;
     let middle = cut(&c).await?;
+    // A live publication sees its own uncommitted change; the earlier fixed cut
+    // excludes that writer even inside the writing transaction.
+    let dirty_sql = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/group-service/src/group-dirty.sql"
+    ));
+    let fixed_sql = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/group-service/src/identity-changed.sql"
+    ));
+    let dirty: bool = sqlx::query_scalar(dirty_sql)
+        .bind(c.tenant.to_string())
+        .bind(middle.to_json())
+        .bind(Uuid::new_v4())
+        .fetch_one(&mut *late)
+        .await?;
+    assert!(dirty);
+    let fixed: bool = sqlx::query_scalar(fixed_sql)
+        .bind(c.tenant.to_string())
+        .bind(middle.to_json())
+        .bind(middle.to_json())
+        .fetch_one(&mut *late)
+        .await?;
+    assert!(!fixed);
     late.commit().await?;
     let after = cut(&c).await?;
     let reader = rss_mdm_inventory_service::assets::planning::SnapshotReader::bind(
@@ -277,6 +301,20 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
     let absent:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND revision=$2) AND NOT EXISTS(SELECT FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id LIKE '%:'||$2::text)").bind(c.tenant.to_string()).bind(rolled_id).fetch_one(&c.operator).await?;
     assert!(absent);
     let after_rollback = cut(&c).await?;
+    let mut read = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    sqlx::query("SET LOCAL ROLE mdm_inventory_runtime")
+        .execute(&mut *read)
+        .await?;
+    for (lo, hi, expected) in [(&middle, &after, true), (&after, &after_rollback, false)] {
+        let changed: bool = sqlx::query_scalar(fixed_sql)
+            .bind(c.tenant.to_string())
+            .bind(lo.to_json())
+            .bind(hi.to_json())
+            .fetch_one(&mut *read)
+            .await?;
+        assert_eq!(changed, expected);
+    }
+    read.rollback().await?;
     group::transaction::inspect(
         &owners.storage.runtime,
         c.execution(),

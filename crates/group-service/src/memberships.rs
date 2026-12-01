@@ -196,7 +196,7 @@ impl Groups {
                 )
             };
             let id = item["id"].as_str().ok_or(Error::Conflict)?;
-            let dirty:bool=sqlx::query_scalar(include_str!("membership-dirty.sql"))
+            let dirty:bool=sqlx::query_scalar(include_str!("group-dirty.sql"))
                 .bind(p.binding().tenant().to_string()).bind(cut.to_json()).bind(id).fetch_one(&mut *c).await?;
             let input_current = complete && !dirty;
             item["associationCurrent"] = if associated {

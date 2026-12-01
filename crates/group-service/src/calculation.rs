@@ -695,7 +695,7 @@ impl Groups {
             !self.object_cut_current_in(tx, snapshot.id).await?
         } else {
             tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query_scalar(include_str!("publish-dirty.sql"))
+            sqlx::query_scalar(include_str!("group-dirty.sql"))
                 .bind(tenant).bind(frozen_cut).bind(id).fetch_one(c).await
         })).await?
         };
