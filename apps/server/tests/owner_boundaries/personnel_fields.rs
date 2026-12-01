@@ -191,14 +191,27 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
     // sparse admission must honor that deadline even with the exact same cut.
     let expiry:i64 = sqlx::query_scalar("SELECT valid_until FROM mdm_assets.personnel_history WHERE tenant_id=$1::uuid AND device=$2 AND field='device.current_user.principal_id' ORDER BY revision DESC LIMIT 1")
         .bind(c.tenant.to_string()).bind(agent.into_uuid()).fetch_one(&c.operator).await?;
-    let timed = owners.create(&c, &proof, Some(current.criteria)).await?;
+    let proof = c
+        .authenticate(&account)
+        .await
+        .context("refresh test principal before timed calculation")?;
+    let timed = owners
+        .create(&c, &proof, Some(current.criteria))
+        .await
+        .context("create timed current-user group")?;
     let first=sqlx::query_scalar("SELECT id FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND target=$2 AND NOT completed")
         .bind(c.tenant.to_string()).bind(timed).fetch_one(&c.operator).await?;
-    owners.settle(&c, first).await?;
+    owners
+        .settle(&c, first)
+        .await
+        .context("publish current-user group baseline")?;
     let frozen = super::asset_inputs::cut(&c).await?;
     for (at, count, reason) in [(expiry - 1, 1, false), (expiry, 0, true)] {
         let task = super::group_delta::start(&owners, &c, &proof, timed, &frozen, true, at).await?;
-        owners.settle(&c, task).await?;
+        owners
+            .settle(&c, task)
+            .await
+            .with_context(|| format!("publish current-user group at {at}"))?;
         let (members,selection):(i64,serde_json::Value)=sqlx::query_as("SELECT member_count,convert_from(input,'UTF8')::jsonb->'selection' FROM mdm_group.member_runs WHERE id=$1 AND phase='published'")
             .bind(task).fetch_one(&c.operator).await?;
         assert_eq!(members, count);

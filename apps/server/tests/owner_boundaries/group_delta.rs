@@ -170,7 +170,6 @@ async fn matrix(context: AssetContext) -> Result<()> {
             P::InventoryRead,
         ])
         .await?;
-    let proof = c.authenticate(&account).await?;
     let owners = Owners::open(&c).await?;
     let store = pg::GroupStore::new(
         owners.storage.runtime.clone(),
@@ -178,127 +177,234 @@ async fn matrix(context: AssetContext) -> Result<()> {
         group::transaction::deadline(),
     )
     .await?;
-    let positive = planning::endpoint(&c).await?.members[0].device;
-    super::preview::os_fact(&c, positive).await?;
-    let mut universe: Vec<_> = (1..UNIVERSE as u128).map(Uuid::from_u128).collect();
-    asset_rows(&c, &universe, false).await?;
-    universe.push(positive.into_uuid());
     let associated = context == AssetContext::AssociatedDevice;
-    if associated {
-        device_cut(&c, &super::asset_inputs::cut(&c).await?, &universe, false).await?;
+    let (universe, positive) = seed_universe(&c, associated).await?;
+    let ids = initial_groups(&c, &owners, &account, context).await?;
+    let cases = [
+        (999, 0, 0),
+        (1000, 1, 0),
+        (1001, 0, 1001),
+        (2001, 1, 0),
+        (0, 1, 0),
+    ];
+    for (round, (n, members, deleted)) in cases.into_iter().enumerate() {
+        let cut = change_round(&c, &universe, round, n, associated).await?;
+        let (delta, full) = publish_pair(&owners, &c, &account, &ids, &cut, deleted != 0).await?;
+        let expected = Expected {
+            context,
+            n,
+            positive,
+            members,
+            deleted,
+        };
+        let delta = publication(&c, &owners, &store, &expected, delta, true).await?;
+        let full = publication(&c, &owners, &store, &expected, full, false).await?;
+        assert_eq!(delta, full);
     }
+    drop(owners);
+    c.close().await;
+    Ok(())
+}
+async fn seed_universe(c: &Context, associated: bool) -> Result<(Vec<Uuid>, Uuid)> {
+    let positive = planning::endpoint(c).await?.members[0].device;
+    super::preview::os_fact(c, positive).await?;
+    let mut universe: Vec<_> = (1..UNIVERSE as u128).map(Uuid::from_u128).collect();
+    asset_rows(c, &universe, false).await?;
+    universe.push(positive.into_uuid());
+    if associated {
+        device_cut(c, &super::asset_inputs::cut(c).await?, &universe, false).await?;
+    }
+    // Bulk loading creates an immediately queryable universe. Publish its planner
+    // statistics before measuring real worker pages, as a settled deployment does.
+    sqlx::query("ANALYZE mdm.asset_changes,mdm_access.asset_authority_history,mdm_devices.object_versions,mdm_devices.object_changes,mdm_devices.object_heads").execute(&c.operator).await?;
+    Ok((universe, positive.into_uuid()))
+}
+
+async fn initial_groups(
+    c: &Context,
+    owners: &Owners,
+    account: &crate::authority_t2_support::Account,
+    context: AssetContext,
+) -> Result<Vec<Uuid>> {
     let mut ids = Vec::new();
     for _ in 0..2 {
         let rule = serde_json::from_value(
             json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"predicate",
             "field":"device.os.name","op":"eq","value":{"kind":"string","value":"Windows"}}}),
         )?;
+        let proof = c.authenticate(account).await?;
         let group = owners
-            .create_in_context(&c, &proof, Some(rule), context)
+            .create_in_context(c, &proof, Some(rule), context)
             .await?;
         let task=sqlx::query_scalar("SELECT id FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND target=$2 AND kind='group' AND NOT completed")
             .bind(c.tenant.to_string()).bind(group).fetch_one(&c.operator).await?;
-        owners.settle(&c, task).await?;
+        owners.settle(c, task).await.context("publish baseline")?;
         ids.push(group);
     }
-    let mut absent_count = 0;
-    for (round, n) in [999usize, 1000, 1001, 2001, 0].into_iter().enumerate() {
-        let mut touched = universe[..n.saturating_sub(1)].to_vec();
-        let deleting = round == 2;
-        if n > 0 {
-            if round >= 2 {
-                touched.push(positive.into_uuid());
-            }
-            asset_rows(&c, &touched, deleting).await?;
-            if n == 1001 {
-                absent_count = touched.len();
-            }
-            if n == 2001 {
-                absent_count = 0;
-            }
-            if round < 2 {
-                let mut tx = seed_transaction(&c).await?;
-                sqlx::query("UPDATE mdm_access.report_sources SET enabled=$3 WHERE tenant_id=$1::uuid AND device=$2")
-                .bind(c.tenant.to_string()).bind(positive.into_uuid()).bind(round%2==1).execute(&mut *tx).await?;
-                tx.commit().await?;
-                touched.push(positive.into_uuid());
-            }
-        }
-        let cut = super::asset_inputs::cut(&c).await?;
-        if associated {
-            device_cut(&c, &cut, &touched, deleting).await?;
-        }
-        let delta = start(&owners, &c, &proof, ids[0], &cut, true, 1000).await?;
-        let full = start(&owners, &c, &proof, ids[1], &cut, false, 1000).await?;
-        if n == 1001 {
-            owners.drive(&c, delta, true).await?;
-            let (phase,cursor,prior):(String,Option<Uuid>,Uuid)=sqlx::query_as("SELECT r.phase,r.cursor,g.member_set FROM mdm_group.member_runs r JOIN mdm_group.groups g ON(g.tenant_id,g.id)=(r.tenant_id,r.group_id) WHERE r.id=$1")
-                .bind(delta).fetch_one(&c.operator).await?;
-            assert_eq!(phase, "reading");
-            assert!(cursor.is_some());
-            assert_ne!(prior, delta);
-            Owners::open(&c).await?.settle(&c, delta).await?;
+    Ok(ids)
+}
+async fn change_round(
+    c: &Context,
+    universe: &[Uuid],
+    round: usize,
+    n: usize,
+    associated: bool,
+) -> Result<AssetCut> {
+    let mut touched = universe[..n.saturating_sub(1)].to_vec();
+    if n > 0 {
+        let positive = *universe.last().unwrap();
+        if round < 2 {
+            asset_rows(c, &touched, false).await?;
+            let mut tx = seed_transaction(c).await?;
+            sqlx::query("UPDATE mdm_access.report_sources SET enabled=$3 WHERE tenant_id=$1::uuid AND device=$2")
+                .bind(c.tenant.to_string()).bind(positive).bind(round==1).execute(&mut *tx).await?;
+            tx.commit().await?;
+            touched.push(positive);
         } else {
-            owners.settle(&c, delta).await?;
+            touched.push(positive);
+            asset_rows(c, &touched, round == 2).await?;
         }
-        owners.settle(&c, full).await?;
-        let mut compared = Vec::new();
-        for (task, sparse) in [(delta, true), (full, false)] {
-            let (processed,objects,members,added,removed,authority,version,calculation,selection,input):(i64,i64,i64,i64,i64,i64,i64,i64,serde_json::Value,String)=sqlx::query_as(
+    }
+    let cut = super::asset_inputs::cut(c).await?;
+    if associated {
+        device_cut(c, &cut, &touched, round == 2).await?;
+    }
+    Ok(cut)
+}
+async fn publish_pair(
+    owners: &Owners,
+    c: &Context,
+    account: &crate::authority_t2_support::Account,
+    groups: &[Uuid],
+    cut: &AssetCut,
+    restart: bool,
+) -> Result<(Uuid, Uuid)> {
+    let proof = c.authenticate(account).await?;
+    let delta = start(owners, c, &proof, groups[0], cut, true, 1000).await?;
+    let full = start(owners, c, &proof, groups[1], cut, false, 1000).await?;
+    if restart {
+        owners.drive(c, delta, true).await?;
+        let (phase,cursor,prior):(String,Option<Uuid>,Uuid)=sqlx::query_as("SELECT r.phase,r.cursor,g.member_set FROM mdm_group.member_runs r JOIN mdm_group.groups g ON(g.tenant_id,g.id)=(r.tenant_id,r.group_id) WHERE r.id=$1")
+                .bind(delta).fetch_one(&c.operator).await?;
+        assert_eq!(phase, "reading");
+        assert!(cursor.is_some());
+        assert_ne!(prior, delta);
+        Owners::open(c).await?.settle(c, delta).await?;
+    } else {
+        owners.settle(c, delta).await?;
+    }
+    owners.settle(c, full).await?;
+    Ok((delta, full))
+}
+
+struct Expected {
+    context: AssetContext,
+    n: usize,
+    positive: Uuid,
+    members: i64,
+    deleted: usize,
+}
+impl Expected {
+    fn assert_counts(
+        &self,
+        sparse: bool,
+        selection: &serde_json::Value,
+        processed: i64,
+        objects: i64,
+        members: i64,
+        diff: (i64, i64),
+    ) {
+        let Expected {
+            n,
+            members: expected_members,
+            deleted,
+            ..
+        } = *self;
+        assert_eq!(objects as usize, UNIVERSE - deleted);
+        let evaluated = if sparse {
+            n - deleted
+        } else {
+            objects as usize
+        };
+        assert_eq!(processed as usize, evaluated);
+        if sparse {
+            assert!(selection.get("delta").is_some());
+        } else {
+            assert_eq!(*selection, json!({"full":"requested"}));
+        }
+        assert_eq!(members, expected_members);
+        let (expected_added, expected_removed) = match (n, members) {
+            (0, _) => (0, 0),
+            (_, 1) => (1, 0),
+            _ => (0, 1),
+        };
+        assert_eq!(diff, (expected_added, expected_removed));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Publication {
+    members: i64,
+    added: i64,
+    removed: i64,
+    authority: i64,
+    version: i64,
+    calculation: i64,
+    input: String,
+    evidence: (usize, Vec<u8>),
+    changes: Vec<(i16, Uuid, bool)>,
+}
+async fn publication(
+    c: &Context,
+    owners: &Owners,
+    store: &pg::GroupStore,
+    expected: &Expected,
+    task: Uuid,
+    sparse: bool,
+) -> Result<Publication> {
+    let (processed,objects,members,added,removed,authority,version,calculation,selection,input):(i64,i64,i64,i64,i64,i64,i64,i64,serde_json::Value,String)=sqlx::query_as(
               "SELECT r.processed_count,r.object_count,r.member_count,r.added,r.removed,r.authority_version,g.member_version,g.calculation_revision,
                convert_from(r.input,'UTF8')::jsonb->'selection',r.input_version FROM mdm_group.member_runs r JOIN mdm_group.groups g ON(g.tenant_id,g.member_set)=(r.tenant_id,r.id)
                WHERE r.tenant_id=$1::uuid AND r.id=$2 AND r.phase='published'")
                .bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
-            assert_eq!(objects as usize, UNIVERSE - absent_count);
-            assert_eq!(
-                processed as usize,
-                if sparse {
-                    n - if deleting { absent_count } else { 0 }
-                } else {
-                    objects as usize
-                }
-            );
-            assert!(if sparse {
-                selection.get("delta").is_some()
-            } else {
-                selection == json!({"full":"requested"})
-            });
-            assert_eq!(members, i64::from(round == 1 || round >= 3));
-            if n > 0 {
-                assert_eq!((added, removed), if members == 1 { (1, 0) } else { (0, 1) });
-            } else {
-                assert_eq!((added, removed), (0, 0));
-            }
-            let changes:Vec<(i16,Uuid,bool)>=sqlx::query_as("SELECT object_kind,object_id,added FROM mdm_group.member_changes WHERE tenant_id=$1::uuid AND run_id=$2 ORDER BY 1,2")
+    expected.assert_counts(
+        sparse,
+        &selection,
+        processed,
+        objects,
+        members,
+        (added, removed),
+    );
+    let Expected {
+        context,
+        n,
+        positive,
+        ..
+    } = *expected;
+    let changes:Vec<(i16,Uuid,bool)>=sqlx::query_as("SELECT object_kind,object_id,added FROM mdm_group.member_changes WHERE tenant_id=$1::uuid AND run_id=$2 ORDER BY 1,2")
                 .bind(c.tenant.to_string()).bind(task).fetch_all(&c.operator).await?;
-            if n != 0 {
-                assert_eq!(changes, vec![(0, positive.into_uuid(), members == 1)]);
-            }
-            let emitted: bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND domain='mdm-group' AND message_id=$2)")
-                .bind(c.tenant.to_string()).bind(format!("group.changed.v1:{task}")).fetch_one(&c.operator).await?;
-            assert_eq!(emitted, n != 0);
-            let evidence = decisions(&c, &owners, &store, task).await?;
-            assert_eq!(evidence.0, objects as usize);
-            eprintln!(
-                "Group {context:?} changed={n} selection={selection} evaluated={processed} objects={objects}"
-            );
-            compared.push((
-                members,
-                added,
-                removed,
-                authority,
-                version,
-                calculation,
-                input,
-                evidence,
-                changes,
-            ));
-        }
-        assert_eq!(compared[0], compared[1]);
+    if n != 0 {
+        assert_eq!(changes, vec![(0, positive, members == 1)]);
     }
-    drop(owners);
-    c.close().await;
-    Ok(())
+    let emitted: bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain='mdm-group' AND message_id=$2)")
+                .bind(c.tenant.to_string()).bind(format!("group.changed.v1:{task}")).fetch_one(&c.operator).await?;
+    assert_eq!(emitted, n != 0);
+    let evidence = decisions(c, owners, store, task).await?;
+    assert_eq!(evidence.0, objects as usize);
+    eprintln!(
+        "Group {context:?} changed={n} selection={selection} evaluated={processed} objects={objects}"
+    );
+    Ok(Publication {
+        members,
+        added,
+        removed,
+        authority,
+        version,
+        calculation,
+        input,
+        evidence,
+        changes,
+    })
 }
 
 #[tokio::test]

@@ -39,5 +39,9 @@ junit.store-success-output = true
 
 # Retain the exact number of evaluated objects for each frozen window and full oracle.
 [[profile.t2.overrides]]
+# Other owner proofs run installation-wide reconciliation workers on this database.
+# Each matrix runs two baselines and five pairs of real worker publications over 20,000 objects.
 filter = 'test(assembly::owner_boundaries_t2::group_delta::)'
+slow-timeout = { period = "420s", terminate-after = 1 }
+threads-required = "num-test-threads"
 junit.store-success-output = true

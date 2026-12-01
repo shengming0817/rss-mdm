@@ -120,8 +120,9 @@ impl Owners {
         use rss_reconcile::{DurableStore, ReconcileStep, Reconciler};
         let timer = rss_mdm_device_service::control::recovery::Timer::new();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let control =
-            rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(15), &cancel);
+        let budget =
+            rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(120), &cancel);
+        let control = budget.child(std::time::Duration::from_secs(15));
         let pool = c.inputs.pool(&c.profile, "mdm_scheduler_runtime").await?;
         let schedule = rss_mdm_work_page::scheduler::Scheduler::new(pool.clone(), &control).await?;
         let worker = group::runtime::GroupWork::new(self.groups.clone(), schedule.clone());
@@ -145,8 +146,7 @@ impl Owners {
             schedule.release(&other, &control).await?;
         }
         loop {
-            let control =
-                rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(20), &cancel);
+            let control = budget.child(std::time::Duration::from_secs(20));
             schedule
                 .renew(&claim, std::time::Duration::from_secs(30), &control)
                 .await?;
@@ -156,15 +156,20 @@ impl Owners {
             if diff.drift() == rss_reconcile::DriftKind::Converged {
                 break;
             }
-            worker.apply(&claim, diff, &control).await?;
+            if let Err(error) = worker.apply(&claim, diff, &control).await {
+                let state:Option<(String,i64,i64)>=sqlx::query_as("SELECT phase,processed_count,object_count FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2")
+                    .bind(c.tenant.to_string()).bind(task).fetch_optional(&c.operator).await?;
+                return Err(error).with_context(|| {
+                    format!("apply Group task {task}, committed progress {state:?}")
+                });
+            }
             if pause_after_page {
                 schedule.release(&claim, &control).await?;
                 pool.close().await;
                 return Ok(());
             }
         }
-        let control =
-            rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(15), &cancel);
+        let control = budget.child(std::time::Duration::from_secs(15));
         let (completed,failure):(bool,Option<String>)=sqlx::query_as("SELECT completed,failure FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
         worker
             .finish(&claim, rss_reconcile::Completion::Converged, &control)
