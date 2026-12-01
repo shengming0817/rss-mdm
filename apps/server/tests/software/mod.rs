@@ -26,6 +26,10 @@ async fn open(c: &Context) -> Result<Fixture> {
         &[rss_mdm_agent_wire::task_trust::KeyState::Active],
     )
     .await?;
+    reopen(c).await
+}
+
+async fn reopen(c: &Context) -> Result<Fixture> {
     Fixture::open_with(c, |config| {
         config["software_distribution"]["mdm_enabled"] = json!(true)
     })
@@ -280,10 +284,7 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
     sqlx::query("UPDATE mdm_software_deployment.action_runs SET state=$3 WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(id).bind(serde_json::to_value(&state)?).execute(&mut *tx).await?;
     tx.commit().await?;
     Fixture::close(a).await?;
-    let a = Fixture::open_with(&c, |v| {
-        v["software_distribution"]["mdm_enabled"] = json!(true)
-    })
-    .await?;
+    let a = reopen(&c).await?;
     for p in [
         ap,
         policy(

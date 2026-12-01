@@ -13,7 +13,7 @@ pub(super) async fn check_dispatch(c: &Context, a: &Fixture, id: Uuid) -> Result
     let source = format!("action.{id}");
     let group = "mdm.software-deployment.dispatch";
     let before = c.audit_count("mdm.business", &id.to_string()).await?;
-    let standby = open(c).await?;
+    let standby = reopen(c).await?;
     command::check_uncommitted_with(
         c,
         &format!("action:{id}:dispatch"),
@@ -53,7 +53,7 @@ pub(super) async fn check_dispatch(c: &Context, a: &Fixture, id: Uuid) -> Result
     .await?;
     standby.close().await?;
 
-    let restarted = open(c).await?;
+    let restarted = reopen(c).await?;
     let owner = &restarted.software.service;
     owner.inject_projection_fault(PgTransactionFault::CommitUnknownAfterAck)?;
     assert_eq!(owner.project_batch(c.execution(), vec![()]).await?, 0);
