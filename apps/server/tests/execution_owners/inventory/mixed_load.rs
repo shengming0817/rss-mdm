@@ -262,34 +262,59 @@ async fn trial(
     Ok(())
 }
 
-// Seal before startup so the same tenant has a genuine mixed page and no
-// enqueue hint can reach the next worker. The writer xid identifies its atomic effects.
-async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) -> Result<()> {
+// Seal before startup so no enqueue hint can reach the next worker.
+async fn queued_reports(h: &Harness) -> Result<Vec<Report>> {
     let mut reports = Vec::new();
     for items in [1, LARGE, 1] {
         reports.push(report(h, items, false).await?);
     }
     let ids: Vec<_> = reports.iter().map(|r| r.id).collect();
-    let batches: Vec<_> = reports.iter().map(|r| r.batch.as_str()).collect();
     let queued:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=ANY($2) AND delivery_pending").bind(h.c.tenant.to_string()).bind(ids.as_slice()).fetch_one(&h.c.operator).await?;
     ensure!(queued == 3);
+    Ok(reports)
+}
+
+async fn batch_gate(
+    observer: &sqlx::PgPool,
+    batch: &str,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    sqlx::query("INSERT INTO public.trial_hold VALUES ($1)")
+        .bind(batch)
+        .execute(observer)
+        .await?;
+    let mut large_gate = observer.begin().await?;
+    let blocker = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM public.trial_hold WHERE batch=$1 FOR UPDATE",
+    )
+    .bind(batch)
+    .fetch_one(&mut *large_gate)
+    .await?;
+    Ok((large_gate, blocker))
+}
+
+async fn page_writes(
+    h: &Harness,
+    observer: &sqlx::PgPool,
+    reports: &[Report],
+) -> Result<(Vec<i64>, Vec<i64>)> {
+    let batches: Vec<_> = reports.iter().map(|r| r.batch.as_str()).collect();
+    let middle = &reports[1].batch;
+    let groups:Vec<i64>=sqlx::query_scalar("SELECT count(DISTINCT document->>'batch_id') FROM mdm.inventory_history WHERE tenant_id=$1::uuid AND document->>'batch_id'=ANY($2) GROUP BY xmin::text ORDER BY 1 DESC").bind(h.c.tenant.to_string()).bind(batches.as_slice()).fetch_all(&h.c.operator).await?;
+    ensure!(groups == [3], "mixed report effects by writer: {groups:?}");
+    let chunks:Vec<i64>=sqlx::query_scalar("SELECT bind_bytes FROM public.trial_arrays WHERE xmin=(SELECT xmin FROM public.trial_fields WHERE batch=$1) ORDER BY bind_bytes DESC").bind(middle).fetch_all(observer).await?;
+    ensure!(chunks.len() == 4);
+    Ok((groups, chunks))
+}
+
+async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) -> Result<()> {
+    let reports = queued_reports(h).await?;
     let observer = h.c.inputs.pool(&h.c.profile, "postgres").await?;
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
         .fetch_one(&observer)
         .await?;
     let (first_gate, first_blocker) = gate(h).await?;
     let middle = &reports[1].batch;
-    sqlx::query("INSERT INTO public.trial_hold VALUES ($1)")
-        .bind(middle)
-        .execute(&observer)
-        .await?;
-    let mut large_gate = observer.begin().await?;
-    let blocker = sqlx::query_scalar(
-        "SELECT pg_backend_pid() FROM public.trial_hold WHERE batch=$1 FOR UPDATE",
-    )
-    .bind(middle)
-    .fetch_one(&mut *large_gate)
-    .await?;
+    let (large_gate, blocker) = batch_gate(&observer, middle).await?;
     let mut hot = Host::launch(&h.c, dir, agent).await?;
     crate::authority_t2_support::wait_for_blocked_attempt(
         &observer,
@@ -313,19 +338,17 @@ async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) ->
     for report in &reports {
         settled(h, report).await?;
     }
-    let groups:Vec<i64>=sqlx::query_scalar("SELECT count(DISTINCT document->>'batch_id') FROM mdm.inventory_history WHERE tenant_id=$1::uuid AND document->>'batch_id'=ANY($2) GROUP BY xmin::text ORDER BY 1 DESC").bind(h.c.tenant.to_string()).bind(batches.as_slice()).fetch_all(&h.c.operator).await?;
-    ensure!(groups == [3], "mixed report effects by writer: {groups:?}");
     stop.cancel();
     let (samples, peak) = sampler.await??;
     let waits = hot.waits(0)?;
     ensure!(waits["projection_checkout_us"]["n"].as_u64().unwrap_or(0) > 0);
     let timing = writer_times(&observer, middle, &started, &lsn).await?;
-    let chunks:Vec<i64>=sqlx::query_scalar("SELECT bind_bytes FROM public.trial_arrays WHERE xmin=(SELECT xmin FROM public.trial_fields WHERE batch=$1) ORDER BY bind_bytes DESC").bind(middle).fetch_all(&observer).await?;
-    ensure!(chunks.len() == 4 && samples > 0);
+    let (groups, chunks) = page_writes(h, &observer, &reports).await?;
+    ensure!(samples > 0);
     observer.close().await;
     eprintln!(
         "inventory_queued_page {}",
-        json!({"reports":queued,"reports_by_writer":groups,"rss_before_large":base,"rss_large_locked":held,"rss_peak":peak,"samples":samples,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
+        json!({"reports":reports.len(),"reports_by_writer":groups,"rss_before_large":base,"rss_large_locked":held,"rss_peak":peak,"samples":samples,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
     );
     hot.stop().await
 }
