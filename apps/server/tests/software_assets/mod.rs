@@ -2,6 +2,7 @@
 mod checkpoint_cost;
 mod counters;
 pub(crate) mod fixture;
+mod planning_limits;
 use crate::{authority_t2_support::Context, planning_t2_support as planning};
 use anyhow::{Context as _, Result};
 use fixture::{Fixture, Http, definitions, facts, installation};
@@ -135,7 +136,7 @@ async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
                 let mut cursor = None;
                 let mut offset = 0;
                 for n in [2, 1, 1, 2] {
-                    let page = pages
+                    let mut page = pages
                         .page_in(tx, cursor.map(rss_mdm_agent_wire::ObjectRef::Endpoint), 64)
                         .await?;
                     assert_eq!(page.count(), n);
@@ -181,7 +182,7 @@ async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
                     plan,
                 )?;
                 for n in [2, 1, 1, 2] {
-                    let page = pages.page_in(tx, after, 64).await?;
+                    let mut page = pages.page_in(tx, after, 64).await?;
                     assert_eq!(page.count(), n);
                     assert_eq!(page.devices().len(), n * 2);
                     let assets::evaluation::EvaluationStep::Ready(facts) = page
@@ -275,6 +276,47 @@ async fn group_preview_reaches_a_late_sparse_match() -> Result<()> {
     assert!(result.scan_complete);
     assert_eq!(counts.get("summary_devices"), devices.len() as u64);
     assert_eq!(counts.get("probe_devices"), devices.len() as u64);
+    let fixture = Fixture::open(&c).await?;
+    let http = Http::open(&c, &fixture, Arc::new(proof)).await?;
+    let task = Uuid::new_v4();
+    let (status, body) = http.call(reqwest::Method::POST, "/device-queries", Some(json!({
+        "operationId":task,"expectedRevision":0,"input":{"filter":"device.software.installations.id=containsany=(late)"}
+    }))).await?;
+    assert_eq!(status, 202, "{body}");
+    let work_counts = counters::Counts::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(work_counts.clone()));
+    for _ in 0..4 {
+        assert!(
+            !fixture
+                .work(&c, task, 1)
+                .with_subscriber(dispatch.clone())
+                .await?
+        );
+        let total: i64 = sqlx::query_scalar(
+            "SELECT total FROM mdm_assets.asset_query_runs WHERE tenant_id=$1::uuid AND id=$2",
+        )
+        .bind(c.tenant.to_string())
+        .bind(task)
+        .fetch_one(&c.operator)
+        .await?;
+        if total > 0 {
+            assert_eq!(total, 1);
+            break;
+        }
+    }
+    http.close().await;
+    drop(fixture);
+    let restarted = Fixture::open(&c).await?;
+    restarted.settle(&c, task).with_subscriber(dispatch).await?;
+    let totals: (i64,i64,Option<i16>) = sqlx::query_as("SELECT total,matched,evaluation_page_limit FROM mdm_assets.asset_query_runs WHERE tenant_id=$1::uuid AND id=$2 AND completed AND failure IS NULL")
+        .bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
+    assert_eq!(totals, (72, 1, None));
+    assert_eq!(work_counts.get("summary_devices"), 72);
+    assert_eq!(work_counts.get("probe_devices"), 108);
+    eprintln!(
+        "durable sparse worker: 72 completed devices, 108 probe visits, 72 summary devices, one restart, zero capacity retries"
+    );
+
     c.close().await;
     Ok(())
 }
@@ -526,6 +568,30 @@ async fn result_recovery_release_and_capacity() -> Result<()> {
         }
     }
     assert!(pending.is_some_and(|n| n > 0 && n < 1001));
+    let mut replay_tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    let saved: (String,String,String) = sqlx::query_as(
+        "SELECT h.binding,a.version,a.state::text FROM mdm_assets.query_evaluations h JOIN mdm_assets.query_evaluation_arrays a USING(tenant_id,task) WHERE h.tenant_id=$1::uuid AND h.task=$2 ORDER BY a.version DESC LIMIT 1"
+    ).bind(c.tenant.to_string()).bind(task).fetch_one(&mut *replay_tx).await?;
+    let save_statement = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/inventory-service/src/assets/save_evaluation.sql"
+    ));
+    for (binding, matches) in [(saved.0.as_str(), true), ("wrong-binding", false)] {
+        let (bound, header, child, bytes): (bool, bool, bool, i32) = sqlx::query_as(save_statement)
+            .bind(c.tenant.to_string())
+            .bind(task)
+            .bind(binding)
+            .bind(&saved.1)
+            .bind(&saved.2)
+            .fetch_one(&mut *replay_tx)
+            .await?;
+        assert_eq!((bound, header, child), (matches, false, false));
+        assert_eq!(
+            bytes as usize,
+            36 + 16 + binding.len() + saved.1.len() + saved.2.len()
+        );
+    }
+    replay_tx.commit().await?;
     // Reconstruct both the owner and HTTP consumer from durable facts.
     http.close().await;
     drop(fixture);
@@ -536,6 +602,31 @@ async fn result_recovery_release_and_capacity() -> Result<()> {
         accepted["asset"]
     );
     fixture.settle(&c, task).with_subscriber(measure).await?;
+    assert_eq!(counts.get("checkpoint_commands"), 3);
+    assert_eq!(counts.get("headers_inserted"), 1);
+    assert_eq!(counts.get("child_rows_written"), 3);
+    assert_eq!(
+        counts.get("checkpoint_parameter_bytes"),
+        counts.get("state_parameter_bytes") + 3 * (36 + 16 + 64 + 64)
+    );
+    let mut finished_tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    let (bound, header, child, _): (bool, bool, bool, i32) = sqlx::query_as(save_statement)
+        .bind(c.tenant.to_string())
+        .bind(task)
+        .bind(&saved.0)
+        .bind(&saved.1)
+        .bind(&saved.2)
+        .fetch_one(&mut *finished_tx)
+        .await?;
+    assert_eq!((bound, header, child), (false, false, false));
+    finished_tx.commit().await?;
+    eprintln!(
+        "checkpoint SQL: {} executions, {} parameter payload bytes, {} inserted binding, {} changed children",
+        counts.get("checkpoint_commands"),
+        counts.get("checkpoint_parameter_bytes"),
+        counts.get("headers_inserted"),
+        counts.get("child_rows_written")
+    );
     assert_eq!(counts.get("serialized_versions"), 3);
     assert_eq!(counts.get("active_versions_decoded"), 3);
     assert_eq!(counts.get("earlier_versions_decoded"), 2);

@@ -68,34 +68,34 @@ async fn single_and_four_object_replay_cost() -> Result<()> {
         let start = process_cpu_seconds();
         let mut peak = 0;
         let mut decisions = Vec::new();
+        let mut transactions = 0;
         for batch in objects.chunks(width) {
             let mut saved = vec![None::<Encoded>; batch.len()];
             for round in 0..2 {
-                let context = (
-                    reader.clone(),
-                    cut.clone(),
-                    condition.clone(),
-                    batch.to_vec(),
-                    saved,
-                );
-                let (next, ready) = rss_mdm_group_service::transaction::inspect(
-                    &owner.runtime,
-                    c.execution(),
-                    context,
-                    |ctx, tx| {
-                        Box::pin(async move {
-                            let (reader, cut, condition, objects, saved) = ctx;
-                            let frozen = reader.at_in(tx, cut, &assets::ReadScope::all()).await?;
-                            let rule = assets::rule(
-                                tx.tenant_id(),
-                                Uuid::nil(),
-                                &condition.criteria,
-                                frozen.catalog(),
-                            )?;
-                            let mut ready = Vec::new();
-                            let mut next = Vec::new();
-                            for (object, saved) in objects.iter().zip(saved.iter_mut()) {
-                                let page = frozen.object_in(tx, object.clone(), false).await?;
+                for (object, checkpoint) in batch.iter().zip(saved.iter_mut()) {
+                    let context = (
+                        reader.clone(),
+                        cut.clone(),
+                        condition.clone(),
+                        object.clone(),
+                        checkpoint.take(),
+                    );
+                    let next = rss_mdm_group_service::transaction::inspect(
+                        &owner.runtime,
+                        c.execution(),
+                        context,
+                        |ctx, tx| {
+                            Box::pin(async move {
+                                let (reader, cut, condition, object, saved) = ctx;
+                                let frozen =
+                                    reader.at_in(tx, cut, &assets::ReadScope::all()).await?;
+                                let rule = assets::rule(
+                                    tx.tenant_id(),
+                                    Uuid::nil(),
+                                    &condition.criteria,
+                                    frozen.catalog(),
+                                )?;
+                                let mut page = frozen.object_in(tx, object.clone(), false).await?;
                                 let progress = if let Some((binding, version, state)) = saved.take()
                                 {
                                     EvaluationProgress::restore(
@@ -120,7 +120,7 @@ async fn single_and_four_object_replay_cost() -> Result<()> {
                                 match step {
                                     EvaluationStep::Pending(delta) => {
                                         assert_eq!(round, 0);
-                                        next.push(Some(delta.encode().expect("valid checkpoint")));
+                                        Ok(Some(delta.encode().expect("valid checkpoint")))
                                     }
                                     EvaluationStep::Ready(facts) => {
                                         assert_eq!(round, 1);
@@ -143,26 +143,28 @@ async fn single_and_four_object_replay_cost() -> Result<()> {
                                             result.objects[0].decision,
                                             rss_mdm_group::Decision::Match
                                         );
-                                        ready.push(object.object);
-                                        next.push(None);
+                                        Ok(None)
                                     }
                                 }
-                            }
-                            Ok((next, ready))
-                        })
-                    },
-                )
-                .await?;
+                            })
+                        },
+                    )
+                    .await?;
+                    transactions += 1;
+                    if next.is_none() {
+                        decisions.push(object.object);
+                    }
+                    *checkpoint = next;
+                }
                 peak = peak.max(
-                    next.iter()
+                    saved
+                        .iter()
                         .flatten()
                         .map(|(binding, version, state)| {
                             binding.len() + version.len() + state.len()
                         })
                         .sum::<usize>(),
                 );
-                saved = next;
-                decisions.extend(ready);
             }
         }
         assert!(
@@ -171,9 +173,12 @@ async fn single_and_four_object_replay_cost() -> Result<()> {
                 .copied()
                 .eq(objects.iter().map(|o| o.object))
         );
+        assert_eq!(transactions, 8);
         let cpu = start.zip(process_cpu_seconds()).map(|(a, b)| b - a);
+        #[cfg(unix)]
+        anyhow::ensure!(cpu.is_some(), "process CPU measurement missing");
         eprintln!(
-            "array trial width={width} objects={} versions={versions} canonical_bytes={bytes} peak_checkpoint_payload_bytes={peak} client_cpu_seconds={cpu:?}",
+            "array trial width={width} transactions={transactions} objects={} versions={versions} canonical_bytes={bytes} peak_checkpoint_payload_bytes={peak} client_cpu_seconds={cpu:?}",
             decisions.len()
         );
         peaks.push(peak);
