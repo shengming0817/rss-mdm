@@ -185,7 +185,7 @@ impl Compliance {
             rss_mdm_inventory_service::assets::planning::PageSource::Endpoints,
             Some((&rule, selection)),
         )?;
-        let (page, facts, evaluated) = loop {
+        let (page, evaluated) = loop {
             let mut page = match pages
                 .page_in(
                     tx,
@@ -253,7 +253,7 @@ impl Compliance {
                 }
                 result => stored(result)?,
             };
-            break (page, facts, evaluated);
+            break (page, evaluated);
         };
         if limit < initial {
             self.save_page_limit(tx, task, limit).await?;
@@ -268,8 +268,7 @@ impl Compliance {
         for (device, e) in page.devices().iter().zip(evaluated.objects) {
             let document = assessment(
                 input,
-                &device.scalars,
-                &facts.contexts,
+                |context| page.context_summary(context, device.scalars.device),
                 e,
                 targets
                     .get(&device.scalars.device)
@@ -373,13 +372,9 @@ impl Compliance {
     }
 }
 
-fn assessment(
+fn assessment<'a>(
     input: &Input,
-    device: &rss_mdm_inventory_service::assets::DeviceView,
-    contexts: &BTreeMap<
-        (rss_mdm_agent_wire::DeviceId, String),
-        rss_mdm_inventory_service::assets::DeviceSummary,
-    >,
+    context_summary: impl Fn(&str) -> Option<&'a rss_mdm_inventory_service::assets::DeviceSummary>,
     e: rss_mdm_group::ObjectEvaluation,
     groups: Vec<GroupEvidence>,
     sources: Vec<SourceReference>,
@@ -414,7 +409,7 @@ fn assessment(
         .iter()
         .flat_map(|(context, value)| value.provenance.keys().map(move |field| (context, field)))
         .filter_map(|(context, field)| {
-            let summary = contexts.get(&(device.device, context.clone()))?;
+            let summary = context_summary(context)?;
             let evidence = summary
                 .scalars
                 .fields

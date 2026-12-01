@@ -475,7 +475,6 @@ mod tests {
             actor: Some("actor".into()),
         };
         let mut device = DeviceSummary {
-            personnel: Default::default(),
             scalars: DeviceView {
                 collection_scope: CollectionScope::Device,
                 device: rss_mdm_agent_wire::DeviceId::parse("921af465-7e0a-5bc3-80bf-96ae31b07ccd")
@@ -504,14 +503,30 @@ mod tests {
             .into(),
         };
         let progress = EvaluationProgress::new(String::new());
-        let before = filter::page(tenant, &[device.clone()], &catalog, &rule, &progress).unwrap();
+        let before = filter::page(
+            tenant,
+            std::slice::from_ref(&device),
+            &catalog,
+            &rule,
+            &BTreeMap::new(),
+            &progress,
+        )
+        .unwrap();
         device.arrays.get_mut(&key).unwrap().sources[0]
             .last_known
             .as_mut()
             .unwrap()
             .value
             .digest = "c".repeat(64);
-        let after = filter::page(tenant, &[device], &catalog, &rule, &progress).unwrap();
+        let after = filter::page(
+            tenant,
+            &[device],
+            &catalog,
+            &rule,
+            &BTreeMap::new(),
+            &progress,
+        )
+        .unwrap();
         let original = &before.objects[0].contexts["default"][key.as_str()];
         let changed = &after.objects[0].contexts["default"][key.as_str()];
         assert_eq!(original.state, changed.state);

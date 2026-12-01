@@ -325,6 +325,7 @@ pub(super) fn page(
     devices: &[DeviceSummary],
     catalog: &Catalog,
     rule: &g::Rule,
+    personnel: &personnel::Facts,
     progress: &evaluation::EvaluationProgress,
 ) -> Result<FactPage> {
     let objects = devices
@@ -338,7 +339,14 @@ pub(super) fn page(
                 progress,
                 |key| {
                     if rss_mdm_inventory::personnel::DeviceUser::for_key(key).is_some() {
-                        return server_input(device.personnel.get(&key).into_iter(), true, 1);
+                        return server_input(
+                            personnel
+                                .get(&device.scalars.device)
+                                .and_then(|fields| fields.get(&key))
+                                .into_iter(),
+                            true,
+                            1,
+                        );
                     }
                     if let Some(f) = device.arrays.get(&key) {
                         Ok((
@@ -367,7 +375,6 @@ pub(super) fn page(
         })
         .collect::<Result<_>>()?;
     Ok(FactPage {
-        contexts: BTreeMap::new(),
         coverage: rule.view().fields.keys().cloned().collect(),
         objects,
     })
@@ -404,6 +411,7 @@ pub(super) fn associated_page(
     members: &[Vec<&DeviceSummary>],
     catalog: &Catalog,
     rule: &g::Rule,
+    personnel: &personnel::Facts,
     progress: &evaluation::EvaluationProgress,
 ) -> Result<FactPage> {
     let mut objects = Vec::new();
@@ -417,7 +425,9 @@ pub(super) fn associated_page(
             |key| {
                 if rss_mdm_inventory::personnel::DeviceUser::for_key(key).is_some() {
                     return server_input(
-                        devices.iter().filter_map(|d| d.personnel.get(&key)),
+                        devices
+                            .iter()
+                            .filter_map(|d| personnel.get(&d.scalars.device)?.get(&key)),
                         input.verified,
                         devices.len(),
                     );
@@ -496,14 +506,12 @@ pub(super) fn associated_page(
         )?);
     }
     Ok(FactPage {
-        contexts: BTreeMap::new(),
         coverage: rule.view().fields.keys().cloned().collect(),
         objects,
     })
 }
 
 pub struct FactPage {
-    pub contexts: BTreeMap<(rss_mdm_agent_wire::DeviceId, String), DeviceSummary>,
     pub coverage: BTreeSet<String>,
     pub objects: Vec<g::ObjectSnapshot>,
 }

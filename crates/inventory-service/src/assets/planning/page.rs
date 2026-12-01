@@ -15,6 +15,7 @@ pub struct AssetPage<'a> {
     pub(super) snapshot: &'a FrozenSnapshot,
     pub(super) devices: Vec<DeviceSummary>,
     pub(super) other_scopes: BTreeMap<CollectionScope, Vec<DeviceSummary>>,
+    pub(super) context_scopes: BTreeMap<String, CollectionScope>,
     pub(super) base_scope: CollectionScope,
     pub(super) associated: Option<Vec<DeviceObject>>,
     pub more: bool,
@@ -34,6 +35,14 @@ impl AssetPage<'_> {
         }
     }
 
+    /// Inventory evidence for an evaluated endpoint context, borrowed from the same frozen page.
+    pub fn context_summary(&self, context: &str, device: DeviceId) -> Option<&DeviceSummary> {
+        let rows = self.scoped_devices(self.context_scopes.get(context)?)?;
+        let i = rows
+            .binary_search_by_key(&device, |d| d.scalars.device)
+            .ok()?;
+        Some(&rows[i])
+    }
     pub fn into_devices(self) -> Vec<DeviceSummary> {
         self.devices
     }
@@ -315,6 +324,7 @@ impl FrozenSnapshot {
         Ok(AssetPage {
             snapshot: self,
             other_scopes: BTreeMap::new(),
+            context_scopes: BTreeMap::new(),
             devices,
             base_scope,
             associated,

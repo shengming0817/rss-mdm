@@ -253,7 +253,6 @@ pub fn decode(
             }
             restrict_fields(&mut device, catalog);
             Ok(DeviceSummary {
-                personnel: Default::default(),
                 scalars: device,
                 arrays: resolved_arrays,
             })

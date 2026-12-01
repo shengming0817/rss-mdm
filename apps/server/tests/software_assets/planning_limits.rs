@@ -79,6 +79,114 @@ async fn exact_software_scope_is_loaded_once() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "T2: personnel facts apply across frozen contexts while evaluation and compliance borrow the same summaries"]
+async fn multiple_scopes_share_raw_evidence_with_personnel() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let object = apple_endpoint(&c).await?;
+    let device = object.members[0].device;
+    let def = definitions(&c).await?;
+    facts(&c, &object, &def, vec![installation("device", "1")]).await?;
+    let scope = user_scope();
+    let scoped = CollectionDefinition::new(
+        "personnel-user",
+        1,
+        Source::MdmApple,
+        def.bindings()
+            .iter()
+            .map(|f| CollectionField {
+                definition: f.definition.clone(),
+                scope: scope.clone(),
+            })
+            .collect(),
+    )?;
+    facts(&c, &object, &scoped, vec![installation("user", "1")]).await?;
+    let subject = Uuid::new_v4();
+    let key = "device.registration_user.principal_id";
+    let field = rss_mdm_inventory::personnel::fixed_fields()
+        .find(|f| f.key.as_str() == key)
+        .unwrap();
+    let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    assert!(rss_mdm_inventory_postgres::publish_field_in(&mut tx, c.tenant, 0, &field).await?);
+    sqlx::query(include_str!(
+        "../../src/administration/user_profiles/device_fields/write.sql"
+    ))
+    .bind(c.tenant.to_string())
+    .bind(json!([{"device":device,"field":key,"field_version":1,
+            "subject":subject,"value":Scalar::String(subject.to_string()),"fingerprint":[1]}]))
+    .execute(&mut *tx)
+    .await?;
+    let (epoch,stream,sequence):(String,String,i64)=sqlx::query_as("SELECT epoch,scope,collection_sequence FROM mdm.inventory WHERE tenant_id=$1::uuid AND registration=$2 AND source='mdm.apple' LIMIT 1")
+        .bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_access.collection_runs(tenant_id,id,device,source,epoch,scope,sequence,started_at,attempts,result,evidence) VALUES($1::uuid,$2,$3,'mdm.apple',$4,$5,$6,1,$7,'pending','{}')")
+        .bind(c.tenant.to_string()).bind(Uuid::new_v4()).bind(device.into_uuid()).bind(Uuid::parse_str(&epoch)?).bind(stream).bind(sequence+1)
+        .bind(serde_json::to_string(&rss_mdm_inventory::CollectionProgress::new(scoped))?).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let budget =
+        rss_mdm_audit_integration::budget::AuditBudget::new(std::time::Duration::from_secs(10));
+    let cut = assets::cut::capture(&c.audit, c.tenant, &budget).await?;
+    let owner = planning::owner(&c, "mdm_inventory_runtime").await?;
+    let reader = SnapshotReader::bind(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        owner.runtime.clone(),
+    );
+    let condition: assets::InventoryCondition = serde_json::from_value(
+        json!({"selector":{"kind":"all_authorized"},"quantifier":"any",
+        "criteria":{"kind":"predicate","field":key,"op":"eq","value":{"kind":"string","value":subject.to_string()}}}),
+    )?;
+    let counts = counters::Counts::default();
+    rss_mdm_group_service::transaction::inspect(
+        &owner.runtime,
+        c.execution(),
+        (reader, cut, condition, object),
+        |ctx, tx| {
+            Box::pin(async move {
+                let (reader, cut, condition, object) = ctx;
+                let frozen = reader.at_in(tx, cut, &assets::ReadScope::all()).await?;
+                let rule = assets::rule(
+                    tx.tenant_id(),
+                    Uuid::nil(),
+                    &condition.criteria,
+                    frozen.catalog(),
+                )?;
+                let mut page = frozen.object_in(tx, object.clone(), false).await?;
+                let mut previous = std::collections::BTreeMap::new();
+                for _ in 0..2 {
+                    let assets::evaluation::EvaluationStep::Ready(facts) = page
+                        .condition_inputs_in(tx, None, 1, condition.selection(), &rule)
+                        .await?
+                    else {
+                        panic!("scalar personnel field should finish")
+                    };
+                    assert_eq!(facts.objects[0].contexts.len(), 2);
+                    for (context, fields) in &facts.objects[0].contexts {
+                        assert_eq!(
+                            fields[key].state,
+                            rss_mdm_group::FactState::Known(rss_mdm_group::Value::Scalar(
+                                rss_mdm_group::Scalar::String(subject.to_string())
+                            ))
+                        );
+                        let row = page.context_summary(context, device).unwrap();
+                        if row.scalars.collection_scope == CollectionScope::Device {
+                            assert!(std::ptr::eq(row, &page.devices()[0]));
+                        }
+                        let address = std::ptr::from_ref(row).addr();
+                        if let Some(last) = previous.insert(context.clone(), address) {
+                            assert_eq!(last, address);
+                        }
+                    }
+                }
+                Ok(())
+            })
+        },
+    )
+    .with_subscriber(tracing_subscriber::registry().with(counts.clone()))
+    .await?;
+    assert_eq!(counts.get("summary_reads"), 2);
+    c.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "T2: only last-known versions from still-eligible frozen sources split pages"]
 async fn old_array_reference_uses_the_frozen_field_sources() -> Result<()> {
     use rss_mdm_inventory_service::assets::planning::PageSource;

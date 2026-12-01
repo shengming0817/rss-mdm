@@ -284,16 +284,8 @@ impl AssetPage<'_> {
         let mut prepared = Vec::new();
         let mut versions = BTreeMap::new();
         for scope in &scopes {
-            let mut scoped =
-                std::borrow::Cow::Borrowed(self.scoped_devices(scope).expect("prepared scope"));
-            if !server_fields.is_empty() {
-                for device in scoped.to_mut() {
-                    if let Some(fields) = server_fields.get(&device.scalars.device) {
-                        device.personnel.clone_from(fields);
-                    }
-                }
-            }
-            for (v, value) in evaluation::versions(&scoped, catalog, rule)? {
+            let scoped = self.scoped_devices(scope).expect("prepared scope");
+            for (v, value) in evaluation::versions(scoped, catalog, rule)? {
                 if versions.get(&v).is_some_and(|old| old != &value) {
                     return Err(Error::Conflict.into());
                 }
@@ -322,6 +314,7 @@ impl AssetPage<'_> {
                     &scopes,
                     associated,
                     &prepared,
+                    &server_fields,
                 ))?;
                 let progress = progress
                     .unwrap_or_else(|| evaluation::EvaluationProgress::new(binding.clone()));
@@ -348,17 +341,32 @@ impl AssetPage<'_> {
                     std::ops::ControlFlow::Continue(complete) => complete,
                 }
             };
-        let mut contexts = BTreeMap::new();
+        let mut context_scopes = BTreeMap::new();
         for (scope, scoped) in scopes.into_iter().zip(prepared) {
             let scope_key = digest(&scope)?;
             tracing::trace!(target:"asset_evaluation", scope_digests=1u64, "scope context");
             let member_rows = associated
-                .map(|inputs| filter::member_rows(inputs, &scoped))
+                .map(|inputs| filter::member_rows(inputs, scoped))
                 .transpose()?;
             let facts = if let Some((inputs, members)) = associated.zip(member_rows.as_deref()) {
-                filter::associated_page(tx.tenant_id(), inputs, members, catalog, rule, &progress)?
+                filter::associated_page(
+                    tx.tenant_id(),
+                    inputs,
+                    members,
+                    catalog,
+                    rule,
+                    &server_fields,
+                    &progress,
+                )?
             } else {
-                filter::page(tx.tenant_id(), &scoped, catalog, rule, &progress)?
+                filter::page(
+                    tx.tenant_id(),
+                    scoped,
+                    catalog,
+                    rule,
+                    &server_fields,
+                    &progress,
+                )?
             };
             for (index, (object, input)) in objects.iter_mut().zip(facts.objects).enumerate() {
                 let exists = member_rows.as_ref().map_or_else(
@@ -368,20 +376,17 @@ impl AssetPage<'_> {
                 if quantifier != g::Quantifier::One && !exists {
                     continue;
                 }
-                if associated.is_none() {
-                    contexts.insert(
-                        (scoped[index].scalars.device, scope_key.clone()),
-                        scoped[index].clone(),
-                    );
-                }
                 object.contexts.insert(
                     scope_key.clone(),
                     input.contexts.into_values().next().expect("single context"),
                 );
             }
+            if associated.is_none() {
+                context_scopes.insert(scope_key, scope);
+            }
         }
+        self.context_scopes = context_scopes;
         Ok(evaluation::EvaluationStep::Ready(filter::FactPage {
-            contexts,
             coverage: rule.view().fields.keys().cloned().collect(),
             objects,
         }))
