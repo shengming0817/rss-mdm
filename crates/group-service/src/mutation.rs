@@ -322,7 +322,7 @@ impl Groups {
                             task,
                             expected: receipt.group.revision.get() as u64,
                             patch: None,
-                            automatic: false,
+                            automatic: true,
                             at,
                         },
                     )
