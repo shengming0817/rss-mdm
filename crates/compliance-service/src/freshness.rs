@@ -2,6 +2,38 @@
 use super::*;
 use std::collections::BTreeSet;
 impl Compliance {
+    /// The captured build's input cut, before later equivalent heads are considered at publication.
+    pub(super) async fn dirty_group_inputs(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        groups: &[GroupInput],
+    ) -> Result<BTreeSet<Uuid>> {
+        let cuts: Vec<_> = groups
+            .iter()
+            .filter_map(|g| {
+                g.asset_cut
+                    .as_ref()
+                    .map(|cut| serde_json::json!({"id":g.id, "cut":cut.to_json()}))
+            })
+            .collect();
+        if cuts.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let tenant = tx.tenant_id().to_string();
+        let dirty: Vec<Uuid> = tx.with_connection(move |c| Box::pin(async move {
+            sqlx::query_scalar("WITH groups AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($2) g(id uuid,cut jsonb)),
+                cuts AS MATERIALIZED (SELECT c.cut,v.* FROM (SELECT DISTINCT cut FROM groups) c
+                    CROSS JOIN LATERAL mdm.asset_cut_context(c.cut) v)
+                SELECT g.id FROM groups g WHERE EXISTS (
+                    SELECT FROM mdm.asset_changes a WHERE a.tenant_id=$1::uuid AND NOT coalesce((
+                        SELECT mdm.asset_context_contains(epoch,visibility,ancestors,a.source_epoch,a.writer_xid)
+                        FROM cuts WHERE cut=g.cut),false) AND (a.kind IN ('device','source','credential')
+                        OR EXISTS(SELECT FROM mdm_assets.group_fields f WHERE f.tenant_id=a.tenant_id
+                            AND f.group_id=g.id AND f.field=ANY(a.fields))))")
+            .bind(tenant).bind(Value::Array(cuts)).fetch_all(c).await
+        })).await?;
+        Ok(dirty.into_iter().collect())
+    }
     pub(crate) async fn inputs_current(
         &self,
         tx: &mut PgTransaction<'_>,

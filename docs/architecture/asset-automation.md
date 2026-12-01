@@ -83,6 +83,11 @@ Inventory 只共享有界数组读取与求值算法。检查点、结果和终�
 两个切面之间的已提交库存变化，Group 失效待办在 Group 原事务写入；其当前发布要求精确匹配成员版本，
 与冻结成员结果仍可读取的语义分别检查。
 
+Compliance 的事务 advisory lock 使用 PostgreSQL `hashtextextended(key,3032)`。新建规则按
+`{tenant}:compliance-catalog`、`{tenant}:compliance:{rule}` 的顺序取独占锁，其他规则操作取后者。
+引用组按 UUID 升序获取 Group owner 的引用锁。同一种子还用于 Registration 的
+`{tenant}:{channel}` 和 Platform SSO 的 `{tenant}:platform-sso`，资源键与种子共同确定锁身份。
+
 Group 发布、删除、定义或 authority-only 变化在原业务事务保存稳定身份的 GroupChanged。
 固定 `mdm-scope-group-changes` 消费组通过 RSS 同库投影，在同一事务提交 Inbox、Scope
 持久待办和源 Outbox 结算；Scope 后续每批影响展开与重算请求同事务保存。该通道仅供 Scope，
