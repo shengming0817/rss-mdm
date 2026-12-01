@@ -115,11 +115,21 @@ async fn multiple_scopes_share_raw_evidence_with_personnel() -> Result<()> {
             "subject":subject,"value":Scalar::String(subject.to_string()),"fingerprint":[1]}]))
     .execute(&mut *tx)
     .await?;
-    let (epoch,stream,sequence):(String,String,i64)=sqlx::query_as("SELECT epoch,scope,collection_sequence FROM mdm.inventory WHERE tenant_id=$1::uuid AND registration=$2 AND source='mdm.apple' LIMIT 1")
-        .bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&mut *tx).await?;
-    sqlx::query("INSERT INTO mdm_access.collection_runs(tenant_id,id,device,source,epoch,scope,sequence,started_at,attempts,result,evidence) VALUES($1::uuid,$2,$3,'mdm.apple',$4,$5,$6,1,$7,'pending','{}')")
-        .bind(c.tenant.to_string()).bind(Uuid::new_v4()).bind(device.into_uuid()).bind(Uuid::parse_str(&epoch)?).bind(stream).bind(sequence+1)
-        .bind(serde_json::to_string(&rss_mdm_inventory::CollectionProgress::new(scoped))?).execute(&mut *tx).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO mdm_access.collection_runs
+            (tenant_id,id,device,source,epoch,scope,sequence,started_at,attempts,result,evidence,deadline)
+         SELECT tenant_id,$3,registration,source,epoch::uuid,scope,collection_sequence+1,
+                observed_at,$4,'pending','{}',statement_timestamp()+interval '1 hour'
+         FROM mdm.inventory
+         WHERE tenant_id=$1::uuid AND registration=$2 AND source='mdm.apple' AND field='device.os.name'",
+    )
+    .bind(c.tenant.to_string())
+    .bind(device.into_uuid())
+    .bind(Uuid::new_v4())
+    .bind(serde_json::to_string(&rss_mdm_inventory::CollectionProgress::new(scoped))?)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(inserted.rows_affected(), 1);
     tx.commit().await?;
     let budget =
         rss_mdm_audit_integration::budget::AuditBudget::new(std::time::Duration::from_secs(10));
