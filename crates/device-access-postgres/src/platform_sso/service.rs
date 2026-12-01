@@ -226,14 +226,21 @@ pub(super) async fn consume_login_nonce(
     let bytes = crypto::verified_payload(nonce, &key.public, LOGIN_NONCE_TYPE)
         .map_err(|_| Error::Unauthorized)?;
     let claims: LoginNonce = serde_json::from_slice(&bytes).map_err(|_| Error::Unauthorized)?;
-    if claims.exp <= now || claims.scope != login_scope(rt, execution) {
+    if claims.scope != login_scope(rt, execution) {
         return Err(Error::Unauthorized);
     }
     let tenant = execution.tenant().to_string();
     store::cleanup(c, &tenant, now).await?;
-    let inserted = sqlx::query("INSERT INTO rss_da.psso_challenges(tenant_id,id,purpose,nonce_digest,expires_at,context,consumed) VALUES($1::uuid,$2,'login',$3,$4,'{}',true) ON CONFLICT(tenant_id,id) DO NOTHING")
-        .bind(tenant).bind(claims.jti).bind(crypto::digest(nonce)).bind(claims.exp).execute(c).await.map_err(db)?;
-    if inserted.rows_affected() == 0 {
+    // RETURNING evaluates after lock acquisition. A rejected write rolls back with its login.
+    let current: Option<bool> = sqlx::query_scalar(include_str!("consume-login-nonce.sql"))
+        .bind(tenant)
+        .bind(claims.jti)
+        .bind(crypto::digest(nonce))
+        .bind(claims.exp)
+        .fetch_optional(c)
+        .await
+        .map_err(db)?;
+    if current != Some(true) {
         return Err(Error::Unauthorized);
     }
     Ok(claims.jti)

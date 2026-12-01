@@ -255,6 +255,21 @@ async fn stateless_nonce(c: &Context, browser: &Browser<'_>) -> Result<()> {
     .bind(serde_json::from_value::<Uuid>(ticket["id"].clone())?)
     .fetch_one(&mut *tx)
     .await?;
+    // A ticket whose deadline has just arrived cannot authorize the rest of the transaction.
+    let expired: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&mut *tx)
+            .await?;
+    let admitted: Option<bool> = sqlx::query_scalar(include_str!(
+        "../../../../crates/device-access-postgres/src/platform_sso/consume-login-nonce.sql"
+    ))
+    .bind(tenant)
+    .bind(Uuid::new_v4())
+    .bind([0_u8; 32].as_slice())
+    .bind(expired)
+    .fetch_optional(&mut *tx)
+    .await?;
+    assert_eq!(admitted, Some(false));
     tx.rollback().await?;
     assert!(!stored, "public nonce issuance allocated a challenge row");
     Ok(())
