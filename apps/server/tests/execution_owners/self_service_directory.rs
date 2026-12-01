@@ -221,6 +221,8 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
                 reads["self_service.candidates"][0],
                 if n + 1 == ids.len() { 1 } else { 2 }
             );
+            assert_eq!(reads["policy.routing"][0], 1);
+            assert_eq!(reads["policy.snapshot"][0], if eligible { 2 } else { 1 });
             let items = page["items"].as_array().unwrap();
             assert_eq!(items.len(), usize::from(eligible && n + 1 == ids.len()));
             found.extend(

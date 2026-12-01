@@ -196,19 +196,26 @@ fn fields() -> Result<[FieldDefinition; 2]> {
     ])
 }
 
-async fn report(h: &Harness, initial: bool, items: usize, ready: bool) -> Result<Report> {
+async fn register(h: &Harness) -> Result<()> {
+    let tenant = h.c.tenant;
+    let device = *h.p.device();
+    let mut tx = command::seed_transaction(&h.c).await?;
+    let [flag, payload] = fields()?;
+    for field in [&flag, &payload] {
+        ensure!(rss_mdm_inventory_postgres::publish_field_in(&mut tx, tenant, 0, field).await?);
+    }
+    sqlx::query("INSERT INTO mdm_access.report_sources(tenant_id,device,source,epoch,enabled) VALUES($1::uuid,$2,'agent.script',$3,true)").bind(tenant.to_string()).bind(device.into_uuid()).bind(Uuid::new_v4()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn report(h: &Harness, items: usize, ready: bool) -> Result<Report> {
     let now = now();
     let id = Uuid::new_v4();
     let mut tx = command::seed_transaction(&h.c).await?;
     let tenant = h.c.tenant;
     let device = *h.p.device();
     let [flag, payload] = fields()?;
-    if initial {
-        for field in [&flag, &payload] {
-            ensure!(rss_mdm_inventory_postgres::publish_field_in(&mut tx, tenant, 0, field).await?);
-        }
-        sqlx::query("INSERT INTO mdm_access.report_sources(tenant_id,device,source,epoch,enabled) VALUES($1::uuid,$2,'agent.script',$3,true)").bind(tenant.to_string()).bind(device.into_uuid()).bind(Uuid::new_v4()).execute(&mut *tx).await?;
-    }
     let width = if items == LARGE { 65536 } else { 8 };
     let value = Scalar::Array(
         (0..items)
@@ -402,7 +409,7 @@ async fn trial(
     peer: &Harness,
     items: usize,
     mixed: bool,
-    version: Option<Uuid>,
+    business: Option<(Uuid, (Uuid, Uuid))>,
 ) -> Result<()> {
     use crate::authority_t2_support::{blocked_attempt, wait_for_blocked_attempt};
     let offsets = hosts
@@ -437,9 +444,8 @@ async fn trial(
         .await?;
     let (gate_a, pid) = gate(h).await?;
     let mut second = None;
-    let mut group = None;
     let start = Instant::now();
-    let a = report(h, false, items, false).await?;
+    let a = report(h, items, false).await?;
     let sealed = start.elapsed().as_micros();
     let wait = wait_for_blocked_attempt(&observer, pid, "INSERT INTO mdm.inventory")
         .await
@@ -471,18 +477,17 @@ async fn trial(
                     .success()
             );
         }
-        if version.is_some() {
+        if business.is_some() {
             // Claim a previously unseen tenant. An old process deliberately keeps
             // its fenced projection handle until restart and cannot take it back.
-            let initial = report(peer, true, 1, false).await?;
+            let initial = report(peer, 1, false).await?;
             settled(peer, &initial)
                 .await
                 .context("new peer's first projection")?;
-            group = Some(group_scope(peer).await?);
         }
         let (peer_gate, peer_pid) = gate(peer).await?;
         second = Some(peer_gate);
-        let b = report(peer, false, 1, version.is_some()).await?;
+        let b = report(peer, 1, business.is_some()).await?;
         let (pid, _) = wait_for_blocked_attempt(&observer, peer_pid, "INSERT INTO mdm.inventory")
             .await
             .context("healthy tenant projection")?;
@@ -518,7 +523,7 @@ async fn trial(
     if let (Some(gate_b), Some(b)) = (second, b.as_ref()) {
         gate_b.rollback().await?;
         let release = Instant::now();
-        if let (Some(version), Some(group)) = (version, group) {
+        if let Some((version, group)) = business {
             let commands = async {
                 for _ in 0..5 {
                     command_latency(peer, version).await?;
@@ -600,13 +605,31 @@ async fn mixed_host_capacity() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let a = Harness::open_in("inventory_mixed").await?;
     let b = Harness::open_in("inventory_mixed").await?;
+    let c = Harness::open_in("inventory_mixed").await?;
+    for h in [&a, &b, &c] {
+        register(h).await?;
+    }
+    let claim = w::TaskClaimRequest::new(
+        Uuid::new_v4(),
+        vec![w::ExecutorProfile::PowerShell7],
+        context(),
+    )?;
+    ensure!(
+        c.delivery
+            .claim(&c.p, &claim, &request(&c.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    let (_, version) = c.policy("mixed-delivery").await?;
+    let group = group_scope(&c).await?;
     let started = Instant::now();
-    let first = report(&a, true, 1, false).await?;
+    let first = report(&a, 1, false).await?;
     let mut backlog = vec![first];
     for _ in 0..7 {
-        backlog.push(report(&a, false, 1, false).await?);
+        backlog.push(report(&a, 1, false).await?);
     }
-    let other = report(&b, true, 1, false).await?;
+    let other = report(&b, 1, false).await?;
     let host = Host::start(&a.c, dir.path()).await?;
     let drain = async {
         for (n, r) in backlog.iter().enumerate() {
@@ -622,20 +645,6 @@ async fn mixed_host_capacity() -> Result<()> {
     trial(&[&host], &a, &b, 1, false, None).await?;
     trial(&[&host], &a, &b, LARGE, false, None).await?;
     trial(&[&host], &a, &b, LARGE, true, None).await?;
-    let c = Harness::open_in("inventory_mixed").await?;
-    let claim = w::TaskClaimRequest::new(
-        Uuid::new_v4(),
-        vec![w::ExecutorProfile::PowerShell7],
-        context(),
-    )?;
-    ensure!(
-        c.delivery
-            .claim(&c.p, &claim, &request(&c.c))
-            .await?
-            .task()
-            .is_none()
-    );
-    let (_, version) = c.policy("mixed-delivery").await?;
     let peer = Host::start(&a.c, dir.path()).await?;
     let available =
         crate::installation::connection_budget(&mut *a.c.operator.acquire().await?).await?;
@@ -648,7 +657,7 @@ async fn mixed_host_capacity() -> Result<()> {
         "inventory_connections {}",
         json!({"per_host":[host.budget,peer.budget],"other_clients":other_clients,"available":available})
     );
-    trial(&[&host, &peer], &a, &c, LARGE, true, Some(version)).await?;
+    trial(&[&host, &peer], &a, &c, LARGE, true, Some((version, group))).await?;
     tokio::try_join!(host.stop(), peer.stop())?;
     c.close().await?;
     b.close().await?;

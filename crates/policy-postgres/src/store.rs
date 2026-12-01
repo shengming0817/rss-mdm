@@ -578,12 +578,7 @@ impl PolicyReader {
         self.binding.validate_transaction(tx)?;
         Ok(Ok(()))
     }
-    /// Fence a current source read using the shared Policy reader lock.
-    pub async fn locked_in(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        id: Uuid,
-    ) -> InTransaction<Option<Policy>> {
+    async fn lock_in(&self, tx: &mut PgTransaction<'_>, id: Uuid) -> InTransaction<()> {
         let profile = self.profile();
 
         input!(self.check(tx)?);
@@ -597,7 +592,47 @@ impl PolicyReader {
             })
         })
         .await?;
-        Ok(Ok(read_snapshot(profile, tx, id).await?))
+        Ok(Ok(()))
+    }
+    /// Fence a current source read using the shared Policy reader lock.
+    pub async fn locked_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: Uuid,
+    ) -> InTransaction<Option<Policy>> {
+        input!(self.lock_in(tx, id).await?);
+        Ok(Ok(read_snapshot(self.profile(), tx, id).await?))
+    }
+    /// Route to the current business owner under the same publication lock used
+    /// for qualification. Project just the discriminator before the owner loads the policy.
+    pub async fn locked_action_kind_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: Uuid,
+    ) -> InTransaction<Option<crate::core::ActionKind>> {
+        input!(self.lock_in(tx, id).await?);
+        let profile = self.profile();
+        let tenant = tx.tenant_id().to_string();
+        let row = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query(crate::storage_profile::sql(profile).store_current_action_kind)
+                        .bind(tenant)
+                        .bind(id)
+                        .fetch_optional(c)
+                        .await
+                })
+            })
+            .await?;
+        rss_mdm_query_postgres::observe_hydration("policy.routing", row.as_slice())?;
+        Ok(Ok(row
+            .map(|r| {
+                crate::storage(profile).json(
+                    "policy.action_kind",
+                    serde_json::from_value(serde_json::Value::String(r.try_get::<String, _>(0)?)),
+                )
+            })
+            .transpose()?))
     }
     /// Read an aggregate only through this capability's runtime and tenant.
     pub async fn read_in(

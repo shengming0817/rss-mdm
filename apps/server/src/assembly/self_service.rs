@@ -200,9 +200,15 @@ async fn policy_owner(
     tx: &mut PgTransaction<'_>,
     id: Uuid,
 ) -> Result<rss_mdm_policy::ActionKind> {
-    let policy =
-        checked(service.requests.policy_reader.locked_in(tx, id).await?)?.ok_or(Error::NotFound)?;
-    match policy.definition.action.kind() {
+    let kind = checked(
+        service
+            .requests
+            .policy_reader
+            .locked_action_kind_in(tx, id)
+            .await?,
+    )?
+    .ok_or(Error::NotFound)?;
+    match kind {
         kind @ (rss_mdm_policy::ActionKind::Execution
         | rss_mdm_policy::ActionKind::Software
         | rss_mdm_policy::ActionKind::RequestMdmEnrollment) => Ok(kind),
