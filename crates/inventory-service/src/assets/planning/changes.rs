@@ -2,6 +2,19 @@
 //! ref: PostgreSQL src/backend/utils/adt/xid8funcs.c (REL_17_6)
 use super::*;
 
+/// A position in the frozen event ranges. The transaction number is PostgreSQL xid8 text.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChangeCursor {
+    epoch: Uuid,
+    lower: String,
+    position: Option<(String, i64)>,
+}
+/// One bounded scan of owner events. A page may contain no relevant devices and still have a successor.
+pub struct ChangedDevices {
+    pub devices: Vec<rss_mdm_agent_wire::DeviceId>,
+    pub next: Option<ChangeCursor>,
+}
+
 impl SnapshotReader {
     /// A delta can only inherit a baseline whose visible transactions remain visible.
     pub async fn covers_cut_in(
@@ -45,7 +58,7 @@ impl SnapshotReader {
         Ok(tx
             .with_connection(move |c| {
                 Box::pin(async move {
-                    sqlx::query_scalar(concat!(include_str!("change-window.sql"),
+                    sqlx::query_scalar(concat!(include_str!("change-ranges.sql"), include_str!("change-window.sql"),
                 "SELECT EXISTS(SELECT FROM window_events WHERE kind='catalog' AND fields && $4)"))
                 .bind(tenant).bind(from).bind(to).bind(roots).fetch_one(c).await
                 })
@@ -74,16 +87,17 @@ impl SnapshotReader {
         })).await?)
     }
 
-    /// Distinct changed endpoint keys, independent of their existence in the target cut.
+    /// Scan at most one page of events, including repeated devices and unrelated fields.
+    /// The caller durably deduplicates the returned keys across pages.
     pub async fn changed_devices_in(
         &self,
         tx: &mut PgTransaction<'_>,
         from: &AssetCut,
         to: &AssetCut,
         roots: &[String],
-        after: Option<rss_mdm_agent_wire::DeviceId>,
+        after: Option<ChangeCursor>,
         limit: usize,
-    ) -> Result<Vec<rss_mdm_agent_wire::DeviceId>> {
+    ) -> Result<ChangedDevices> {
         self.check_in(tx, from)?;
         self.check_in(tx, to)?;
         if !(1..=1024).contains(&limit) {
@@ -95,26 +109,60 @@ impl SnapshotReader {
             to.to_json(),
             roots.to_vec(),
         );
-        Ok(tx
+        let (epoch, lower, position) = after
+            .map(|c| (Some(c.epoch), Some(c.lower), c.position))
+            .unwrap_or_default();
+        let (writer, revision) = position.unzip();
+        let result = tx
             .with_connection(move |c| {
                 Box::pin(async move {
-                    sqlx::query_scalar(concat!(
-                        include_str!("change-window.sql"),
+                    sqlx::query_as::<
+                        _,
+                        (
+                            Uuid,
+                            String,
+                            Option<String>,
+                            Option<i64>,
+                            i64,
+                            bool,
+                            Vec<Uuid>,
+                        ),
+                    >(concat!(
+                        include_str!("change-ranges.sql"),
                         include_str!("changed-devices.sql")
                     ))
                     .bind(tenant)
                     .bind(from)
                     .bind(to)
                     .bind(roots)
-                    .bind(after.map_or(Uuid::nil(), |d| d.into_uuid()))
+                    .bind(epoch)
+                    .bind(lower)
+                    .bind(writer)
+                    .bind(revision)
                     .bind(limit as i64)
-                    .fetch_all(c)
-                    .await?
-                    .into_iter()
-                    .map(crate::database::device_id)
-                    .collect()
+                    .fetch_optional(c)
+                    .await
                 })
             })
-            .await?)
+            .await?;
+        let Some((epoch, lower, writer, revision, count, later, keys)) = result else {
+            return Ok(ChangedDevices {
+                devices: vec![],
+                next: None,
+            });
+        };
+        let full = count == limit as i64;
+        let next = (full || later).then(|| ChangeCursor {
+            epoch,
+            lower,
+            position: if full { writer.zip(revision) } else { None },
+        });
+        Ok(ChangedDevices {
+            devices: keys
+                .into_iter()
+                .map(crate::database::device_id)
+                .collect::<std::result::Result<_, _>>()?,
+            next,
+        })
     }
 }

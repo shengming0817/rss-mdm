@@ -91,8 +91,6 @@ CREATE TABLE mdm.asset_changes (
  PRIMARY KEY(tenant_id,revision)
 );
 CREATE INDEX asset_changes_writer ON mdm.asset_changes(tenant_id,source_epoch,writer_xid,revision);
-CREATE INDEX asset_changes_device ON mdm.asset_changes(tenant_id,((identity->>'device')::uuid))
- WHERE identity->>'device' IS NOT NULL;
 CREATE TABLE mdm.inventory_history (
  tenant_id uuid NOT NULL, scope_digest bytea NOT NULL CHECK(octet_length(scope_digest)=32),
  field text NOT NULL, revision bigint NOT NULL,

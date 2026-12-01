@@ -133,13 +133,10 @@ impl Groups {
         old: Uuid,
         new: Uuid,
     ) -> Result<()> {
-        if old == new {
-            return Ok(());
-        }
         self.check_task_transaction(tx)?;
         let tenant = tx.tenant_id().to_string();
         tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query("UPDATE mdm_assets.group_tasks SET replacement_task=$3 WHERE tenant_id=$1::uuid AND id=$2")
+            sqlx::query("UPDATE mdm_assets.group_tasks SET replacement_task=$3 WHERE tenant_id=$1::uuid AND id=$2 AND replacement_task IS NULL")
                 .bind(tenant).bind(old).bind(new).execute(c).await?;
             Ok(())
         })).await?;

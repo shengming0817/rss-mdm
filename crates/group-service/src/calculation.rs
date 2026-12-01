@@ -2,6 +2,13 @@ use super::tasks::TaskInput;
 use super::*;
 use rss_mdm_group_postgres as g;
 
+struct Reuse {
+    automatic: bool,
+    covered_inputs: i64,
+    published: bool,
+    authority: Value,
+}
+
 impl Groups {
     pub async fn ensure_group_followup_in(
         &self,
@@ -30,33 +37,48 @@ impl Groups {
         {
             return Ok(());
         }
+        self.schedule_successor_in(tx, task, &current, candidate)
+            .await
+    }
+
+    async fn schedule_successor_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        task: Uuid,
+        current: &g::Group,
+        candidate: &rss_mdm_inventory::AssetCut,
+    ) -> Result<()> {
         let tenant = tx.tenant_id().to_string();
-        let revision = current.revision.get();
-        let existing:Option<Uuid>=tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query_scalar("SELECT j.id FROM mdm_assets.group_tasks j WHERE j.tenant_id=$1::uuid AND j.target=$2::uuid AND j.kind='group' AND NOT j.completed AND j.id<>$3::uuid AND (j.input->>'base_revision')::bigint=$4 AND j.input->>'automatic'='true' ORDER BY j.id LIMIT 1")
-                .bind(tenant).bind(id.to_string()).bind(task.to_string()).bind(revision).fetch_optional(c).await
+        let id = stored(Uuid::parse_str(&current.id.to_string()))?;
+        let base = current.calculation_revision;
+        let rule = current.rule_version.clone();
+        let (linked,active):(Option<Uuid>,Option<Uuid>)=tx.with_connection(move |c|Box::pin(async move {
+            sqlx::query_as("SELECT j.replacement_task,(SELECT r.id FROM mdm_group.member_runs r
+                JOIN mdm_assets.group_tasks work ON (work.tenant_id,work.id)=(r.tenant_id,r.id)
+                WHERE r.tenant_id=j.tenant_id AND r.group_id=$3 AND r.id<>j.id AND r.base_calculation=$4
+                AND r.rule_version IS NOT DISTINCT FROM $5 AND r.phase IN ('reading','diff','ready')
+                AND NOT work.completed AND work.input->>'automatic'='true' ORDER BY r.id LIMIT 1)
+                FROM mdm_assets.group_tasks j WHERE j.tenant_id=$1::uuid AND j.id=$2")
+                .bind(tenant).bind(task).bind(id).bind(base).bind(rule).fetch_one(c).await
         })).await?;
-        if let Some(successor) = existing {
-            self.replace_task_in(tx, task, successor).await?;
-        } else {
-            let patch = if current.kind == g::GroupKind::Static {
-                Some(g::MemberPatch {
-                    add: vec![],
-                    remove: vec![],
-                })
-            } else {
-                None
-            };
-            let successor = self
-                .start_group_job_in(
+        if linked.is_some() {
+            return Ok(());
+        }
+        let successor = match active {
+            Some(successor) => successor,
+            None => {
+                self.admit_group_job_in(
                     tx,
                     GroupStart {
                         asset_cut: candidate.clone(),
                         authority: vec![],
                         id,
                         task: Uuid::new_v4(),
-                        expected: revision as u64,
-                        patch,
+                        expected: current.revision.get() as u64,
+                        patch: (current.kind == g::GroupKind::Static).then(|| g::MemberPatch {
+                            add: vec![],
+                            remove: vec![],
+                        }),
                         automatic: true,
                         at: checked_input(Timepoint::try_from(
                             self.clock
@@ -64,11 +86,13 @@ impl Groups {
                                 .ok_or(Error::Unavailable(Failure::Clock))?,
                         ))?,
                     },
+                    false,
                 )
-                .await?;
-            self.replace_task_in(tx, task, successor.task).await?;
-        }
-        Ok(())
+                .await?
+                .task
+            }
+        };
+        self.replace_task_in(tx, task, successor).await
     }
     pub async fn group_covers_in(
         &self,
@@ -111,6 +135,14 @@ impl Groups {
         &self,
         tx: &mut PgTransaction<'_>,
         start: GroupStart,
+    ) -> Result<crate::tasks::JobAccepted> {
+        self.admit_group_job_in(tx, start, true).await
+    }
+    async fn admit_group_job_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        start: GroupStart,
+        reuse_published: bool,
     ) -> Result<crate::tasks::JobAccepted> {
         let GroupStart {
             mut asset_cut,
@@ -220,6 +252,7 @@ impl Groups {
         let covered_inputs = self
             .covered_inputs_in(tx, id, &asset_cut, snapshot.as_ref().map(|s| s.id))
             .await?;
+        let reusable_authority = checked_input(serde_json::to_value(&authority))?;
         let job = TaskInput::Calculation {
             covered_inputs,
             authority,
@@ -236,7 +269,12 @@ impl Groups {
                     &input_version,
                     &sources,
                     time_dependent.then_some(at.unix_seconds()),
-                    (automatic, covered_inputs),
+                    Reuse {
+                        automatic,
+                        covered_inputs,
+                        published: reuse_published,
+                        authority: reusable_authority,
+                    },
                 )
                 .await?
         {
@@ -264,7 +302,7 @@ impl Groups {
         input_version: &str,
         sources: &[rss_mdm_group::GroupSource],
         as_of: Option<i64>,
-        (automatic, covered_inputs): (bool, i64),
+        reuse: Reuse,
     ) -> Result<Option<Uuid>> {
         let tenant = tx.tenant_id().to_string();
         let id = current.id.to_string();
@@ -274,7 +312,8 @@ impl Groups {
         let calculation = current.calculation_revision;
         let result=tx.with_connection(move|c|Box::pin(async move {
             sqlx::query_scalar::<_,Uuid>("SELECT j.id FROM mdm_assets.group_tasks j JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(j.tenant_id,j.id) JOIN mdm_group.groups g ON(g.tenant_id,g.id)=(b.tenant_id,b.group_id) WHERE j.tenant_id=$1::uuid AND b.group_id=$2::uuid AND b.rule_version IS NOT DISTINCT FROM $3 AND b.input_version=$4 AND convert_from(b.input,'UTF8')::jsonb->'sources'=$6::jsonb AND ($7::bigint IS NULL OR b.as_of=$7) AND j.kind='group' AND j.failure IS NULL AND (j.input->>'covered_inputs')::bigint=$9
-                AND (($8 AND (b.base_calculation=$5 OR g.member_set=b.id)) OR (NOT $8 AND NOT j.completed AND b.base_calculation=$5 AND b.phase IN ('reading','diff','ready') AND convert_from(b.input,'UTF8')::jsonb#>>'{selection,full}'='requested')) ORDER BY j.completed DESC,j.id LIMIT 1").bind(tenant).bind(id).bind(rule).bind(version).bind(calculation).bind(frozen).bind(as_of).bind(automatic).bind(covered_inputs).fetch_optional(c).await
+                AND j.input->'authority'=$10::jsonb
+                AND (($8 AND ((b.base_calculation=$5 AND b.phase IN ('reading','diff','ready')) OR ($11 AND g.member_set=b.id))) OR (NOT $8 AND NOT j.completed AND b.base_calculation=$5 AND b.phase IN ('reading','diff','ready') AND convert_from(b.input,'UTF8')::jsonb#>>'{selection,full}'='requested')) ORDER BY j.completed DESC,j.id LIMIT 1").bind(tenant).bind(id).bind(rule).bind(version).bind(calculation).bind(frozen).bind(as_of).bind(reuse.automatic).bind(reuse.covered_inputs).bind(reuse.authority).bind(reuse.published).fetch_optional(c).await
         })).await?;
         Ok(result)
     }
@@ -286,7 +325,7 @@ impl Groups {
         build: &g::MemberBuild,
     ) -> Result<(Option<Vec<rss_mdm_agent_wire::ObjectRef>>, bool)> {
         use rss_mdm_agent_wire::ObjectRef;
-        let g::BuildSelection::Delta { baseline, roots } = &build.request.selection else {
+        let g::BuildSelection::Delta { baseline, .. } = &build.request.selection else {
             return Ok((None, false));
         };
         let old = checked(self.groups.build_in(tx, *baseline).await?)?;
@@ -306,20 +345,18 @@ impl Groups {
                 })
                 .await?
             }
-            None => self
-                .asset_reader()
-                .changed_devices_in(
-                    tx,
-                    &input_cut(&old.request.input_version)?,
-                    &input_cut(&build.request.input_version)?,
-                    roots,
-                    after.map(crate::input::endpoint).transpose()?,
-                    WIDTH + 1,
-                )
-                .await?
-                .into_iter()
-                .map(ObjectRef::Endpoint)
-                .collect(),
+            None => {
+                let task = stored(Uuid::parse_str(&build.request.id.to_string()))?;
+                let tenant = tx.tenant_id().to_string();
+                let after = after
+                    .map(crate::input::endpoint)
+                    .transpose()?
+                    .map(|d| d.into_uuid());
+                tx.with_connection(move |c|Box::pin(async move {
+                    sqlx::query_scalar::<_,Uuid>("SELECT device FROM mdm_assets.group_changed_devices WHERE tenant_id=$1::uuid AND task=$2 AND ($3::uuid IS NULL OR device>$3) ORDER BY device LIMIT $4")
+                        .bind(tenant).bind(task).bind(after).bind(WIDTH as i64+1).fetch_all(c).await
+                })).await?.into_iter().map(|id|checked_input(rss_mdm_agent_wire::DeviceId::parse(&id.to_string())).map(ObjectRef::Endpoint)).collect::<Result<Vec<_>>>()?
+            }
         };
         let more = keys.len() > WIDTH;
         keys.truncate(WIDTH);
@@ -614,9 +651,17 @@ impl Groups {
             }
         }
         if !build.input_sealed {
-            return self
-                .append_group_input_in(tx, operation, &build, asset_cut)
-                .await;
+            if !self.stage_endpoint_changes_in(tx, task, &build).await? {
+                return Ok(());
+            }
+            self.append_group_input_in(tx, operation, &build, asset_cut)
+                .await?;
+            if matches!(build.request.selection, g::BuildSelection::Delta { .. })
+                && object_snapshot(&build.request.input_version)?.is_none()
+            {
+                self.discard_consumed_keys_in(tx, task).await?;
+            }
+            return Ok(());
         }
         if !build.ready {
             return self.advance_group_difference_in(tx, operation).await;
@@ -749,30 +794,8 @@ impl Groups {
         }
         dirty |= self.inputs_uncovered_in(tx, id, *covered_inputs).await?;
         if dirty {
-            let patch = build.request.selection.patch().map(|_| g::MemberPatch {
-                add: vec![],
-                remove: vec![],
-            });
-            let successor = self
-                .start_group_job_in(
-                    tx,
-                    GroupStart {
-                        asset_cut: candidate.clone(),
-                        authority: vec![],
-                        id,
-                        task: Uuid::new_v4(),
-                        expected: receipt.group.revision.get() as u64,
-                        patch,
-                        automatic: true,
-                        at: checked_input(Timepoint::try_from(
-                            self.clock
-                                .unix_seconds()
-                                .ok_or(Error::Unavailable(Failure::Clock))?,
-                        ))?,
-                    },
-                )
+            self.schedule_successor_in(tx, task, &receipt.group, candidate)
                 .await?;
-            self.replace_task_in(tx, task, successor.task).await?;
         }
         if !changed {
             self.finish_task_in(binding, tx, task, None).await?;

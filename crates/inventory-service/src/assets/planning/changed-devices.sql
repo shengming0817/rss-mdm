@@ -1,26 +1,23 @@
--- Probe a bounded number of event identities using the transaction index. For
--- small windows only those events require inspection. Larger windows seek the
--- device index after the last key and stop when the page has enough matches.
-, sample AS MATERIALIZED (SELECT revision FROM window_events LIMIT 1025),
-  small AS (SELECT count(*)<=1024 AS use_sample FROM sample),
-  relevant AS NOT MATERIALIZED (
-    SELECT x.revision,x.source_epoch,x.writer_xid,(x.identity->>'device')::uuid AS device
-    FROM mdm.asset_changes x WHERE x.tenant_id=$1::uuid
-      AND x.identity->>'device' IS NOT NULL AND (x.identity->>'device')::uuid>$5
-      AND (x.kind IN ('device','source','credential') OR x.fields && $4 OR
-        (x.kind='inventory' AND cardinality(x.fields)=0 AND EXISTS(
-          SELECT FROM mdm.inventory_history h WHERE (h.tenant_id,h.revision)=(x.tenant_id,x.revision) AND h.field=ANY($4))))
-  )
-SELECT DISTINCT device FROM (
- SELECT hit.device FROM sample s CROSS JOIN LATERAL
-   (SELECT r.device FROM relevant r WHERE r.revision=s.revision LIMIT 1) hit
- WHERE (SELECT use_sample FROM small)
- UNION ALL
- SELECT page.device FROM a,b,LATERAL (
-   SELECT DISTINCT r.device FROM relevant r
-   WHERE NOT (SELECT use_sample FROM small)
-     AND mdm.asset_context_contains(b.epoch,b.visibility,b.ancestors,r.source_epoch,r.writer_xid)
-     AND NOT mdm.asset_context_contains(a.epoch,a.visibility,a.ancestors,r.source_epoch,r.writer_xid)
-   ORDER BY r.device LIMIT $6
- ) page
-) keys ORDER BY device LIMIT $6
+, selected AS MATERIALIZED (
+ SELECT * FROM ranges r WHERE $5::uuid IS NULL OR (r.epoch,r.lo)>($5,$6::text::xid8)
+ OR ((r.epoch,r.lo)=($5,$6::text::xid8) AND $7::text IS NOT NULL)
+ ORDER BY epoch,lo LIMIT 1
+), events AS MATERIALIZED (
+ SELECT x.* FROM selected r CROSS JOIN LATERAL (
+   SELECT e.* FROM mdm.asset_changes e WHERE e.tenant_id=$1::uuid AND e.source_epoch=r.epoch
+    AND e.writer_xid BETWEEN r.lo AND r.hi
+    AND (e.writer_xid,e.revision) > (
+      CASE WHEN (r.epoch,r.lo)=($5,$6::text::xid8) THEN coalesce($7::text::xid8,r.lo) ELSE r.lo END,
+      CASE WHEN (r.epoch,r.lo)=($5,$6::text::xid8) THEN coalesce($8::bigint,0) ELSE 0 END)
+   ORDER BY e.writer_xid,e.revision LIMIT $9
+ ) x
+), last_event AS (SELECT writer_xid::text,revision FROM events ORDER BY events.writer_xid DESC,revision DESC LIMIT 1)
+SELECT r.epoch,r.lo::text,(SELECT writer_xid FROM last_event),(SELECT revision FROM last_event),
+ (SELECT count(*) FROM events),EXISTS(SELECT FROM ranges n WHERE (n.epoch,n.lo)>(r.epoch,r.lo)),
+ ARRAY(SELECT DISTINCT (x.identity->>'device')::uuid AS device FROM events x
+   WHERE (r.visibility IS NULL OR pg_visible_in_snapshot(x.writer_xid,r.visibility)) AND x.identity->>'device' IS NOT NULL
+   AND (x.kind IN ('device','source','credential') OR x.fields && $4 OR
+     (x.kind='inventory' AND cardinality(x.fields)=0 AND EXISTS(
+       SELECT FROM mdm.inventory_history h WHERE (h.tenant_id,h.revision)=(x.tenant_id,x.revision) AND h.field=ANY($4))))
+   ORDER BY device)
+FROM selected r

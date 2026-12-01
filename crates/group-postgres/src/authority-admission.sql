@@ -18,7 +18,7 @@ WHERE p.oid IS NULL OR l.lanname<>e.language OR p.prorettype<>to_regtype(e.resul
  OR coalesce(p.proargnames,ARRAY[]::text[]) IS DISTINCT FROM e.names OR p.proconfig IS DISTINCT FROM e.config
  OR r.oid<>(SELECT relowner FROM pg_class WHERE oid='mdm_group.groups'::regclass) OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
  OR (e.signature='mdm_group.decision_history(uuid,uuid)' AND (
-     pg_get_function_result(p.oid)<>'TABLE(object_kind smallint, object_id uuid, run_id uuid, base_calculation bigint, decision text, bytes integer)'
+     p.proisstrict OR pg_get_function_result(p.oid)<>'TABLE(object_kind smallint, object_id uuid, run_id uuid, base_calculation bigint, decision text, bytes integer)'
      OR EXISTS(SELECT FROM unnest(e.roles) required(role) WHERE NOT has_function_privilege(required.role,p.oid,'EXECUTE'))))
  OR pg_has_role(current_user,r.oid,'MEMBER')
  OR EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a

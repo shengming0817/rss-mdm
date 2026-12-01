@@ -4,6 +4,7 @@ use super::*;
 use sqlx::Row;
 
 mod changes;
+pub use changes::{ChangeCursor, ChangedDevices};
 mod page;
 pub use page::{AssetPage, FrozenPages, FrozenSnapshot, PageSource};
 #[derive(Clone)]
