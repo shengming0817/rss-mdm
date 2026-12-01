@@ -80,27 +80,18 @@ impl Groups {
             return Ok(false);
         };
         let built = checked(self.groups.build_in(tx, run).await?)?;
-        let before = input_cut(&built.request.input_version)?.to_json();
-        let after = asset_cut.to_json();
-        let tenant = tx.tenant_id().to_string();
-        let group = current.id.to_string();
-        let dirty: bool = tx.with_connection(move |c|Box::pin(async move {
+        let dirty = if let Some(snapshot) = object_snapshot(&built.request.input_version)? {
+            !self.object_cut_current_in(tx, snapshot.id).await?
+        } else {
+            let before = input_cut(&built.request.input_version)?.to_json();
+            let after = asset_cut.to_json();
+            let tenant = tx.tenant_id().to_string();
+            let group = current.id.to_string();
+            tx.with_connection(move |c|Box::pin(async move {
             sqlx::query_scalar("WITH asset_cut_2 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)),asset_cut_3 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($3)) SELECT EXISTS(SELECT FROM mdm.asset_changes a WHERE a.tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,a.source_epoch,a.writer_xid) FROM asset_cut_2),false) AND coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,a.source_epoch,a.writer_xid) FROM asset_cut_3),false) AND (a.kind IN('device','source','credential') OR EXISTS(SELECT FROM mdm_assets.group_fields f WHERE f.tenant_id=a.tenant_id AND f.group_id=$4::uuid AND f.field=ANY(a.fields))))")
                 .bind(tenant).bind(before).bind(after).bind(group).fetch_one(c).await
-        })).await?;
-        let relation_current =
-            if let Some(snapshot) = object_snapshot(&built.request.input_version)? {
-                let reader = self.objects.clone();
-                let tenant = tx.tenant_id();
-                tx.with_connection(move |c| {
-                    Box::pin(async move {
-                        Ok(reader.capture(c, tenant, Some(snapshot.id)).await?.id == snapshot.id)
-                    })
-                })
-                .await?
-            } else {
-                true
-            };
+        })).await?
+        };
         for source in &built.request.sources {
             if !self.source_current_in(tx, source).await? {
                 return Ok(false);
@@ -113,7 +104,7 @@ impl Groups {
                 return Ok(false);
             }
         }
-        Ok(relation_current && !dirty && built.request.rule_version == current.rule_version)
+        Ok(!dirty && built.request.rule_version == current.rule_version)
     }
 
     pub async fn start_group_job_in(
@@ -226,7 +217,9 @@ impl Groups {
             Some(snapshot) => snapshot.group_input(),
             None => asset_cut.input_version(),
         };
-        let covered_inputs = self.covered_inputs_in(tx, id, &asset_cut).await?;
+        let covered_inputs = self
+            .covered_inputs_in(tx, id, &asset_cut, snapshot.as_ref().map(|s| s.id))
+            .await?;
         let job = TaskInput::Calculation {
             covered_inputs,
             authority,
@@ -235,8 +228,7 @@ impl Groups {
             asset_cut,
             automatic,
         };
-        if automatic
-            && selection.patch().is_none()
+        if selection.patch().is_none()
             && let Some(existing) = self
                 .reusable_group_job_in(
                     tx,
@@ -244,6 +236,7 @@ impl Groups {
                     &input_version,
                     &sources,
                     time_dependent.then_some(at.unix_seconds()),
+                    (automatic, covered_inputs),
                 )
                 .await?
         {
@@ -271,6 +264,7 @@ impl Groups {
         input_version: &str,
         sources: &[rss_mdm_group::GroupSource],
         as_of: Option<i64>,
+        (automatic, covered_inputs): (bool, i64),
     ) -> Result<Option<Uuid>> {
         let tenant = tx.tenant_id().to_string();
         let id = current.id.to_string();
@@ -279,7 +273,8 @@ impl Groups {
         let frozen = checked_input(serde_json::to_value(sources))?;
         let calculation = current.calculation_revision;
         let result=tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query_scalar::<_,Uuid>("SELECT j.id FROM mdm_assets.group_tasks j JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(j.tenant_id,j.id) JOIN mdm_group.groups g ON(g.tenant_id,g.id)=(b.tenant_id,b.group_id) WHERE j.tenant_id=$1::uuid AND b.group_id=$2::uuid AND b.rule_version IS NOT DISTINCT FROM $3 AND b.input_version=$4 AND convert_from(b.input,'UTF8')::jsonb->'sources'=$6::jsonb AND ($7::bigint IS NULL OR b.as_of=$7) AND j.kind='group' AND j.failure IS NULL AND (b.base_calculation=$5 OR g.member_set=b.id) ORDER BY j.completed DESC,j.id LIMIT 1").bind(tenant).bind(id).bind(rule).bind(version).bind(calculation).bind(frozen).bind(as_of).fetch_optional(c).await
+            sqlx::query_scalar::<_,Uuid>("SELECT j.id FROM mdm_assets.group_tasks j JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(j.tenant_id,j.id) JOIN mdm_group.groups g ON(g.tenant_id,g.id)=(b.tenant_id,b.group_id) WHERE j.tenant_id=$1::uuid AND b.group_id=$2::uuid AND b.rule_version IS NOT DISTINCT FROM $3 AND b.input_version=$4 AND convert_from(b.input,'UTF8')::jsonb->'sources'=$6::jsonb AND ($7::bigint IS NULL OR b.as_of=$7) AND j.kind='group' AND j.failure IS NULL AND (j.input->>'covered_inputs')::bigint=$9
+                AND (($8 AND (b.base_calculation=$5 OR g.member_set=b.id)) OR (NOT $8 AND NOT j.completed AND b.base_calculation=$5 AND b.phase IN ('reading','diff','ready') AND convert_from(b.input,'UTF8')::jsonb#>>'{selection,full}'='requested')) ORDER BY j.completed DESC,j.id LIMIT 1").bind(tenant).bind(id).bind(rule).bind(version).bind(calculation).bind(frozen).bind(as_of).bind(automatic).bind(covered_inputs).fetch_optional(c).await
         })).await?;
         Ok(result)
     }
@@ -653,21 +648,14 @@ impl Groups {
         // be acknowledged by publishing this old result under its former asset_cut.
         let tenant = tx.tenant_id().to_string();
         let frozen_cut = asset_cut.to_json();
-        let mut dirty:bool=tx.with_connection(move |c|Box::pin(async move {
+        let mut dirty = if let Some(snapshot) = object_snapshot(&build.request.input_version)? {
+            !self.object_cut_current_in(tx, snapshot.id).await?
+        } else {
+            tx.with_connection(move |c|Box::pin(async move {
             sqlx::query_scalar("WITH asset_cut_2 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)) SELECT EXISTS(SELECT FROM mdm.asset_changes a WHERE a.tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,a.source_epoch,a.writer_xid) FROM asset_cut_2),false) AND (a.kind IN('device','source','credential') OR EXISTS(SELECT FROM mdm_assets.group_fields f WHERE f.tenant_id=a.tenant_id AND f.group_id=$3 AND f.field=ANY(a.fields))))")
                 .bind(tenant).bind(frozen_cut).bind(id).fetch_one(c).await
-        })).await?;
-        if let Some(snapshot) = object_snapshot(&build.request.input_version)? {
-            let reader = self.objects.clone();
-            let tenant = tx.tenant_id();
-            dirty |= tx
-                .with_connection(move |c| {
-                    Box::pin(async move {
-                        Ok(reader.capture(c, tenant, Some(snapshot.id)).await?.id != snapshot.id)
-                    })
-                })
-                .await?;
-        }
+        })).await?
+        };
         for source in &build.request.sources {
             if !self.source_current_in(tx, source).await? {
                 return Err(Error::Conflict.into());
@@ -765,24 +753,26 @@ impl Groups {
                 add: vec![],
                 remove: vec![],
             });
-            self.start_group_job_in(
-                tx,
-                GroupStart {
-                    asset_cut: candidate.clone(),
-                    authority: vec![],
-                    id,
-                    task: Uuid::new_v4(),
-                    expected: receipt.group.revision.get() as u64,
-                    patch,
-                    automatic: true,
-                    at: checked_input(Timepoint::try_from(
-                        self.clock
-                            .unix_seconds()
-                            .ok_or(Error::Unavailable(Failure::Clock))?,
-                    ))?,
-                },
-            )
-            .await?;
+            let successor = self
+                .start_group_job_in(
+                    tx,
+                    GroupStart {
+                        asset_cut: candidate.clone(),
+                        authority: vec![],
+                        id,
+                        task: Uuid::new_v4(),
+                        expected: receipt.group.revision.get() as u64,
+                        patch,
+                        automatic: true,
+                        at: checked_input(Timepoint::try_from(
+                            self.clock
+                                .unix_seconds()
+                                .ok_or(Error::Unavailable(Failure::Clock))?,
+                        ))?,
+                    },
+                )
+                .await?;
+            self.replace_task_in(tx, task, successor.task).await?;
         }
         if !changed {
             self.finish_task_in(binding, tx, task, None).await?;
@@ -806,7 +796,7 @@ impl Groups {
         })).await?;
         for id in rows.iter().take(64) {
             let gid = checked_input(rss_mdm_group::GroupId::parse(&id.to_string()))?;
-            self.dispatch_group_in(tx, gid, candidate).await?;
+            self.dispatch_group_in(tx, gid, candidate, false).await?;
         }
         if rows.len() <= 64 {
             self.ensure_group_followup_in(tx, task, candidate).await?;

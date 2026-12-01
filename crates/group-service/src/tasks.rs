@@ -133,6 +133,9 @@ impl Groups {
         old: Uuid,
         new: Uuid,
     ) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
         self.check_task_transaction(tx)?;
         let tenant = tx.tenant_id().to_string();
         tx.with_connection(move |c| Box::pin(async move {
