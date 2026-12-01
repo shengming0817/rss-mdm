@@ -99,6 +99,12 @@ pub(crate) async fn open(
         )
         .await?,
     );
+    {
+        let mut c = pool.acquire().await.map_err(crate::database::db)?;
+        crate::migration::device_access::verify_runtime(&mut c)
+            .await
+            .map_err(crate::database::db)?;
+    }
     let evidence = Arc::new(
         rss_mdm_device_access_postgres::evidence::Authorities::new(
             d.deployment_authorities
