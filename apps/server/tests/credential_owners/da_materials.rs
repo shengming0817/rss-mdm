@@ -658,6 +658,41 @@ async fn verify_access_recovery(
         )
         .await
     }
+    // Keep the original frozen binding and a live task, then withdraw its selected Policy
+    // before the registered consumer sees this source. Recovery must cancel the same run.
+    let withdrawn = Uuid::new_v4();
+    let mut setup = seed(c).await?;
+    sqlx::query("INSERT INTO rss_da.access_runs(expected_epoch,tenant_id,id,policy_version,origin,access_binding,device,occurrence,created_at,available_at,deadline,state,dispatch_fingerprint)
+        SELECT expected_epoch,tenant_id,$3,policy_version,origin,access_binding,device,$3::uuid::text,created_at,available_at,deadline,state,dispatch_fingerprint FROM rss_da.access_runs WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(id).bind(withdrawn).execute(&mut *setup).await?;
+    let change = sqlx::query("UPDATE rss_da.policies SET state='disabled' WHERE tenant_id=$1 AND id=$2 AND state='enabled'")
+        .bind(binding.tenant).bind(binding.policy).execute(&mut *setup).await?;
+    assert_eq!(change.rows_affected(), 1);
+    setup.commit().await?;
+    {
+        use crate::command_runtime_t2_support as command;
+        let table = "rss_da.access_runs";
+        let group = "mdm.registration.access.dispatch";
+        command::queue_run_source(c, table, withdrawn).await?;
+        crate::assembly::execution_owners_t2::with_registered(c, None, async {
+            command::wait_for_run_projection(c, table, withdrawn, "access", group, false).await?;
+            command::check_owner_projection(c, table, withdrawn, group, false, 0).await
+        })
+        .await?;
+    }
+    assert_eq!(
+        recover(c, &runtime, &audit, &service, withdrawn)
+            .await?
+            .cancellation,
+        Cancellation::Confirmed
+    );
+    let mut setup = seed(c).await?;
+    sqlx::query("UPDATE rss_da.policies SET state='enabled' WHERE tenant_id=$1 AND id=$2")
+        .bind(binding.tenant)
+        .bind(binding.policy)
+        .execute(&mut *setup)
+        .await?;
+    setup.commit().await?;
     let current = recover(c, &runtime, &audit, &service, id)
         .await
         .context("recover the live DA access run")?;

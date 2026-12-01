@@ -81,6 +81,11 @@ class T2Status(unittest.TestCase):
                 self.assertIn('agent.foundation', affected([path]))
         self.assertNotIn('agent.foundation', affected(['crates/scope-service/src/management.rs']))
 
+    def test_recovery_selects_the_shared_tenant_policy_admission(self):
+        for name in ('task-tenant-policy.sql', 'access_admission.rs'):
+            with self.subTest(name=name):
+                self.assertIn('task.recovery', affected([f'crates/install-support/src/{name}']))
+
     def test_foundation_selects_its_protection_and_admission_inputs(self):
         for path in ('crates/native-protection/src/storage_profile.rs',
                      'crates/native-protection/src/lib.rs',

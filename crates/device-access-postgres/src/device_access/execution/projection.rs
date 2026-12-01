@@ -90,9 +90,14 @@ impl Service {
         if plan.binding.policy_version != run.policy_version {
             return Ok(Decision::Reject(RejectKind::Invariant));
         }
-        let eligible = plan.allowed_in(&self.transactions, tx, &run.target).await?;
-        if !eligible {
-            return Err(eligibility_unconfirmed().into());
+        use super::admission::Admission;
+        match plan
+            .admission_in(&self.transactions, tx, &run.target)
+            .await?
+        {
+            Admission::Withdrawn => return Ok(Decision::Reject(RejectKind::Permanent)),
+            Admission::TransportUnavailable => return Err(eligibility_unconfirmed().into()),
+            Admission::Allowed => {}
         }
         Ok(Decision::accept(super::activity::run(
             &run,

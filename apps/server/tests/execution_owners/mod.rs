@@ -399,6 +399,16 @@ pub(crate) async fn installed_script_projection(
         true,
     )
     .await?;
+    command::check_projection_receipt(c, &format!("script.{id}"), "mdm.script.dispatch", true)
+        .await?;
+    use sha2::{Digest, Sha256};
+    let event_id = format!("e-{:x}", Sha256::digest(format!("script:{id}:dispatch")));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_audit.records WHERE tenant_id=$1::uuid AND source_id='mdm.business' AND event_id=$2")
+        .bind(c.tenant.to_string()).bind(event_id).fetch_one(&c.operator).await?;
+    assert_eq!(
+        count, 1,
+        "the installed command login must commit the original dispatch audit"
+    );
     runtime.close().await;
     Ok(())
 }

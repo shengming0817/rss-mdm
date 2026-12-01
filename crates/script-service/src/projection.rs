@@ -80,18 +80,41 @@ impl ScriptService {
             return Ok(Decision::Reject(RejectKind::Permanent));
         }
         let plan = super::policy::read_in(&self.transactions, tx, run.policy_version).await?;
+        if !plan.active {
+            return Ok(Decision::Reject(RejectKind::Permanent));
+        }
         let eligible = if let Some(invocation) = &run.invocation
             && let Some(scope) = invocation.pending_scope
         {
-            matches!(&invocation.authorization, rss_mdm_agent_wire::runtime::TaskAuthorization::SelfService { policy_id, policy_version, .. } if *policy_id == plan.owner && *policy_version == plan.id)
+            let original = matches!(&invocation.authorization, rss_mdm_agent_wire::runtime::TaskAuthorization::SelfService { policy_id, policy_version, .. } if *policy_id == plan.owner && *policy_version == plan.id)
                 && run.resource_id == plan.frozen.resource.id
                 && scope == plan.policy.definition.scope
                 && plan
                     .frozen
                     .definition
                     .validate_parameters(&serde_json::json!(invocation.parameters))
-                    .is_ok()
-            // Offer advances the pending scope and revalidates current eligibility for this exact run.
+                    .is_ok();
+            if !original {
+                return Ok(Decision::Reject(RejectKind::Invariant));
+            }
+            use rss_mdm_policy::pages::TaskAdmissionState;
+            match plan
+                .qualification_in(&self.transactions, tx, &run.target.device, now)
+                .await?
+            {
+                Ok(_) => {
+                    plan.run_admission_in(&self.transactions, tx, &run.target)
+                        .await?
+                }
+                // Offer owns advancement of this exact invocation after its Scope is published.
+                Err(reason) => match reason.state() {
+                    TaskAdmissionState::ScopePending => true,
+                    TaskAdmissionState::OutsideScope | TaskAdmissionState::ScheduleEnded => {
+                        return Ok(Decision::Reject(RejectKind::Permanent));
+                    }
+                    _ => false,
+                },
+            }
         } else {
             plan.authorized_run_in(&self.transactions, tx, &run).await?
         };

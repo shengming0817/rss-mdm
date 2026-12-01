@@ -187,10 +187,10 @@ impl<R> Observations<R> {
         started: u128,
         attempt: crate::ProjectionAttempt<R>,
     ) {
-        let outcome = attempt.observe(&message);
         if attempt.deferred() {
             return;
         }
+        let outcome = attempt.observe(&message);
         let key = Key::Relay(scope, message.binding.epoch().get(), Some(message));
         self.relay_record(
             key,

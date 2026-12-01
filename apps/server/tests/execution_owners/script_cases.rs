@@ -296,6 +296,16 @@ mod policy_events;
 #[tokio::test]
 #[ignore = "T2: a pending self-service script survives temporary loss of its executor and is offered under the original run"]
 async fn pending_script_preserves_original_offer() -> Result<()> {
+    pending_invocation(false).await
+}
+
+#[tokio::test]
+#[ignore = "T2: a pending self-service invocation rejected after Policy withdrawal has no dispatch audit or device offer"]
+async fn pending_script_rejects_disabled_policy() -> Result<()> {
+    pending_invocation(true).await
+}
+
+async fn pending_invocation(disable: bool) -> Result<()> {
     let h = Harness::open().await?;
     let announce = |profiles| w::TaskClaimRequest::new(Uuid::new_v4(), profiles, context());
     let initial = announce(vec![w::ExecutorProfile::PowerShell7])?;
@@ -348,6 +358,40 @@ async fn pending_script_preserves_original_offer() -> Result<()> {
     )
     .await?;
     let accepted: w::SelfServiceAccepted = serde_json::from_value(accepted)?;
+    if disable {
+        let mut tx = command::seed_transaction(&h.c).await?;
+        let changed = sqlx::query("UPDATE mdm_policy.policies SET state='disabled' WHERE tenant_id=$1::uuid AND id=$2 AND state='enabled'")
+            .bind(&tenant).bind(policy).execute(&mut *tx).await?;
+        assert_eq!(changed.rows_affected(), 1);
+        tx.commit().await?;
+        let before =
+            h.c.audit_count("mdm.business", &accepted.run_id.to_string())
+                .await?;
+        h.a.script_work
+            .project_batch(h.c.execution(), vec![()])
+            .await?;
+        command::check_owner_projection(
+            &h.c,
+            "mdm_script.runs",
+            accepted.run_id,
+            "mdm.script.dispatch",
+            false,
+            before,
+        )
+        .await?;
+        assert!(
+            h.delivery
+                .claim(
+                    &h.p,
+                    &announce(vec![w::ExecutorProfile::PowerShell7])?,
+                    &request(&h.c)
+                )
+                .await?
+                .task()
+                .is_none()
+        );
+        return h.close().await;
+    }
     let empty = announce(vec![])?;
     assert!(
         h.delivery

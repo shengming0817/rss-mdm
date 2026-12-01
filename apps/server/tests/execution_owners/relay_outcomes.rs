@@ -197,13 +197,24 @@ async fn script_projection_recovers_original_outcome() -> Result<()> {
     fresh
         .script_work
         .inject_projection_fault(Fault::CommitUnknownAfterAck)?;
-    let hint = Arc::new(tokio::sync::Notify::new());
-    let stack = start_relay(&h.c, &fresh, hint.clone(), 1, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("register restarted relay: {e:#}"))?;
-    command::wait_for_run_projection(&h.c, "mdm_script.runs", id, "script", group, true).await?;
-    assert!(accepted(&h, id).await?);
-    hint.notify_one();
+    // Step the original registered owner once. The next discovery page performs readback,
+    // so run that page only after observing the persisted-but-unacknowledged transaction.
+    assert_eq!(
+        fresh
+            .script_work
+            .project_batch(h.c.execution(), vec![()])
+            .await?
+            .completed,
+        0
+    );
+    assert_eq!(
+        fresh.script_work.health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Failed(
+            rss_reconcile::ErrorKind::CommitUnknown
+        ))
+    );
+    command::check_owner_projection(&h.c, "mdm_script.runs", id, group, true, before).await?;
+    let stack = start_relay(&h.c, &fresh, Arc::default(), 1, None).await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         while fresh.script_work.health().relay != Some(rss_mdm_recovery_observation::Phase::Healthy)
         {
