@@ -14,26 +14,42 @@ pub(crate) async fn metadata(
     matched_only: bool,
 ) -> Result<Vec<sqlx::postgres::PgRow>, PgError> {
     let tenant = tx.tenant_id().to_string();
-    let selected_kinds = selected
-        .as_ref()
-        .map(|items| items.iter().map(|o| o.kind()).collect::<Vec<_>>());
-    let selected_ids = selected
-        .as_ref()
-        .map(|items| items.iter().map(|o| o.uuid()).collect::<Vec<_>>());
+    if let Some(keys) = selected {
+        let kinds = keys.iter().map(|o| o.kind()).collect::<Vec<_>>();
+        let ids = keys.iter().map(|o| o.uuid()).collect::<Vec<_>>();
+        return tx.with_connection(move |c| Box::pin(async move {
+            sqlx::query(r#"WITH wanted AS MATERIALIZED (
+                SELECT group_id,base_calculation,floor_revision FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2::uuid
+            ), runs AS MATERIALIZED (
+                SELECT b.id,b.base_calculation FROM mdm_group.member_runs b,wanted w WHERE b.tenant_id=$1::uuid AND b.group_id=w.group_id AND
+                (b.id=$2::uuid OR (b.phase='published' AND b.base_calculation>=w.floor_revision AND b.base_calculation<w.base_calculation))
+            )
+            SELECT k.object_kind,k.object_id,r.run_id,r.decision,r.decision='match' AS matched,r.bytes
+            FROM (SELECT DISTINCT * FROM unnest($3::smallint[],$4::uuid[]) AS keys(object_kind,object_id)) k
+            CROSS JOIN LATERAL (
+                SELECT r.run_id,r.decision,octet_length(r.evidence) AS bytes FROM runs b
+                JOIN mdm_group.member_rows r ON (r.tenant_id,r.run_id,r.object_kind,r.object_id)=($1::uuid,b.id,k.object_kind,k.object_id)
+                ORDER BY b.base_calculation DESC LIMIT 1
+            ) r WHERE r.decision IS NOT NULL AND (NOT $6 OR r.decision='match')
+            AND ($7::smallint IS NULL OR (k.object_kind,k.object_id)>($7,$8::uuid))
+            ORDER BY k.object_kind,k.object_id LIMIT $5"#)
+            .bind(tenant).bind(id.to_string()).bind(kinds).bind(ids).bind(limit as i64).bind(matched_only)
+            .bind(after.map(ObjectRef::kind)).bind(after.map(ObjectRef::uuid)).fetch_all(c).await
+        })).await;
+    }
     tx.with_connection(move |c| Box::pin(async move {
         sqlx::query(r#"WITH wanted AS (
           SELECT group_id,base_calculation,floor_revision FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2::uuid
         ), latest AS (
-          SELECT DISTINCT ON(r.object_kind,r.object_id) r.object_kind,r.object_id,r.run_id,r.matched,octet_length(r.evidence) AS bytes,convert_from(r.evidence,'UTF8')::jsonb->>'decision' AS decision
+          SELECT DISTINCT ON(r.object_kind,r.object_id) r.object_kind,r.object_id,r.run_id,r.decision='match' AS matched,octet_length(r.evidence) AS bytes,r.decision
           FROM mdm_group.member_rows r JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(r.tenant_id,r.run_id)
           JOIN wanted w ON b.group_id=w.group_id
           WHERE r.tenant_id=$1::uuid AND (b.id=$2::uuid OR (b.phase='published' AND b.base_calculation>=w.floor_revision AND b.base_calculation<w.base_calculation))
           AND ($3::smallint IS NULL OR (r.object_kind,r.object_id)>($3,$4::uuid))
-          AND ($5::smallint[] IS NULL OR EXISTS(SELECT FROM unnest($5::smallint[],$6::uuid[]) s(kind,id) WHERE (s.kind,s.id)=(r.object_kind,r.object_id)))
           ORDER BY r.object_kind,r.object_id,b.base_calculation DESC
-        ) SELECT * FROM latest WHERE bytes IS NOT NULL AND (NOT $8 OR matched) ORDER BY object_kind,object_id LIMIT $7"#)
+        ) SELECT * FROM latest WHERE bytes IS NOT NULL AND (NOT $6 OR matched) ORDER BY object_kind,object_id LIMIT $5"#)
             .bind(tenant).bind(id.to_string()).bind(after.map(ObjectRef::kind)).bind(after.map(ObjectRef::uuid))
-            .bind(selected_kinds).bind(selected_ids).bind(limit as i64).bind(matched_only).fetch_all(c).await
+            .bind(limit as i64).bind(matched_only).fetch_all(c).await
     })).await
 }
 pub(crate) async fn selected_rows(
@@ -64,7 +80,7 @@ pub(crate) async fn selected_rows(
     }
     let tenant = tx.tenant_id().to_string();
     let rows=tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("SELECT r.object_kind,r.object_id,r.matched,r.evidence,r.evidence_digest FROM unnest($2::smallint[],$3::uuid[],$4::uuid[]) s(kind,id,run) JOIN mdm_group.member_rows r ON(r.object_kind,r.object_id,r.run_id)=(s.kind,s.id,s.run) WHERE r.tenant_id=$1::uuid ORDER BY r.object_kind,r.object_id")
+        sqlx::query("SELECT r.object_kind,r.object_id,r.decision='match' AS matched,r.evidence,r.evidence_digest FROM unnest($2::smallint[],$3::uuid[],$4::uuid[]) s(kind,id,run) JOIN mdm_group.member_rows r ON(r.object_kind,r.object_id,r.run_id)=(s.kind,s.id,s.run) WHERE r.tenant_id=$1::uuid ORDER BY r.object_kind,r.object_id")
             .bind(tenant).bind(kinds).bind(ids).bind(runs).fetch_all(c).await
     })).await?;
     if rows.len() > limit {

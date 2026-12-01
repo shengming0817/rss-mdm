@@ -87,13 +87,13 @@ ALTER TABLE mdm_group.groups ADD FOREIGN KEY(tenant_id,id,member_set)
 CREATE TABLE mdm_group.member_rows (
  tenant_id uuid NOT NULL, run_id uuid NOT NULL,
  object_kind smallint NOT NULL CHECK(object_kind IN(0,1)), object_id uuid NOT NULL CHECK(object_id <> '00000000-0000-0000-0000-000000000000'::uuid),
- matched boolean NOT NULL, evidence bytea CHECK(octet_length(evidence)<=1048576),
+ decision text CHECK(decision IN ('match','no_match','missing','conflict')), evidence bytea CHECK(octet_length(evidence)<=1048576),
  evidence_digest bytea CHECK(octet_length(evidence_digest)=32),
- CHECK ((evidence IS NULL)=(evidence_digest IS NULL) AND (evidence IS NOT NULL OR NOT matched)),
+ CHECK ((evidence IS NULL)=(evidence_digest IS NULL) AND (evidence IS NULL)=(decision IS NULL)),
  PRIMARY KEY(tenant_id,run_id,object_kind,object_id),
  FOREIGN KEY(tenant_id,run_id) REFERENCES mdm_group.member_runs(tenant_id,id)
 );
-CREATE INDEX member_rows_matched ON mdm_group.member_rows(tenant_id,run_id,object_kind,object_id) WHERE matched;
+CREATE INDEX member_rows_matched ON mdm_group.member_rows(tenant_id,run_id,object_kind,object_id) WHERE decision='match';
 CREATE TABLE mdm_group.member_pages (
  tenant_id uuid NOT NULL, run_id uuid NOT NULL, first_kind smallint NOT NULL CHECK(first_kind IN(0,1)), first_id uuid NOT NULL,
  last_kind smallint NOT NULL CHECK(last_kind IN(0,1)), last_id uuid NOT NULL, fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32),
@@ -156,7 +156,7 @@ BEGIN
     WHERE m.tenant_id=g.tenant_id AND m.group_id=g.id AND m.object_kind=0 AND m.object_id=device
      AND b.phase='published' AND m.revision<=g.calculation_revision
     ORDER BY m.revision DESC LIMIT 1),false)
-  ELSE (SELECT convert_from(r.evidence,'UTF8')::jsonb->>'decision'
+  ELSE (SELECT r.decision
     FROM mdm_group.member_rows r JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(r.tenant_id,r.run_id)
     WHERE r.tenant_id=g.tenant_id AND r.object_kind=0 AND r.object_id=device AND b.group_id=g.id
      AND (b.id=w.id OR (b.phase='published' AND b.base_calculation>=w.floor_revision AND b.base_calculation<w.base_calculation))

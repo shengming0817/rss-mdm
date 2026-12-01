@@ -132,21 +132,32 @@ pub(super) async fn page(
         return Err(storage("object page limit"));
     }
     let rows: Vec<serde_json::Value> = if let Some(mut keys) = selected {
-        if keys.len() > 1024 { return Err(storage("object selection limit")); }
+        if keys.len() > 1024 {
+            return Err(storage("object selection limit"));
+        }
         keys.sort_unstable();
         keys.dedup();
         let kinds = keys.iter().map(|k| k.kind()).collect::<Vec<_>>();
         let ids = keys.iter().map(|k| k.uuid()).collect::<Vec<_>>();
-        sqlx::query_scalar("SELECT v.input FROM mdm_devices.object_cuts s
+        sqlx::query_scalar(
+            "SELECT v.input FROM mdm_devices.object_cuts s
             CROSS JOIN unnest($3::smallint[],$4::uuid[]) k(kind,id)
             CROSS JOIN LATERAL (SELECT input FROM mdm_devices.object_versions
                 WHERE tenant_id=s.tenant_id AND (object_kind,object_id)=(k.kind,k.id)
                 AND revision<=s.through ORDER BY revision DESC LIMIT 1) v
             WHERE s.tenant_id=$1::uuid AND s.id=$2 AND v.input IS NOT NULL
             AND ($5::smallint IS NULL OR (k.kind,k.id)>($5,$6::uuid))
-            ORDER BY k.kind,k.id LIMIT $7")
-            .bind(tenant.to_string()).bind(snapshot).bind(kinds).bind(ids)
-            .bind(after.map(ObjectRef::kind)).bind(after.map(ObjectRef::uuid)).bind(limit as i64).fetch_all(c).await?
+            ORDER BY k.kind,k.id LIMIT $7",
+        )
+        .bind(tenant.to_string())
+        .bind(snapshot)
+        .bind(kinds)
+        .bind(ids)
+        .bind(after.map(ObjectRef::kind))
+        .bind(after.map(ObjectRef::uuid))
+        .bind(limit as i64)
+        .fetch_all(c)
+        .await?
     } else {
         sqlx::query_scalar("SELECT live.input FROM mdm_devices.object_cuts s CROSS JOIN LATERAL
             (SELECT DISTINCT ON(object_kind,object_id) object_kind,object_id,input FROM mdm_devices.object_versions

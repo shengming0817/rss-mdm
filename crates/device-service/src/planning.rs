@@ -131,16 +131,29 @@ impl ObjectReader for PlanningObjects {
         })
     }
     fn changed_page<'a>(
-        &'a self, c: &'a mut PgConnection, tenant: TenantId, from: Uuid, to: Uuid,
-        after: Option<ObjectRef>, limit: usize,
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        from: Uuid,
+        to: Uuid,
+        after: Option<ObjectRef>,
+        limit: usize,
     ) -> Pending<'a, Vec<ObjectRef>> {
         Box::pin(async move {
-            if !(1..=1024).contains(&limit) { return Err(storage("object change page")); }
+            if !(1..=1024).contains(&limit) {
+                return Err(storage("object change page"));
+            }
             // A missing, foreign or reversed cut is not an empty change set.
-            let (lower,upper): (i64,i64) = sqlx::query_as("SELECT a.through,b.through
+            let (lower, upper): (i64, i64) = sqlx::query_as(
+                "SELECT a.through,b.through
                 FROM mdm_devices.object_cuts a JOIN mdm_devices.object_cuts b USING(tenant_id)
-                WHERE a.tenant_id=$1::uuid AND a.id=$2 AND b.id=$3 AND a.through<=b.through")
-                .bind(tenant.to_string()).bind(from).bind(to).fetch_one(&mut *c).await?;
+                WHERE a.tenant_id=$1::uuid AND a.id=$2 AND b.id=$3 AND a.through<=b.through",
+            )
+            .bind(tenant.to_string())
+            .bind(from)
+            .bind(to)
+            .fetch_one(&mut *c)
+            .await?;
             let rows:Vec<(i16,Uuid)>=sqlx::query_as("SELECT DISTINCT object_kind,object_id
                 FROM mdm_devices.object_changes WHERE tenant_id=$1::uuid AND revision>$2 AND revision<=$3
                 AND (object_kind,object_id)>(coalesce($4::smallint,-1),coalesce($5::uuid,'00000000-0000-0000-0000-000000000000'))

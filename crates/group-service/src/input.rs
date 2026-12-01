@@ -30,7 +30,10 @@ impl Groups {
                 snapshot,
                 selected,
             },
-            None => selected.map_or(assets::planning::PageSource::Endpoints, assets::planning::PageSource::SelectedEndpoints),
+            None => selected.map_or(
+                assets::planning::PageSource::Endpoints,
+                assets::planning::PageSource::SelectedEndpoints,
+            ),
         };
         let selection = condition.selection();
         Ok(ConditionPages {

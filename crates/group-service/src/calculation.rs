@@ -148,25 +148,45 @@ impl Groups {
             sqlx::query_scalar("SELECT field FROM mdm_assets.group_fields WHERE tenant_id=$1::uuid AND group_id=$2 ORDER BY field")
                 .bind(tenant.to_string()).bind(id).fetch_all(c).await
         })).await?;
-        let time_dependent = roots.iter().any(|s| assets::FieldKey::parse(s).ok()
-            .is_some_and(|k| rss_mdm_inventory::personnel::attribute(k).is_some()));
+        let time_dependent = roots.iter().any(|s| {
+            assets::FieldKey::parse(s)
+                .ok()
+                .is_some_and(|k| rss_mdm_inventory::personnel::attribute(k).is_some())
+        });
         let associated = current.asset_context == rss_mdm_group::AssetContext::AssociatedDevice;
         let full_reason = match previous.as_ref() {
             _ if !automatic => Some(g::FullReason::Requested),
             None => Some(g::FullReason::Initial),
-            Some(old) if old.request.rule_version != current.rule_version => Some(g::FullReason::RuleChanged),
-            Some(old) if old.request.sources != sources || (!associated && !sources.is_empty()) => Some(g::FullReason::GroupSources),
+            Some(old) if old.request.rule_version != current.rule_version => {
+                Some(g::FullReason::RuleChanged)
+            }
+            Some(old) if old.request.sources != sources || (!associated && !sources.is_empty()) => {
+                Some(g::FullReason::GroupSources)
+            }
             Some(_) => None,
         };
         let snapshot = if associated {
             let prior = if full_reason.is_none() {
-                previous.as_ref().map(|b| object_snapshot(&b.request.input_version)).transpose()?.flatten().map(|s| s.id)
-            } else { None };
+                previous
+                    .as_ref()
+                    .map(|b| object_snapshot(&b.request.input_version))
+                    .transpose()?
+                    .flatten()
+                    .map(|s| s.id)
+            } else {
+                None
+            };
             let reader = self.objects.clone();
-            let cut = tx.with_connection(move |c| Box::pin(async move {reader.capture(c,tenant,prior).await})).await?;
+            let cut = tx
+                .with_connection(move |c| {
+                    Box::pin(async move { reader.capture(c, tenant, prior).await })
+                })
+                .await?;
             asset_cut = cut.asset_cut.clone();
             Some(cut)
-        } else { None };
+        } else {
+            None
+        };
         let selection = if let Some(patch) = patch {
             g::BuildSelection::Static(patch)
         } else if let Some(reason) = full_reason {
@@ -177,13 +197,29 @@ impl Groups {
             let reader = self.asset_reader();
             if !reader.covers_cut_in(tx, &from, &asset_cut).await? {
                 g::BuildSelection::Full(g::FullReason::NonMonotonicCut)
-            } else if reader.catalog_changed_in(tx, &from, &asset_cut, &roots).await? {
+            } else if reader
+                .catalog_changed_in(tx, &from, &asset_cut, &roots)
+                .await?
+            {
                 g::BuildSelection::Full(g::FullReason::CatalogChanged)
-            } else if time_dependent && at != old.request.as_of
-                && reader.personnel_expiry_in(tx, &asset_cut, &roots, old.request.as_of.unix_seconds(), at.unix_seconds()).await? {
+            } else if time_dependent
+                && at != old.request.as_of
+                && reader
+                    .personnel_expiry_in(
+                        tx,
+                        &asset_cut,
+                        &roots,
+                        old.request.as_of.unix_seconds(),
+                        at.unix_seconds(),
+                    )
+                    .await?
+            {
                 g::BuildSelection::Full(g::FullReason::EvaluationTime)
             } else {
-                g::BuildSelection::Delta { baseline: old.request.id, roots }
+                g::BuildSelection::Delta {
+                    baseline: old.request.id,
+                    roots,
+                }
             }
         };
         let input_version = match &snapshot {
@@ -201,7 +237,13 @@ impl Groups {
         };
         if selection.patch().is_none()
             && let Some(existing) = self
-                .reusable_group_job_in(tx, &current, &input_version, &sources, time_dependent.then_some(at.unix_seconds()))
+                .reusable_group_job_in(
+                    tx,
+                    &current,
+                    &input_version,
+                    &sources,
+                    time_dependent.then_some(at.unix_seconds()),
+                )
                 .await?
         {
             return Ok(tasks::accepted(tx.tenant_id(), existing, &job));
@@ -242,10 +284,15 @@ impl Groups {
     }
     /// Reconstruct the same bounded candidate window on every retry. Its width is
     /// independent of the evaluator's adaptive page/array budgets.
-    async fn changed_keys_in(&self, tx: &mut PgTransaction<'_>, build: &g::MemberBuild)
-        -> Result<(Option<Vec<rss_mdm_agent_wire::ObjectRef>>,bool)> {
+    async fn changed_keys_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        build: &g::MemberBuild,
+    ) -> Result<(Option<Vec<rss_mdm_agent_wire::ObjectRef>>, bool)> {
         use rss_mdm_agent_wire::ObjectRef;
-        let g::BuildSelection::Delta {baseline, roots} = &build.request.selection else { return Ok((None,false)); };
+        let g::BuildSelection::Delta { baseline, roots } = &build.request.selection else {
+            return Ok((None, false));
+        };
         let old = checked(self.groups.build_in(tx, *baseline).await?)?;
         let after = build.cursor;
         const WIDTH: usize = 1000;
@@ -254,17 +301,33 @@ impl Groups {
                 let from = object_snapshot(&old.request.input_version)?.ok_or(Error::Conflict)?;
                 let tenant = tx.tenant_id();
                 let reader = self.objects.clone();
-                tx.with_connection(move |c| Box::pin(async move {
-                    reader.changed_page(c, tenant, from.id, to.id, after, WIDTH+1).await
-                })).await?
+                tx.with_connection(move |c| {
+                    Box::pin(async move {
+                        reader
+                            .changed_page(c, tenant, from.id, to.id, after, WIDTH + 1)
+                            .await
+                    })
+                })
+                .await?
             }
-            None => self.asset_reader().changed_devices_in(tx,&input_cut(&old.request.input_version)?,
-                &input_cut(&build.request.input_version)?, roots,after.map(crate::input::endpoint).transpose()?, WIDTH+1)
-                .await?.into_iter().map(ObjectRef::Endpoint).collect(),
+            None => self
+                .asset_reader()
+                .changed_devices_in(
+                    tx,
+                    &input_cut(&old.request.input_version)?,
+                    &input_cut(&build.request.input_version)?,
+                    roots,
+                    after.map(crate::input::endpoint).transpose()?,
+                    WIDTH + 1,
+                )
+                .await?
+                .into_iter()
+                .map(ObjectRef::Endpoint)
+                .collect(),
         };
-        let more = keys.len()>WIDTH;
+        let more = keys.len() > WIDTH;
         keys.truncate(WIDTH);
-        Ok((Some(keys),more))
+        Ok((Some(keys), more))
     }
 
     async fn append_group_input_in(
@@ -279,16 +342,27 @@ impl Groups {
                 .lock_reference_target_in(tx, build.request.group)
                 .await?,
         )?;
-        let (changed, more_changes) = self.changed_keys_in(tx,build).await?;
+        let (changed, more_changes) = self.changed_keys_in(tx, build).await?;
         let selected = changed.as_deref();
         if selected == Some(&[]) {
-            group_checked(self.groups.seal_build_in(tx,operation,build.processed).await?)?;
+            group_checked(
+                self.groups
+                    .seal_build_in(tx, operation, build.processed)
+                    .await?,
+            )?;
             return Ok(());
         }
         if let Some(selector) = current.system_selector {
             let tenant = tx.tenant_id().to_string();
             let after = build.cursor.map(crate::input::endpoint).transpose()?;
-            let selected_devices = selected.map(|keys| keys.iter().copied().map(crate::input::endpoint).collect::<Result<Vec<_>>>()).transpose()?;
+            let selected_devices = selected
+                .map(|keys| {
+                    keys.iter()
+                        .copied()
+                        .map(crate::input::endpoint)
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
             let rows = tx
                 .with_connection_context(&mut (asset_cut,), move |(asset_cut,), c| {
                     Box::pin(async move {
@@ -448,10 +522,14 @@ impl Groups {
                 }
                 // A short fact page may stop before the end of the selected window.
                 // Only absent keys through the last returned live key are proven consumed.
-                let consumed = if let Some(keys) = selected && page.more {
+                let consumed = if let Some(keys) = selected
+                    && page.more
+                {
                     let last = data.objects.last().ok_or(Error::Conflict)?.key.id();
                     Some(&keys[..keys.partition_point(|k| *k <= last)])
-                } else { selected };
+                } else {
+                    selected
+                };
                 if !data.objects.is_empty() || consumed.is_some() {
                     let page_input = rss_mdm_group::PageInput {
                         tenant: tx.tenant_id(),
@@ -649,11 +727,21 @@ impl Groups {
                 let from = object_snapshot(&prior.request.input_version)?.ok_or(Error::Conflict)?;
                 let tenant = tx.tenant_id();
                 let reader = self.objects.clone();
-                tx.with_connection(move |c| Box::pin(async move {
-                    Ok(!reader.changed_page(c,tenant,from.id,to.id,None,1).await?.is_empty())
-                })).await?
-            } else { true }
-        } else { false };
+                tx.with_connection(move |c| {
+                    Box::pin(async move {
+                        Ok(!reader
+                            .changed_page(c, tenant, from.id, to.id, None, 1)
+                            .await?
+                            .is_empty())
+                    })
+                })
+                .await?
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         let authority = if evidence_changed || identity_changed {
             old.checked_add(1).ok_or(Error::Conflict)?
         } else {

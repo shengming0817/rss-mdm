@@ -184,7 +184,18 @@ pub async fn lifecycle_page_at(
     {
         return Err(Error::Malformed);
     }
-    let ids = super::read::page_at(profile, c, tenant.into(), cut, after, selected.is_none(), selected.unwrap_or_default(), limit as i64).await.map_err(db)?;
+    let ids = super::read::page_at(
+        profile,
+        c,
+        tenant.into(),
+        cut,
+        after,
+        selected.is_none(),
+        selected.unwrap_or_default(),
+        limit as i64,
+    )
+    .await
+    .map_err(db)?;
     let rows =
         sqlx::query(crate::storage_profile::sql(profile).device_endpoints_lifecycle_page_at_1)
             .bind(tenant)

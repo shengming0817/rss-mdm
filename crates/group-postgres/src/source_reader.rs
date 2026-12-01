@@ -284,7 +284,8 @@ impl GroupSources {
             let record: DecisionRecord = data(serde_json::from_slice(&bytes))?;
             if record.object != crate::storage::object(&row)?
                 || (record.decision == DecisionValue::Match) != row.try_get::<bool, _>("matched")?
-                || (record.origin == DecisionOrigin::Manual) != build.request.selection.patch().is_some()
+                || (record.origin == DecisionOrigin::Manual)
+                    != build.request.selection.patch().is_some()
             {
                 return Err(stored_shape());
             }

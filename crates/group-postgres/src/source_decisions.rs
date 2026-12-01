@@ -1,6 +1,6 @@
 //! Frozen selected membership uses the same sparse-history owner as result pages.
 use crate::{
-    DecisionRecord, DecisionValue, GroupSources, InTransaction, Rejection, SourceDecisions,
+    DecisionRecord, GroupSources, InTransaction, Rejection, SourceDecisions,
     storage::{data, stored_shape},
 };
 use rss_mdm_group::OperationId;
@@ -85,22 +85,7 @@ impl GroupSources {
             if record.object != object {
                 return Err(stored_shape());
             }
-            let outcome = match record.decision {
-                DecisionValue::Match => rss_mdm_group::Outcome::Match,
-                DecisionValue::NoMatch => rss_mdm_group::Outcome::NoMatch,
-                _ => rss_mdm_group::Outcome::Unknown(
-                    if record
-                        .explanations
-                        .iter()
-                        .any(|e| e.outcome == DecisionValue::Conflict)
-                    {
-                        rss_mdm_group::UnknownReason::Conflict
-                    } else {
-                        rss_mdm_group::UnknownReason::Missing
-                    },
-                ),
-            };
-            result.insert(object, outcome);
+            result.insert(object, record.source_outcome());
         }
         Ok(Ok(SourceDecisions {
             outcomes: result,

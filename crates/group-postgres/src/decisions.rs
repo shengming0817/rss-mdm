@@ -91,6 +91,24 @@ pub struct DecisionRecord {
     /// Bounded referenced field provenance.
     pub provenance: Vec<FieldEvidence>,
 }
+impl DecisionRecord {
+    /// The outcome a referencing group observes, including the reason for uncertainty.
+    pub(crate) fn source_outcome(&self) -> rss_mdm_group::Outcome {
+        use rss_mdm_group::{Outcome, UnknownReason};
+        match self.decision {
+            DecisionValue::Match => Outcome::Match,
+            DecisionValue::NoMatch => Outcome::NoMatch,
+            _ if self
+                .explanations
+                .iter()
+                .any(|e| e.outcome == DecisionValue::Conflict) =>
+            {
+                Outcome::Unknown(UnknownReason::Conflict)
+            }
+            _ => Outcome::Unknown(UnknownReason::Missing),
+        }
+    }
+}
 pub(crate) fn manual(object: rss_mdm_agent_wire::ObjectRef) -> DecisionRecord {
     DecisionRecord {
         object,

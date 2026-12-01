@@ -112,14 +112,25 @@ impl PageSource<'_> {
                     .transpose()?;
                 let selected_scope;
                 let scope = if let Self::SelectedEndpoints(keys) = self {
-                    if keys.len() > 1024 { return Err(Error::Malformed.into()); }
-                    let ids = keys.iter().map(|k| match k {
-                        ObjectRef::Endpoint(id) => Ok(*id), _ => Err(Error::Malformed)
-                    }).collect::<std::result::Result<Vec<_>,_>>()?;
+                    if keys.len() > 1024 {
+                        return Err(Error::Malformed.into());
+                    }
+                    let ids = keys
+                        .iter()
+                        .map(|k| match k {
+                            ObjectRef::Endpoint(id) => Ok(*id),
+                            _ => Err(Error::Malformed),
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
                     frozen.authorize(&ids)?;
-                    selected_scope = ReadScope { devices: Some(ids.into_iter().collect()), ..frozen.authorization.clone() };
+                    selected_scope = ReadScope {
+                        devices: Some(ids.into_iter().collect()),
+                        ..frozen.authorization.clone()
+                    };
                     &selected_scope
-                } else { &frozen.authorization };
+                } else {
+                    &frozen.authorization
+                };
                 let (ids, more) = frozen
                     .reader
                     .device_ids_in(tx, &frozen.cut, after, limit, scope)

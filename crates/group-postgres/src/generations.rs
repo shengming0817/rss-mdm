@@ -56,11 +56,17 @@ pub enum BuildSelection {
 impl BuildSelection {
     /// Published lower bound for a sparse run.
     pub fn baseline(&self) -> Option<OperationId> {
-        match self { Self::Delta { baseline, .. } => Some(*baseline), _ => None }
+        match self {
+            Self::Delta { baseline, .. } => Some(*baseline),
+            _ => None,
+        }
     }
     /// Static membership edits, including an automatic empty patch.
     pub fn patch(&self) -> Option<&MemberPatch> {
-        match self { Self::Static(patch) => Some(patch), _ => None }
+        match self {
+            Self::Static(patch) => Some(patch),
+            _ => None,
+        }
     }
 }
 /// Reason recorded when admission selects a full enumeration.
@@ -321,8 +327,13 @@ impl GroupStore {
             if input!(self.current_member_set_in(tx, group.id).await?) != Some(previous) {
                 return Ok(Err(Rejection::VersionConflict));
             }
-            (group.member_count as i64, input!(self.build_in(tx, previous).await?).objects as i64)
-        } else { (0, 0) };
+            (
+                group.member_count as i64,
+                input!(self.build_in(tx, previous).await?).objects as i64,
+            )
+        } else {
+            (0, 0)
+        };
         tx.with_connection(move |c| Box::pin(async move {
             sqlx::query("INSERT INTO mdm_group.member_runs(tenant_id,id,group_id,base_revision,rule_version,input_version,fingerprint,input,phase,as_of,base_calculation,floor_revision,member_count,object_count) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8,'reading',$9,$10,CASE WHEN $11 THEN (SELECT b.floor_revision FROM mdm_group.groups g JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(g.tenant_id,g.member_set) WHERE g.tenant_id=$1::uuid AND g.id=$3::uuid) ELSE $10 END,$12,$13)")
                 .bind(tenant).bind(r.id.to_string()).bind(r.group.to_string()).bind(r.expected.get()).bind(r.rule_version)
@@ -383,15 +394,22 @@ impl GroupStore {
         let decisions = if page.objects.is_empty() {
             Vec::new()
         } else {
-            input!(rule.evaluate_page(page, build.request.as_of).map_err(crate::store::core_rejection))
-                .objects.into_iter().map(crate::decisions::evaluated).collect()
+            input!(
+                rule.evaluate_page(page, build.request.as_of)
+                    .map_err(crate::store::core_rejection)
+            )
+            .objects
+            .into_iter()
+            .map(crate::decisions::evaluated)
+            .collect()
         };
         let after = page.after.map(|k| k.id());
         let fingerprint = db::fingerprint(&[
             &input!(crate::codec::encode_page(page).map_err(|_| Rejection::PageBudgetExceeded)),
             &data(serde_json::to_vec(&(after, selected)))?,
         ]);
-        self.store_page_in(tx, build, after, selected, &decisions, fingerprint).await
+        self.store_page_in(tx, build, after, selected, &decisions, fingerprint)
+            .await
     }
     /// Persist one lifecycle page using the same cursor, recovery and publication as rule builds.
     /// The product supplies fixed-cut decisions; no manual patch may enter this path.
@@ -412,11 +430,19 @@ impl GroupStore {
         );
         let build = input!(self.build_in(tx, id).await?);
         input!(check_build(&group, &build.request));
-        if group.kind != GroupKind::System || decisions.iter().any(|d| d.origin != crate::DecisionOrigin::System) {
+        if group.kind != GroupKind::System
+            || decisions
+                .iter()
+                .any(|d| d.origin != crate::DecisionOrigin::System)
+        {
             return Ok(Err(Rejection::InvalidInput));
         }
-        let bytes = input!(serde_json::to_vec(&(after, selected, decisions)).map_err(|_| Rejection::PageBudgetExceeded));
-        self.store_page_in(tx, build, after, selected, decisions, digest(&bytes)).await
+        let bytes = input!(
+            serde_json::to_vec(&(after, selected, decisions))
+                .map_err(|_| Rejection::PageBudgetExceeded)
+        );
+        self.store_page_in(tx, build, after, selected, decisions, digest(&bytes))
+            .await
     }
 
     // The cursor and replay fingerprint cover the entire consumed key prefix, including
@@ -434,11 +460,15 @@ impl GroupStore {
         let live: Vec<_> = decisions.iter().map(|d| d.object).collect();
         let keys = selected.unwrap_or(&live);
         if build.request.selection.baseline().is_some() != selected.is_some()
-            || keys.is_empty() || keys.len() > 1000 || keys.windows(2).any(|w| w[0] >= w[1])
+            || keys.is_empty()
+            || keys.len() > 1000
+            || keys.windows(2).any(|w| w[0] >= w[1])
             || live.windows(2).any(|w| w[0] >= w[1])
             || live.iter().any(|key| keys.binary_search(key).is_err())
             || after.is_some_and(|after| keys[0] <= after)
-            || keys.iter().any(|key| rss_mdm_group::ObjectKey::new(tx.tenant_id(), *key).is_err())
+            || keys
+                .iter()
+                .any(|key| rss_mdm_group::ObjectKey::new(tx.tenant_id(), *key).is_err())
         {
             return Ok(Err(Rejection::InvalidInput));
         }
@@ -449,30 +479,63 @@ impl GroupStore {
                 .bind(tenant).bind(id.to_string()).bind(first.kind()).bind(first.uuid()).fetch_optional(c).await
         })).await?;
         if let Some(old) = old {
-            return Ok(if old == fingerprint { Ok(build) } else { Err(Rejection::IdentityConflict) });
+            return Ok(if old == fingerprint {
+                Ok(build)
+            } else {
+                Err(Rejection::IdentityConflict)
+            });
         }
-        if build.input_sealed || build.cursor != after { return Ok(Err(Rejection::InvalidInput)); }
+        if build.input_sealed || build.cursor != after {
+            return Ok(Err(Rejection::InvalidInput));
+        }
         let mut evidence = Vec::with_capacity(keys.len());
-        let mut matches = Vec::with_capacity(keys.len());
+        let mut outcomes = Vec::with_capacity(keys.len());
         let mut iter = decisions.iter().peekable();
         for key in keys {
             let decision = iter.next_if(|d| d.object == *key);
-            matches.push(decision.is_some_and(|d| d.decision == crate::DecisionValue::Match));
+            outcomes.push(decision.map(|d| match d.source_outcome() {
+                rss_mdm_group::Outcome::Match => "match",
+                rss_mdm_group::Outcome::NoMatch => "no_match",
+                rss_mdm_group::Outcome::Unknown(rss_mdm_group::UnknownReason::Conflict) => {
+                    "conflict"
+                }
+                rss_mdm_group::Outcome::Unknown(_) => "missing",
+            }));
             evidence.push(decision.map(|d| data(serde_json::to_vec(d))).transpose()?);
         }
-        if evidence.iter().flatten().any(|bytes| bytes.len() > 1024 * 1024)
-            || evidence.iter().flatten().map(Vec::len).sum::<usize>() + 1024 * keys.len() > 16 * 1024 * 1024
+        if evidence
+            .iter()
+            .flatten()
+            .any(|bytes| bytes.len() > 1024 * 1024)
+            || evidence.iter().flatten().map(Vec::len).sum::<usize>() + 1024 * keys.len()
+                > 16 * 1024 * 1024
         {
             return Ok(Err(Rejection::PageBudgetExceeded));
         }
-        let hashes: Vec<_> = evidence.iter().map(|v| v.as_ref().map(|bytes| digest(bytes))).collect();
+        let hashes: Vec<_> = evidence
+            .iter()
+            .map(|v| v.as_ref().map(|bytes| digest(bytes)))
+            .collect();
         let count = live.len() as i64;
-        let mut members = matches.iter().filter(|v| **v).count() as i64;
+        let mut members = decisions
+            .iter()
+            .filter(|d| d.decision == crate::DecisionValue::Match)
+            .count() as i64;
         let mut objects = count;
         if let Some(previous) = build.request.selection.baseline() {
-            let old = crate::history::metadata(tx, previous, None, Some(keys.to_vec()), keys.len(), false).await?;
+            let old = crate::history::metadata(
+                tx,
+                previous,
+                None,
+                Some(keys.to_vec()),
+                keys.len(),
+                false,
+            )
+            .await?;
             objects -= old.len() as i64;
-            for row in old { members -= i64::from(row.try_get::<bool, _>("matched")?); }
+            for row in old {
+                members -= i64::from(row.try_get::<bool, _>("matched")?);
+            }
         } else if !page_fits(build.objects, live.len()) {
             return Ok(Err(Rejection::CapacityExceeded));
         }
@@ -482,8 +545,8 @@ impl GroupStore {
         let kinds = keys.iter().map(|o| o.kind()).collect::<Vec<_>>();
         let uuids = keys.iter().map(|o| o.uuid()).collect::<Vec<_>>();
         tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query("INSERT INTO mdm_group.member_rows(tenant_id,run_id,object_kind,object_id,matched,evidence,evidence_digest) SELECT $1::uuid,$2::uuid,* FROM unnest($3::smallint[],$4::uuid[],$5::boolean[],$6::bytea[],$7::bytea[])")
-                .bind(&tenant).bind(id.to_string()).bind(kinds).bind(uuids).bind(matches).bind(evidence).bind(hashes).execute(&mut *c).await?;
+            sqlx::query("INSERT INTO mdm_group.member_rows(tenant_id,run_id,object_kind,object_id,decision,evidence,evidence_digest) SELECT $1::uuid,$2::uuid,* FROM unnest($3::smallint[],$4::uuid[],$5::text[],$6::bytea[],$7::bytea[])")
+                .bind(&tenant).bind(id.to_string()).bind(kinds).bind(uuids).bind(outcomes).bind(evidence).bind(hashes).execute(&mut *c).await?;
             sqlx::query("INSERT INTO mdm_group.member_pages(tenant_id,run_id,first_kind,first_id,last_kind,last_id,fingerprint) VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,$7)")
                 .bind(&tenant).bind(id.to_string()).bind(first.kind()).bind(first.uuid()).bind(last.kind()).bind(last.uuid()).bind(fingerprint).execute(&mut *c).await?;
             sqlx::query("UPDATE mdm_group.member_runs SET cursor_kind=$3,cursor=$4,object_count=object_count+$5,member_count=member_count+$6,processed_count=processed_count+$7 WHERE tenant_id=$1::uuid AND id=$2::uuid")
@@ -509,7 +572,14 @@ impl GroupStore {
         );
         let build = input!(self.build_in(tx, id).await?);
         input!(check_build(&group, &build.request));
-        let patch = input!(build.request.selection.patch().cloned().ok_or(Rejection::KindMismatch));
+        let patch = input!(
+            build
+                .request
+                .selection
+                .patch()
+                .cloned()
+                .ok_or(Rejection::KindMismatch)
+        );
         if build.input_sealed {
             return Ok(Ok(build));
         }
@@ -735,7 +805,8 @@ impl GroupStore {
             group.revision = input!(group.revision.next());
         }
         group.member_count = build.members;
-        let semantic_changed = added != 0 || removed != 0 || counts.try_get::<bool, _>("semantics_changed")?;
+        let semantic_changed =
+            added != 0 || removed != 0 || counts.try_get::<bool, _>("semantics_changed")?;
         if semantic_changed {
             group.member_version = group.calculation_revision;
         }
