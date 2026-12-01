@@ -9,11 +9,12 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut inputs = crate::authority_t2_support::Inputs::load()?;
     let mut admin = inputs.database(profile, "postgres");
-    let (runtime, tenant) = Box::pin(crate::foundation_t2::shared_da_installation(
+    let (runtime_file, tenant) = Box::pin(crate::foundation_t2::shared_da_installation(
         &root.path().canonicalize()?,
         &admin,
     ))
     .await?;
+    let runtime: serde_json::Value = crate::config::load(&runtime_file)?;
     let config: crate::config::Config = serde_json::from_value(runtime.clone())?;
     anyhow::ensure!(config.command_database.user == config.identity.database.user);
     admin.name = config.access_database.name.clone();
@@ -38,6 +39,24 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
         .into(),
     );
     let operator = inputs.pool(profile, "postgres").await?;
+    crate::commands::run("verify-da-access", &runtime_file).await?;
+    sqlx::query("ALTER POLICY credential_read ON rss_da.credential_runs TO da_access")
+        .execute(&operator)
+        .await?;
+    let missing = crate::commands::run("verify-da-access", &runtime_file).await;
+    sqlx::query("ALTER POLICY credential_read ON rss_da.credential_runs TO da_access,mdm_access")
+        .execute(&operator)
+        .await?;
+    anyhow::ensure!(
+        matches!(
+            missing,
+            Err(crate::ProcessError::Stage {
+                stage: "installation.da_access",
+                ..
+            })
+        ),
+        "manual deployment accepted a Timeline login missing DA credential rows"
+    );
     let c = Context::connect(
         profile,
         inputs,

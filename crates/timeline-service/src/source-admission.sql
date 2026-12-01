@@ -49,7 +49,7 @@ SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
    (a.is_grantable OR (a.privilege_type IN ('INSERT','UPDATE','DELETE')
     AND NOT EXISTS(SELECT FROM source_writes w WHERE (w.relid,w.grantee,w.privilege)=(s.relid,a.grantee,a.privilege_type)
      AND (w.col IS NULL OR w.col=s.col))))))
- -- DA task rows have role-specific tenant policies installed by their owner.
+ -- Deployment checks both DA sources with the same Timeline login through DA task admission.
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relnamespace<>'rss_da'::regnamespace AND (
  EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname<>'tenant'
   AND p.polcmd IN ('*','r')

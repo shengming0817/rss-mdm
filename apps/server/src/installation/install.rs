@@ -843,14 +843,14 @@ async fn verify_da_ingress(
     config: &crate::config::Config,
     da_config: &crate::assembly::device_access::config::Config,
 ) -> Result<()> {
-    use rss_mdm_device_access_runtime::installation::{TaskWriter, verify_task_writer};
+    use rss_mdm_device_access_runtime::installation::{TaskAccess, verify_task_access};
     let mut da = sqlx::PgConnection::connect_with(&da_config.database.options().map_err(invalid)?)
         .await
         .map_err(deployment_error("DA device login"))?;
     crate::migration::device_access::verify_access(&mut da, &config.audit)
         .await
         .map_err(deployment_error("DA device configuration"))?;
-    verify_task_writer(&mut da, TaskWriter::Device)
+    verify_task_access(&mut da, TaskAccess::Device)
         .await
         .map_err(deployment_error("DA device task grants"))?;
     da.close()
@@ -860,7 +860,7 @@ async fn verify_da_ingress(
         sqlx::PgConnection::connect_with(&config.identity.database.options().map_err(invalid)?)
             .await
             .map_err(deployment_error("management login"))?;
-    verify_task_writer(&mut identity, TaskWriter::Management)
+    verify_task_access(&mut identity, TaskAccess::Management)
         .await
         .map_err(deployment_error("management task grants"))?;
     rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut identity)
@@ -874,8 +874,8 @@ async fn verify_da_ingress(
 }
 
 /// Inspect the installed grants using the same ordinary logins as the configured consumers.
-pub(super) async fn verify_da_deployment(config: &crate::config::Config) -> Result<()> {
-    use rss_mdm_device_access_runtime::installation::{TaskWriter, verify_task_writer};
+pub(crate) async fn verify_da_deployment(config: &crate::config::Config) -> Result<()> {
+    use rss_mdm_device_access_runtime::installation::{TaskAccess, verify_task_access};
     use rss_mdm_install_support::StorageProfile;
     if let Some(da) = &config.device_access {
         verify_da_ingress(config, da).await?;
@@ -884,7 +884,7 @@ pub(super) async fn verify_da_deployment(config: &crate::config::Config) -> Resu
         sqlx::PgConnection::connect_with(&config.command_database.options().map_err(invalid)?)
             .await
             .map_err(deployment_error("command login"))?;
-    verify_task_writer(&mut command, TaskWriter::Agent)
+    verify_task_access(&mut command, TaskAccess::Agent)
         .await
         .map_err(deployment_error("command DA task grants"))?;
     rss_mdm_device_access_postgres::device_access::execution::verify_storage(&mut command)
@@ -903,6 +903,9 @@ pub(super) async fn verify_da_deployment(config: &crate::config::Config) -> Resu
         sqlx::PgConnection::connect_with(&config.access_database.options().map_err(invalid)?)
             .await
             .map_err(deployment_error("timeline login"))?;
+    verify_task_access(&mut reader, TaskAccess::Timeline)
+        .await
+        .map_err(deployment_error("timeline DA task grants"))?;
     let admitted: bool = sqlx::query_scalar(rss_mdm_timeline_service::ACCESS_ADMISSION_SQL)
         .fetch_one(&mut reader)
         .await

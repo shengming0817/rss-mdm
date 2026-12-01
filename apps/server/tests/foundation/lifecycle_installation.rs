@@ -236,7 +236,7 @@ async fn verify_rejected_inputs(root: &Path, installation_input: &Value) -> Resu
 pub(crate) async fn shared_da_installation(
     root: &Path,
     administrator: &crate::config::Database,
-) -> Result<(Value, Uuid)> {
+) -> Result<(std::path::PathBuf, Uuid)> {
     let installed = Box::pin(fresh(
         root,
         administrator,
@@ -251,7 +251,7 @@ pub(crate) async fn shared_da_installation(
     ))
     .await?;
     Ok((
-        maintenance::desired(root, installed.first.host_id)?,
+        maintenance::desired_path(root, installed.first.host_id),
         installed.first.tenant_id,
     ))
 }

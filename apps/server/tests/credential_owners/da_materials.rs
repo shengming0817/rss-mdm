@@ -447,6 +447,7 @@ async fn credential_visibility(
     for (role, expected) in [
         ("SET LOCAL ROLE mdm_identity_runtime", (false, true)),
         ("SET LOCAL ROLE mdm_command_runtime", (true, false)),
+        ("SET LOCAL ROLE mdm_access", (true, true)),
         ("SET LOCAL ROLE da_timeline_reader", (true, true)),
         ("SET LOCAL ROLE da_service", (true, true)),
     ] {
@@ -454,6 +455,17 @@ async fn credential_visibility(
         let visible: (bool,bool) = sqlx::query_as("SELECT EXISTS(SELECT FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$2), EXISTS(SELECT FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$3)")
             .bind(tenant).bind(id).bind(targeted).fetch_one(&mut **tx).await?;
         assert_eq!(visible, expected, "{role}");
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+            .bind(Uuid::new_v4().to_string())
+            .execute(&mut **tx)
+            .await?;
+        let cross_tenant: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_da.access_runs WHERE tenant_id=$1) OR EXISTS(SELECT FROM rss_da.credential_runs WHERE tenant_id=$1)")
+            .bind(tenant).fetch_one(&mut **tx).await?;
+        assert!(!cross_tenant, "{role} could see another tenant's task");
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+            .bind(tenant.to_string())
+            .execute(&mut **tx)
+            .await?;
         sqlx::query("RESET ROLE").execute(&mut **tx).await?;
     }
     Ok(())

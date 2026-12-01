@@ -191,12 +191,15 @@ impl Running {
         Ok(())
     }
 }
+pub(super) fn desired_path(root: &Path, host: Uuid) -> std::path::PathBuf {
+    root.join("installation")
+        .join(format!("rss-mdm-{}", host.simple()))
+        .join("requested-runtime.json")
+}
 pub(super) fn desired(root: &Path, host: Uuid) -> Result<Value> {
-    Ok(serde_json::from_slice(&std::fs::read(
-        root.join("installation")
-            .join(format!("rss-mdm-{}", host.simple()))
-            .join("requested-runtime.json"),
-    )?)?)
+    Ok(serde_json::from_slice(&std::fs::read(desired_path(
+        root, host,
+    ))?)?)
 }
 fn input(value: &Value) -> Result<install::Input> {
     Ok(serde_json::from_value(value.clone())?)

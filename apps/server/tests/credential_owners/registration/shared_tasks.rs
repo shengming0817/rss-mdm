@@ -130,22 +130,39 @@ impl Agents {
             .prepare_tasks(c, binding, r)
             .await
             .context("prepare distinct Agent task inputs")?;
-        self.claim(base)
+        let first = self
+            .claim(base)
             .await
             .context("authenticated Agent task admission")?;
         let (account,credential):(Uuid,Uuid)=sqlx::query_as("SELECT a.id,c.id FROM rss_da.access_runs a JOIN rss_da.credential_runs c USING(tenant_id,device) WHERE a.tenant_id=$1 AND a.device=$2 AND a.binding_id=$3 AND c.policy_version=$4 AND a.da_target IS NULL AND c.da_execution IS NULL")
             .bind(r.tenant).bind(self.device.into_uuid()).bind(pending).bind(version).fetch_one(&c.operator).await?;
-        let signed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                if let Some(task) = self.claim(base).await?.task().cloned() {
-                    break Ok::<_, anyhow::Error>(task);
+        let mut remaining = std::collections::BTreeSet::from([account, credential]);
+        let mut offered = first.into_task();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !remaining.is_empty() {
+                if let Some(task) = offered.take() {
+                    let id = task.payload.task_id();
+                    anyhow::ensure!(remaining.remove(&id), "unexpected Agent task {id}");
+                    self.receive(c, base, r.tenant, task).await?;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    offered = self.claim(base).await?.into_task();
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
+            Ok(())
         })
-        .await??;
+        .await
+        .with_context(|| format!("Agent did not receive tasks {remaining:?}"))?
+    }
+
+    async fn receive(
+        &self,
+        c: &Context,
+        base: &str,
+        tenant: Uuid,
+        signed: w::SignedTask,
+    ) -> Result<()> {
         let id = signed.payload.task_id();
-        anyhow::ensure!(id == account || id == credential);
         let input = w::TaskEventRequest::new(
             Uuid::new_v4(),
             signed.payload.attempt_id(),
@@ -155,9 +172,10 @@ impl Agents {
         let endpoint = format!("{base}/api/v1/agent/runtime/tasks/{id}/events");
         let state = || {
             sqlx::query_scalar::<_,serde_json::Value>("SELECT state FROM rss_da.access_runs WHERE tenant_id=$1 AND id=$2 UNION ALL SELECT state FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$2")
-            .bind(r.tenant).bind(id).fetch_one(&c.operator)
+            .bind(tenant).bind(id).fetch_one(&c.operator)
         };
         let before = state().await?;
+        assert_eq!(before["delivery"]["kind"], "claimed");
         let denied = self.other.post(&endpoint).json(&input).send().await?;
         anyhow::ensure!(
             matches!(denied.status().as_u16(), 401 | 403 | 404),
@@ -167,6 +185,12 @@ impl Agents {
         assert_eq!(state().await?, before);
         let _: w::TaskEventAck =
             read_response(self.peer.post(endpoint).json(&input).send().await?).await?;
+        let after = state().await?;
+        assert_eq!(after["delivery"]["kind"], "received");
+        assert_eq!(
+            after["delivery"]["attempt"],
+            json!(signed.payload.attempt_id())
+        );
         Ok(())
     }
 

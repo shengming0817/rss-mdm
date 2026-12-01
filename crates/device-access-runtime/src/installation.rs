@@ -358,27 +358,29 @@ impl Host for Standalone {
 }
 /// Task operations performed with a deployment's configured LOGIN.
 #[derive(Clone, Copy)]
-pub enum TaskWriter {
+pub enum TaskAccess {
     Management,
     Device,
     Agent,
+    Timeline,
 }
 
-pub async fn verify_task_writer(
+pub async fn verify_task_access(
     c: &mut PgConnection,
-    writer: TaskWriter,
+    access: TaskAccess,
 ) -> Result<(), sqlx::Error> {
-    let writer = match writer {
-        TaskWriter::Management => "management",
-        TaskWriter::Device => "device",
-        TaskWriter::Agent => "agent",
+    let consumer = match access {
+        TaskAccess::Management => "management",
+        TaskAccess::Device => "device",
+        TaskAccess::Agent => "agent",
+        TaskAccess::Timeline => "timeline",
     };
-    let allowed: bool = sqlx::query_scalar(include_str!("../schema/task-writer-admission.sql"))
-        .bind(writer)
+    let allowed: bool = sqlx::query_scalar(include_str!("../schema/task-access.sql"))
+        .bind(consumer)
         .fetch_one(c)
         .await?;
     if !allowed {
-        return Err(sqlx::Error::Protocol(format!("DA {writer} task grants")));
+        return Err(sqlx::Error::Protocol(format!("DA {consumer} task grants")));
     }
     Ok(())
 }
@@ -396,7 +398,7 @@ pub async fn verify_standalone_access(
             "DA report intake or subject permissions missing".into(),
         ));
     }
-    verify_task_writer(c, TaskWriter::Device).await?;
+    verify_task_access(c, TaskAccess::Device).await?;
     let contracts = standalone_access_contracts(ledger);
     if !rss_mdm_install_support::access_admission::verify(c, "da_access", &contracts).await? {
         return Err(sqlx::Error::Protocol(
