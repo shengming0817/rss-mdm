@@ -98,6 +98,23 @@ pub(super) async fn software_package(
 ) -> Result<r::Version> {
     software_definition(c, name, export, package, |_| {}).await
 }
+fn msi_invocation() -> Value {
+    json!({"runAs":"system","arguments":[],"environment":{},"timeoutSeconds":600,"outputBytes":4096,"exitCodes":{"success":[0],"reboot":[]}})
+}
+pub(crate) fn msi_spec(
+    source: r::SoftwareSource,
+    package: &str,
+    export: &r::SoftwareExport,
+) -> Value {
+    let invocation = msi_invocation();
+    let export_enabled = !matches!(export, r::SoftwareExport::Disabled);
+    let signatures = if export_enabled {
+        json!([])
+    } else {
+        json!([{"evidence":{"reference":"reviewed-signature","length":3,"sha256":vec![4;32]},"artifact":"package","mechanism":"authenticode","publisher":"Acme"}])
+    };
+    json!({"material":{"format":"msi","installer":"package"},"source":source,"package":package,"version":"1.2","artifacts":{"package":{"reference":"app-msi","length":3,"sha256":r::Digest::of(b"msi").bytes()}},"reboot":"report","downgrade":"deny","dependencies":[],"behavior":{"kind":"msi","installer":"package","scope":"system","install":invocation,"upgrade":"in_place","uninstall":null,"detect":{"kind":"msi_product","productCode":"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}","version":"1.2"},"upgradeInvocation":invocation},"signatures":signatures,"provenance":{"kind":"private"},"export":export})
+}
 pub(super) async fn software_definition(
     c: &Context,
     name: &str,
@@ -108,14 +125,9 @@ pub(super) async fn software_definition(
     let source: rss_mdm_software_service::catalog::SourceDefinition = serde_json::from_value(
         json!({"id":"private","revision":"1","protocol":{"kind":"private"}}),
     )?;
-    let invocation = json!({"runAs":"system","arguments":[],"environment":{},"timeoutSeconds":600,"outputBytes":4096,"exitCodes":{"success":[0],"reboot":[]}});
+    let invocation = msi_invocation();
     let export_enabled = !matches!(export, r::SoftwareExport::Disabled);
-    let signatures = if export_enabled {
-        json!([])
-    } else {
-        json!([{"evidence":{"reference":"reviewed-signature","length":3,"sha256":vec![4;32]},"artifact":"package","mechanism":"authenticode","publisher":"Acme"}])
-    };
-    let mut spec = json!({"material":{"format":"msi","installer":"package"},"source":source.snapshot()?,"package":package,"version":"1.2","artifacts":{"package":{"reference":"app-msi","length":3,"sha256":r::Digest::of(b"msi").bytes()}},"reboot":"report","downgrade":"deny","dependencies":[],"behavior":{"kind":"msi","installer":"package","scope":"system","install":invocation,"upgrade":"in_place","uninstall":null,"detect":{"kind":"msi_product","productCode":"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}","version":"1.2"},"upgradeInvocation":invocation},"signatures":signatures,"provenance":{"kind":"private"},"export":export});
+    let mut spec = msi_spec(source.snapshot()?, package, &export);
     let (platform, variant) = if matches!(export, r::SoftwareExport::Brew { .. }) {
         spec["package"] = json!("capacity-app");
         spec["material"]["format"] = json!("dmg");
@@ -148,12 +160,7 @@ pub(super) async fn software_definition(
         )?;
     }
     let owner = planning::owner(c, "mdm_resource_runtime").await?;
-    let store = rss_mdm_resource_postgres::ResourceStore::new(
-        owner.runtime.clone(),
-        c.execution(),
-        crate::authority_t2_support::deadline(),
-    )
-    .await?;
+    let store = rss_mdm_resource_postgres::ResourceStore::new(owner.runtime.clone());
     for (revision, command) in [
         (
             0,
