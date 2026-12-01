@@ -293,7 +293,8 @@ async fn report_page_settlement_and_cost() -> Result<()> {
         }
     }
     settlement::exercise(&h, &page, &store).await?;
-    inspect_report_identity(&h.c, &page).await?;
+    let live = inspect_report_identity(&h.c, &page).await?;
+    assert!(matches!(live.receipt, rt::ReceiptStatus::Found { .. }));
     timeout_reduces_page(&h, &page).await?;
     let baseline = history::exercise(&h, &page, &store).await?;
     let tenant = h.c.tenant;
@@ -334,7 +335,7 @@ async fn timeout_reduces_page(h: &Harness, page: &Page) -> Result<()> {
     Ok(())
 }
 
-async fn inspect_report_identity(c: &Context, page: &Page) -> Result<()> {
+async fn inspect_report_identity(c: &Context, page: &Page) -> Result<rt::DeliveryStatus> {
     let (inventory, resource) = history::open_worker(c, &page.clock, &page.observation).await?;
     let original = &page.reports[0];
     let id = Uuid::parse_str(original.id().as_str())?;
@@ -354,7 +355,6 @@ async fn inspect_report_identity(c: &Context, page: &Page) -> Result<()> {
             cancel,
         )
         .await?;
-    assert!(matches!(live.receipt, rt::ReceiptStatus::Found { .. }));
     let invalid = inventory
         .inspect_report(
             c.tenant,
@@ -370,5 +370,5 @@ async fn inspect_report_identity(c: &Context, page: &Page) -> Result<()> {
         Err(rss_mdm_inventory_service::Error::Unavailable(_))
     ));
     rss_runtime::ManagedResource::shutdown(&resource).await?;
-    Ok(())
+    Ok(live)
 }
