@@ -186,6 +186,27 @@ async fn fair_drain_and_idle() -> Result<()> {
         latencies.push(started.elapsed().as_micros());
     }
     ensure!(counts(&h, &slow).await? == (0, 0, 0) && counts(&h, &[oversize]).await? == (0, 0, 0));
+    let initial = frames(&trace)?;
+    let healthy_slices = initial
+        .iter()
+        .filter(|r| r["tenant"] == tenant && r["acked"].is_number())
+        .count();
+    ensure!(
+        healthy_slices <= 4 * (healthy.len() + 1),
+        "healthy heads required {healthy_slices} slices"
+    );
+    let healthy_attempts: Vec<_> = initial
+        .iter()
+        .filter(|r| {
+            r["report"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|id| healthy.contains(&id))
+                && r["outcome"] == "Acknowledged"
+        })
+        .filter_map(|r| r["started_us"].as_u64())
+        .collect();
+    ensure!(healthy_attempts.len() == healthy.len());
     // The first worker has drained all healthy heads by itself. Start a peer while its
     // next slow attempt is inside Observation. The peer must encounter the same source lock.
     crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, pid, "").await?;
@@ -220,8 +241,10 @@ async fn fair_drain_and_idle() -> Result<()> {
         .collect();
     ensure!(
         slices.len() > 3
-            && slices.iter().all(|r| r["examined"].as_u64() <= Some(2)
-                && r["admitted_bytes"].as_i64() <= Some(bytes))
+            && slices
+                .iter()
+                .all(|r| r["examined"].as_u64().is_some_and(|v| v <= 2)
+                    && r["admitted_bytes"].as_i64().is_some_and(|v| v <= bytes))
     );
     ensure!(
         slices
@@ -234,7 +257,7 @@ async fn fair_drain_and_idle() -> Result<()> {
     ensure!(projections.iter().any(|r| r["stop"] == "EventLimit"));
     eprintln!(
         "inventory_fair_drain {}",
-        json!({"slices":slices,"projections":projections,"source_guard":protection,"healthy_us":latencies,"drain_us":elapsed.as_micros(),"source_connections":source,"waiting_connections":downstream,"resident_bytes":resident_bytes})
+        json!({"slices":slices,"projections":projections,"source_guard":protection,"healthy_us":latencies,"healthy_first_attempt_us":healthy_attempts,"progress_intervals_us":latencies.windows(2).map(|w|w[1]-w[0]).collect::<Vec<_>>(),"healthy_slices":healthy_slices,"drain_us":elapsed.as_micros(),"source_connections":source,"waiting_connections":downstream,"resident_bytes":resident_bytes})
     );
     ensure!(peer.shutdown().join().await?.is_clean());
     ensure!(stack.shutdown().join().await?.is_clean());
@@ -251,6 +274,10 @@ async fn fair_drain_and_idle() -> Result<()> {
     until_trace(&trace, |rows| empty(rows) > before).await?;
     let idle = empty(&frames(&trace)?);
     sleep(Duration::from_millis(220)).await;
+    eprintln!(
+        "inventory_idle_empty_scans before={idle} after={}",
+        empty(&frames(&trace)?)
+    );
     ensure!(idle == empty(&frames(&trace)?), "caught-up worker spins");
     // With no more reports due, the next known native deadline must preempt the 5s idle fallback.
     let (_, task, _) = super::super::retirement::native(&h, None).await?;
@@ -346,6 +373,11 @@ async fn recover_original_ack() -> Result<()> {
         armed.cancel();
         hold.rollback().await?;
         relay.await??;
+        until_trace(&trace, |rows| {
+            rows.iter()
+                .any(|r| r["report"] == id.to_string() && r["outcome"] == "Unknown")
+        })
+        .await?;
         ensure!(original.shutdown().join().await?.is_clean());
         pool.close().await;
         let state = counts(&h, &[id]).await?;

@@ -119,6 +119,7 @@ impl InventoryRuntime {
             if token.is_cancelled() || now() >= deadline.instant() {
                 break;
             }
+            let started_head = now();
             let outcome = if head.charge > policy.delivery_bytes {
                 eprintln!(
                     "{}",
@@ -130,7 +131,7 @@ impl InventoryRuntime {
                 pass.bytes += head.charge;
                 self.deliver_head(binding, &head, deadline, token).await
             };
-            tracing::debug!(target:"rss_mdm.inventory_wait", tenant=%binding.tenant(), report=%head.id,at_us=now().saturating_duration_since(self.clock.origin).as_micros() as u64,
+            tracing::debug!(target:"rss_mdm.inventory_wait", tenant=%binding.tenant(), report=%head.id,started_us=started_head.saturating_duration_since(self.clock.origin).as_micros() as u64, at_us=now().saturating_duration_since(self.clock.origin).as_micros() as u64,
                 outcome=?outcome, charge=head.charge, "Inventory stream head");
             match outcome {
                 Attempt::Acknowledged => {
