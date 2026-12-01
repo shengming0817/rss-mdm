@@ -71,9 +71,8 @@ impl DatabaseInput {
         let mut inputs = std::collections::BTreeMap::from_iter(
             FIXED_LOGINS.iter().map(|&role| (role, None::<&Path>)),
         );
-        // Command writes Agent tasks; Identity management writes a different row set.
-        // The Access reader also excludes request payload columns used by Command.
-        if self.command.user == self.identity.user || self.command.user == self.access.user {
+        // The Access reader excludes request payload columns used by Command.
+        if self.command.user == self.access.user {
             return Err(Error::Input);
         }
         for (_, login) in self.grants() {

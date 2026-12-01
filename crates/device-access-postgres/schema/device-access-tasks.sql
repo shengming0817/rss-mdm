@@ -33,7 +33,7 @@ ALTER TABLE rss_da.access_runs ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE rss_da.access_runs FORCE ROW LEVEL SECURITY;
 
-CREATE POLICY tenant ON rss_da.access_runs
+CREATE POLICY tenant ON rss_da.access_runs TO da_owner
  USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
  WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 
@@ -95,12 +95,15 @@ GRANT UPDATE(state,result) ON rss_da.access_runs TO da_command_runtime,da_policy
 GRANT UPDATE(gateway_accepted) ON rss_da.access_runs TO da_command_runtime;
 GRANT SELECT,UPDATE(state,result,da_journal) ON rss_da.access_runs TO da_access;
 GRANT SELECT,INSERT ON rss_da.access_runs TO da_identity_runtime;
-CREATE POLICY targeted_update ON rss_da.access_runs AS RESTRICTIVE FOR UPDATE TO da_access
- USING(da_target IS NOT NULL) WITH CHECK(da_target IS NOT NULL);
-CREATE POLICY access_management_insert ON rss_da.access_runs AS RESTRICTIVE FOR INSERT TO da_identity_runtime
- WITH CHECK(da_target IS NOT NULL);
-CREATE POLICY access_agent_path ON rss_da.access_runs AS RESTRICTIVE TO da_command_runtime,da_policy_runtime
- USING(da_target IS NULL) WITH CHECK(da_target IS NULL);
+-- Each role grants its own tenant-bound operations. PostgreSQL combines inherited grants.
+CREATE POLICY access_read ON rss_da.access_runs FOR SELECT TO da_access,da_identity_runtime
+ USING (tenant_id = nullif(current_setting('rss.tenant_id',true),'')::uuid);
+CREATE POLICY targeted_update ON rss_da.access_runs FOR UPDATE TO da_access
+ USING (tenant_id = nullif(current_setting('rss.tenant_id',true),'')::uuid AND da_target IS NOT NULL);
+CREATE POLICY access_management_insert ON rss_da.access_runs FOR INSERT TO da_identity_runtime
+ WITH CHECK (tenant_id = nullif(current_setting('rss.tenant_id',true),'')::uuid AND da_target IS NOT NULL);
+CREATE POLICY access_agent_path ON rss_da.access_runs TO da_command_runtime,da_policy_runtime
+ USING (tenant_id = nullif(current_setting('rss.tenant_id',true),'')::uuid AND da_target IS NULL);
 CREATE UNIQUE INDEX access_da_revision ON rss_da.access_runs (tenant_id,binding_id,((access_binding->>'revision')::bigint)) WHERE da_target IS NOT NULL;
 GRANT UPDATE(input_revision,input_consumed,input_window,recovery_after,runs_done) ON rss_da.access_policy_recovery TO da_command_runtime;
 GRANT UPDATE(input_revision) ON rss_da.access_policy_recovery TO da_policy_runtime;
