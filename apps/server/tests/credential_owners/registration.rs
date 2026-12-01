@@ -70,6 +70,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
     )
     .await?;
     c.installed_protection = Some(config.native_protection.load()?);
+    let c = Arc::new(c);
     let (device, grant) = material::seed_registration(&c).await?;
     let (p, _, _, trust) = material::qualified_agent(
         &c,
@@ -117,10 +118,14 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
             .await?;
     assert_eq!(before, after);
     // Keep the full proof's nested async state off the test thread's stack.
-    Box::pin(delivery_lifecycle(&c, &p, runtime))
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(delivery_lifecycle(&c, &p, runtime)))
         .await
         .context("prove delivery between distinct DA and Agent registrations")?;
-    c.close().await;
+    Arc::into_inner(c)
+        .context("all projection tasks joined")?
+        .close()
+        .await;
     Ok(())
 }
 
@@ -131,7 +136,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
     reason = "one pair of authenticated DA and Agent identities proves explicit authorization then rejects disabled, stale and revoked delivery facts"
 )]
 async fn delivery_lifecycle(
-    c: &Context,
+    c: &Arc<Context>,
     agent: &rss_mdm_registration_service::DevicePrincipal,
     runtime: serde_json::Value,
 ) -> Result<()> {

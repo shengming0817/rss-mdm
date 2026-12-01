@@ -152,7 +152,7 @@ pub(super) async fn seed_windows_binding(
     reason = "one RSS material lifecycle proves wire AAD, DA custody, settlement and resolver behavior against the same committed and revoked delivery"
 )]
 pub(super) async fn verify(
-    c: &Context,
+    c: &Arc<Context>,
     agent: &DevicePrincipal,
     da: &DaRegistration,
     person: Uuid,
@@ -513,7 +513,7 @@ async fn check_remapped_projection(c: &Context, run: Uuid) -> Result<()> {
     reason = "the same frozen DA and Agent runs must survive recovery while live and lose execution after either registration is revoked"
 )]
 async fn verify_access_recovery(
-    c: &Context,
+    c: &Arc<Context>,
     id: Uuid,
     agent: &DevicePrincipal,
     binding: &access::Binding,
@@ -595,8 +595,10 @@ async fn verify_access_recovery(
     directory_da_target_isolation(c, binding, agent, credential_id)
         .await
         .context("verify DA task directory before dispatch")?;
-    Box::pin(check_agent_projection(c, id, credential_id))
-        .await
+    // Poll the registered host on its own task, outside the nested device recovery future.
+    let host = c.clone();
+    tokio::task::spawn_local(async move { check_agent_projection(&host, id, credential_id).await })
+        .await?
         .context("check the registered DA projections")?;
     // Diagnostic lookup uses the actual DA authority and the original frozen registration.
     let account = c
@@ -721,7 +723,9 @@ async fn verify_access_recovery(
         .await?
     );
     crate::command_runtime_t2_support::queue_run_source(c, "rss_da.access_runs", withdrawn).await?;
-    Box::pin(check_remapped_projection(c, withdrawn)).await?;
+    let host = c.clone();
+    tokio::task::spawn_local(async move { check_remapped_projection(&host, withdrawn).await })
+        .await??;
     let cancelled = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         recover(c, &runtime, &audit, &service, remapped),
@@ -737,16 +741,19 @@ async fn verify_access_recovery(
         .bind(binding.tenant).bind(binding.policy).execute(&mut *setup).await?;
     assert_eq!(change.rows_affected(), 1);
     setup.commit().await?;
-    {
+    let host = c.clone();
+    tokio::task::spawn_local(async move {
         use crate::command_runtime_t2_support as command;
         let table = "rss_da.access_runs";
         let group = "mdm.registration.access.dispatch";
-        crate::assembly::execution_owners_t2::with_registered(c, None, async {
-            command::wait_for_run_projection(c, table, withdrawn, "access", group, false).await?;
-            command::check_owner_projection(c, table, withdrawn, group, false, 0).await
+        crate::assembly::execution_owners_t2::with_registered(&host, None, async {
+            command::wait_for_run_projection(&host, table, withdrawn, "access", group, false)
+                .await?;
+            command::check_owner_projection(&host, table, withdrawn, group, false, 0).await
         })
-        .await?;
-    }
+        .await
+    })
+    .await??;
     assert_eq!(
         recover(c, &runtime, &audit, &service, withdrawn)
             .await?

@@ -136,6 +136,25 @@ impl Agents {
             .context("authenticated Agent task admission")?;
         let (account,credential):(Uuid,Uuid)=sqlx::query_as("SELECT a.id,c.id FROM rss_da.access_runs a JOIN rss_da.credential_runs c USING(tenant_id,device) WHERE a.tenant_id=$1 AND a.device=$2 AND a.binding_id=$3 AND c.policy_version=$4 AND a.da_target IS NULL AND c.da_execution IS NULL")
             .bind(r.tenant).bind(self.device.into_uuid()).bind(pending).bind(version).fetch_one(&c.operator).await?;
+        use crate::command_runtime_t2_support::wait_for_run_projection;
+        tokio::try_join!(
+            wait_for_run_projection(
+                c,
+                "rss_da.access_runs",
+                account,
+                "access",
+                "mdm.registration.access.dispatch",
+                true
+            ),
+            wait_for_run_projection(
+                c,
+                "rss_da.credential_runs",
+                credential,
+                "credential",
+                "da.recovery.credentials.dispatch",
+                true
+            ),
+        )?;
         let mut remaining = std::collections::BTreeSet::from([account, credential]);
         let mut offered = first.into_task();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
