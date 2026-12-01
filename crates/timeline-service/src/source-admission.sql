@@ -21,14 +21,16 @@ WITH expected(name,reads) AS (VALUES
  ('rss_da.credential_runs',NULL::text[])
 ), relations AS (
  SELECT c.*,e.reads FROM expected e JOIN pg_class c ON c.oid=to_regclass(e.name)
-), source_acls(acl) AS (
- SELECT relacl FROM relations
+), source_acls(relid,col,acl) AS (
+ SELECT oid,NULL::name,relacl FROM relations
  UNION ALL
- SELECT a.attacl FROM relations c JOIN pg_attribute a ON a.attrelid=c.oid WHERE a.attacl IS NOT NULL
-), writers AS (
- -- Use the installation's existing writer grants, including inherited groups.
- SELECT oid FROM pg_roles WHERE rolname IN ('mdm_inventory_runtime','mdm_identity_runtime')
- AND pg_has_role(current_user,oid,'USAGE')
+ SELECT c.oid,a.attname,a.attacl FROM relations c JOIN pg_attribute a ON a.attrelid=c.oid WHERE a.attacl IS NOT NULL
+), source_writes(relid,grantee,privilege,col) AS (VALUES
+ -- These are the writer capabilities that overlap Timeline's source reads.
+ ('mdm_assets.operations'::regclass,'mdm_inventory_runtime'::regrole,'INSERT',NULL::name),
+ ('rss_da.access_runs'::regclass,'mdm_identity_runtime'::regrole,'INSERT',NULL),
+ ('rss_da.credential_runs'::regclass,'mdm_identity_runtime'::regrole,'INSERT',NULL),
+ ('rss_da.credential_runs'::regclass,'mdm_identity_runtime'::regrole,'UPDATE','state')
 ), management_read AS (
  SELECT oid FROM pg_policy
  WHERE polrelid=to_regclass('rss_da.credential_runs') AND polname='credential_host_management_read'
@@ -49,7 +51,8 @@ SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
  AND NOT EXISTS(SELECT FROM source_acls s CROSS JOIN LATERAL aclexplode(s.acl) a
   WHERE a.grantee=0 OR (pg_has_role(current_user,a.grantee,'USAGE') AND
    (a.is_grantable OR (a.privilege_type IN ('INSERT','UPDATE','DELETE')
-    AND NOT EXISTS(SELECT FROM writers w WHERE pg_has_role(w.oid,a.grantee,'USAGE'))))))
+    AND NOT EXISTS(SELECT FROM source_writes w WHERE (w.relid,w.grantee,w.privilege)=(s.relid,a.grantee,a.privilege_type)
+     AND (w.col IS NULL OR w.col=s.col))))))
  AND EXISTS(SELECT FROM management_read)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE
  EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname<>'tenant'

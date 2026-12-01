@@ -629,6 +629,8 @@ async fn activity_read_correlates_native_cancellation_with_only_coordinate_privi
             ("mdm_access", "GRANT SELECT(response) ON mdm_recovery_tasks.requests TO timeline_reader"),
             ("mdm_access", "GRANT INSERT ON mdm_script.runs TO timeline_reader"),
             ("mdm_access", "GRANT UPDATE(state) ON mdm_script.runs TO timeline_extra"),
+            ("mdm_inventory_runtime,mdm_access", "GRANT INSERT ON mdm_script.runs TO mdm_inventory_runtime"),
+            ("mdm_identity_runtime,mdm_access", "GRANT UPDATE(result) ON rss_da.credential_runs TO mdm_identity_runtime"),
             ("mdm_identity_runtime,mdm_access", "ALTER POLICY credential_host_management_read ON rss_da.credential_runs USING (da_execution IS NOT NULL)"),
         ] {
             let mut probe = h.c.operator.begin().await?;
