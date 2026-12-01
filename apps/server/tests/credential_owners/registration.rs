@@ -237,7 +237,7 @@ async fn embedded_status(
             Permission::AccountWrite,
         ])
         .await?;
-    let platform = platform_browser::Fixture::configure(&mut config, &provider.directory)?;
+    let platform = platform_browser::Fixture::configure(&mut config, &provider.directory).await?;
     let keycloak = &oidc;
     let result = crate::host_t2_support::run(config, |client, base| async move {
         let url = format!(

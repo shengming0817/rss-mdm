@@ -18,9 +18,10 @@ pub(super) struct Fixture {
     authority: Uuid,
     signer: Ed25519KeyPair,
     platform: Arc<Runtime>,
+    public: crate::installation::public_configuration::Inputs,
 }
 impl Fixture {
-    pub(super) fn configure(config: &mut Value, directory: &Path) -> Result<Self> {
+    pub(super) async fn configure(config: &mut Value, directory: &Path) -> Result<Self> {
         let keys = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let signer = Ed25519KeyPair::from_pkcs8(keys.as_ref()).unwrap();
         let authority = Uuid::new_v4();
@@ -34,7 +35,12 @@ impl Fixture {
         config["device_access"]["platform_sso"] = serde_json::to_value(configuration)?;
         config["device_access"]["deployment_authorities"] =
             json!([{"id":authority,"public_key":public_key}]);
+        let public = crate::installation::public_configuration::read(&serde_json::from_value(
+            config.clone(),
+        )?)
+        .await?;
         Ok(Self {
+            public,
             authority,
             signer,
             platform,
@@ -202,19 +208,23 @@ impl Fixture {
         browser::browser_session(&browser, binding.id, principal, &source, &user, token)
             .await
             .context("exchange native proof for the employee Identity session")?;
-        paired_browser(&browser, binding.id).await
+        paired_browser(&browser, binding.id, &self.public).await
     }
 }
 
 // A paired consumer can exercise the same installed host while its enrolled device is live.
 // Only public request coordinates cross this local test socket.
-async fn paired_browser(browser: &browser::Browser<'_>, binding: Uuid) -> Result<()> {
+async fn paired_browser(
+    browser: &browser::Browser<'_>,
+    binding: Uuid,
+    public: &crate::installation::public_configuration::Inputs,
+) -> Result<()> {
     let Some(path) = std::env::var_os("MDM_T2_PLATFORM_BROWSER_SOCKET") else {
         return Ok(());
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let coordinates = json!({"upstream": browser.base, "origin": browser.origin,
-                             "tenant": browser.tenant, "bindingId": binding});
+                             "tenant": browser.tenant, "bindingId": binding, "hostConfig": public});
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         let mut socket = tokio::net::UnixStream::connect(path).await?;
         socket.write_all(coordinates.to_string().as_bytes()).await?;
