@@ -162,6 +162,13 @@ pub async fn diagnose(config: Config) -> Result<()> {
                         compiled.identity.startup,
                     )
                     .map_err(|_| Error::Configuration)?;
+                    tokio::time::timeout_at(
+                        cutoff.instant().into(),
+                        host::assemble(&config, &compiled, cutoff, |r| startup.stage_resource(r)),
+                    )
+                    .await
+                    .map_err(|_| Error::Lifecycle)??;
+
                     tokio::time::timeout_at(cutoff.instant().into(), async {
                         use sqlx::Connection;
                         let mut c = sqlx::PgConnection::connect_with(&config.database.options()?)
@@ -178,13 +185,6 @@ pub async fn diagnose(config: Config) -> Result<()> {
                     })
                     .await
                     .map_err(|_| Error::Lifecycle)??;
-                    tokio::time::timeout_at(
-                        cutoff.instant().into(),
-                        host::assemble(&config, &compiled, cutoff, |r| startup.stage_resource(r)),
-                    )
-                    .await
-                    .map_err(|_| Error::Lifecycle)??;
-
                     startup.commit().finish();
 
                     Ok(())
