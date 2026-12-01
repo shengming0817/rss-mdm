@@ -104,7 +104,7 @@ MODULES = {
         inputs=('crates/resource-service/*','crates/resource-postgres/*','crates/group-service/*','crates/scope-service/*','crates/scope-postgres/*','crates/policy-postgres/*','crates/policy-service/src/management/scope_changes.rs','crates/inventory-service/src/assets/*','crates/compliance-postgres/*','crates/software-service/src/publication/*','crates/software-service/src/catalog/*','crates/management-http/*','crates/http-contract/*','apps/server/src/resource_usage.rs','apps/server/src/assembly/resource.rs','apps/server/src/assembly/policy.rs','apps/server/tests/reference_blockers/*')),
 
     'device_access.foundation': dict(package='rss-mdm-device-access-http', target='foundation', installer=None,
-        prefix='foundation::',profiles=('da_foundation',),
+        prefix='foundation::',profiles=('da_split','da_shared'),
         inputs=(*DEVICE_OIDC, 'deployment/da-browser-upstream.conf', 'deployment/da-config.example.json',
                 'hack/test-support/da_browser_gateway.py', 'hack/test-support/da-delivery-checkpoints.sql','hack/test-support/inventory-pages.sql', 'crates/agent-wire/src/identity.rs', 'apps/da-server/*','crates/apple-mdm/src/da.rs','crates/windows-mdm/src/da.rs','crates/device-access/*','crates/device-access-postgres/*','crates/device-access-runtime/*','crates/recovery-credentials/*','crates/policy-postgres/src/device_access.rs','crates/device-access-http/Cargo.toml','crates/device-access-http/src/*','crates/device-access-http/tests/foundation*','crates/certificate/*','crates/device-trust/*','crates/agent-wire/src/da.rs','crates/agent-wire/src/da/*',
                 'crates/agent-wire/src/enroll.rs','crates/agent-wire/src/pki.rs','crates/agent-wire/src/task_trust.rs',

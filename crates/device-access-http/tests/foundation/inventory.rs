@@ -215,7 +215,7 @@ async fn exercise(c: &Context, name: &str) -> Result<()> {
     let (report, expired) = tokio::join!(worker.project(&stop, limit), async {
         tokio::time::timeout(Duration::from_secs(6),async{
             loop{
-                let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='da_report_projection' AND $1=ANY(pg_blocking_pids(pid)))").bind(pid).fetch_one(&admin).await?;
+                let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename=$2 AND $1=ANY(pg_blocking_pids(pid)))").bind(pid).bind(&c.inputs.database("da_report_projection").user).fetch_one(&admin).await?;
                 if blocked{return Ok::<_,anyhow::Error>(());}
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

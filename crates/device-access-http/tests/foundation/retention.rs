@@ -12,7 +12,7 @@ pub(super) async fn bounded_retirement(c: &Context) -> Result<()> {
         .await?;
     let (pid,start):(i32,String)=tokio::time::timeout(Duration::from_secs(20),async {
         loop {
-            if let Some(row)=sqlx::query_as("SELECT pid,query_start::text FROM pg_stat_activity WHERE usename='da_report_projection' AND wait_event_type='Lock' AND query LIKE '%retire_drained_report()%' LIMIT 1")
+            if let Some(row)=sqlx::query_as("SELECT pid,query_start::text FROM pg_stat_activity WHERE usename=$1 AND wait_event_type='Lock' AND query LIKE '%retire_drained_report()%' LIMIT 1").bind(&c.inputs.database("da_report_projection").user)
                 .fetch_optional(&c.operator).await? {return Ok::<_,sqlx::Error>(row)}
             tokio::time::sleep(Duration::from_millis(40)).await;
         }

@@ -226,9 +226,9 @@ pub async fn verify(
         "writer approvals belong only to the source installation's live transactions"
     );
     let grant: String = sqlx::query_scalar(
-        "SELECT format('GRANT CONNECT ON DATABASE %I TO da_access,da_observation_maintenance',current_database())",
+        "SELECT format('GRANT CONNECT ON DATABASE %I TO %I,da_observation_maintenance',current_database(),$1::text)",
     )
-    .fetch_one(&mut connection)
+    .bind(&runtime.database.user).fetch_one(&mut connection)
     .await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(grant))
         .execute(&mut connection)
@@ -266,7 +266,7 @@ pub async fn verify(
             .is_err()
     );
     let mut operator = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
-    let fenced:bool=sqlx::query_scalar("SELECT NOT has_database_privilege('da_report_projection',current_database(),'CONNECT') AND NOT has_database_privilege('da_access',current_database(),'CONNECT')").fetch_one(&mut operator).await?;
+    let fenced:bool=sqlx::query_scalar("SELECT NOT has_database_privilege($1::text,current_database(),'CONNECT') AND NOT has_database_privilege($2::text,current_database(),'CONNECT')").bind(&runtime.inventory_database.user).bind(&runtime.database.user).fetch_one(&mut operator).await?;
     assert!(
         fenced,
         "restore must reapply CONNECT fencing after Inventory fails admission"

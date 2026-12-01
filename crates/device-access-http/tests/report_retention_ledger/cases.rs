@@ -38,7 +38,7 @@ fn request(inputs: &Inputs, management: Uuid, tenant: Uuid) -> Value {
 #[tokio::test]
 #[ignore = "T2: PostgreSQL Ledger page settlement and cold archive recovery"]
 async fn audited_pages_survive_cold_restore() -> Result<()> {
-    let inputs: Inputs = serde_json::from_slice(&std::fs::read(std::env::var("RSS_MDM_T2_ENV")?)?)?;
+    let inputs: Inputs = Inputs::load("da_foundation")?;
     let tenant = Uuid::new_v4();
     let management = Uuid::new_v4();
     let host = installation::host(

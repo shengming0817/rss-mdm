@@ -75,12 +75,16 @@ impl Context {
     pub fn management_base(&self) -> String {
         format!("{}/api/v1/tenants/{}/da", self.browser_origin, self.tenant)
     }
-    pub async fn open(browser_origin: String) -> Result<Self> {
-        let inputs: Inputs =
-            serde_json::from_slice(&std::fs::read(std::env::var("RSS_MDM_T2_ENV")?)?)?;
+    pub async fn open(browser_origin: String, profile: &str) -> Result<Self> {
+        let inputs = Inputs::load(profile)?;
         let operator = inputs.database("postgres").pool().await?;
         let tenant = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
         let management = Uuid::new_v4();
+        let installation = serde_json::json!({"instance":inputs.installation.instance_id,"tenant":tenant.to_string(),
+            "management_tenant":management,"target":inputs.installation.target,"lineage":inputs.installation.lineage,"epoch":1});
+        if profile != "da_foundation" {
+            installation::prepare(&inputs, &operator, &installation).await?;
+        }
         let audit_config = rss_da_app::config::Audit::Plain;
         let host = installation::host(&inputs, tenant, management, false)?;
         let binding = host.binding()?;
@@ -110,13 +114,9 @@ impl Context {
         sqlx::query("DROP SCHEMA rss_projection")
             .execute(&operator)
             .await?;
-        rss_mdm_install_support::install(
-            &inputs.database("da_owner").options()?,
-            &binding,
-            &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
-            &host,
-        )
-        .await?;
+        rss_da_app::installation::install(serde_json::from_value(serde_json::json!({
+            "database":inputs.database("da_owner"),"installation":installation,"audit":{"mode":"plain"}
+        }))?).await?;
         let installed: Vec<(String, String, String)> =
             sqlx::query_as(prefix_query).fetch_all(&operator).await?;
         anyhow::ensure!(

@@ -89,6 +89,92 @@ async fn observe(
     assert_eq!(retry.event_id, event.event_id);
     Ok(first)
 }
+async fn publish_binding_policy(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    r: &da::Registration,
+) -> Result<da::Publication> {
+    let policy = rss_mdm_agent_wire::da::Publication {
+        id: Uuid::new_v4(),
+        version: Uuid::new_v4(),
+        revision: 1,
+        managed_fields: vec![],
+        enabled: true,
+        target: rss_mdm_agent_wire::da::Target::Device { device: r.device },
+        configuration: w::AccessConfiguration {
+            self_enrollment: false,
+            enabled: true,
+            role: None,
+            mac: None,
+            windows: w::AccessWindowsConfiguration::RssFactor {
+                accounts: vec![w::AccessWindowsKind::Local],
+            },
+        },
+    };
+    rss_mdm_policy_postgres::device_access::publish_on(
+        tx,
+        r.tenant,
+        &policy,
+        0,
+        json!({"kind":"system"}),
+        now(),
+    )
+    .await?;
+    Ok(policy)
+}
+async fn put(
+    admin: &Manager,
+    c: &Context,
+    client: &reqwest::Client,
+    r: &da::Registration,
+    account: &w::AccessAccount,
+    employee: Uuid,
+    policy: Uuid,
+) -> Result<(Uuid, Uuid)> {
+    let binding = Uuid::new_v4();
+    let op = Uuid::new_v4();
+    let intent = rss_mdm_device_access::AccountIntent::Existing {
+        account: account.clone(),
+    };
+    let change = access::Change {
+        operation_id: op,
+        expected_revision: 0,
+        action: access::Action::Put {
+            person: rss_mdm_device_access::Person {
+                instance: r.service_id,
+                principal: employee,
+            },
+            intent: intent.clone(),
+            policy: policy,
+        },
+    };
+    Box::pin(admin.change(c,client,r,binding,change,json!({"kind":"put","instance":r.service_id,"principal":employee,"account":intent,"policy":policy}))).await?;
+    Ok((binding, op))
+}
+pub(super) async fn bind_signed_in_principal(
+    c: &Context,
+    client: &reqwest::Client,
+    r: &da::Registration,
+) -> Result<Uuid> {
+    let admin = Box::pin(Manager::new(c, client)).await?;
+    let mut tx = c.seed().await?;
+    let policy = publish_binding_policy(&mut tx, r).await?;
+    tx.commit().await?;
+    let account = w::AccessAccount::Windows {
+        sid: "S-1-5-21-2-3-4-1002".into(),
+        authority: w::AccessWindowsAuthority::Local,
+    };
+    Box::pin(put(
+        &admin,
+        c,
+        client,
+        r,
+        &account,
+        admin.principal,
+        policy.id,
+    ))
+    .await?;
+    Ok(admin.principal)
+}
 pub(super) async fn verify(
     c: &Context,
     m: &material::Material,
@@ -121,56 +207,14 @@ pub(super) async fn verify(
     )?;
     rss_mdm_recovery_credentials::Protection::select_on(DA, &mut tx, r.tenant, recipient.id())
         .await?;
-    let policy = rss_mdm_agent_wire::da::Publication {
-        id: Uuid::new_v4(),
-        version: Uuid::new_v4(),
-        revision: 1,
-        managed_fields: vec![],
-        enabled: true,
-        target: rss_mdm_agent_wire::da::Target::Device { device: r.device },
-        configuration: w::AccessConfiguration {
-            self_enrollment: false,
-            enabled: true,
-            role: None,
-            mac: None,
-            windows: w::AccessWindowsConfiguration::RssFactor {
-                accounts: vec![w::AccessWindowsKind::Local],
-            },
-        },
-    };
-    rss_mdm_policy_postgres::device_access::publish_on(
-        &mut tx,
-        r.tenant,
-        &policy,
-        0,
-        json!({"kind":"system"}),
-        now(),
-    )
-    .await?;
+    let policy = publish_binding_policy(&mut tx, &r).await?;
     tx.commit().await?;
     let account = w::AccessAccount::Windows {
         sid: "S-1-5-21-2-3-4-1002".into(),
         authority: w::AccessWindowsAuthority::Local,
     };
     let employee = material::seed_administrator(c, Some(&r.device)).await?;
-    let binding = Uuid::new_v4();
-    let op = Uuid::new_v4();
-    let intent = rss_mdm_device_access::AccountIntent::Existing {
-        account: account.clone(),
-    };
-    let change = access::Change {
-        operation_id: op,
-        expected_revision: 0,
-        action: access::Action::Put {
-            person: rss_mdm_device_access::Person {
-                instance: r.service_id,
-                principal: employee,
-            },
-            intent: intent.clone(),
-            policy: policy.id,
-        },
-    };
-    Box::pin(admin.change(c,client,&r,binding,change,json!({"kind":"put","instance":r.service_id,"principal":employee,"account":intent,"policy":policy.id}))).await?;
+    let (binding, op) = put(&admin, c, client, &r, &account, employee, policy.id).await?;
     let progress = |operation: Uuid, cookie: &str| {
         client
             .get(format!("{management}/operations/{operation}/execution"))
