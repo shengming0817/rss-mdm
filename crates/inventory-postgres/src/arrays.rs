@@ -5,7 +5,7 @@ use rss_mdm_inventory::{FieldDefinition, FieldKey, Scalar};
 use rss_request_context::TenantId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, Row, postgres::PgBindIterExt};
+use sqlx::{Connection, PgConnection, Row, postgres::PgBindIterExt};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 mod scan;
@@ -138,6 +138,20 @@ impl Prepared {
     }
 }
 
+// Release oversized socket capacity even if the statement future is dropped.
+// SQLx preserves any bytes still required for protocol recovery.
+struct ItemConnection<'a> {
+    connection: &'a mut PgConnection,
+    oversized: bool,
+}
+impl Drop for ItemConnection<'_> {
+    fn drop(&mut self) {
+        if self.oversized {
+            self.connection.shrink_buffers();
+        }
+    }
+}
+
 pub(crate) async fn store(c: &mut PgConnection, tenant: TenantId, value: &Prepared) -> Result<()> {
     crate::reader::assert_tenant(c, tenant).await?;
     let m = &value.metadata;
@@ -160,8 +174,12 @@ pub(crate) async fn store(c: &mut PgConnection, tenant: TenantId, value: &Prepar
             serde_json::to_writer(&mut payload, &value.items[ordinal])?;
             items.push(payload);
         }
+        let write = ItemConnection {
+            connection: c,
+            oversized: FIXED_BIND_BYTES + ITEM_BIND_BYTES + value.item_bytes(start) > WRITE_BYTES,
+        };
         sqlx::query("INSERT INTO mdm.array_items(tenant_id,version,ordinal,payload,digest,prefix_bytes) SELECT $1::uuid,$2,q.ordinal,q.payload,sha256(q.payload),q.bytes FROM unnest($3::bigint[],$4::bytea[],$5::bigint[]) q(ordinal,payload,bytes)")
-            .bind(tenant.to_string()).bind(&m.version).bind((start as i64..end as i64).bind_iter()).bind(items).bind(&value.ends[start..end]).execute(&mut *c).await?;
+            .bind(tenant.to_string()).bind(&m.version).bind((start as i64..end as i64).bind_iter()).bind(items).bind(&value.ends[start..end]).execute(&mut *write.connection).await?;
         start = end;
     }
     Ok(())
