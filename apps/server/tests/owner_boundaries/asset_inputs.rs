@@ -232,6 +232,9 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
         env!("CARGO_MANIFEST_DIR"),
         "/../../crates/group-service/src/identity-changed.sql"
     ));
+    sqlx::query("SET LOCAL ROLE mdm_inventory_runtime")
+        .execute(&mut *late)
+        .await?;
     let dirty: bool = sqlx::query_scalar(dirty_sql)
         .bind(c.tenant.to_string())
         .bind(middle.to_json())

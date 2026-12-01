@@ -16,7 +16,7 @@ make ci-plan CI_BASE=origin/develop
 
 Resource 的常规目录 T2 复用现有 50,000 行 keyset 夹具，检查子串语义、租户边界和前两页。`RSS_MDM_RESOURCE_INDEX_TRIAL=1 make t2 MODULE=directory.query` 额外遍历全部子串结果，并在可回滚事务中对照正式角色的执行计划、GIN 大小与写入 WAL。JUnit 分别记录 HTTP 和计划／写入对照耗时。
 
-`RSS_MDM_FROZEN_INPUT_TRIAL=1 make t2 MODULE=planning.owners` 在独立 PostgreSQL 数据库运行冻结输入实验。热租户有 40,000 条历史事件和 8 组规则，冷租户有 64 条和 1 组规则。任务复用实验以真实启动请求生成冻结来源，保留 2,048 条已发布或已取代的历史。JUnit 的 `frozen_plan` 保存业务角色的原始执行计划，`frozen_reuse` 保存单次查询的 TOAST 访问和单独重放的解码字节，`frozen_lock` 给出从另一连接观测的持锁时间上下界。常规 T2 以较小数据量验证相同决策。
+`RSS_MDM_FROZEN_INPUT_TRIAL=1 make t2 MODULE=planning.owners` 在独立 PostgreSQL 数据库运行冻结输入实验。热租户有 40,000 条历史事件和 8 组规则，冷租户有 64 条和 1 组规则。任务复用实验以真实启动请求生成冻结来源，保留 2,048 条已发布或已取代的历史。JUnit 的 `frozen_plan` 保存业务角色的原始执行计划，`frozen_reuse` 保存单次查询的 TOAST 访问和单独重放的解码字节，`frozen_lock` 记录持锁区间。覆盖检查在持锁事务内计时；任务复用从另一连接采样，`observed=false` 表示采样未捕获目标锁。常规 T2 以较小数据量验证相同决策。
 
 发现、执行日志、JUnit、资源动作和当前源码状态写入 `artifacts/local-t2`，CI 组合执行写入其自有 `t2` 子目录。显式模块零发现、漏跑、业务失败和清理失败均阻断；合法 affected 空选择记录 `skipped/no-modules-selected`。共享环境按数据库实际代际、schema 清单、角色输入和有效 TLS 材料核对后复用，专属库在 finally 中清理。
 

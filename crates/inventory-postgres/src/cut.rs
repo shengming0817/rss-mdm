@@ -56,13 +56,13 @@ async fn verify_history(c: &mut sqlx::PgConnection, reader: bool) -> Result<(), 
         (
             "asset_cut_context",
             "mdm.asset_cut_context(jsonb)",
-            "record",
+            "TABLE(epoch uuid, visibility pg_snapshot, ancestors uuid[])",
             "s",
         ),
         (
             "asset_change_ranges",
             "mdm.asset_change_ranges(uuid,pg_snapshot,uuid[])",
-            "record",
+            "TABLE(event_epoch uuid, lo xid8, hi xid8)",
             "s",
         ),
         (
@@ -124,7 +124,7 @@ async fn verify_history(c: &mut sqlx::PgConnection, reader: bool) -> Result<(), 
         let valid: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure($1)
              AND p.prosecdef AND p.provolatile::text=$4 AND NOT p.proleakproof AND NOT p.proisstrict
-             AND p.prorettype=to_regtype($2) AND p.proconfig=ARRAY['search_path=pg_catalog, mdm']
+             AND pg_get_function_result(p.oid)=$2 AND p.proconfig=ARRAY['search_path=pg_catalog, mdm']
              AND p.prosrc=$3 AND p.proowner=(SELECT relowner FROM pg_class WHERE oid='mdm.asset_epochs'::regclass)
              AND NOT pg_has_role(current_user,p.proowner,'MEMBER')
              AND has_function_privilege(current_user,p.oid,'EXECUTE') =

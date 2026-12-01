@@ -208,6 +208,15 @@ async fn frozen_job_reuse() -> Result<()> {
     .fetch_one(&c.operator)
     .await?;
     assert_ne!(published, task);
+    let requested: Value = sqlx::query_scalar(
+        "SELECT input->'edit'->'authority' FROM mdm_assets.group_tasks
+        WHERE tenant_id=$1::uuid AND target=$2 AND kind='group_definition'",
+    )
+    .bind(c.tenant.to_string())
+    .bind(group)
+    .fetch_one(&c.operator)
+    .await?;
+    assert_ne!(requested, authority);
     for generic in [false, true].into_iter().take(if long { 2 } else { 1 }) {
         let lookup = Lookup {
             c,
@@ -264,6 +273,21 @@ async fn frozen_job_reuse() -> Result<()> {
                 )
                 .await?;
         }
+        let different = Lookup {
+            authority: &requested,
+            ..lookup
+        };
+        let name = format!("{mode}/other_authority");
+        different
+            .measure(
+                &Sample { name: &name, long },
+                &pool,
+                exact.clone(),
+                &build.input_version,
+                true,
+                None,
+            )
+            .await?;
     }
     if long {
         observe_admission(c, owners, &proof, group, &cut, false, task).await?;

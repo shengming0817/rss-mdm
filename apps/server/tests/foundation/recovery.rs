@@ -243,6 +243,26 @@ async fn verify_history_admission(
     .execute(operator)
     .await?;
     rss_mdm_inventory_postgres::verify_asset_history(&mut check).await?;
+    // Keep owner, source, ACL and named output columns identical. A scalar
+    // record would silently discard all but the first writer range.
+    let mut drift = operator.begin().await?;
+    sqlx::raw_sql("SET LOCAL ROLE mdm_owner;
+        DO $test$ DECLARE original text; BEGIN
+          SELECT prosrc INTO STRICT original FROM pg_proc WHERE oid='mdm.asset_change_ranges(uuid,pg_snapshot,uuid[])'::regprocedure;
+          DROP FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]);
+          EXECUTE format('CREATE FUNCTION mdm.asset_change_ranges(cut_epoch uuid,visibility pg_snapshot,ancestors uuid[],
+            OUT event_epoch uuid,OUT lo xid8,OUT hi xid8) RETURNS record
+            LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,mdm AS %L',original);
+        END $test$;
+        REVOKE ALL ON FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) TO mdm_inventory_runtime,mdm_access;
+        SET LOCAL ROLE mdm_inventory_runtime").execute(&mut *drift).await?;
+    assert!(
+        rss_mdm_inventory_postgres::verify_asset_history(&mut drift)
+            .await
+            .is_err()
+    );
+    drift.rollback().await?;
     runtime.close().await;
     Ok(())
 }
