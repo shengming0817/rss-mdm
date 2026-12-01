@@ -508,7 +508,9 @@ async fn seek_cutoff_after_an_ack() -> Result<()> {
     )))
     .execute(&h.c.operator)
     .await?;
-    h.close().await
+    timeout(Duration::from_secs(15), h.close())
+        .await
+        .context("release all source checkouts after both seek cutoffs")?
 }
 
 pub(super) async fn drop_commit_reply(

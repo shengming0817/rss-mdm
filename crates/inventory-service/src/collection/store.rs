@@ -506,19 +506,14 @@ impl Delivery {
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         after: &str,
     ) -> Result<Option<DeliveryHead>, Error> {
-        let mut tx = self
+        let query = sqlx::query_as(crate::storage_profile::sql(self.profile()).next_delivery_head)
+            .bind(Uuid::from_bytes(binding.tenant().octets()))
+            .bind(binding.epoch().get())
+            .bind(after);
+        let row: Option<(String, Uuid, i64)> = self
             .database
-            .begin_read(&binding.tenant().to_string())
+            .metadata_row(&binding.tenant().to_string(), query)
             .await?;
-        let row: Option<(String, Uuid, i64)> =
-            sqlx::query_as(crate::storage_profile::sql(self.profile()).next_delivery_head)
-                .bind(Uuid::from_bytes(binding.tenant().octets()))
-                .bind(binding.epoch().get())
-                .bind(after)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?;
-        tx.rollback().await.map_err(db)?;
         Ok(row.map(|(scope, id, charge)| DeliveryHead { scope, id, charge }))
     }
     /// Database clock hint. The caller can cancel this read before admitting a write.
@@ -527,16 +522,12 @@ impl Delivery {
         binding: rss_transactional_messaging::fence::ExecutionBinding,
     ) -> Result<Option<i64>, Error> {
         let tenant = binding.tenant().to_string();
-        let mut hint = self.database.begin_read(&tenant).await?;
-        let delay_ms =
-            sqlx::query_scalar(crate::storage_profile::sql(self.profile()).next_collection_expiry)
+        let query =
+            sqlx::query_as(crate::storage_profile::sql(self.profile()).next_collection_expiry)
                 .bind(&tenant)
-                .bind(binding.epoch().get())
-                .fetch_one(&mut *hint)
-                .await
-                .map_err(db)?;
-        hint.rollback().await.map_err(db)?;
-        Ok(delay_ms)
+                .bind(binding.epoch().get());
+        let row: Option<(Option<i64>,)> = self.database.metadata_row(&tenant, query).await?;
+        Ok(row.and_then(|(ms,)| ms))
     }
 
     pub(crate) async fn expire_due(
