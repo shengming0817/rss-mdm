@@ -30,8 +30,7 @@ async fn bounded_reference_capture() -> Result<()> {
         groups.push(owners.create(&c, &proof, None).await?);
     }
     members(&c, &owners, &account, groups[0], &device, true).await?;
-    let task:Uuid=sqlx::query_scalar("SELECT id FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND target=$2 AND NOT completed").bind(c.tenant.to_string()).bind(groups[0]).fetch_one(&c.operator).await?;
-    owners.settle(&c, task).await?;
+    settle_members(&c, &owners, groups[0]).await?;
     let condition = |field: &str| {
         serde_json::from_value(
             json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"predicate","field":field,"op":"eq","value":{"kind":"boolean","value":true}}}),
@@ -40,12 +39,15 @@ async fn bounded_reference_capture() -> Result<()> {
     let first = owners
         .create(&c, &proof, Some(condition("custom.asset.ready")?))
         .await?;
+    settle_members(&c, &owners, first).await?;
     inventory_field(&c, &device, &fields, "custom.asset.unrelated", true).await?;
     let second = owners
         .create(&c, &proof, Some(condition("custom.asset.unrelated")?))
         .await?;
+    settle_members(&c, &owners, second).await?;
     groups.extend([first, second]);
-    let published:Vec<(Uuid,i64,i64,Option<Uuid>,Option<String>)>=sqlx::query_as("SELECT g.id,s.definition_version,g.member_version,g.member_set,CASE WHEN g.kind<>'static' THEN r.input_version END FROM mdm_group.groups g JOIN mdm_group.source_state s ON(s.tenant_id,s.group_id)=(g.tenant_id,g.id) LEFT JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(g.tenant_id,g.member_set) WHERE g.tenant_id=$1::uuid AND g.id=ANY($2)").bind(c.tenant.to_string()).bind(&groups).fetch_all(&c.operator).await?;
+    type PublishedGroup = (Uuid, i64, i64, Option<Uuid>, Option<String>);
+    let published: Vec<PublishedGroup> =sqlx::query_as("SELECT g.id,s.definition_version,g.member_version,g.member_set,CASE WHEN g.kind<>'static' THEN r.input_version END FROM mdm_group.groups g JOIN mdm_group.source_state s ON(s.tenant_id,s.group_id)=(g.tenant_id,g.id) LEFT JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(g.tenant_id,g.member_set) WHERE g.tenant_id=$1::uuid AND g.id=ANY($2)").bind(c.tenant.to_string()).bind(&groups).fetch_all(&c.operator).await?;
     assert_eq!(published.iter().filter(|row| row.3.is_some()).count(), 3);
     groups.sort_unstable_by(|a, b| b.cmp(a));
     for count in [0, 1, 16] {
@@ -340,4 +342,10 @@ async fn write_page(
     }
     anyhow::ensure!(page.insert(c, t, task).await?, "stored document size");
     Ok(())
+}
+
+// Dynamic group creation first settles its definition task, which schedules the membership build.
+async fn settle_members(c: &Context, owners: &Owners, group: Uuid) -> Result<()> {
+    let task:Uuid=sqlx::query_scalar("SELECT id FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND target=$2 AND kind='group' AND NOT completed").bind(c.tenant.to_string()).bind(group).fetch_one(&c.operator).await?;
+    owners.settle(c, task).await
 }

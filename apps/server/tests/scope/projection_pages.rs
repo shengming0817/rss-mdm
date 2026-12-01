@@ -4,9 +4,43 @@ use rss_mdm_agent_wire::DeviceId;
 use rss_mdm_scope::Reference;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::time::Instant;
 
 type PublishedRow = (String, Uuid, bool, bool, Value, i64);
+
+fn page_facts(existing: DeviceId, count: usize) -> Result<(Vec<Value>, Vec<PublishedRow>)> {
+    let mut facts = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..count {
+        let id = if i == 0 {
+            existing
+        } else {
+            DeviceId::try_from(Uuid::from_u128(i as u128))?
+        };
+        let channel = if i % 2 == 0 { "mdm" } else { "agent" };
+        let member = json!({"device":id,"channel":channel});
+        let fact = json!({"object":{"kind":"endpoint","id":id},"associationVersion":null,"verified":true,"members":[member]});
+        facts.push(json!({"source":0,"id":id,"input":fact,"unknown":i%4==3}));
+        if matches!(i % 4, 1 | 2) {
+            facts.push(json!({"source":1,"id":id,"input":fact,"unknown":i%4==1}));
+        }
+        expected.push((
+            channel.to_owned(),
+            id.into_uuid(),
+            i % 4 == 0,
+            matches!(i % 4, 1 | 3),
+            member,
+            if i == 0 {
+                1
+            } else if i % 4 == 0 {
+                2
+            } else {
+                0
+            },
+        ));
+    }
+    expected.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    Ok((facts, expected))
+}
 
 async fn stage_page(
     c: &Context,
@@ -34,37 +68,7 @@ async fn stage_page(
         source.coordinates.authority_version = 0;
         input.sources.push(source);
     }
-    let mut facts = Vec::new();
-    let mut expected = Vec::new();
-    for i in 0..count {
-        let id = if i == 0 {
-            object.members[0].device
-        } else {
-            DeviceId::try_from(Uuid::from_u128(i as u128))?
-        };
-        let channel = if i % 2 == 0 { "mdm" } else { "agent" };
-        let member = json!({"device":id,"channel":channel});
-        let fact = json!({"object":{"kind":"endpoint","id":id},"associationVersion":null,"verified":true,"members":[member]});
-        facts.push(json!({"source":0,"id":id,"input":fact,"unknown":i%4==3}));
-        if matches!(i % 4, 1 | 2) {
-            facts.push(json!({"source":1,"id":id,"input":fact,"unknown":i%4==1}));
-        }
-        expected.push((
-            channel.to_owned(),
-            id.into_uuid(),
-            i % 4 == 0,
-            matches!(i % 4, 1 | 3),
-            member,
-            if i == 0 {
-                1
-            } else if i % 4 == 0 {
-                2
-            } else {
-                0
-            },
-        ));
-    }
-    expected.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let (facts, expected) = page_facts(object.members[0].device, count)?;
     sqlx::query("UPDATE mdm_scope.scope_projection_runs SET phase='sources',next_entry=2,channel_hashes=jsonb_build_object('agent',repeat('0',64),'mdm',repeat('0',64)) WHERE tenant_id=$1::uuid AND id=$2").bind(&tenant).bind(run).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2")
         .bind(&tenant)
@@ -89,13 +93,89 @@ async fn stage_page(
     Ok((old, run, expected))
 }
 
-async fn progress(c: &Context, run: Uuid) -> Result<(String, Option<String>, Option<Uuid>, Value)> {
+type Progress = (String, Option<String>, Option<Uuid>, Value);
+
+async fn progress(c: &Context, run: Uuid) -> Result<Progress> {
     Ok(sqlx::query_as("SELECT phase,projection_cursor_channel,projection_cursor,channel_hashes FROM mdm_scope.scope_projection_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(run).fetch_one(&c.operator).await?)
+}
+
+async fn verify_rollback_and_cancellation(
+    c: &Context,
+    s: &Scopes,
+    run: Uuid,
+    cut: &rss_mdm_inventory::AssetCut,
+    before: &Progress,
+) -> Result<()> {
+    assert!(advance(c.execution(), s, run, cut, true).await.is_err());
+    assert_eq!(progress(c, run).await?, *before);
+    let changed:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 AND (matched OR pending OR entry_revision<>0)").bind(c.tenant.to_string()).bind(run).fetch_one(&c.operator).await?;
+    assert_eq!(changed, 0);
+    let mut blocker = c.operator.begin().await?;
+    let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 ORDER BY channel,device LIMIT 1 FOR UPDATE").bind(c.tenant.to_string()).bind(run).fetch_one(&mut *blocker).await?;
+    let cancel = async {
+        tokio::time::timeout(std::time::Duration::from_secs(4),async {
+            loop {
+                let cancelled:Option<bool>=sqlx::query_scalar("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND datname=current_database()").bind(pid).fetch_optional(&c.operator).await?;
+                if cancelled==Some(true) {break;}
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok::<_,sqlx::Error>(())
+        }).await??;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (cancelled, delivery) = tokio::join!(advance(c.execution(), s, run, cut, false), cancel);
+    blocker.rollback().await?;
+    delivery?;
+    assert!(cancelled.is_err());
+    assert_eq!(progress(c, run).await?, *before);
+    Ok(())
+}
+
+fn verify_page(
+    expected: &[PublishedRow],
+    seen: usize,
+    hashes: &mut Value,
+    after: &Progress,
+) -> Result<usize> {
+    let last = expected
+        .iter()
+        .position(|row| Some(&row.0) == after.1.as_ref() && Some(row.1) == after.2)
+        .unwrap()
+        + 1;
+    assert_eq!(last - seen, 64.min(expected.len() - seen));
+    for row in &expected[seen..last] {
+        let bytes = serde_json::to_vec(&json!([row.1, row.2, row.3, row.4]))?;
+        let mut digest = Sha256::new();
+        digest.update(hashes[&row.0].as_str().unwrap().as_bytes());
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+        hashes[&row.0] = json!(format!("{:x}", digest.finalize()));
+    }
+    assert_eq!(*hashes, after.3);
+    Ok(last)
+}
+
+async fn measured_step(
+    c: &Context,
+    s: &Scopes,
+    run: Uuid,
+    cut: &rss_mdm_inventory::AssetCut,
+    lose_ack: bool,
+) -> Result<usize> {
+    let (outcome, queries) =
+        crate::planning_t2_support::measured(advance(c.execution(), s, run, cut, false)).await;
+    if lose_ack {
+        assert!(outcome.is_err());
+    } else {
+        outcome?;
+    }
+    Ok(queries)
 }
 
 async fn exercise(c: &Context, s: &Scopes, count: usize, faults: bool) -> Result<usize> {
     let (old, run, expected) = stage_page(c, count).await?;
-    let start = Instant::now();
+    let clock = crate::clock::monotonic();
+    let start = clock.now();
     let mut pages = 0;
     let mut advances = 0;
     let mut page_times = Vec::new();
@@ -108,75 +188,28 @@ async fn exercise(c: &Context, s: &Scopes, count: usize, faults: bool) -> Result
         if before.0 == "published" {
             break;
         }
-        if before.0 == "project" && faults && pages == 0 {
-            assert!(
-                advance(c.execution(), s, run, &old.cut, true)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(progress(c, run).await?, before);
-            let changed:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 AND (matched OR pending OR entry_revision<>0)").bind(c.tenant.to_string()).bind(run).fetch_one(&c.operator).await?;
-            assert_eq!(changed, 0);
-            let mut blocker = c.operator.begin().await?;
-            let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 ORDER BY channel,device LIMIT 1 FOR UPDATE").bind(c.tenant.to_string()).bind(run).fetch_one(&mut *blocker).await?;
-            let cancel = async {
-                tokio::time::timeout(std::time::Duration::from_secs(4),async {
-                    loop {
-                        let cancelled:Option<bool>=sqlx::query_scalar("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND datname=current_database()").bind(pid).fetch_optional(&c.operator).await?;
-                        if cancelled==Some(true) {break;}
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                    Ok::<_,sqlx::Error>(())
-                }).await??;
-                Ok::<_, anyhow::Error>(())
-            };
-            let (cancelled, delivery) =
-                tokio::join!(advance(c.execution(), s, run, &old.cut, false), cancel);
-            blocker.rollback().await?;
-            delivery?;
-            assert!(cancelled.is_err());
-            assert_eq!(progress(c, run).await?, before);
+        let lose_ack = before.0 == "project" && faults && pages == 0;
+        if lose_ack {
+            verify_rollback_and_cancellation(c, s, run, &old.cut, &before).await?;
             s.runtime.inject_next_transaction_fault(
                 rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
             );
         }
-        let begin = Instant::now();
-        let (outcome, queries) =
-            crate::planning_t2_support::measured(advance(c.execution(), s, run, &old.cut, false))
-                .await;
-        if before.0 == "project" && faults && pages == 0 {
-            assert!(outcome.is_err());
-        } else {
-            outcome?;
-        }
+        let begin = clock.now();
+        let queries = measured_step(c, s, run, &old.cut, lose_ack).await?;
         advances += 1;
         total_sql += queries;
         anyhow::ensure!(advances <= count + 10, "publication stalled");
         if before.0 == "project" {
-            let elapsed = begin.elapsed();
+            let elapsed = clock.now().saturating_duration_since(begin);
             pages += 1;
             page_times.push(elapsed.as_micros());
             page_sql += queries;
             let after = progress(c, run).await?;
-            let last = expected
-                .iter()
-                .position(|row| Some(&row.0) == after.1.as_ref() && Some(row.1) == after.2)
-                .unwrap()
-                + 1;
-            assert_eq!(last - seen, 64.min(count - seen));
-            for row in &expected[seen..last] {
-                let bytes = serde_json::to_vec(&json!([row.1, row.2, row.3, row.4]))?;
-                let mut digest = Sha256::new();
-                digest.update(hashes[&row.0].as_str().unwrap().as_bytes());
-                digest.update((bytes.len() as u64).to_be_bytes());
-                digest.update(bytes);
-                hashes[&row.0] = json!(format!("{:x}", digest.finalize()));
-            }
-            assert_eq!(hashes, after.3);
-            seen = last;
+            seen = verify_page(&expected, seen, &mut hashes, &after)?;
         }
     }
-    let elapsed = start.elapsed();
+    let elapsed = clock.now().saturating_duration_since(start);
     let rows:Vec<PublishedRow>=sqlx::query_as("SELECT channel,device,matched,pending,target,entry_revision FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 ORDER BY channel,device").bind(c.tenant.to_string()).bind(run).fetch_all(&c.operator).await?;
     assert_eq!(rows, expected);
     assert_eq!(seen, count);

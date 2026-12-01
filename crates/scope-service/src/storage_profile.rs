@@ -45,7 +45,8 @@ macro_rules! define_storage {
                 projection_sources: concat!("SELECT k.ordinal,s.source,s.unknown,s.input
                     FROM unnest($3::text[], $4::uuid[]) WITH ORDINALITY k(channel,device,ordinal)
                     CROSS JOIN LATERAL (SELECT source,unknown,input FROM ", $scope_schema, "scope_source_members
-                        WHERE tenant_id=$1::uuid AND run=$2 AND input->'members' @> jsonb_build_array(
+                        WHERE tenant_id=$1::uuid AND run=$2 AND (object_kind=1 OR (object_kind=0 AND object_id=k.device))
+                        AND input->'members' @> jsonb_build_array(
                             jsonb_build_object('channel',k.channel,'device',k.device))
                         LIMIT $5) s ORDER BY k.ordinal LIMIT $5"),
                 projection_write: concat!("UPDATE ", $scope_schema, "scope_channel_results r SET
