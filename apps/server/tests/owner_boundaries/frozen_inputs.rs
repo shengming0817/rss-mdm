@@ -130,6 +130,7 @@ struct Window<'a> {
     rules: &'a [Frozen],
     from: AssetCut,
     device: Uuid,
+    fixture_start: i64,
 }
 impl Window<'_> {
     async fn check(
@@ -306,7 +307,23 @@ impl Window<'_> {
             writer = if count == 1000 { row.try_get(2)? } else { None };
             revision = if count == 1000 { row.try_get(3)? } else { None };
         }
-        assert_eq!(total, events);
+        // The page budget charges physical candidates, including a writer at
+        // the upper snapshot's exclusive xmax. Count this serial fixture's
+        // visible writes independently from the production range predicate.
+        let (visible, matching): (i64, i64) = sqlx::query_as(
+            "SELECT count(*),count(*) FILTER(WHERE 'custom.asset.ready'=ANY(fields))
+            FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND revision>$2
+            AND pg_visible_in_snapshot(writer_xid,($3::jsonb->>'snapshot')::pg_snapshot)
+            AND NOT pg_visible_in_snapshot(writer_xid,($4::jsonb->>'snapshot')::pg_snapshot)",
+        )
+        .bind(self.c.tenant.to_string())
+        .bind(self.fixture_start)
+        .bind(to)
+        .bind(self.from.to_json())
+        .fetch_one(&mut *db)
+        .await?;
+        assert_eq!((visible, matching), (events as i64, relevant as i64));
+        assert!(total >= events);
         assert_eq!(
             devices,
             if relevant > 0 {
@@ -317,7 +334,7 @@ impl Window<'_> {
         );
         eprintln!(
             "frozen_window {}",
-            json!({"sample":sample.name,"pages":pages,"events":total,"visible":events,"matching":relevant,"devices":devices.len()})
+            json!({"sample":sample.name,"pages":pages,"examined":total,"visible":visible,"matching":matching,"devices":devices.len()})
         );
         Ok(())
     }
@@ -365,6 +382,12 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
             rules: &rules,
             from: asset_inputs::cut(c).await?,
             device,
+            fixture_start: sqlx::query_scalar(
+                "SELECT max(revision) FROM mdm.asset_changes WHERE tenant_id=$1::uuid",
+            )
+            .bind(c.tenant.to_string())
+            .fetch_one(&c.operator)
+            .await?,
         };
         let mut demand = seed_transaction(c).await?;
         sqlx::query("UPDATE mdm_group.groups SET input_revision=input_revision+1,input_cut=$3 WHERE tenant_id=$1::uuid AND id=$2")

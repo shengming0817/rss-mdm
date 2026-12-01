@@ -79,10 +79,11 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
     device_event(&mut tx, tenant, restored_device).await?;
     tx.commit().await?;
     let current = rss_mdm_inventory_postgres::capture_asset_cut(&pool, tenant).await?;
-    let mut tx = pool.begin().await?;
+    let reader = inputs.pool("recovery", "mdm_inventory_runtime").await?;
+    let mut check = reader.begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
         .bind(tenant.to_string())
-        .execute(&mut *tx)
+        .execute(&mut *check)
         .await?;
     for (lower, upper, expected) in [
         (None, &frozen, true),
@@ -97,13 +98,20 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
         .bind(tenant.to_string())
         .bind(lower.map(|c| c.to_json()))
         .bind(upper.to_json())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *check)
         .await?;
         assert_eq!(
             changed, expected,
             "first publication and restored identity window"
         );
     }
+    check.rollback().await?;
+    reader.close().await;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+        .bind(tenant.to_string())
+        .execute(&mut *tx)
+        .await?;
     let counts:(i64,i64)=sqlx::query_as("WITH old AS MATERIALIZED(SELECT * FROM mdm.asset_cut_context($2)),new AS MATERIALIZED(SELECT * FROM mdm.asset_cut_context($3)) SELECT count(*) FILTER(WHERE mdm.asset_visible($2,e.revision)),count(*) FILTER(WHERE coalesce((SELECT CASE WHEN e.source_epoch=epoch THEN pg_visible_in_snapshot(e.writer_xid,visibility) ELSE e.source_epoch=ANY(ancestors) END FROM new),false) AND NOT coalesce((SELECT CASE WHEN e.source_epoch=epoch THEN pg_visible_in_snapshot(e.writer_xid,visibility) ELSE e.source_epoch=ANY(ancestors) END FROM old),false)) FROM mdm.asset_changes e WHERE e.tenant_id=$1::uuid").bind(tenant.to_string()).bind(frozen.to_json()).bind(current.to_json()).fetch_one(&mut *tx).await?;
     assert_eq!(
         counts,

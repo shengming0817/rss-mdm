@@ -102,7 +102,7 @@ impl Lookup<'_> {
                 .bind(version).bind(self.covered).bind(self.authority).bind(self.base).bind(automatic)
                 .fetch_one(&mut *tx).await?;
             sample.query(&mut tx, "reuse", REUSE, args.clone()).await?;
-            // Separate diagnostic replay. Local counters include both the sources and manual-selection conversions.
+            // Separate diagnostic replay. Count each eligible request body decoded by the replay.
             sqlx::raw_sql("CREATE FUNCTION pg_temp.frozen_decode(value bytea, enc name) RETURNS text
               LANGUAGE plpgsql STABLE STRICT COST 1 AS $$ BEGIN
                 PERFORM set_config('trial.calls',(current_setting('trial.calls')::bigint+1)::text,true),
@@ -123,7 +123,7 @@ impl Lookup<'_> {
             assert_eq!(probe, got);
             let (calls,bytes):(i64,i64)=sqlx::query_as("SELECT current_setting('trial.calls')::bigint,current_setting('trial.bytes')::bigint").fetch_one(&mut *tx).await?;
             assert!(
-                calls <= 2 * candidates,
+                calls <= candidates,
                 "decoded beyond eligible runs in {}",
                 sample.name
             );
