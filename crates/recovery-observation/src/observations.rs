@@ -18,7 +18,12 @@ enum Key {
     Scan(Scope),
     Attempt(Target),
     RelayRound(String),
-    IsolatedSource(Scope, i64, rss_transactional_messaging::message::MessageId),
+    IsolatedSource(
+        Scope,
+        ExecutionBinding,
+        rss_transactional_messaging::message::MessagingDomain,
+        rss_transactional_messaging::message::MessageId,
+    ),
     Relay(Scope, i64, Option<OutboxMessage>),
     Inputs(Scope),
 }
@@ -236,14 +241,38 @@ impl<R> Observations<R> {
         &mut self,
         scope: Scope,
         binding: ExecutionBinding,
+        domain: &rss_transactional_messaging::message::MessagingDomain,
         id: rss_transactional_messaging::message::MessageId,
+        started: u128,
+        original: Option<&OutboxMessage>,
     ) {
-        self.record(
-            Key::IsolatedSource(scope, binding.epoch().get(), id),
-            Err(ErrorKind::Permanent),
-            None,
-            None,
-        );
+        // Isolation confirms the source disposition. Keep the original attempt and its certainty.
+        // Before ingress the provider can identify only the immutable source within its binding.
+        let watermark = self.relay_mark();
+        let mut matched = false;
+        for (key, failure) in &mut self.failures {
+            if let Key::Relay(owner, _, Some(message)) = key
+                && owner == &scope
+                && message.binding == binding
+                && &message.domain == domain
+                && message.id == id
+                && original.is_none_or(|known| known == message)
+                && failure.sequence <= started
+            {
+                failure.sequence = watermark;
+                failure.terminal = true;
+                failure.kind = ErrorKind::Permanent;
+                matched = true;
+            }
+        }
+        if !matched {
+            self.record(
+                Key::IsolatedSource(scope, binding, domain.clone(), id),
+                Err(ErrorKind::Permanent),
+                None,
+                None,
+            );
+        }
     }
     pub(crate) fn source_attempt(
         &mut self,
@@ -572,6 +601,84 @@ impl<R> Observations<R> {
 mod tests {
     use super::*;
     use rss_transactional_messaging::message::{MessageFingerprint, MessageId, MessagingDomain};
+
+    #[test]
+    fn projection_isolation_preserves_original_certainty_and_matches_its_source() {
+        use rss_transactional_messaging::{
+            fence::{Epoch, StorageIdentity},
+            transaction::{LocalTxAttempt as Attempt, RejectKind, TerminalDisposition},
+        };
+        let tenant =
+            rss_request_context::TenantId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let scope = Scope::new(tenant, "jobs").unwrap();
+        let binding = ExecutionBinding::new(
+            StorageIdentity::new([1; 16], [2; 16]).unwrap(),
+            tenant,
+            Epoch::new(1).unwrap(),
+        );
+        let message = OutboxMessage {
+            binding,
+            partition: None,
+            domain: MessagingDomain::parse("dispatch").unwrap(),
+            id: MessageId::parse("original").unwrap(),
+            fingerprint: MessageFingerprint::from_bytes([1; 32]),
+        };
+        let attempt = |business| crate::ProjectionAttempt {
+            business,
+            recovery: (),
+            cleanup: None,
+        };
+        let mut state = Observations::default();
+        let mark = state.relay_mark();
+        state.projection(
+            scope.clone(),
+            message.clone(),
+            mark,
+            attempt(Attempt::committed(TerminalDisposition::Rejected(
+                RejectKind::Permanent,
+            ))),
+        );
+        assert_eq!(state.snapshot().relay.unwrap().failure, None);
+
+        let mark = state.relay_mark();
+        state.projection(
+            scope.clone(),
+            message.clone(),
+            mark,
+            attempt(Attempt::commit_unknown(None)),
+        );
+        let stale = state.next_relay_check("jobs").unwrap().sequence;
+        let other = OutboxMessage {
+            fingerprint: MessageFingerprint::from_bytes([3; 32]),
+            ..message.clone()
+        };
+        let mark = state.relay_mark();
+        state.isolated_source(
+            scope.clone(),
+            binding,
+            &message.domain,
+            message.id.clone(),
+            mark,
+            Some(&other),
+        );
+        assert_eq!(state.next_relay_check("jobs").unwrap().sequence, stale);
+        state.isolated_source(
+            scope.clone(),
+            binding,
+            &message.domain,
+            message.id.clone(),
+            mark,
+            None,
+        );
+        state.confirm_publication(scope.clone(), 1, message.clone(), stale);
+        assert!(state.next_relay_check("jobs").is_none());
+        let failure = &state.failures[&Key::Relay(scope, 1, Some(message))];
+        assert_eq!(failure.kind, ErrorKind::Permanent);
+        assert!(
+            matches!(failure.relay.as_deref(), Some(RelayEvidence::Projection(p))
+            if crate::attempt_kind(p.business.as_ref(), |_| ErrorKind::Transient) == Some(ErrorKind::CommitUnknown))
+        );
+    }
 
     #[test]
     fn publication_readback_rotates_and_cannot_clear_a_concurrent_failure() {

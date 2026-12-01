@@ -715,6 +715,20 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
     assert_eq!(count(&c).await?, 1);
     let invocation: Value = sqlx::query_scalar("SELECT invocation FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(accepted.run_id).fetch_one(&c.operator).await?;
     assert_eq!(invocation["pending_scope"], json!(scope));
+    assert_eq!(
+        a.software
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?,
+        1
+    );
+    command::check_projection_receipt(
+        &c,
+        &format!("action.{}", accepted.run_id),
+        "mdm.software-deployment.dispatch",
+        true,
+    )
+    .await?;
     for ready in [false, true] {
         if ready {
             sqlx::query(

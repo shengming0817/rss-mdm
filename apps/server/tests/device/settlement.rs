@@ -96,23 +96,42 @@ async fn check_projection(c: &Context, fixture: &Fixture, id: Uuid) -> Result<()
             WHERE o.tenant_id=$1::uuid AND o.id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?)
     };
     let before = c.audit_count("mdm.business", &id.to_string()).await?;
+    let standby = Fixture::open(c).await?;
     command::check_uncommitted_with(
         c,
         &format!("command:{id}:dispatch"),
-        |fault| Ok(service.inject_projection_fault(fault)?),
-        async |_| {
-            assert_eq!(service.project_batch(c.execution(), vec![()]).await?, 0);
+        |fault| {
+            let executor = if matches!(fault, PgTransactionFault::CommitPending) {
+                &standby.service
+            } else {
+                service
+            };
+            Ok(executor.inject_projection_fault(fault)?)
+        },
+        async |expected| {
+            let (executor, kind) =
+                if expected == rss_mdm_audit_integration::WriteOutcome::RollbackFailed {
+                    (service, rss_reconcile::ErrorKind::RollbackFailed)
+                } else {
+                    (&standby.service, rss_reconcile::ErrorKind::CommitUnknown)
+                };
+            assert_eq!(executor.project_batch(c.execution(), vec![()]).await?, 0);
+            assert_eq!(
+                executor.health().relay,
+                Some(rss_mdm_recovery_observation::Phase::Failed(kind))
+            );
             assert_eq!(state().await?, ("queued".into(), false));
             assert_eq!(
                 c.audit_count("mdm.business", &id.to_string()).await?,
                 before
             );
             command::check_projection_receipt(c, &source, group, false).await?;
-            assert_eq!(service.project_batch(c.execution(), vec![()]).await?, 0);
+            assert_eq!(executor.project_batch(c.execution(), vec![()]).await?, 0);
             command::expire_projection_leases(c, &source, group).await
         },
     )
     .await?;
+    standby.close().await?;
     let fresh = Fixture::open(c).await?;
     fresh
         .service

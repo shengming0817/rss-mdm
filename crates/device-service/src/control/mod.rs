@@ -64,11 +64,9 @@ pub struct Service {
     pub(crate) storage: rss_transactional_messaging::fence::StorageIdentity,
     pub(crate) worker_budget: Arc<rss_mdm_work_page::capacity::Capacity>,
     pub(crate) recovery_batch: rss_device_command::BatchLimit,
-    projection: rss_mdm_work_page::projection::Projection<
-        rss_mdm_work_page::projection::dispatch::Effect<transactions::Transactions>,
-    >,
+    projection: rss_mdm_command_projection::Projection<transactions::Transactions>,
     pub(crate) reconcile: rss_mdm_work_page::scheduler::Scheduler,
-    pub(crate) readiness: rss_mdm_work_page::projection::Health,
+    pub(crate) readiness: rss_mdm_command_projection::Health,
 
     pub(crate) transactions: Arc<transactions::Transactions>,
 }
@@ -127,12 +125,13 @@ impl Service {
             reconcile_messaging: dependencies.reconcile_messaging,
             instance: dependencies.instance,
         });
-        let projection = rss_mdm_work_page::projection::Projection::new(
+        let projection = rss_mdm_command_projection::Projection::new(
             transactions.runtime.clone(),
             transactions.protection.clone(),
             messaging_domain(),
             projection::GROUP,
-            rss_mdm_work_page::projection::dispatch::Effect::new(transactions.clone(), storage),
+            transactions.clone(),
+            storage,
         )
         .await?;
         Ok(Self {

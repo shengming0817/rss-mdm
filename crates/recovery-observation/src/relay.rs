@@ -24,7 +24,11 @@ impl<R> ProjectionAttempt<R> {
     pub(crate) fn rejected(&self) -> bool {
         matches!(
             self.business.as_ref().into_result(),
-            Ok(rss_transactional_messaging::transaction::TerminalDisposition::Rejected(_))
+            Ok(
+                rss_transactional_messaging::transaction::TerminalDisposition::Rejected(
+                    rss_transactional_messaging::transaction::RejectKind::Invariant
+                )
+            )
         )
     }
     pub(crate) fn observe(&self, message: &OutboxMessage) -> Result<(), rss_reconcile::ErrorKind> {
@@ -37,13 +41,13 @@ impl<R> ProjectionAttempt<R> {
         })
         .or_else(|| self.rejected().then_some(K::Permanent));
         if let Some(cause) = business {
-            tracing::error!(target: "rss_mdm_app::storage_diagnostic", phase="projection", tenant=%message.binding.tenant(),
+            tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", owner=message.domain.as_str(), phase="projection", tenant=%message.binding.tenant(),
                 epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(),
                 fingerprint=%fingerprint(message), partition=?partition(message), status=status(self.business.as_ref()),
                 ?cause, "command projection requires observation");
         }
         let cleanup = self.cleanup.as_ref().and_then(|failure| {
-            tracing::error!(target: "rss_mdm_app::storage_diagnostic", phase="projection_cleanup", tenant=%message.binding.tenant(),
+            tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", owner=message.domain.as_str(), phase="projection_cleanup", tenant=%message.binding.tenant(),
                 epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message),
                 status=status(failure.as_attempt()), cause=?failure.error().kind(), "command projection cleanup failed");
             attempt_kind(failure.as_attempt(), |e| outbox_kind(e.kind()))
@@ -120,8 +124,16 @@ impl<'a, R> RelayCheck<'a, R> {
             .confirm_dead_letter(self.scope, self.epoch, self.message, self.sequence);
     }
 
+    /// The original business request was durably refused as expected (for example after cancellation).
+    pub fn business_finished(self) {
+        self.confirm_healthy();
+    }
     /// Call only after reading a business acceptance and publication evidence for this exact message.
     pub fn published(self) {
+        self.confirm_healthy();
+    }
+
+    fn confirm_healthy(self) {
         self.state
             .lock()
             .expect("relay observations")

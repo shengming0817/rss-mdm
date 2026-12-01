@@ -175,13 +175,16 @@ impl<R> Readiness<R> {
     pub fn isolated_source(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
+        domain: &rss_transactional_messaging::message::MessagingDomain,
         id: rss_transactional_messaging::message::MessageId,
+        started: u128,
+        original: Option<&rss_transactional_messaging::outbox::OutboxMessage>,
     ) {
         let scope = Scope::new(binding.tenant(), &self.domain).expect("owner domain");
         self.rounds
             .lock()
             .expect("relay observations")
-            .isolated_source(scope, binding, id);
+            .isolated_source(scope, binding, domain, id, started, original);
     }
     pub fn source_failure(
         &self,

@@ -94,11 +94,9 @@ pub struct SoftwareService {
     pub(crate) worker_budget: Arc<rss_mdm_work_page::capacity::Capacity>,
     pub(crate) recovery_batch: rss_device_command::BatchLimit,
     pub(crate) sessions: Arc<authorization::session::SessionAuthority>,
-    projection: rss_mdm_work_page::projection::Projection<
-        rss_mdm_work_page::projection::dispatch::Effect<transactions::Transactions>,
-    >,
+    projection: rss_mdm_command_projection::Projection<transactions::Transactions>,
     pub(crate) reconcile: rss_mdm_work_page::scheduler::Scheduler,
-    pub(crate) readiness: rss_mdm_work_page::projection::Health,
+    pub(crate) readiness: rss_mdm_command_projection::Health,
     pub(crate) transactions: Arc<Transactions>,
 }
 impl SoftwareService {
@@ -115,12 +113,13 @@ impl SoftwareService {
         worker_budget: Arc<rss_mdm_work_page::capacity::Capacity>,
         recovery_batch: rss_device_command::BatchLimit,
     ) -> std::result::Result<Self, PgError> {
-        let projection = rss_mdm_work_page::projection::Projection::new(
+        let projection = rss_mdm_command_projection::Projection::new(
             transactions.runtime.clone(),
             transactions.protection.clone(),
             messaging_domain(),
             projection::GROUP,
-            rss_mdm_work_page::projection::dispatch::Effect::new(transactions.clone(), storage),
+            transactions.clone(),
+            storage,
         )
         .await?;
         let readiness = rss_mdm_recovery_observation::Readiness::new(DOMAIN, true, true);

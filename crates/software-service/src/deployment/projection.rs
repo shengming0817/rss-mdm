@@ -4,8 +4,8 @@ use rss_mdm_audit_integration::{
     activity::{ActivityDelivery, ActivityPhase},
     operation::OperationOwner,
 };
-use rss_mdm_work_page::projection::{
-    self,
+use rss_mdm_command_projection::{
+    self as projection,
     dispatch::{Decision, Envelope, Owner, command_matches, invariant},
     gate::{Dispatch, Gate},
 };
@@ -16,8 +16,10 @@ use rss_transactional_messaging::{
 };
 
 pub(super) const GROUP: &str = "mdm.software-deployment.dispatch";
-const NATIVE: Gate = rss_mdm_work_page::command_gate!(native "mdm_software_deployment.operations");
-const ACTION: Gate = rss_mdm_work_page::command_gate!(action "mdm_software_deployment.action_runs");
+const NATIVE: Gate =
+    rss_mdm_command_projection::command_gate!("mdm_software_deployment.operations");
+const ACTION: Gate =
+    rss_mdm_command_projection::command_gate!("mdm_software_deployment.action_runs");
 
 fn storage_error(error: Fault) -> PgError {
     match error {
@@ -41,6 +43,16 @@ impl Owner for transactions::Transactions {
         &self.audit_store
     }
 
+    async fn try_lock_device(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        device: Uuid,
+    ) -> std::result::Result<bool, PgError> {
+        let device = rss_mdm_agent_wire::DeviceId::try_from(device).map_err(|_| invariant())?;
+        actions::run_recovery::try_lock_device(tx, &device)
+            .await
+            .map_err(storage_error)
+    }
     async fn native_scope(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -121,10 +133,17 @@ impl Owner for transactions::Transactions {
                 let plan = actions::storage::load_source(self, tx, run.source)
                     .await
                     .map_err(storage_error)?;
-                if !plan
-                    .authorized_run_in(self, tx, &run, now)
-                    .await
-                    .map_err(storage_error)?
+                // Publishing the accepted self-service intent makes it visible to the Offer
+                // path, which owns advancement of pending scope and rollout and rechecks eligibility.
+                let waiting = run
+                    .invocation
+                    .as_ref()
+                    .is_some_and(|i| i.pending_scope.is_some() && i.matches_plan(&plan));
+                if !waiting
+                    && !plan
+                        .authorized_run_in(self, tx, &run, now)
+                        .await
+                        .map_err(storage_error)?
                 {
                     return Err(MessagingError::new(
                         MessagingErrorKind::Transient,
@@ -150,16 +169,8 @@ impl SoftwareService {
         self.projection.batch(&self.readiness, binding, slots).await
     }
     pub async fn verify_relay(&self) {
-        if let Some(probe) = self.readiness.relay_check()
-            && let Some(dispatch) = Dispatch::parse(&probe.message.id)
-        {
-            self.projection
-                .verify(
-                    probe,
-                    transactions::Transactions::table(dispatch).0.receipt,
-                    dispatch.id(),
-                )
-                .await;
+        if let Some(probe) = self.readiness.relay_check() {
+            self.projection.verify(probe).await;
         }
     }
     #[cfg(feature = "integration")]

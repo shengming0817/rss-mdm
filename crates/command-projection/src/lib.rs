@@ -17,8 +17,8 @@ use rss_transactional_messaging::{
     },
 };
 use rss_transactional_messaging_postgres::{
-    PgConsumerEffect, PgError, PgLocalProjection, PgProjectionOutcome, PgProjectionRecovery,
-    PgRecoveryCapture, PgRuntime,
+    PgError, PgLocalProjection, PgProjectionOutcome, PgProjectionRecovery, PgRecoveryCapture,
+    PgRuntime,
 };
 use std::{
     collections::HashMap,
@@ -66,17 +66,20 @@ impl IngressValidator<Vec<u8>> for Ingress {
     }
 }
 
-pub struct Projection<H> {
-    engine: PgLocalProjection<H, Protector>,
+pub struct Projection<T> {
+    engine: PgLocalProjection<dispatch::Effect<T>, Protector>,
+    owner: Arc<T>,
+    domain: MessagingDomain,
     runtime: Arc<PgRuntime>,
 }
-impl<H: PgConsumerEffect<Vec<u8>>> Projection<H> {
+impl<T: dispatch::Owner> Projection<T> {
     pub async fn new(
         runtime: Arc<PgRuntime>,
         key: Arc<Protector>,
         domain: MessagingDomain,
         group: &'static str,
-        effect: H,
+        owner: Arc<T>,
+        storage: rss_transactional_messaging::fence::StorageIdentity,
     ) -> Result<Self, PgError> {
         let capture = PgRecoveryCapture::new(runtime.clone(), key, deadline()).await?;
         let budget = DeliveryBudget::new(
@@ -89,12 +92,17 @@ impl<H: PgConsumerEffect<Vec<u8>>> Projection<H> {
         let engine = PgLocalProjection::new(
             capture,
             ConsumerGroup::parse(group).expect("fixed consumer group"),
-            domain,
-            effect,
+            domain.clone(),
+            dispatch::Effect::new(owner.clone(), storage),
             budget,
             LeaseRenewalPolicy::from_ttl(TTL).expect("fixed lease"),
         )?;
-        Ok(Self { engine, runtime })
+        Ok(Self {
+            engine,
+            domain,
+            runtime,
+            owner,
+        })
     }
 
     #[cfg(feature = "integration")]
@@ -136,17 +144,19 @@ impl<H: PgConsumerEffect<Vec<u8>>> Projection<H> {
                 failure
             })?;
         health.relay_claim(binding, started, Ok(()));
-        slots.truncate(batch.size_hint().1.expect("bounded projection"));
+        if let Some(upper) = batch.size_hint().1 {
+            slots.truncate(upper);
+        }
         let mut progressed = 0;
         while let Some(item) = batch.next().await {
-            drop(slots.pop());
+            drop(slots.pop().expect("claimed head has an execution slot"));
             let id = item.message_id().clone();
             let original = ingress
                 .originals
                 .lock()
                 .expect("batch originals")
                 .remove(&id);
-            match item.into_outcome() {
+            let cause = match item.into_outcome() {
                 Ok(PgProjectionOutcome::Attempt(attempt)) => {
                     let original = original.expect("a consumer attempt follows verified ingress");
                     let (outcome, recovery, cleanup) = attempt.into_parts();
@@ -165,34 +175,34 @@ impl<H: PgConsumerEffect<Vec<u8>>> Projection<H> {
                     };
                     progressed += usize::from(attempt.committed());
                     health.projection(original, started, attempt);
+                    continue;
                 }
-                Ok(PgProjectionOutcome::InProgress) => {}
-                Ok(
-                    PgProjectionOutcome::Rejected(_)
-                    | PgProjectionOutcome::DeliveryExpired
-                    | PgProjectionOutcome::SourceCorrupt,
-                ) => {
-                    tracing::error!(tenant=%binding.tenant(), epoch=binding.epoch().get(), message_id=id.as_str(),
-                        "command source isolated before applying a business effect");
-                    health.isolated_source(binding, id);
-                    progressed += 1;
-                }
+                Ok(PgProjectionOutcome::InProgress) => continue,
+                Ok(PgProjectionOutcome::Rejected(_)) => "ingress_rejected",
+                Ok(PgProjectionOutcome::DeliveryExpired) => "delivery_expired",
+                Ok(PgProjectionOutcome::SourceCorrupt) => "source_corrupt",
                 Err(error) => {
-                    tracing::error!(tenant=%binding.tenant(), message_id=id.as_str(), cause=?error.kind(), "command projection item failed");
+                    tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", owner=self.domain.as_str(), phase="projection_source", tenant=%binding.tenant(), epoch=binding.epoch().get(), message_id=id.as_str(), cause=?error.kind(), "command projection item failed");
                     let (failure, recovery) = batch_failure(error, original);
                     health.source_failure(binding, started, failure, recovery);
+                    continue;
                 }
-            }
+            };
+            tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", owner=self.domain.as_str(), phase="projection_source", tenant=%binding.tenant(), epoch=binding.epoch().get(), message_id=id.as_str(), cause,
+                "command source isolated before applying a business effect");
+            health.isolated_source(binding, &self.domain, id, started, original.as_ref());
+            progressed += 1;
         }
         Ok(progressed)
     }
 
-    pub async fn verify(
-        &self,
-        probe: RelayCheck<'_, Recovery>,
-        receipt: &'static str,
-        id: uuid::Uuid,
-    ) {
+    pub async fn verify(&self, probe: RelayCheck<'_, Recovery>) {
+        // Advisory reads run before discovery. Bound the whole readback, including fallback.
+        let _elapsed =
+            tokio::time::timeout(Duration::from_secs(1), self.verify_original(probe)).await;
+    }
+
+    async fn verify_original(&self, probe: RelayCheck<'_, Recovery>) {
         let exact = probe
             .followup
             .as_deref()
@@ -229,37 +239,74 @@ impl<H: PgConsumerEffect<Vec<u8>>> Projection<H> {
             Err(_) => None,
         };
         match disposition {
+            Some(TerminalDisposition::Rejected(
+                rss_transactional_messaging::transaction::RejectKind::Permanent,
+            )) => probe.business_finished(),
             Some(TerminalDisposition::Rejected(_)) => probe.dead_lettered(),
             Some(TerminalDisposition::Succeeded) => {
-                let binding = probe.binding();
-                let fingerprint = probe.message.fingerprint;
+                let Some(dispatch) = gate::Dispatch::parse(&probe.message.id) else {
+                    return;
+                };
                 let accepted = self
                     .runtime
-                    .local_tx(binding, deadline(), move |tx| {
-                        Box::pin(async move {
-                            tx.with_connection(move |c| {
-                                Box::pin(async move {
-                                    sqlx::query_scalar::<_, bool>(receipt)
-                                        .bind(binding.tenant().to_string())
-                                        .bind(id)
-                                        .bind(fingerprint.as_bytes().as_slice())
-                                        .bind(binding.epoch().get())
-                                        .fetch_optional(c)
-                                        .await
-                                })
-                            })
-                            .await
-                        })
-                    })
+                    .local_tx_with_context(
+                        probe.binding(),
+                        deadline(),
+                        (self.owner.as_ref(), &probe.message),
+                        |(owner, message), tx| {
+                            Box::pin(publication_receipt(*owner, tx, dispatch, message))
+                        },
+                    )
                     .await
                     .into_result();
-                if matches!(accepted, Ok(Some(true))) {
+                if matches!(accepted, Ok(true)) {
                     probe.published();
                 }
             }
             None => {}
         }
     }
+}
+
+async fn publication_receipt<T: dispatch::Owner>(
+    owner: &T,
+    tx: &mut rss_transactional_messaging_postgres::PgTransaction<'_>,
+    dispatch: gate::Dispatch,
+    message: &OutboxMessage,
+) -> Result<bool, PgError> {
+    use rss_device_command::Store;
+
+    let receipt = T::table(dispatch).0.receipt;
+    let binding = message.binding;
+    let fingerprint = message.fingerprint;
+    let id = dispatch.id();
+    let gate = tx
+        .with_connection(move |c| {
+            Box::pin(async move {
+                sqlx::query_scalar::<_, bool>(receipt)
+                    .bind(binding.tenant().to_string())
+                    .bind(id)
+                    .bind(fingerprint.as_bytes().as_slice())
+                    .bind(binding.epoch().get())
+                    .fetch_optional(c)
+                    .await
+            })
+        })
+        .await?;
+    if gate != Some(true) {
+        return Ok(false);
+    }
+    let gate::Dispatch::Native(id) = dispatch else {
+        return Ok(true);
+    };
+    let scope = owner.native_scope(tx, id).await?;
+    let id =
+        rss_device_command::CommandId::parse(&id.to_string()).map_err(|_| dispatch::invariant())?;
+    Ok(owner.store().load(tx, scope, &id).await?.is_some_and(|cmd| {
+        cmd.record().dispatched_at.is_some() &&
+        matches!(&cmd.record().delivery, rss_device_command::Delivery::Outbox(d)
+            if d.domain == message.domain && d.message_id == message.id && d.fingerprint == fingerprint)
+    }))
 }
 
 fn batch_failure(

@@ -28,6 +28,11 @@ pub trait Owner: Send + Sync {
     fn table(dispatch: Dispatch) -> (&'static Gate, OperationOwner);
     fn store(&self) -> &PgStore;
     fn audit(&self) -> &AuditStore;
+    fn try_lock_device(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        device: Uuid,
+    ) -> impl Future<Output = Result<bool, PgError>> + Send;
     fn native_scope(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -41,12 +46,12 @@ pub trait Owner: Send + Sync {
     ) -> impl Future<Output = Result<Decision, PgError>> + Send;
 }
 
-pub struct Effect<T> {
+pub(crate) struct Effect<T> {
     owner: Arc<T>,
     storage: StorageIdentity,
 }
 impl<T> Effect<T> {
-    pub fn new(owner: Arc<T>, storage: StorageIdentity) -> Self {
+    pub(crate) fn new(owner: Arc<T>, storage: StorageIdentity) -> Self {
         Self { owner, storage }
     }
 }
@@ -66,6 +71,26 @@ pub fn invariant() -> PgError {
 }
 
 impl<T: Owner> Effect<T> {
+    async fn source(
+        &self,
+        gate: &Gate,
+        tx: &mut PgTransaction<'_>,
+        id: Uuid,
+        message: &Envelope,
+    ) -> Result<Source, PgError> {
+        let device = gate.device(tx, id).await?;
+        // Ledger may already be held. Yield a contended endpoint before taking the owner row.
+        if !self.owner.try_lock_device(tx, device).await? {
+            return Err(rss_transactional_messaging::error::MessagingError::new(
+                rss_transactional_messaging::error::MessagingErrorKind::Transient,
+                std::io::Error::other("device is busy"),
+            )
+            .into());
+        }
+        gate.source(tx, id, MessageFingerprint::of(message), device)
+            .await
+    }
+
     async fn accept(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -96,25 +121,35 @@ impl<T: Owner> Effect<T> {
                 "action"
             }
         };
-        self.owner.audit().prepare_in(tx, &audit, &[]).await?;
-        match gate.source(tx, id, MessageFingerprint::of(message)).await? {
-            Source::Accepted => return Err(invariant()),
-            Source::FingerprintMismatch => {
-                return Ok(TerminalDisposition::Rejected(RejectKind::Invariant));
+        let accepted = async {
+            self.owner.audit().prepare_in(tx, &audit, &[]).await?;
+            match self.source(gate, tx, id, message).await? {
+                Source::Accepted => return Err(invariant()),
+                Source::FingerprintMismatch => {
+                    return Ok(TerminalDisposition::Rejected(RejectKind::Invariant));
+                }
+                Source::Pending => {}
             }
-            Source::Pending => {}
+            let activity = match self.owner.inspect(tx, dispatch, message).await? {
+                Decision::Accept(activity) => activity,
+                Decision::Reject(reason) => return Ok(TerminalDisposition::Rejected(reason)),
+            };
+            gate.accept(tx, id).await?;
+            let key = format!("{prefix}:{id}:dispatch");
+            let fact = Fact::business(&audit, operation, &key, 200, "success", None)
+                .and_then(|f| f.with_activity(&activity))
+                .map_err(|_| invariant())?;
+            self.owner.audit().append_in(tx, &fact).await?;
+            Ok(TerminalDisposition::Succeeded)
         }
-        let activity = match self.owner.inspect(tx, dispatch, message).await? {
-            Decision::Accept(activity) => activity,
-            Decision::Reject(reason) => return Ok(TerminalDisposition::Rejected(reason)),
-        };
-        gate.accept(tx, id).await?;
-        let key = format!("{prefix}:{id}:dispatch");
-        let fact = Fact::business(&audit, operation, &key, 200, "success", None)
-            .and_then(|f| f.with_activity(&activity))
-            .map_err(|_| invariant())?;
-        self.owner.audit().append_in(tx, &fact).await?;
-        Ok(TerminalDisposition::Succeeded)
+        .await;
+        audit.finalize(
+            accepted
+                .as_ref()
+                .err()
+                .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
+        );
+        accepted
     }
 }
 impl<T: Owner> PgConsumerEffect<Vec<u8>> for Effect<T> {
@@ -137,8 +172,7 @@ impl<T: Owner> PgConsumerEffect<Vec<u8>> for Effect<T> {
         let dispatch = Dispatch::parse(message.id()).ok_or_else(invariant)?;
         let (gate, _) = T::table(dispatch);
         if !matches!(
-            gate.source(tx, dispatch.id(), MessageFingerprint::of(message))
-                .await?,
+            self.source(gate, tx, dispatch.id(), message).await?,
             Source::Accepted
         ) {
             return Err(invariant());

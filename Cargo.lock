@@ -3785,6 +3785,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rss-mdm-command-projection"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "rss-device-command",
+ "rss-device-command-postgres",
+ "rss-mdm-audit-integration",
+ "rss-mdm-native-protection",
+ "rss-mdm-recovery-observation",
+ "rss-transactional-messaging",
+ "rss-transactional-messaging-postgres",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rss-mdm-compliance"
 version = "0.1.0"
 dependencies = [
@@ -4111,6 +4129,7 @@ dependencies = [
  "rss-mdm-apple-mdm",
  "rss-mdm-audit-integration",
  "rss-mdm-authorization-service",
+ "rss-mdm-command-projection",
  "rss-mdm-device-access",
  "rss-mdm-install-support",
  "rss-mdm-inventory",
@@ -5058,6 +5077,7 @@ dependencies = [
  "rss-mdm-authorization-service",
  "rss-mdm-brew-source",
  "rss-mdm-certificate",
+ "rss-mdm-command-projection",
  "rss-mdm-install-support",
  "rss-mdm-inventory",
  "rss-mdm-inventory-postgres",
@@ -5364,10 +5384,6 @@ name = "rss-mdm-work-page"
 version = "0.1.0"
 dependencies = [
  "futures",
- "rss-device-command",
- "rss-device-command-postgres",
- "rss-mdm-audit-integration",
- "rss-mdm-native-protection",
  "rss-mdm-recovery-observation",
  "rss-reconcile",
  "rss-reconcile-postgres",
@@ -5378,7 +5394,6 @@ dependencies = [
  "sqlx",
  "tokio",
  "tokio-util",
- "tracing",
  "uuid",
 ]
 

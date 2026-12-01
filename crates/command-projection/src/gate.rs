@@ -36,6 +36,7 @@ impl Dispatch {
 }
 
 pub struct Gate {
+    pub coordinate: &'static str,
     pub lock: &'static str,
     pub update: &'static str,
     pub receipt: &'static str,
@@ -43,14 +44,12 @@ pub struct Gate {
 /// The owner selects a first-install table. Only bound values come from messages.
 #[macro_export]
 macro_rules! command_gate {
-    (native $table:literal) => { $crate::command_gate!($table,
-        " AND EXISTS (SELECT FROM rss_device_command.commands c JOIN mdm_access.command_authorities a ON a.tenant_id=c.tenant_id AND a.command_device=c.device_id JOIN rss_transactional_messaging.outbox o ON (o.tenant_id,o.message_id,o.domain)=(c.tenant_id,c.outbox_message_id,c.outbox_domain) WHERE (c.tenant_id,c.command_id)=(g.tenant_id,g.id::text) AND a.device=g.device AND c.outbox_message_id='dispatch.'||g.id::text AND c.outbox_fingerprint=g.dispatch_fingerprint AND c.dispatched_at IS NOT NULL)") };
-    (action $table:literal) => { $crate::command_gate!($table, "") };
-    ($table:literal, $extra:literal) => { $crate::projection::gate::Gate {
-        lock: concat!("SELECT dispatch_fingerprint,expected_epoch,gateway_accepted FROM ", $table,
+    ($table:literal) => { $crate::gate::Gate {
+        coordinate: concat!("SELECT device FROM ", $table, " WHERE tenant_id=$1::uuid AND id=$2"),
+        lock: concat!("SELECT dispatch_fingerprint,expected_epoch,gateway_accepted,device FROM ", $table,
             " WHERE tenant_id=$1::uuid AND id=$2 FOR UPDATE"),
         update: concat!("UPDATE ", $table, " SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2 AND NOT gateway_accepted"),
-        receipt: concat!("SELECT g.gateway_accepted FROM ", $table, " g WHERE g.tenant_id=$1::uuid AND g.id=$2 AND g.dispatch_fingerprint=$3 AND g.expected_epoch=$4", $extra),
+        receipt: concat!("SELECT gateway_accepted FROM ", $table, " WHERE tenant_id=$1::uuid AND id=$2 AND dispatch_fingerprint=$3 AND expected_epoch=$4"),
     } };
 }
 pub enum Source {
@@ -59,22 +58,38 @@ pub enum Source {
     FingerprintMismatch,
 }
 impl Gate {
+    pub async fn device(&self, tx: &mut PgTransaction<'_>, id: Uuid) -> Result<Uuid, PgError> {
+        let tenant = tx.tenant_id().to_string();
+        let sql = self.coordinate;
+        tx.with_connection(move |c| {
+            Box::pin(async move {
+                sqlx::query_scalar(sql)
+                    .bind(tenant)
+                    .bind(id)
+                    .fetch_one(c)
+                    .await
+            })
+        })
+        .await
+    }
+
     pub async fn source(
         &self,
         tx: &mut PgTransaction<'_>,
         id: Uuid,
         fingerprint: MessageFingerprint,
+        device: Uuid,
     ) -> Result<Source, PgError> {
         let sql = self.lock;
         let tenant = tx.tenant_id().to_string();
-        let (original, epoch, accepted): (Vec<u8>, i64, bool) = tx
+        let (original, epoch, accepted, locked_device): (Vec<u8>, i64, bool, Uuid) = tx
             .with_connection(move |c| {
                 Box::pin(
                     async move { sqlx::query_as(sql).bind(tenant).bind(id).fetch_one(c).await },
                 )
             })
             .await?;
-        if epoch != tx.expected_epoch().get() {
+        if epoch != tx.expected_epoch().get() || device != locked_device {
             return Err(rss_transactional_messaging::error::MessagingError::new(
                 rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost,
                 std::io::Error::other("owner epoch changed"),

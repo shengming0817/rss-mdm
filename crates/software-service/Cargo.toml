@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 rss-mdm-work-page.workspace = true
+rss-mdm-command-projection.workspace = true
 rss-mdm-install-support.workspace = true
 rss-mdm-recovery-observation.workspace = true
 rss-mdm-scope-postgres.workspace = true
@@ -75,4 +76,4 @@ rss-audit-core.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 
 [features]
-integration = ["rss-mdm-work-page/integration", "rss-transactional-messaging-postgres/integration"]
+integration = ["rss-mdm-command-projection/integration", "rss-transactional-messaging-postgres/integration"]

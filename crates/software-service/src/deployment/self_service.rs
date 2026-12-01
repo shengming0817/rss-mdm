@@ -41,6 +41,15 @@ pub struct Invocation {
     pub pending_rollout: Option<rss_mdm_policy::SoftwareRollout>,
 }
 impl Invocation {
+    pub(crate) fn matches_plan(&self, plan: &db::ScheduledPolicy) -> bool {
+        let wire::TaskAuthorization::SelfService { policy_version, .. } = &self.authorization
+        else {
+            return false;
+        };
+        matches!(plan, db::ScheduledPolicy::Software(software)
+            if software.id == *policy_version && software.assignment.intent() == rss_mdm_policy::SoftwareIntent::AvailableInstall
+              && self.parameters.is_empty())
+    }
     /// Verify the accepted invocation against its immutable task and real execution target.
     pub(crate) async fn valid_in(
         &self,
@@ -50,19 +59,7 @@ impl Invocation {
         target: &Target,
         now: i64,
     ) -> Result<bool> {
-        let wire::TaskAuthorization::SelfService { policy_version, .. } = &self.authorization
-        else {
-            return Ok(false);
-        };
-        match plan {
-            db::ScheduledPolicy::Software(software)
-                if software.id == *policy_version
-                    && software.assignment.intent()
-                        == rss_mdm_policy::SoftwareIntent::AvailableInstall
-                    && self.parameters.is_empty() => {}
-            _ => return Ok(false),
-        }
-        if self.pending_scope.is_some() {
+        if !self.matches_plan(plan) || self.pending_scope.is_some() {
             return Ok(false);
         }
         if let Some(expected) = &self.execution_target
