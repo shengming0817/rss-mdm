@@ -1,3 +1,4 @@
+mod drain;
 mod mixed_load;
 mod projection;
 use super::*;
@@ -352,6 +353,14 @@ async fn report_value(
     initial: bool,
     value: NativeValue,
 ) -> anyhow::Result<(Uuid, String, String)> {
+    dataset_report(h, initial, "script-health", value).await
+}
+async fn dataset_report(
+    h: &Harness,
+    initial: bool,
+    dataset: &str,
+    value: NativeValue,
+) -> anyhow::Result<(Uuid, String, String)> {
     use rss_mdm_inventory_service::collection::store;
     let tenant = h.c.tenant;
     let device = *h.p.device();
@@ -379,7 +388,7 @@ async fn report_value(
     }
     let key = field.key;
     let definition = CollectionDefinition::new(
-        "script-health",
+        dataset,
         1,
         Source::AgentScript,
         vec![CollectionField {
@@ -439,7 +448,6 @@ async fn report_committed(h: &Harness, run: Uuid, batch: &str) -> anyhow::Result
 #[ignore = "T2: report ACK and projection commit across a blocked tenant, and a reconstructed worker resumes the same checkpoint"]
 async fn report_and_projection_progress_while_a_peer_is_blocked() -> anyhow::Result<()> {
     use crate::authority_t2_support::{blocked_attempt, wait_for_blocked_attempt};
-    use rss_mdm_inventory_service::inventory_runtime as rt;
     let a = Harness::open().await?;
     let b = Harness::open().await?;
     let mut original = Some(tenant_report(&a, true).await?);
@@ -466,41 +474,7 @@ async fn report_and_projection_progress_while_a_peer_is_blocked() -> anyhow::Res
         let mut policy = a.a.resources.config.inventory_runtime.clone();
         policy.pass_seconds = 10;
         policy.drain_seconds = 17;
-        let clock = rt::Clock::new(crate::clock::monotonic(), policy.compile()?);
-        let stop = tokio_util::sync::CancellationToken::new();
-        let control = rss_projection::Control::new(&clock, clock.startup_cutoff(), &stop);
-        let observation = rt::ObservationResource::open(
-            a.c.inputs.options("shared", "mdm_runtime")?,
-            clock.clone(),
-        )
-        .await?;
-        let projection = rt::ProjectionResource::open(
-            a.c.inputs.options("shared", "mdm_runtime")?,
-            clock.clone(),
-            &control,
-        )
-        .await?;
-        let inventory = Arc::new(rt::InventoryRuntime::new(
-            observation.store.clone(),
-            projection.store.clone(),
-            a.c.database.inventory(),
-            a.c.database.long_operations.clone(),
-            a.c.audit.clone(),
-            a.c.execution().storage(),
-            a.c.execution().epoch(),
-            clock,
-            Arc::default(),
-        ));
-        let mut stack = rss_runtime::ShutdownStack::try_new(
-            rss_runtime::TotalDrainBudget::new(std::time::Duration::from_secs(30))?,
-            Arc::new(crate::lifecycle::RuntimeTimer),
-        )?;
-        let mut launch = stack.startup()?.commit();
-        launch.stage_resource(rss_runtime::DynManagedResource::new_box(observation));
-        launch.stage_resource(rss_runtime::DynManagedResource::new_box(projection));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        launch.stage_task_with_token(inventory.registration(notify.clone()));
-        launch.finish();
+        let (stack, notify) = drain::worker(&a, &policy, a.c.database.inventory()).await?;
         let check=async {
             let attempt=wait_for_blocked_attempt(&a.c.operator,pid,"").await?;
             let pending:bool=sqlx::query_scalar("SELECT delivery_pending FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=$2").bind(a.c.tenant.to_string()).bind(slow).fetch_one(&a.c.operator).await?;

@@ -55,3 +55,9 @@ junit.store-success-output = true
 [[profile.t2.overrides]]
 filter = 'test(=assembly::directory_queries_t2::public_business_fields_reach_objects_beyond_the_first_page) | test(scoped_pages_and_statistics_charge_only_eligible_history) | test(authenticated_self_service_filters_typed_fields_and_business_search) | test(assembly::execution_owners_t2::inventory::projection::grouped::)'
 junit.store-success-output = true
+
+# Both tests start the installation-wide Inventory worker and retain per-pass evidence.
+[[profile.t2.overrides]]
+filter = 'test(assembly::execution_owners_t2::inventory::drain::)'
+threads-required = "num-test-threads"
+junit.store-success-output = true

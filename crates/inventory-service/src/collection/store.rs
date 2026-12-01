@@ -506,13 +506,18 @@ impl Delivery {
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         after: &str,
     ) -> Result<Option<DeliveryHead>, Error> {
-        let mut tx = self.database.begin_read(&binding.tenant().to_string()).await?;
+        let mut tx = self
+            .database
+            .begin_read(&binding.tenant().to_string())
+            .await?;
         let row: Option<(String, Uuid, i64)> =
             sqlx::query_as(crate::storage_profile::sql(self.profile()).next_delivery_head)
                 .bind(Uuid::from_bytes(binding.tenant().octets()))
                 .bind(binding.epoch().get())
                 .bind(after)
-                .fetch_optional(&mut *tx).await.map_err(db)?;
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
         tx.rollback().await.map_err(db)?;
         Ok(row.map(|(scope, id, charge)| DeliveryHead { scope, id, charge }))
     }
@@ -524,14 +529,13 @@ impl Delivery {
         let tenant = binding.tenant().to_string();
         let tenant = tenant.as_str();
         let mut hint = self.database.begin_read(tenant).await?;
-        let delay_ms: Option<i64> = sqlx::query_scalar(
-            crate::storage_profile::sql(profile).next_collection_expiry,
-        )
-        .bind(tenant)
-        .bind(binding.epoch().get())
-        .fetch_one(&mut *hint)
-        .await
-        .map_err(db)?;
+        let delay_ms: Option<i64> =
+            sqlx::query_scalar(crate::storage_profile::sql(profile).next_collection_expiry)
+                .bind(tenant)
+                .bind(binding.epoch().get())
+                .fetch_one(&mut *hint)
+                .await
+                .map_err(db)?;
         hint.rollback().await.map_err(db)?;
         match delay_ms {
             None => return Ok(None),
@@ -583,7 +587,13 @@ impl Delivery {
                 .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
         );
         // All due rows can be locked. A positive wait prevents contention from spinning.
-        result.map(|count| Some(if count > 0 { std::time::Duration::ZERO } else { std::time::Duration::from_millis(100) }))
+        result.map(|count| {
+            Some(if count > 0 {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(100)
+            })
+        })
     }
     pub(crate) async fn scopes(
         &self,
@@ -609,16 +619,26 @@ impl Delivery {
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         head: &DeliveryHead,
     ) -> Result<Option<DurableReport>, DeliveryError> {
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,3407))")
-            .bind(&head.scope).fetch_one(&mut *tx).await.map_err(|e| acknowledgement_error(e, false))?;
-        if !locked { return Ok(None); }
+        let locked: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,3407))")
+                .bind(&head.scope)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| acknowledgement_error(e, false))?;
+        if !locked {
+            return Ok(None);
+        }
         let row = sqlx::query(crate::storage_profile::sql(self.profile()).read_delivery_head)
             .bind(Uuid::from_bytes(binding.tenant().octets()))
             .bind(binding.epoch().get())
             .bind(&head.scope)
             .bind(head.id)
-            .fetch_optional(tx).await.map_err(|e| acknowledgement_error(e, false))?;
-        row.map(durable_report).transpose().map_err(DeliveryError::Permanent)
+            .fetch_optional(tx)
+            .await
+            .map_err(|e| acknowledgement_error(e, false))?;
+        row.map(durable_report)
+            .transpose()
+            .map_err(DeliveryError::Permanent)
     }
 
     pub(crate) async fn acknowledge(
@@ -626,9 +646,13 @@ impl Delivery {
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         report: &DurableReport,
     ) -> Result<(), DeliveryError> {
-        let scope = report.scope.encode().map_err(|_| DeliveryError::Permanent(corrupt()))?;
+        let scope = report
+            .scope
+            .encode()
+            .map_err(|_| DeliveryError::Permanent(corrupt()))?;
         let digest = fingerprint(&report.batch, &report.scope).map_err(DeliveryError::Permanent)?;
-        let id = Uuid::parse_str(report.batch.id().as_str()).map_err(|_| DeliveryError::Permanent(corrupt()))?;
+        let id = Uuid::parse_str(report.batch.id().as_str())
+            .map_err(|_| DeliveryError::Permanent(corrupt()))?;
         let changed = sqlx::query(crate::storage_profile::sql(self.profile()).ack_delivery_head)
             .bind(Uuid::from_bytes(report.scope.tenant().octets()))
             .bind(report.expected_epoch.get())
@@ -636,12 +660,17 @@ impl Delivery {
             .bind(id)
             .bind(report.batch.sequence() as i64)
             .bind(digest)
-            .execute(&mut *tx).await.map_err(|e| acknowledgement_error(e, false))?
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| acknowledgement_error(e, false))?
             .rows_affected();
-        if changed != 1 { return Err(DeliveryError::Permanent(corrupt())); }
-        tx.commit().await.map_err(|e| acknowledgement_error(e,true))
+        if changed != 1 {
+            return Err(DeliveryError::Permanent(corrupt()));
+        }
+        tx.commit()
+            .await
+            .map_err(|e| acknowledgement_error(e, true))
     }
-
 }
 
 pub async fn expire_timed(

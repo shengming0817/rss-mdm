@@ -83,3 +83,28 @@ fn expiry_and_absence_never_manufacture_projection_evidence() {
         ReceiptStatus::NoBatch
     ));
 }
+
+#[test]
+fn projection_schedule_uses_the_stop_even_without_new_effects() {
+    use rss_projection::{Position, Stop};
+    assert_eq!(
+        ProjectionWait::from_stop(&Stop::EventLimit),
+        Ok(ProjectionWait::Ready)
+    );
+    assert_eq!(
+        ProjectionWait::from_stop(&Stop::CaughtUp),
+        Ok(ProjectionWait::Idle)
+    );
+    let blocked = Stop::PayloadBudget {
+        position: Position::new(3).unwrap(),
+        required_bytes: 100,
+    };
+    assert_eq!(
+        ProjectionWait::from_stop(&blocked),
+        Ok(ProjectionWait::Blocked)
+    );
+    let failed = Stop::Failed(rss_projection::Error::new(
+        rss_projection::ErrorKind::CommitUnknown,
+    ));
+    assert!(ProjectionWait::from_stop(&failed).is_err());
+}

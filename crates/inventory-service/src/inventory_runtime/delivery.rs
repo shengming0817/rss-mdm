@@ -42,11 +42,16 @@ impl Scan {
     }
     fn end_sweep(&mut self) -> bool {
         self.after.clear();
-        self.blocked.retain(|_, pause| std::mem::take(&mut pause.seen));
+        self.blocked
+            .retain(|_, pause| std::mem::take(&mut pause.seen));
         std::mem::take(&mut self.progressed)
     }
     fn next_retry(&self, now: Instant) -> Instant {
-        self.blocked.values().map(|pause| pause.until).min().unwrap_or(now + IDLE)
+        self.blocked
+            .values()
+            .map(|pause| pause.until)
+            .min()
+            .unwrap_or(now + IDLE)
     }
 }
 
@@ -65,16 +70,35 @@ impl InventoryRuntime {
     ) -> Result<Pass, WorkerFailure> {
         let now = || self.clock.now.now();
         let started = now();
-        let expiry = self.delivery.expire_timed(binding).await.map_err(|_| WorkerFailure::PendingReports)?;
+        let expiry = self
+            .delivery
+            .expire_timed(binding)
+            .await
+            .map_err(|_| WorkerFailure::PendingReports)?;
         let expiry = expiry.and_then(|d| started.checked_add(d));
         let deadline = self.clock.deadline();
         let policy = self.clock.policy;
-        let mut pass = Pass { acked: 0, examined: 0, bytes: 0, next: started };
-        while pass.examined < policy.delivery.get() && !token.is_cancelled() && now() < deadline.instant() {
-            let Some(head) = self.delivery.next_head(binding, &scan.after).await.map_err(|_| WorkerFailure::PendingReports)? else {
+        let mut pass = Pass {
+            acked: 0,
+            examined: 0,
+            bytes: 0,
+            next: started,
+        };
+        while pass.examined < policy.delivery.get()
+            && !token.is_cancelled()
+            && now() < deadline.instant()
+        {
+            let Some(head) = self
+                .delivery
+                .next_head(binding, &scan.after)
+                .await
+                .map_err(|_| WorkerFailure::PendingReports)?
+            else {
                 // A successful sweep can expose successors behind the cursor.
                 // An entire unsuccessful sweep sleeps even when it spanned many slices.
-                if scan.end_sweep() { continue; }
+                if scan.end_sweep() {
+                    continue;
+                }
                 pass.next = scan.next_retry(now());
                 break;
             };
@@ -86,20 +110,27 @@ impl InventoryRuntime {
                     continue;
                 }
             }
-            if head.charge <= policy.delivery_bytes && head.charge > policy.delivery_bytes - pass.bytes {
+            if head.charge <= policy.delivery_bytes
+                && head.charge > policy.delivery_bytes - pass.bytes
+            {
                 // It will be first with a fresh byte allowance.
                 break;
             }
-            if token.is_cancelled() || now() >= deadline.instant() { break; }
+            if token.is_cancelled() || now() >= deadline.instant() {
+                break;
+            }
             let outcome = if head.charge > policy.delivery_bytes {
-                eprintln!("{}",serde_json::json!({"event":"mdm_inventory_report_exceeds_read_budget","requiredBytes":head.charge,"configuredBytes":policy.delivery_bytes}));
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"mdm_inventory_report_exceeds_read_budget","requiredBytes":head.charge,"configuredBytes":policy.delivery_bytes})
+                );
                 Attempt::Failed(WorkerFailure::PendingReports)
             } else {
                 // Reserve even when the downstream result is uncertain.
                 pass.bytes += head.charge;
                 self.deliver_head(binding, &head, deadline, token).await
             };
-            tracing::debug!(target:"rss_mdm.inventory_wait", tenant=%binding.tenant(), report=%head.id,
+            tracing::debug!(target:"rss_mdm.inventory_wait", tenant=%binding.tenant(), report=%head.id,at_us=now().saturating_duration_since(self.clock.origin).as_micros() as u64,
                 outcome=?outcome, charge=head.charge, "Inventory stream head");
             match outcome {
                 Attempt::Acknowledged => {
@@ -110,10 +141,24 @@ impl InventoryRuntime {
                 other => {
                     let failed = matches!(other, Attempt::Failed(_));
                     if let Attempt::Failed(phase) = other {
-                        eprintln!("{}",serde_json::json!({"event":"mdm_inventory_delivery_failure","phase":phase,"reportId":head.id}));
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"event":"mdm_inventory_delivery_failure","phase":phase,"reportId":head.id})
+                        );
                     }
-                    let delay = if matches!(other, Attempt::Busy) { CONTENTION } else { IDLE };
-                    scan.blocked.insert(head.id, Pause { until: now()+delay, failed, seen: true });
+                    let delay = if matches!(other, Attempt::Busy) {
+                        CONTENTION
+                    } else {
+                        IDLE
+                    };
+                    scan.blocked.insert(
+                        head.id,
+                        Pause {
+                            until: now() + delay,
+                            failed,
+                            seen: true,
+                        },
+                    );
                 }
             }
             scan.after = head.scope;
@@ -122,7 +167,13 @@ impl InventoryRuntime {
         Ok(pass)
     }
 
-    async fn deliver_head(&self, binding: ExecutionBinding, head: &DeliveryHead, deadline: Deadline, token: &CancellationToken) -> Attempt {
+    async fn deliver_head(
+        &self,
+        binding: ExecutionBinding,
+        head: &DeliveryHead,
+        deadline: Deadline,
+        token: &CancellationToken,
+    ) -> Attempt {
         let mut tx = match self.delivery.execution(binding).await {
             Ok(tx) => tx,
             Err(e) => return Attempt::storage(e, WorkerFailure::ReportAuthority),
@@ -130,35 +181,63 @@ impl InventoryRuntime {
         let protected = self.clock.now.now();
         let admission = self.delivery.lock_head(&mut tx, binding, head).await;
         let outcome = match admission {
-            Ok(Some(report)) if !token.is_cancelled() && self.clock.now.now() < deadline.instant() => {
+            Ok(Some(report))
+                if !token.is_cancelled() && self.clock.now.now() < deadline.instant() =>
+            {
                 match self.submit(binding, &report, deadline).await {
-                    Ok(()) => self.delivery.acknowledge(tx, &report).await
-                        .map_or_else(|e| Attempt::storage(e, WorkerFailure::DeliveryProgress), |()| Attempt::Acknowledged),
-                    Err(outcome) => { let _ = tx.rollback().await; outcome }
+                    Ok(()) => self.delivery.acknowledge(tx, &report).await.map_or_else(
+                        |e| Attempt::storage(e, WorkerFailure::DeliveryProgress),
+                        |()| Attempt::Acknowledged,
+                    ),
+                    Err(outcome) => {
+                        let _ = tx.rollback().await;
+                        outcome
+                    }
                 }
             }
-            Ok(_) => { let _ = tx.rollback().await; Attempt::Busy }
-            Err(e) => { let _ = tx.rollback().await; Attempt::storage(e,WorkerFailure::PendingReports) }
+            Ok(_) => {
+                let _ = tx.rollback().await;
+                Attempt::Busy
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Attempt::storage(e, WorkerFailure::PendingReports)
+            }
         };
         tracing::debug!(target:"rss_mdm.inventory_wait", report=%head.id, protected_us=self.clock.now.now().saturating_duration_since(protected).as_micros() as u64, "Inventory source transaction");
         outcome
     }
 
-    async fn submit(&self, binding: ExecutionBinding, report: &DurableReport, deadline: Deadline) -> Result<(), Attempt> {
-        if report.scope().tenant() != binding.tenant() || report.expected_epoch() != binding.epoch() {
+    async fn submit(
+        &self,
+        binding: ExecutionBinding,
+        report: &DurableReport,
+        deadline: Deadline,
+    ) -> Result<(), Attempt> {
+        if report.scope().tenant() != binding.tenant() || report.expected_epoch() != binding.epoch()
+        {
             return Err(Attempt::Failed(WorkerFailure::ReportAuthority));
         }
         let authority = ReportAuthority(report);
         let lifecycle = LifecycleGrant::verify(&authority, report.scope().clone())
             .map_err(|_| Attempt::Failed(WorkerFailure::ReportAuthority))?;
-        let verified = VerifiedBatch::verify(&authority, report.scope().clone(), report.batch().clone())
-            .map_err(|_| Attempt::Failed(WorkerFailure::ReportAuthority))?;
-        self.observation.activate(&lifecycle,None,&rss_observation::Policy::new(86400,3600,3600).expect("fixed policy"),deadline)
-            .await.map_err(|e| observation_error(e, WorkerFailure::ObservationActivate))?;
+        let verified =
+            VerifiedBatch::verify(&authority, report.scope().clone(), report.batch().clone())
+                .map_err(|_| Attempt::Failed(WorkerFailure::ReportAuthority))?;
+        self.observation
+            .activate(
+                &lifecycle,
+                None,
+                &rss_observation::Policy::new(86400, 3600, 3600).expect("fixed policy"),
+                deadline,
+            )
+            .await
+            .map_err(|e| observation_error(e, WorkerFailure::ObservationActivate))?;
         match self.observation.receive(&verified, deadline).await {
             // RSS confirms expiry only after matching the already-accepted fingerprint.
-            Err(e) if e.kind() != rss_observation::ErrorKind::HistoryExpired =>
-                Err(observation_error(e, WorkerFailure::ObservationReceive)),
+            Err(e) if e.kind() != rss_observation::ErrorKind::HistoryExpired => {
+                Err(observation_error(e, WorkerFailure::ObservationReceive))
+            }
             _ => Ok(()),
         }
     }
