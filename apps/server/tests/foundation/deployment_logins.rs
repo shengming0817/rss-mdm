@@ -81,14 +81,17 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         business
             .login(&tenant.to_string(), "administrator", FIRST_PASSWORD)
             .await?;
-        exercise(
+        let mut reader = exercise(
             &mut business,
-            &installed.first,
+            tenant,
             &operator,
             partial.then_some(diagnostics.path()),
         )
         .await
         .context(profile)?;
+        if partial {
+            personnel(&mut business, &mut reader, &installed.first, &operator).await?;
+        }
         verify_command(serde_json::from_value(runtime)?, tenant).await?;
         running.close().await?;
         operator.close().await;
@@ -256,12 +259,11 @@ pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) 
 
 pub(super) async fn exercise(
     business: &mut Browser,
-    receipt: &crate::installation::install::Receipt,
+    tenant: Uuid,
     operator: &sqlx::PgPool,
     denied_log: Option<&Path>,
-) -> Result<()> {
+) -> Result<Browser> {
     use rss_mdm_inventory::{FieldDefinition, FieldKey, Platform, Sensitivity, Source, ValueType};
-    let tenant = receipt.tenant_id;
     let group = Uuid::new_v4();
     let operation = Uuid::new_v4();
     let path = format!("/api/v1/tenants/{tenant}/groups/{group}");
@@ -359,8 +361,7 @@ pub(super) async fn exercise(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }).await.context("matching group and asset delivery receipts")??;
-    let mut reader = account_directory(business, tenant).await?;
-    personnel(business, &mut reader, receipt, operator).await
+    account_directory(business, tenant).await
 }
 
 async fn account_directory(business: &mut Browser, tenant: Uuid) -> Result<Browser> {
@@ -492,7 +493,7 @@ pub(super) async fn interrupt_export(
     Ok(())
 }
 
-async fn personnel(
+pub(super) async fn personnel(
     administrator: &mut Browser,
     reader: &mut Browser,
     receipt: &crate::installation::install::Receipt,
@@ -535,7 +536,7 @@ async fn personnel(
         &user.instance_id,
     )
     .await?;
-    sqlx::query("INSERT INTO mdm_access.registration_users(tenant_id,device,revision,instance,principal) VALUES($1,$2,1,$3,$4)")
+    sqlx::query("INSERT INTO mdm_access.registration_users(tenant_id,device,revision,instance,principal) VALUES($1,$2,1,$3,$4) ON CONFLICT(tenant_id,device) DO UPDATE SET revision=mdm_access.registration_users.revision+1,instance=excluded.instance,principal=excluded.principal")
         .bind(tenant).bind(endpoint.members[0].device.into_uuid()).bind(&user.instance_id).bind(principal).execute(&mut *tx).await?;
     tx.commit().await?;
     let path = format!("{base}/groups/previews");
