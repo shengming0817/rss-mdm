@@ -140,10 +140,19 @@ impl GroupStore {
         }
         let tenant = tx.tenant_id().to_string();
         let document = data(serde_json::to_string(expected))?;
-        let ids=tx.with_connection(move|c|Box::pin(async move{
-            sqlx::query_as::<_,(uuid::Uuid,i64,Option<uuid::Uuid>,i64,Option<String>)>(include_str!("current-memberships.sql"))
-                .bind(tenant).bind(document).fetch_all(c).await
-        })).await?;
+        let ids = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_as::<_, (uuid::Uuid, i64, Option<uuid::Uuid>, i64, Option<String>)>(
+                        include_str!("current-memberships.sql"),
+                    )
+                    .bind(tenant)
+                    .bind(document)
+                    .fetch_all(c)
+                    .await
+                })
+            })
+            .await?;
         Ok(Ok(ids
             .into_iter()
             .map(

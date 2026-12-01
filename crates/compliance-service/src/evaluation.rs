@@ -44,10 +44,18 @@ impl Compliance {
                     .map_err(|_| Error::Unavailable(Failure::ComplianceStorage))?;
                     asset_cut = Some(at.clone());
                     let tenant = t.to_string();
-                    let dirty:bool=tx.with_connection(move|c|Box::pin(async move{
-      sqlx::query_scalar(include_str!("capture-dirty.sql"))
-      .bind(tenant).bind(at.to_json()).bind(id.to_string()).fetch_one(c).await
-     })).await?;
+                    let dirty: bool = tx
+                        .with_connection(move |c| {
+                            Box::pin(async move {
+                                sqlx::query_scalar(include_str!("capture-dirty.sql"))
+                                    .bind(tenant)
+                                    .bind(at.to_json())
+                                    .bind(id.to_string())
+                                    .fetch_one(c)
+                                    .await
+                            })
+                        })
+                        .await?;
                     ready &= !dirty;
                 }
             }

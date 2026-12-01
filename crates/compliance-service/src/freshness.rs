@@ -38,9 +38,18 @@ impl Compliance {
         let current = checked_input(serde_json::to_string(&current))?;
         let tenant = tx.tenant_id().to_string();
         let document = checked_input(serde_json::to_string(inputs))?;
-        let ids:Vec<String>=tx.with_connection(move|c|Box::pin(async move{
-   sqlx::query_scalar(include_str!("inputs-current.sql")).bind(tenant).bind(document).bind(current).fetch_all(c).await
-  })).await?;
+        let ids: Vec<String> = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar(include_str!("inputs-current.sql"))
+                        .bind(tenant)
+                        .bind(document)
+                        .bind(current)
+                        .fetch_all(c)
+                        .await
+                })
+            })
+            .await?;
         ids.into_iter()
             .map(|s| stored(Uuid::parse_str(&s)))
             .collect()

@@ -27,10 +27,17 @@ impl SnapshotReader {
         self.check_in(tx, to)?;
         let from = from.to_json();
         let to = to.to_json();
-        Ok(tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar(include_str!("covers-cut.sql"))
-                .bind(from).bind(to).fetch_one(c).await
-        })).await?)
+        Ok(tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar(include_str!("covers-cut.sql"))
+                        .bind(from)
+                        .bind(to)
+                        .fetch_one(c)
+                        .await
+                })
+            })
+            .await?)
     }
 
     /// A changed root definition invalidates all objects of a rule that reads that root.

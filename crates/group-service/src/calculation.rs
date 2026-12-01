@@ -111,10 +111,18 @@ impl Groups {
             let after = asset_cut.to_json();
             let tenant = tx.tenant_id().to_string();
             let group = current.id.to_string();
-            tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query_scalar(include_str!("covered-group.sql"))
-                .bind(tenant).bind(before).bind(after).bind(group).fetch_one(c).await
-        })).await?
+            tx.with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar(include_str!("covered-group.sql"))
+                        .bind(tenant)
+                        .bind(before)
+                        .bind(after)
+                        .bind(group)
+                        .fetch_one(c)
+                        .await
+                })
+            })
+            .await?
         };
         for source in &built.request.sources {
             if !self.source_current_in(tx, source).await? {
@@ -310,9 +318,26 @@ impl Groups {
         let version = input_version.to_owned();
         let frozen = checked_input(serde_json::to_value(sources))?;
         let calculation = current.calculation_revision;
-        let result=tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query_scalar::<_,Uuid>(include_str!("reuse-calculation.sql")).bind(tenant).bind(id).bind(rule).bind(version).bind(calculation).bind(frozen).bind(as_of).bind(reuse.automatic).bind(reuse.covered_inputs).bind(reuse.authority).bind(reuse.published).fetch_optional(c).await
-        })).await?;
+        let result = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar::<_, Uuid>(include_str!("reuse-calculation.sql"))
+                        .bind(tenant)
+                        .bind(id)
+                        .bind(rule)
+                        .bind(version)
+                        .bind(calculation)
+                        .bind(frozen)
+                        .bind(as_of)
+                        .bind(reuse.automatic)
+                        .bind(reuse.covered_inputs)
+                        .bind(reuse.authority)
+                        .bind(reuse.published)
+                        .fetch_optional(c)
+                        .await
+                })
+            })
+            .await?;
         Ok(result)
     }
     /// Reconstruct the same bounded candidate window on every retry. Its width is
@@ -694,10 +719,17 @@ impl Groups {
         let mut dirty = if let Some(snapshot) = object_snapshot(&build.request.input_version)? {
             !self.object_cut_current_in(tx, snapshot.id).await?
         } else {
-            tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query_scalar(include_str!("group-dirty.sql"))
-                .bind(tenant).bind(frozen_cut).bind(id).fetch_one(c).await
-        })).await?
+            tx.with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar(include_str!("group-dirty.sql"))
+                        .bind(tenant)
+                        .bind(frozen_cut)
+                        .bind(id)
+                        .fetch_one(c)
+                        .await
+                })
+            })
+            .await?
         };
         for source in &build.request.sources {
             if !self.source_current_in(tx, source).await? {
@@ -739,10 +771,18 @@ impl Groups {
             .transpose()?;
         let tenant = tx.tenant_id().to_string();
         let next_cut = asset_cut.to_json();
-        let identity_changed:bool=tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query_scalar(include_str!("identity-changed.sql"))
-                .bind(tenant).bind(previous_cut).bind(next_cut).fetch_one(c).await
-        })).await?;
+        let identity_changed: bool = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar(include_str!("identity-changed.sql"))
+                        .bind(tenant)
+                        .bind(previous_cut)
+                        .bind(next_cut)
+                        .fetch_one(c)
+                        .await
+                })
+            })
+            .await?;
         let old = group_checked(
             self.groups
                 .capture_source_in(
