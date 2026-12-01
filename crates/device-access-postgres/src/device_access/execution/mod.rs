@@ -6,6 +6,7 @@ mod error;
 pub mod policy_recovery;
 pub mod poll;
 pub mod production;
+mod projection;
 mod provisioning;
 pub mod recovery;
 mod service;

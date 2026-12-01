@@ -7,6 +7,8 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
+rss-mdm-native-protection.workspace = true
+rss-mdm-command-projection.workspace = true
 rss-mdm-work-page.workspace = true
 rss-mdm-install-support.workspace = true
 rss-mdm-recovery-observation.workspace = true
@@ -49,7 +51,7 @@ sqlx.workspace = true
 jsonschema.workspace = true
 
 [features]
-integration = ["rss-transactional-messaging-postgres/integration"]
+integration = ["rss-mdm-command-projection/integration"]
 
 [lints]
 workspace = true

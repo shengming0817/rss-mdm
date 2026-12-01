@@ -13,8 +13,22 @@ pub enum Dispatch {
 pub enum Routes {
     Native,
     NativeAndAction,
-    Enrollment,
+    Run(RunRoute),
 }
+/// Frozen message and audit coordinates selected by a run producer.
+#[derive(Clone, Copy)]
+pub struct RunRoute {
+    pub prefix: &'static str,
+    pub route: &'static str,
+    pub audit_prefix: &'static str,
+}
+
+impl RunRoute {
+    pub fn message_id(self, id: Uuid) -> MessageId {
+        MessageId::parse(&format!("{}.{id}", self.prefix)).expect("fixed run identity")
+    }
+}
+
 impl Routes {
     pub fn parse(self, id: &MessageId) -> Option<Dispatch> {
         let (kind, value) = id.as_str().split_once('.')?;
@@ -24,16 +38,15 @@ impl Routes {
         }
         match (self, kind) {
             (Self::Native | Self::NativeAndAction, "dispatch") => Some(Dispatch::Native(uuid)),
-            (Self::NativeAndAction, "action") | (Self::Enrollment, "enrollment") => {
-                Some(Dispatch::Action(uuid))
-            }
+            (Self::NativeAndAction, "action") => Some(Dispatch::Action(uuid)),
+            (Self::Run(run), prefix) if prefix == run.prefix => Some(Dispatch::Action(uuid)),
             _ => None,
         }
     }
 
     pub fn matches_route(self, dispatch: Dispatch, envelope: &MessageEnvelope<Vec<u8>>) -> bool {
         let route = match (self, dispatch) {
-            (Self::Enrollment, Dispatch::Action(_)) => "agent.enrollment",
+            (Self::Run(run), Dispatch::Action(_)) => run.route,
             (_, Dispatch::Native(_)) => "device.command",
             (_, Dispatch::Action(_)) => "agent.task",
         };
@@ -57,12 +70,13 @@ pub struct Gate {
 /// The owner selects a first-install table. Only bound values come from messages.
 #[macro_export]
 macro_rules! command_gate {
-    ($table:literal) => { $crate::gate::Gate {
-        coordinate: concat!("SELECT device FROM ", $table, " WHERE tenant_id=$1::uuid AND id=$2"),
+    ($table:literal) => { $crate::command_gate!($table, "") };
+    ($table:literal, $predicate:literal) => { $crate::gate::Gate {
+        coordinate: concat!("SELECT device FROM ", $table, " WHERE tenant_id=$1::uuid AND id=$2", $predicate),
         lock: concat!("SELECT dispatch_fingerprint,expected_epoch,gateway_accepted,device FROM ", $table,
-            " WHERE tenant_id=$1::uuid AND id=$2 FOR UPDATE"),
-        update: concat!("UPDATE ", $table, " SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2 AND NOT gateway_accepted"),
-        receipt: concat!("SELECT gateway_accepted FROM ", $table, " WHERE tenant_id=$1::uuid AND id=$2 AND dispatch_fingerprint=$3 AND expected_epoch=$4"),
+            " WHERE tenant_id=$1::uuid AND id=$2", $predicate, " FOR UPDATE"),
+        update: concat!("UPDATE ", $table, " SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2 AND NOT gateway_accepted", $predicate),
+        receipt: concat!("SELECT gateway_accepted FROM ", $table, " WHERE tenant_id=$1::uuid AND id=$2 AND dispatch_fingerprint=$3 AND expected_epoch=$4", $predicate),
     } };
 }
 pub enum Source {

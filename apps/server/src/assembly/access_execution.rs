@@ -15,6 +15,7 @@ pub(crate) async fn assemble(
     runtime: Arc<rss_transactional_messaging_postgres::PgRuntime>,
     probe: rss_transactional_messaging::fence::ExecutionBinding,
     audit: Arc<rss_mdm_audit_integration::AuditStore>,
+    protection: Arc<rss_mdm_native_protection::Protector>,
     recovery: Option<Arc<rss_mdm_recovery_credentials::Protection>>,
     reconcile: rss_mdm_work_page::scheduler::Scheduler,
     budget: Arc<rss_mdm_work_page::capacity::Capacity>,
@@ -52,10 +53,12 @@ pub(crate) async fn assemble(
         access::worker::Worker::new(
             discovery_pool.clone(),
             probe.storage(),
+            protection,
             service.clone(),
             reconcile,
             budget,
         )
+        .await
         .map_err(super::owner_errors::access)?,
     );
     Ok(Assembly { service, worker })

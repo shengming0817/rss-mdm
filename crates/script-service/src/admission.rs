@@ -407,16 +407,16 @@ fn dispatch(
     use rss_transactional_messaging::{message::*, outbox::PendingMessage};
     use sha2::{Digest, Sha256};
     let payload = checked_input(serde_json::to_vec(
-        &serde_json::json!({"version":1,"policyVersion":version,"taskId":input.id,"device":input.target.device}),
+        &rss_mdm_command_projection::dispatch::run_payload(version, input.id, input.target.device),
     ))?;
     Ok(PendingMessage::new(MessageEnvelope::new(
-        checked_input(MessageId::parse(&format!("script.{}", input.id)))?,
+        super::projection::ROUTE.message_id(input.id),
         MessageMetadata::new(
             AuthoredMessageMetadata::new(
                 tenant,
                 checked_input(Timepoint::try_from(input.now))?,
                 messaging_domain(),
-                checked_input(MessageRoute::parse("agent.script"))?,
+                checked_input(MessageRoute::parse(super::projection::ROUTE.route))?,
                 ContractIdentity::new(
                     checked_input(ContractId::parse("mdm.script-dispatch"))?,
                     ContractVersion::from_static_major(1),

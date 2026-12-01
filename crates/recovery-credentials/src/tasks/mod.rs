@@ -6,6 +6,7 @@ mod error;
 pub mod policy;
 pub mod policy_recovery;
 pub mod product;
+mod projection;
 pub mod publication;
 mod service;
 pub mod transaction;

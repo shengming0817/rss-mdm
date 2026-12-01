@@ -308,7 +308,7 @@ Some(crate::assembly::content::access(&content_owner,&identity,access.authorizat
                             ),
                         );
                         let (scripts, script_work) =
-                            crate::assembly::script::assemble(config, &commands, source.clone(), sessions.clone())
+                            crate::assembly::script::assemble(config, &commands, protection.clone(), source.clone(), sessions.clone())
                                 .await
                                 .map_err(assembly_error)?;
                         let (collections, collection_work) = crate::assembly::collection::assemble(
@@ -369,6 +369,7 @@ Some(crate::assembly::content::access(&content_owner,&identity,access.authorizat
                             commands.runtime.clone(),
                             probe,
                             commands.audit.clone(),
+                            protection.clone(),
                             recovery_materials.clone(),
                             commands.reconcile.clone(),
                             commands.worker_budget.clone(),
