@@ -87,6 +87,36 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
         "old fixed inputs stay immutable while the successor cut includes the restored baseline and new facts"
     );
     tx.rollback().await?;
+    // Group's production window reader must interpret the previous incarnation in
+    // precisely the same way as the fixed-cut asset owner above.
+    let runtime = crate::identity::open_runtime(
+        &inputs.database("recovery", "mdm_inventory_runtime"),
+        &inputs.installation.target,
+        &inputs.installation.lineage,
+        2,
+    )
+    .await?;
+    let reader = rss_mdm_inventory_service::assets::planning::SnapshotReader::bind(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        runtime.clone(),
+    );
+    rss_mdm_group_service::transaction::inspect(
+        &runtime,
+        inputs.installation.execution(tenant, 1)?,
+        (reader, frozen, current),
+        |(reader, old, new), tx| {
+            Box::pin(async move {
+                assert!(reader.covers_cut_in(tx, old, new).await?);
+                assert!(!reader.covers_cut_in(tx, new, old).await?);
+                let roots = ["device.os.name".to_owned()];
+                assert!(reader.catalog_changed_in(tx, old, new, &roots).await?);
+                assert!(!reader.catalog_changed_in(tx, old, old, &roots).await?);
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    runtime.close().await;
     pool.close().await;
     assert_ne!(epoch, before);
     assert_eq!(

@@ -8,7 +8,7 @@ use rss_transactional_messaging_postgres::{PgConsumerEffect, PgRuntime};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 
-async fn cut(c: &Context) -> Result<rss_mdm_inventory::AssetCut> {
+pub(super) async fn cut(c: &Context) -> Result<rss_mdm_inventory::AssetCut> {
     let budget = rss_mdm_audit_integration::budget::AuditBudget::new(Duration::from_secs(6));
     Ok(rss_mdm_inventory_service::assets::cut::capture(&c.audit, c.tenant, &budget).await?)
 }
@@ -228,12 +228,23 @@ async fn late_commits_and_bounded_pages_do_not_use_sequence_as_commit_order() ->
         StorageProfile::Mdm,
         owners.storage.runtime.clone(),
     );
+    let (low_device, high_device) = (a.members[0].device, b.members[0].device);
     group::transaction::inspect(
         &owners.storage.runtime,
         c.execution(),
         (&reader, &before, &middle, &after),
         |ctx, tx| {
             Box::pin(async move {
+                let first_keys = ctx
+                    .0
+                    .changed_devices_in(tx, ctx.1, ctx.2, &[], None, 1000)
+                    .await?;
+                let late_keys = ctx
+                    .0
+                    .changed_devices_in(tx, ctx.2, ctx.3, &[], None, 1000)
+                    .await?;
+                assert_eq!(first_keys, vec![high_device]);
+                assert_eq!(late_keys, vec![low_device]);
                 let first = ctx
                     .0
                     .changes_page_in(tx, Some(ctx.1), ctx.2, 0, None, 1000)

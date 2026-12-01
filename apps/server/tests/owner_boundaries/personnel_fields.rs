@@ -187,6 +187,32 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
     .await?;
     super::asset_inputs::wait_sql(&c,"SELECT s.resolution IS NOT NULL AND NOT EXISTS(SELECT FROM mdm_scope.scope_channel_results r WHERE(r.tenant_id,r.run)=(s.tenant_id,s.resolution) AND r.matched) AND EXISTS(SELECT FROM mdm_policy.work w WHERE (w.tenant_id,w.id)=(s.tenant_id,s.resolution) AND w.completed AND w.failure IS NULL) FROM mdm_scope.scopes s WHERE s.tenant_id=$1::uuid AND s.id=$2",scope).await?;
     workers.close().await?;
+    // The owner's latest current-user evidence has its own deadline. Reuse and
+    // sparse admission must honor that deadline even with the exact same cut.
+    let expiry:i64 = sqlx::query_scalar("SELECT valid_until FROM mdm_assets.personnel_history WHERE tenant_id=$1::uuid AND device=$2 AND field='device.current_user.principal_id' ORDER BY revision DESC LIMIT 1")
+        .bind(c.tenant.to_string()).bind(agent.into_uuid()).fetch_one(&c.operator).await?;
+    let timed = owners.create(&c, &proof, Some(current.criteria)).await?;
+    let first=sqlx::query_scalar("SELECT id FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND target=$2 AND NOT completed")
+        .bind(c.tenant.to_string()).bind(timed).fetch_one(&c.operator).await?;
+    owners.settle(&c, first).await?;
+    let frozen = super::asset_inputs::cut(&c).await?;
+    for (at, count, reason) in [(expiry - 1, 1, false), (expiry, 0, true)] {
+        let task = super::group_delta::start(&owners, &c, &proof, timed, &frozen, true, at).await?;
+        owners.settle(&c, task).await?;
+        let (members,selection):(i64,serde_json::Value)=sqlx::query_as("SELECT member_count,convert_from(input,'UTF8')::jsonb->'selection' FROM mdm_group.member_runs WHERE id=$1 AND phase='published'")
+            .bind(task).fetch_one(&c.operator).await?;
+        assert_eq!(members, count);
+        assert!(if reason {
+            selection == json!({"full":"evaluation_time"})
+        } else {
+            selection.get("delta").is_some()
+        });
+        assert_eq!(
+            super::group_delta::start(&owners, &c, &proof, timed, &frozen, true, at).await?,
+            task
+        );
+    }
+
     fixture.close().await?;
     drop(owners);
     c.close().await;

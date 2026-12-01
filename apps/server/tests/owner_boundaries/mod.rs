@@ -1,5 +1,6 @@
 //! Real independent Group and Compliance consumers of Inventory's bounded facts.
 mod asset_inputs;
+mod group_delta;
 mod personnel_fields;
 mod preview;
 mod retirement_reruns;
@@ -74,6 +75,16 @@ impl Owners {
         proof: &AuthorizedPrincipal,
         criteria: Option<group::criteria::Condition>,
     ) -> Result<Uuid> {
+        self.create_in_context(c, proof, criteria, rss_mdm_group::AssetContext::Endpoint)
+            .await
+    }
+    async fn create_in_context(
+        &self,
+        c: &Context,
+        proof: &AuthorizedPrincipal,
+        criteria: Option<group::criteria::Condition>,
+        asset_context: rss_mdm_group::AssetContext,
+    ) -> Result<Uuid> {
         let id = Uuid::new_v4();
         let result = self
             .groups
@@ -88,7 +99,7 @@ impl Owners {
                                 json!({"name":format!("boundary-{id}"),"description":""}),
                             )?,
                             criteria,
-                            asset_context: rss_mdm_group::AssetContext::Endpoint,
+                            asset_context,
                         },
                     }),
                 },
@@ -103,6 +114,9 @@ impl Owners {
         Ok(id)
     }
     pub(super) async fn settle(&self, c: &Context, task: Uuid) -> Result<()> {
+        self.drive(c, task, false).await
+    }
+    async fn drive(&self, c: &Context, task: Uuid, pause_after_page: bool) -> Result<()> {
         use rss_reconcile::{DurableStore, ReconcileStep, Reconciler};
         let timer = rss_mdm_device_service::control::recovery::Timer::new();
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -130,7 +144,12 @@ impl Owners {
         for other in batch.claims {
             schedule.release(&other, &control).await?;
         }
-        for _ in 0..8 {
+        loop {
+            let control =
+                rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(20), &cancel);
+            schedule
+                .renew(&claim, std::time::Duration::from_secs(30), &control)
+                .await?;
             let ReconcileStep::Ready(diff) = worker.observe(&claim, &control).await? else {
                 anyhow::bail!("Group observation deferred")
             };
@@ -138,7 +157,14 @@ impl Owners {
                 break;
             }
             worker.apply(&claim, diff, &control).await?;
+            if pause_after_page {
+                schedule.release(&claim, &control).await?;
+                pool.close().await;
+                return Ok(());
+            }
         }
+        let control =
+            rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(15), &cancel);
         let (completed,failure):(bool,Option<String>)=sqlx::query_as("SELECT completed,failure FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
         worker
             .finish(&claim, rss_reconcile::Completion::Converged, &control)

@@ -36,3 +36,8 @@ slow-timeout = { period = "420s", terminate-after = 1 }
 [[profile.t2.overrides]]
 filter = 'test(=assembly::software_assets_t2::checkpoint_cost::single_and_four_object_replay_cost) | test(=assembly::software_assets_t2::sparse_array_pages_follow_the_frozen_order) | test(=assembly::software_assets_t2::result_recovery_release_and_capacity)'
 junit.store-success-output = true
+
+# Retain the exact number of evaluated objects for each frozen window and full oracle.
+[[profile.t2.overrides]]
+filter = 'test(assembly::owner_boundaries_t2::group_delta::)'
+junit.store-success-output = true

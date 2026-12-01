@@ -254,7 +254,7 @@ impl Http {
         let _ = self.task.await;
     }
 }
-pub(super) fn installation(id: &str, version: &str) -> Scalar {
+pub(crate) fn installation(id: &str, version: &str) -> Scalar {
     Scalar::Object(
         [
             ("id", id),
@@ -273,7 +273,7 @@ pub(super) fn installation(id: &str, version: &str) -> Scalar {
         .collect(),
     )
 }
-pub(super) async fn definitions(c: &Context) -> Result<rss_mdm_inventory::CollectionDefinition> {
+pub(crate) async fn definitions(c: &Context) -> Result<rss_mdm_inventory::CollectionDefinition> {
     definitions_for(c, &[s::SoftwareSource::Installations]).await
 }
 pub(super) async fn definitions_for(
@@ -311,7 +311,7 @@ pub(super) async fn definitions_for(
     Ok(definition)
 }
 /// Legal persisted source input; tests exercise the production array verifier and asset readers.
-pub(super) async fn facts(
+pub(crate) async fn facts(
     c: &Context,
     object: &rss_mdm_inventory_service::objects::DeviceObject,
     definition: &rss_mdm_inventory::CollectionDefinition,
