@@ -163,14 +163,34 @@ pub(super) async fn gate(h: &Harness) -> Result<(sqlx::Transaction<'static, sqlx
 // matching durable commit. Transaction age also includes time waiting for the test gate.
 pub(super) async fn writer_times(
     observer: &sqlx::PgPool,
-    batch: &str,
+    batches: &[&str],
     start: &str,
     lsn: &str,
 ) -> Result<Value> {
-    let (age,hold):(i64,i64)=sqlx::query_as("SELECT (extract(epoch FROM committed.at)*1000000-$1::text::numeric*1000000)::bigint,(extract(epoch FROM committed.at-f.locked_at)*1000000)::bigint FROM public.trial_fields f JOIN pg_get_wal_records_info($2::text::pg_lsn,pg_current_wal_flush_lsn()) w ON w.xid=f.xmin CROSS JOIN LATERAL (SELECT split_part(w.description,';',1)::timestamptz AS at) committed WHERE f.batch=$3 AND w.resource_manager='Transaction' AND w.record_type='COMMIT'")
-        .bind(start).bind(lsn).bind(batch).fetch_one(observer).await?;
-    ensure!(age >= hold && hold >= 0);
-    Ok(json!({"transaction_us":age,"payload_row_lock_to_commit_us":hold}))
+    let (age, hold, first): (i64, i64, String) = sqlx::query_as(
+        "WITH locks AS (
+            SELECT xmin AS writer, min(locked_at) AS acquired,
+                   (array_agg(batch ORDER BY locked_at))[1] AS first_batch
+            FROM public.trial_fields WHERE batch=ANY($3::text[])
+            GROUP BY xmin, row_key HAVING count(DISTINCT batch)=cardinality($3)
+         ), commits AS (
+            SELECT xid, split_part(description,';',1)::timestamptz AS at
+            FROM pg_get_wal_records_info($2::text::pg_lsn,pg_current_wal_flush_lsn())
+            WHERE resource_manager='Transaction' AND record_type='COMMIT'
+         )
+         SELECT (extract(epoch FROM at)*1000000-$1::text::numeric*1000000)::bigint,
+                (extract(epoch FROM at-acquired)*1000000)::bigint, first_batch
+         FROM locks JOIN commits ON xid=writer",
+    )
+    .bind(start)
+    .bind(lsn)
+    .bind(batches)
+    .fetch_one(observer)
+    .await?;
+    ensure!(age >= hold && hold >= 0 && Some(&first.as_str()) == batches.first());
+    Ok(
+        json!({"transaction_us":age,"payload_row_lock_to_commit_us":hold,"updates_to_same_row":batches.len(),"first_locked_batch":first}),
+    )
 }
 pub(super) async fn sizes(h: &Harness, r: &Report) -> Result<Value> {
     let (items,array_bytes):(i64,i64)=sqlx::query_as("SELECT count(*),sum(item_bytes)::bigint FROM mdm.inventory i JOIN mdm.array_items a ON(a.tenant_id,a.version)=(i.tenant_id,i.value_version) WHERE i.tenant_id=$1::uuid AND i.batch_id=$2").bind(h.c.tenant.to_string()).bind(&r.batch).fetch_one(&h.c.operator).await?;

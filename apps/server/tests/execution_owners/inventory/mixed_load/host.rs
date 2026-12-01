@@ -81,6 +81,7 @@ impl Host {
         agent: &AgentClient,
     ) -> Result<Self> {
         let mut host = Self::launch(c, dir, agent).await?;
+        host.begin_serving().await?;
         host.ready().await?;
         Ok(host)
     }
@@ -119,6 +120,7 @@ impl Host {
             ])
             .env(HOST_CONFIG, path)
             .env("PGAPPNAME", format!("mixed-{id}"))
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(File::create(&log)?)
             .kill_on_drop(true)
@@ -132,6 +134,16 @@ impl Host {
             budget,
             application: format!("mixed-{id}"),
         })
+    }
+    pub(super) async fn begin_serving(&mut self) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        self.child
+            .stdin
+            .take()
+            .context("host startup gate")?
+            .write_all(&[1])
+            .await?;
+        Ok(())
     }
     pub(super) async fn ready(&mut self) -> Result<()> {
         let client = reqwest::Client::builder()
@@ -229,22 +241,44 @@ pub(super) async fn rss(hosts: &[&Host]) -> Result<Vec<u64>> {
     }
     Ok(current)
 }
-type Peaks = tokio::task::JoinHandle<Result<(usize, Vec<u64>)>>;
-pub(super) fn sample(hosts: &[&Host]) -> (tokio_util::sync::CancellationToken, Peaks) {
-    let pids: Vec<_> = hosts.iter().map(|host| host.pid).collect();
-    let stop = tokio_util::sync::CancellationToken::new();
-    let sample_stop = stop.clone();
-    let sampler = tokio::spawn(async move {
-        let mut peak = vec![0; pids.len()];
-        let mut samples = 0;
-        loop {
-            for (i, pid) in pids.iter().enumerate() {
-                peak[i] = peak[i].max(resident(*pid).await?);
+pub(super) struct RssSamples {
+    initial: Vec<u64>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    sampler: tokio::task::JoinHandle<Result<(usize, Vec<u64>)>>,
+}
+impl RssSamples {
+    pub(super) async fn start(hosts: &[&Host]) -> Result<Self> {
+        let pids: Vec<_> = hosts.iter().map(|host| host.pid).collect();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let (baseline, first) = tokio::sync::oneshot::channel();
+        let sampler = tokio::spawn(async move {
+            let mut peak = Vec::with_capacity(pids.len());
+            for pid in &pids {
+                peak.push(resident(*pid).await?);
             }
-            samples += 1;
-            tokio::select! {_=sample_stop.cancelled()=>break,_=sleep(Duration::from_millis(25))=>{}}
-        }
-        Ok::<_, anyhow::Error>((samples, peak))
-    });
-    (stop, sampler)
+            baseline
+                .send(peak.clone())
+                .map_err(|_| anyhow::anyhow!("RSS observer closed"))?;
+            let mut samples = 1;
+            loop {
+                tokio::select! { _=&mut stopped=>break, _=sleep(Duration::from_millis(25))=>{} }
+                for (i, pid) in pids.iter().enumerate() {
+                    peak[i] = peak[i].max(resident(*pid).await?);
+                }
+                samples += 1;
+            }
+            Ok((samples, peak))
+        });
+        let initial = first.await.context("first host RSS sample")?;
+        Ok(Self {
+            initial,
+            stop,
+            sampler,
+        })
+    }
+    pub(super) async fn finish(self) -> Result<(Vec<u64>, usize, Vec<u64>)> {
+        let _ = self.stop.send(());
+        let (samples, peak) = self.sampler.await??;
+        Ok((self.initial, samples, peak))
+    }
 }

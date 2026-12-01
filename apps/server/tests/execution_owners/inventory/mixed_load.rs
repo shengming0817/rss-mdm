@@ -14,7 +14,7 @@ const CASE: &str = "assembly::execution_owners_t2::inventory::mixed_load::mixed_
 const LARGE: usize = 248; // 15.5 MiB of values under the product's 16 MiB encoded value budget.
 
 mod host;
-use host::{AgentClient, Host, rss, sample};
+use host::{AgentClient, Host, RssSamples, rss};
 mod report;
 use report::*;
 async fn group_scope(h: &Harness) -> Result<(Uuid, Uuid)> {
@@ -183,8 +183,7 @@ async fn trial(
         .iter()
         .map(|host| host.log_size())
         .collect::<Result<Vec<_>>>()?;
-    let base = rss(hosts).await?;
-    let (stop, sampler) = sample(hosts);
+    let sampler = RssSamples::start(hosts).await?;
     let observer = h.c.inputs.pool(&h.c.profile, "postgres").await?;
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
         .fetch_one(&observer)
@@ -236,9 +235,8 @@ async fn trial(
     gate_a.rollback().await?;
     settled(h, &a).await?;
     let settled_us = start.elapsed().as_micros();
-    let timing = writer_times(&observer, &a.batch, &wait.1, &lsn).await?;
-    stop.cancel();
-    let (samples, peak) = sampler.await??;
+    let timing = writer_times(&observer, &[&a.batch], &wait.1, &lsn).await?;
+    let (base, samples, peak) = sampler.finish().await?;
     let waits = hosts
         .iter()
         .zip(offsets)
@@ -314,14 +312,15 @@ async fn sample_page(
     gates: [(sqlx::Transaction<'static, sqlx::Postgres>, i32); 2],
 ) -> Result<(Value, String)> {
     let [(first_gate, first_blocker), (large_gate, blocker)] = gates;
+    let sampler = RssSamples::start(&[hot]).await?;
+    hot.begin_serving().await?;
     crate::authority_t2_support::wait_for_blocked_attempt(
         observer,
         first_blocker,
         "INSERT INTO mdm.inventory",
     )
     .await?;
-    let base = rss(&[hot]).await?;
-    let (stop, sampler) = sample(&[hot]);
+    let first_field_blocked = rss(&[hot]).await?;
     first_gate.rollback().await?;
     let (writer, started) = crate::authority_t2_support::wait_for_blocked_attempt(
         observer,
@@ -336,11 +335,10 @@ async fn sample_page(
     for report in reports {
         settled(h, report).await?;
     }
-    stop.cancel();
-    let (samples, peak) = sampler.await??;
+    let (base, samples, peak) = sampler.finish().await?;
     ensure!(samples > 0);
     Ok((
-        json!({"before_large":base,"large_locked":held,"peak":peak,"samples":samples}),
+        json!({"before_serve":base,"first_field_blocked":first_field_blocked,"large_locked":held,"peak":peak,"samples":samples}),
         started,
     ))
 }
@@ -365,7 +363,8 @@ async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) ->
     .await?;
     let waits = hot.waits(0)?;
     ensure!(waits["projection_checkout_us"]["n"].as_u64().unwrap_or(0) > 0);
-    let timing = writer_times(&observer, middle, &started, &lsn).await?;
+    let batches: Vec<_> = reports.iter().map(|r| r.batch.as_str()).collect();
+    let timing = writer_times(&observer, &batches, &started, &lsn).await?;
     let (groups, chunks) = page_writes(h, &observer, &reports).await?;
     observer.close().await;
     eprintln!(
@@ -379,6 +378,11 @@ async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) ->
 #[ignore = "T2: measure resident Inventory reports, pool contention and healthy business progress across installed hosts"]
 async fn mixed_host_capacity() -> Result<()> {
     if let Some(path) = std::env::var_os(HOST_CONFIG) {
+        // The parent can take the first process sample before any database pool
+        // opens or the startup projection reads the enqueued reports.
+        let mut start = [0];
+        std::io::Read::read_exact(&mut std::io::stdin().lock(), &mut start)?;
+        ensure!(start == [1]);
         use tracing_subscriber::prelude::*;
         tracing_subscriber::registry()
             .with(
