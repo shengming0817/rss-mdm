@@ -13,7 +13,6 @@ const HOST_CONFIG: &str = "RSS_MDM_T2_MIXED_HOST";
 const CASE: &str = "assembly::execution_owners_t2::inventory::mixed_load::mixed_host_capacity";
 const LARGE: usize = 248; // 15.5 MiB of values under the product's 16 MiB encoded value budget.
 
-mod boundaries;
 mod host;
 use host::{AgentClient, Host, RssSamples, rss};
 mod report;
@@ -385,7 +384,7 @@ async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) ->
     observer.close().await;
     eprintln!(
         "inventory_queued_page {}",
-        json!({"reports":reports.len(),"reports_by_writer":groups,"rss":residency,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
+        json!({"reports":reports.len(),"reports_by_writer":groups,"rss":residency,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"fixture_encoded_value_bytes":reports.iter().map(|r|r.encoded_value_bytes).sum::<usize>()})
     );
     hot.stop().await
 }
@@ -443,6 +442,9 @@ async fn mixed_host_capacity() -> Result<()> {
     let (_, version) = c.policy("mixed-delivery").await?;
     let group = group_scope(&c).await?;
     let observer = a.c.inputs.pool(&a.c.profile, "postgres").await?;
+    sqlx::raw_sql(include_str!("array-batches.sql"))
+        .execute(&observer)
+        .await?;
     sqlx::raw_sql(include_str!("mixed_load/observation.sql"))
         .execute(&observer)
         .await?;
@@ -497,7 +499,6 @@ async fn mixed_host_capacity() -> Result<()> {
     .await?;
     tokio::try_join!(host.stop(), peer.stop())?;
     queued_page(&a, dir.path(), &agent).await?;
-    boundaries::write_page_and_resume(&a).await?;
     c.close().await?;
     b.close().await?;
     a.close().await

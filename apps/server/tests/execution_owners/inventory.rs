@@ -1,3 +1,4 @@
+mod array_boundaries;
 mod drain;
 mod mixed_load;
 mod projection;
