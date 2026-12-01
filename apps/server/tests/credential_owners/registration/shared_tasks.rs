@@ -81,8 +81,10 @@ impl Agents {
         let (other, grant) = material::seed_registration(c).await?;
         let _ =
             material::authenticated_agent(c, grant, &other, profile.capabilities.clone()).await?;
+        let mut tx = seed(c).await?;
         sqlx::query("INSERT INTO mdm_agent.bindings(tenant_id,device,wire_version,capabilities,platform,architecture,execution_context) SELECT tenant_id,$3,wire_version,capabilities,platform,architecture,execution_context FROM mdm_agent.bindings WHERE tenant_id=$1 AND device=$2")
-            .bind(tenant).bind(device.into_uuid()).bind(other.into_uuid()).execute(&c.operator).await?;
+            .bind(tenant).bind(device.into_uuid()).bind(other.into_uuid()).execute(&mut *tx).await?;
+        tx.commit().await?;
         let issuer:String=sqlx::query_scalar("SELECT digest FROM mdm_pki.issuers WHERE tenant_id=$1 AND purpose='agent' AND state='active'")
             .bind(tenant).fetch_one(&c.operator).await?;
         config["agent_pki"] = json!({"mode":"step_ca","endpoint":{"origin":"https://mdm.example.test"},"lifetime":{"mode":"development","days":1}});
@@ -124,6 +126,51 @@ impl Agents {
         binding: &access::Binding,
         r: &da::Registration,
     ) -> Result<()> {
+        let (pending, version) = self.prepare_tasks(c, binding, r).await?;
+        self.claim(base).await?;
+        let (account,credential):(Uuid,Uuid)=sqlx::query_as("SELECT a.id,c.id FROM rss_da.access_runs a JOIN rss_da.credential_runs c USING(tenant_id,device) WHERE a.tenant_id=$1 AND a.device=$2 AND a.binding_id=$3 AND c.policy_version=$4 AND a.da_target IS NULL AND c.da_execution IS NULL")
+            .bind(r.tenant).bind(self.device.into_uuid()).bind(pending).bind(version).fetch_one(&c.operator).await?;
+        let signed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Some(task) = self.claim(base).await?.task().cloned() {
+                    break Ok::<_, anyhow::Error>(task);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
+        let id = signed.payload.task_id();
+        anyhow::ensure!(id == account || id == credential);
+        let input = w::TaskEventRequest::new(
+            Uuid::new_v4(),
+            signed.payload.attempt_id(),
+            w::TaskEvent::Received,
+            self.context.clone(),
+        )?;
+        let endpoint = format!("{base}/api/v1/agent/runtime/tasks/{id}/events");
+        let state = || {
+            sqlx::query_scalar::<_,serde_json::Value>("SELECT state FROM rss_da.access_runs WHERE tenant_id=$1 AND id=$2 UNION ALL SELECT state FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$2")
+            .bind(r.tenant).bind(id).fetch_one(&c.operator)
+        };
+        let before = state().await?;
+        let denied = self.other.post(&endpoint).json(&input).send().await?;
+        anyhow::ensure!(
+            matches!(denied.status().as_u16(), 401 | 403 | 404),
+            "wrong device status {}",
+            denied.status()
+        );
+        assert_eq!(state().await?, before);
+        let _: w::TaskEventAck =
+            read_response(self.peer.post(endpoint).json(&input).send().await?).await?;
+        Ok(())
+    }
+
+    async fn prepare_tasks(
+        &self,
+        c: &Context,
+        binding: &access::Binding,
+        r: &da::Registration,
+    ) -> Result<(Uuid, Uuid)> {
         // Install a pending binding and an eligible credential policy before this device's first poll.
         let epoch: Uuid =
             sqlx::query_scalar("SELECT epoch FROM mdm_access.devices WHERE tenant_id=$1 AND id=$2")
@@ -202,41 +249,6 @@ impl Agents {
         sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,frozen,fingerprint) VALUES($1,$2,$3,1,'credential',$4,$5)")
             .bind(r.tenant).bind(version).bind(scope.policy).bind(serde_json::to_value(frozen)?).bind(vec![11u8;32]).execute(&mut *tx).await?;
         tx.commit().await?;
-        self.claim(base).await?;
-        let (account,credential):(Uuid,Uuid)=sqlx::query_as("SELECT a.id,c.id FROM rss_da.access_runs a JOIN rss_da.credential_runs c USING(tenant_id,device) WHERE a.tenant_id=$1 AND a.device=$2 AND a.binding_id=$3 AND c.policy_version=$4 AND a.da_target IS NULL AND c.da_execution IS NULL")
-            .bind(r.tenant).bind(self.device.into_uuid()).bind(pending.id).bind(version).fetch_one(&c.operator).await?;
-        let signed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                if let Some(task) = self.claim(base).await?.task().cloned() {
-                    break Ok::<_, anyhow::Error>(task);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        })
-        .await??;
-        let id = signed.payload.task_id();
-        anyhow::ensure!(id == account || id == credential);
-        let input = w::TaskEventRequest::new(
-            Uuid::new_v4(),
-            signed.payload.attempt_id(),
-            w::TaskEvent::Received,
-            self.context.clone(),
-        )?;
-        let endpoint = format!("{base}/api/v1/agent/runtime/tasks/{id}/events");
-        let state = || {
-            sqlx::query_scalar::<_,serde_json::Value>("SELECT state FROM rss_da.access_runs WHERE tenant_id=$1 AND id=$2 UNION ALL SELECT state FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$2")
-            .bind(r.tenant).bind(id).fetch_one(&c.operator)
-        };
-        let before = state().await?;
-        let denied = self.other.post(&endpoint).json(&input).send().await?;
-        anyhow::ensure!(
-            matches!(denied.status().as_u16(), 401 | 403 | 404),
-            "wrong device status {}",
-            denied.status()
-        );
-        assert_eq!(state().await?, before);
-        let _: w::TaskEventAck =
-            read_response(self.peer.post(endpoint).json(&input).send().await?).await?;
-        Ok(())
+        Ok((pending.id, version))
     }
 }

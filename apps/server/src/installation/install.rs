@@ -830,74 +830,89 @@ async fn initialize_platform(
     rss_request_context::TenantId::parse(&management).map_err(invalid)
 }
 
+fn deployment_error(stage: &'static str) -> impl Fn(sqlx::Error) -> Error {
+    move |error| {
+        let code = error.as_database_error().and_then(|db| db.code());
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", stage, sqlstate=code.as_deref(),
+            "DA deployment database verification failed");
+        Error::Storage
+    }
+}
+
+async fn verify_da_ingress(
+    config: &crate::config::Config,
+    da_config: &crate::assembly::device_access::config::Config,
+) -> Result<()> {
+    use rss_mdm_device_access_runtime::installation::{TaskWriter, verify_task_writer};
+    let mut da = sqlx::PgConnection::connect_with(&da_config.database.options().map_err(invalid)?)
+        .await
+        .map_err(deployment_error("DA device login"))?;
+    crate::migration::device_access::verify_access(&mut da, &config.audit)
+        .await
+        .map_err(deployment_error("DA device configuration"))?;
+    verify_task_writer(&mut da, TaskWriter::Device)
+        .await
+        .map_err(deployment_error("DA device task grants"))?;
+    da.close()
+        .await
+        .map_err(deployment_error("DA device close"))?;
+    let mut identity =
+        sqlx::PgConnection::connect_with(&config.identity.database.options().map_err(invalid)?)
+            .await
+            .map_err(deployment_error("management login"))?;
+    verify_task_writer(&mut identity, TaskWriter::Management)
+        .await
+        .map_err(deployment_error("management task grants"))?;
+    rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut identity)
+        .await
+        .map_err(deployment_error("management Platform SSO"))?;
+    identity
+        .close()
+        .await
+        .map_err(deployment_error("management close"))?;
+    Ok(())
+}
+
 /// Inspect the installed grants using the same ordinary logins as the configured consumers.
 pub(super) async fn verify_da_deployment(config: &crate::config::Config) -> Result<()> {
     use rss_mdm_device_access_runtime::installation::{TaskWriter, verify_task_writer};
     use rss_mdm_install_support::StorageProfile;
-
-    fn storage(stage: &'static str) -> impl Fn(sqlx::Error) -> Error {
-        move |error| {
-            let code = error.as_database_error().and_then(|db| db.code());
-            tracing::error!(target: "rss_mdm_app::storage_diagnostic", stage, sqlstate=code.as_deref(),
-                "DA deployment database verification failed");
-            Error::Storage
-        }
+    if let Some(da) = &config.device_access {
+        verify_da_ingress(config, da).await?;
     }
-    if let Some(da_config) = &config.device_access {
-        let mut da =
-            sqlx::PgConnection::connect_with(&da_config.database.options().map_err(invalid)?)
-                .await
-                .map_err(storage("DA device login"))?;
-        crate::migration::device_access::verify_access(&mut da, &config.audit)
-            .await
-            .map_err(storage("DA device configuration"))?;
-        verify_task_writer(&mut da, TaskWriter::Device)
-            .await
-            .map_err(storage("DA device task grants"))?;
-        da.close().await.map_err(storage("DA device close"))?;
-        let mut identity =
-            sqlx::PgConnection::connect_with(&config.identity.database.options().map_err(invalid)?)
-                .await
-                .map_err(storage("management login"))?;
-        verify_task_writer(&mut identity, TaskWriter::Management)
-            .await
-            .map_err(storage("management task grants"))?;
-        rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut identity)
-            .await
-            .map_err(storage("management Platform SSO"))?;
-        identity
-            .close()
-            .await
-            .map_err(storage("management close"))?;
-    }
-
     let mut command =
         sqlx::PgConnection::connect_with(&config.command_database.options().map_err(invalid)?)
             .await
-            .map_err(storage("command login"))?;
+            .map_err(deployment_error("command login"))?;
     verify_task_writer(&mut command, TaskWriter::Agent)
         .await
-        .map_err(storage("command DA task grants"))?;
+        .map_err(deployment_error("command DA task grants"))?;
     rss_mdm_device_access_postgres::device_access::execution::verify_storage(&mut command)
         .await
-        .map_err(storage("command registration retirement"))?;
+        .map_err(deployment_error("command registration retirement"))?;
     for profile in [StorageProfile::Mdm, StorageProfile::Da] {
         rss_mdm_recovery_credentials::verify_agent_authority(profile, &mut command)
             .await
-            .map_err(storage("command credential retirement"))?;
+            .map_err(deployment_error("command credential retirement"))?;
     }
-    command.close().await.map_err(storage("command close"))?;
+    command
+        .close()
+        .await
+        .map_err(deployment_error("command close"))?;
     let mut reader =
         sqlx::PgConnection::connect_with(&config.access_database.options().map_err(invalid)?)
             .await
-            .map_err(storage("timeline login"))?;
+            .map_err(deployment_error("timeline login"))?;
     let admitted: bool = sqlx::query_scalar(rss_mdm_timeline_service::ACCESS_ADMISSION_SQL)
         .fetch_one(&mut reader)
         .await
-        .map_err(storage("timeline grants"))?;
-    reader.close().await.map_err(storage("timeline close"))?;
+        .map_err(deployment_error("timeline grants"))?;
+    reader
+        .close()
+        .await
+        .map_err(deployment_error("timeline close"))?;
     if !admitted {
-        return Err(storage("timeline grants")(sqlx::Error::Protocol(
+        return Err(deployment_error("timeline grants")(sqlx::Error::Protocol(
             "timeline".into(),
         )));
     }

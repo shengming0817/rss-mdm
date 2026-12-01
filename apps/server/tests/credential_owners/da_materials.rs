@@ -428,11 +428,21 @@ async fn directory_da_target_isolation(
         !rows[0].1,
         "the MDM read role excludes the standalone DA target"
     );
-    sqlx::query("RESET ROLE").execute(&mut *tx).await?;
+    credential_visibility(&mut tx, binding.tenant, id).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn credential_visibility(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    id: Uuid,
+) -> Result<()> {
+    sqlx::query("RESET ROLE").execute(&mut **tx).await?;
     let targeted: Uuid = sqlx::query_scalar("SELECT id FROM rss_da.credential_runs WHERE tenant_id=$1 AND da_execution IS NOT NULL ORDER BY id LIMIT 1")
-        .bind(binding.tenant).fetch_one(&mut *tx).await?;
+        .bind(tenant).fetch_one(&mut **tx).await?;
     sqlx::query("CREATE ROLE da_timeline_reader IN ROLE mdm_identity_runtime,mdm_access")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     for (role, expected) in [
         ("SET LOCAL ROLE mdm_identity_runtime", (false, true)),
@@ -440,13 +450,12 @@ async fn directory_da_target_isolation(
         ("SET LOCAL ROLE da_timeline_reader", (true, true)),
         ("SET LOCAL ROLE da_service", (true, true)),
     ] {
-        sqlx::raw_sql(role).execute(&mut *tx).await?;
+        sqlx::raw_sql(role).execute(&mut **tx).await?;
         let visible: (bool,bool) = sqlx::query_as("SELECT EXISTS(SELECT FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$2), EXISTS(SELECT FROM rss_da.credential_runs WHERE tenant_id=$1 AND id=$3)")
-            .bind(binding.tenant).bind(id).bind(targeted).fetch_one(&mut *tx).await?;
+            .bind(tenant).bind(id).bind(targeted).fetch_one(&mut **tx).await?;
         assert_eq!(visible, expected, "{role}");
-        sqlx::query("RESET ROLE").execute(&mut *tx).await?;
+        sqlx::query("RESET ROLE").execute(&mut **tx).await?;
     }
-    tx.rollback().await?;
     Ok(())
 }
 

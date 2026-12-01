@@ -33,15 +33,20 @@ async fn group_scope(h: &Harness) -> Result<(Uuid, Uuid)> {
 
 async fn business_latency(h: &Harness, (group, scope): (Uuid, Uuid), from: Instant) -> Result<()> {
     let mut group_us = None;
+    let mut tx = crate::command_runtime_t2_support::seed_transaction(&h.c).await?;
     timeout(Duration::from_secs(65),async{
         loop{
-            let (member,published):(bool,bool)=sqlx::query_as("SELECT EXISTS(SELECT FROM mdm_group.groups g JOIN mdm_group.member_runs m ON(m.tenant_id,m.id)=(g.tenant_id,g.member_set) JOIN mdm_group.member_rows r ON(r.tenant_id,r.run_id)=(m.tenant_id,m.id) WHERE g.tenant_id=$1::uuid AND g.id=$2 AND m.phase='published' AND r.matched AND r.object_id=$4),EXISTS(SELECT FROM mdm_scope.scopes s JOIN mdm_scope.scope_channel_results r ON(r.tenant_id,r.run)=(s.tenant_id,s.resolution) WHERE s.tenant_id=$1::uuid AND s.id=$3 AND r.matched AND r.device=$4 AND r.channel='agent')").bind(h.c.tenant.to_string()).bind(group).bind(scope).bind(h.p.device().into_uuid()).fetch_one(&h.c.operator).await?;
+            let member = rss_mdm_group_postgres::published_endpoint_member_on(&mut tx, h.c.tenant, &[group], h.p.device()).await?
+                .map_err(|error| anyhow::anyhow!("published membership: {error:?}"))?;
+            let published: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_scope.scopes s JOIN mdm_scope.scope_channel_results r ON(r.tenant_id,r.run)=(s.tenant_id,s.resolution) WHERE s.tenant_id=$1::uuid AND s.id=$2 AND r.matched AND r.device=$3 AND r.channel='agent')")
+                .bind(h.c.tenant.to_string()).bind(scope).bind(h.p.device().into_uuid()).fetch_one(&mut *tx).await?;
             if member{group_us.get_or_insert(from.elapsed().as_micros());}
             if member && published {break;}
             sleep(Duration::from_millis(25)).await;
         }
         Ok::<_,anyhow::Error>(())
     }).await.context("matched Group/Scope publication")??;
+    tx.rollback().await?;
     eprintln!(
         "inventory_business {}",
         json!({"tenant":h.c.tenant.to_string(),"group_observed_us":group_us,"scope_observed_us":from.elapsed().as_micros()})
