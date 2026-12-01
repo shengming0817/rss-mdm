@@ -43,8 +43,9 @@ fn restored_scope(row: &PgRow) -> Result<Scope, Error> {
 fn restored_batch(
     row: &PgRow,
     scope: &Scope,
-    definition: &rss_mdm_inventory::CollectionDefinition,
+    progress: &Attempts,
 ) -> Result<(Uuid, u64, Option<Batch>), Error> {
+    let definition = progress.definition();
     let id =
         Uuid::parse_str(&row.try_get::<String, _>("id").map_err(db)?).map_err(|_| corrupt())?;
     let sequence =
@@ -65,12 +66,10 @@ fn restored_batch(
             }
             let reference = rss_mdm_inventory::CollectionReference::from_batch(definition, &batch)
                 .map_err(|_| corrupt())?;
-            let progress: Attempts = serde_json::from_str(row.try_get("attempts").map_err(db)?)
-                .map_err(|_| corrupt())?;
             use sha2::{Digest, Sha256};
             if format!(
                 "{:x}",
-                Sha256::digest(serde_json::to_vec(&progress).map_err(|_| corrupt())?)
+                Sha256::digest(serde_json::to_vec(progress).map_err(|_| corrupt())?)
             ) != reference.digest()
             {
                 return Err(corrupt());
@@ -90,7 +89,7 @@ impl Run {
             .definition()
             .validate_scope(&scope)
             .map_err(|_| corrupt())?;
-        let (id, sequence, batch) = restored_batch(&row, &scope, attempts.definition())?;
+        let (id, sequence, batch) = restored_batch(&row, &scope, &attempts)?;
         Ok(Self {
             id,
             scope,
@@ -378,7 +377,7 @@ fn durable_report(row: PgRow) -> Result<DurableReport, Error> {
         .definition()
         .validate_scope(&scope)
         .map_err(|_| corrupt())?;
-    let (_, _, batch) = restored_batch(&row, &scope, attempts.definition())?;
+    let (_, _, batch) = restored_batch(&row, &scope, &attempts)?;
     if row
         .try_get::<Option<i64>, _>("sealed_at")
         .map_err(db)?
@@ -435,6 +434,13 @@ pub struct Delivery {
     audit_store: std::sync::Arc<rss_mdm_audit_integration::AuditStore>,
     database: std::sync::Arc<crate::Store>,
 }
+/// Metadata only. A candidate is neither a claim nor authority to submit a batch.
+pub(crate) struct DeliveryHead {
+    pub scope: String,
+    pub id: Uuid,
+    pub charge: i64,
+}
+
 /// Only acknowledged transient failures and uncertain commits may defer this exact delivery.
 #[derive(Debug, thiserror::Error)]
 pub enum DeliveryError {
@@ -495,56 +501,31 @@ impl Delivery {
         tx.rollback().await.map_err(db)?;
         Ok(count as u64)
     }
-    pub async fn pending_reports(
+    pub(crate) async fn next_head(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
-        limit: rss_projection::BatchLimit,
-        byte_limit: i64,
-    ) -> Result<Vec<DurableReport>, Error> {
-        let tenant = binding.tenant().to_string();
-        let tenant = tenant.as_str();
-        if byte_limit <= 0 {
-            return Err(Error::Malformed);
-        }
-        let profile = self.profile();
-
-        let mut tx = self.database.begin_read(tenant).await?;
-        let rows =
-            sqlx::query(crate::storage_profile::sql(profile).collection_store_pending_reports_1)
-                .bind(tenant)
-                .bind(i64::from(limit.get()))
-                .bind(byte_limit)
+        after: &str,
+    ) -> Result<Option<DeliveryHead>, Error> {
+        let mut tx = self.database.begin_read(&binding.tenant().to_string()).await?;
+        let row: Option<(String, Uuid, i64)> =
+            sqlx::query_as(crate::storage_profile::sql(self.profile()).next_delivery_head)
+                .bind(Uuid::from_bytes(binding.tenant().octets()))
                 .bind(binding.epoch().get())
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(db)?;
+                .bind(after)
+                .fetch_optional(&mut *tx).await.map_err(db)?;
         tx.rollback().await.map_err(db)?;
-        if let Some(row) = rows
-            .iter()
-            .find(|r| !r.try_get::<bool, _>("fits").unwrap_or(false))
-        {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "event":"mdm_inventory_report_exceeds_read_budget",
-                    "requiredBytes":row.try_get::<i64, _>("required_bytes").ok(),
-                    "configuredBytes":byte_limit,
-                })
-            );
-            return Err(Error::Unavailable(Failure::Capacity));
-        }
-        rows.into_iter().map(durable_report).collect()
+        Ok(row.map(|(scope, id, charge)| DeliveryHead { scope, id, charge }))
     }
-    pub async fn expire_timed(
+    pub(crate) async fn expire_timed(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
-    ) -> Result<usize, Error> {
+    ) -> Result<Option<std::time::Duration>, Error> {
         let profile = self.profile();
         let tenant = binding.tenant().to_string();
         let tenant = tenant.as_str();
         let mut hint = self.database.begin_read(tenant).await?;
-        let due: bool = sqlx::query_scalar(
-            crate::storage_profile::sql(profile).collection_store_expire_timed_1,
+        let delay_ms: Option<i64> = sqlx::query_scalar(
+            crate::storage_profile::sql(profile).next_collection_expiry,
         )
         .bind(tenant)
         .bind(binding.epoch().get())
@@ -552,8 +533,10 @@ impl Delivery {
         .await
         .map_err(db)?;
         hint.rollback().await.map_err(db)?;
-        if !due {
-            return Ok(0);
+        match delay_ms {
+            None => return Ok(None),
+            Some(ms) if ms > 0 => return Ok(Some(std::time::Duration::from_millis(ms as u64))),
+            _ => {}
         }
         let audit = rss_mdm_audit_integration::RequestAudit::new(
             rss_mdm_audit_integration::Origin::Background,
@@ -599,7 +582,8 @@ impl Delivery {
                 .err()
                 .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
         );
-        result
+        // All due rows can be locked. A positive wait prevents contention from spinning.
+        result.map(|count| Some(if count > 0 { std::time::Duration::ZERO } else { std::time::Duration::from_millis(100) }))
     }
     pub(crate) async fn scopes(
         &self,
@@ -616,76 +600,48 @@ impl Delivery {
             .await
             .map_err(|e| acknowledgement_error(e, false))
     }
-    pub async fn delivered(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        report: &DurableReport,
-    ) -> Result<(), DeliveryError> {
-        if report.scope.tenant() != binding.tenant() || report.expected_epoch != binding.epoch() {
-            return Err(DeliveryError::Permanent(Error::Forbidden));
-        }
-        let mut tx = self.execution(binding).await?;
-        self.delivered_on(&mut tx, report).await?;
-        tx.commit()
-            .await
-            .map_err(|e| acknowledgement_error(e, true))
-    }
-    pub(crate) async fn delivered_on(
+    /// The source execution transaction owns the nonblocking stream lock through
+    /// Observation I/O and the original ACK. Recheck the head in a fresh statement
+    /// after locking: another worker can finish it between discovery and admission.
+    pub(crate) async fn lock_head(
         &self,
         tx: &mut sqlx::PgConnection,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        head: &DeliveryHead,
+    ) -> Result<Option<DurableReport>, DeliveryError> {
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,3407))")
+            .bind(&head.scope).fetch_one(&mut *tx).await.map_err(|e| acknowledgement_error(e, false))?;
+        if !locked { return Ok(None); }
+        let row = sqlx::query(crate::storage_profile::sql(self.profile()).read_delivery_head)
+            .bind(Uuid::from_bytes(binding.tenant().octets()))
+            .bind(binding.epoch().get())
+            .bind(&head.scope)
+            .bind(head.id)
+            .fetch_optional(tx).await.map_err(|e| acknowledgement_error(e, false))?;
+        row.map(durable_report).transpose().map_err(DeliveryError::Permanent)
+    }
+
+    pub(crate) async fn acknowledge(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         report: &DurableReport,
     ) -> Result<(), DeliveryError> {
-        let profile = self.profile();
-
+        let scope = report.scope.encode().map_err(|_| DeliveryError::Permanent(corrupt()))?;
         let digest = fingerprint(&report.batch, &report.scope).map_err(DeliveryError::Permanent)?;
-        let scope = report
-            .scope
-            .encode()
-            .map_err(|_| DeliveryError::Permanent(corrupt()))?;
-        let row = sqlx::query(crate::storage_profile::sql(profile).collection_store_delivered_1)
-            .bind(report.scope.tenant().to_string())
-            .bind(report.batch.id().as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| acknowledgement_error(e, false))?
-            .ok_or_else(|| DeliveryError::Permanent(corrupt()))?;
-        let matching = row
-            .try_get::<i64, _>("expected_epoch")
-            .map_err(|e| acknowledgement_error(e, false))?
-            == report.expected_epoch.get()
-            && row
-                .try_get::<String, _>("scope")
-                .map_err(|e| acknowledgement_error(e, false))?
-                == scope
-            && row
-                .try_get::<i64, _>("sequence")
-                .map_err(|e| acknowledgement_error(e, false))?
-                == report.batch.sequence() as i64
-            && row
-                .try_get::<Option<String>, _>("digest")
-                .map_err(|e| acknowledgement_error(e, false))?
-                .as_deref()
-                == Some(&digest);
-        if !matching {
-            return Err(DeliveryError::Permanent(corrupt()));
-        }
-        // A previous commit may have succeeded despite losing its response. Exact receipt identity
-        // and an already cleared flag are sufficient; no new collection or observation is created.
-        if !row
-            .try_get::<bool, _>("delivery_pending")
-            .map_err(|e| acknowledgement_error(e, false))?
-        {
-            return Ok(());
-        }
-        sqlx::query(crate::storage_profile::sql(profile).collection_store_delivered_2)
-            .bind(report.scope.tenant().to_string())
-            .bind(report.batch.id().as_str())
+        let id = Uuid::parse_str(report.batch.id().as_str()).map_err(|_| DeliveryError::Permanent(corrupt()))?;
+        let changed = sqlx::query(crate::storage_profile::sql(self.profile()).ack_delivery_head)
+            .bind(Uuid::from_bytes(report.scope.tenant().octets()))
+            .bind(report.expected_epoch.get())
+            .bind(scope)
+            .bind(id)
+            .bind(report.batch.sequence() as i64)
             .bind(digest)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| acknowledgement_error(e, false))?;
-        Ok(())
+            .execute(&mut *tx).await.map_err(|e| acknowledgement_error(e, false))?
+            .rows_affected();
+        if changed != 1 { return Err(DeliveryError::Permanent(corrupt())); }
+        tx.commit().await.map_err(|e| acknowledgement_error(e,true))
     }
+
 }
 
 pub async fn expire_timed(
