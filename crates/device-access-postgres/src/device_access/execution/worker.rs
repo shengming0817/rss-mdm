@@ -354,7 +354,7 @@ async fn pending_in(
         .and_then(|s| Uuid::parse_str(s).ok())
     {
         return Ok(tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rss_da.access_runs t WHERE tenant_id=$1::uuid AND id=$2 AND (state->>'execution' IN('not_started','running') AND state->>'cancellation'<>'confirmed'))")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rss_da.access_runs t WHERE t.da_target IS NULL AND tenant_id=$1::uuid AND id=$2 AND (state->>'execution' IN('not_started','running') AND state->>'cancellation'<>'confirmed'))")
                 .bind(tenant).bind(id).fetch_one(c).await
         })).await?);
     }

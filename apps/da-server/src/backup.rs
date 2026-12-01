@@ -483,7 +483,7 @@ authorities(&frozen,&config)?;
   }
   permissions.commit().await.map_err(|_|Error::Storage)?;
     let deadline=rss_request_context::Deadline::from_timeout(&crate::host::Timer,std::time::Duration::from_secs(30)).map_err(|_|Error::Configuration)?;
-    tokio::time::timeout_at(deadline.instant().into(),crate::host::identity_admission(&config)).await.map_err(|_|Error::AdmissionAt("Identity admission timeout"))??;
+    tokio::time::timeout_at(deadline.instant().into(),crate::maintenance::identity_admission(&config)).await.map_err(|_|Error::AdmissionAt("Identity admission timeout"))??;
     let (pool,admission)=crate::host::inventory_admission(&config,deadline).await?;
     drop(admission);
     pool.close().await;

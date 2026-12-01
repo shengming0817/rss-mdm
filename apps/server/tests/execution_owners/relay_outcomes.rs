@@ -413,30 +413,15 @@ async fn registered_agent_projection_checks_frozen_coordinates() -> Result<()> {
 }
 
 async fn verify_command_tenant_policy(h: &Harness) -> Result<()> {
-    let r = &h.a.resources;
+    let verify = || crate::installation::install::verify_da_deployment(&h.a.resources.config);
+    verify().await?;
     for table in [
         "rss_da.access_runs",
         "rss_da.credential_runs",
         "mdm_recovery_tasks.runs",
     ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE POLICY t2_extra_select ON {table} FOR SELECT TO mdm_command_runtime USING(false)"))).execute(&h.c.operator).await?;
-        let rejected = if table == "rss_da.access_runs" {
-            Box::pin(crate::assembly::access_execution::assemble(
-                r.storage.discovery_pool.clone(),
-                r.storage.runtime.clone(),
-                h.c.execution(),
-                r.storage.audit.clone(),
-                r.protection.clone(),
-                None,
-                r.storage.reconcile.clone(),
-                r.storage.worker_budget.clone(),
-                true,
-            ))
-            .await
-            .is_err()
-        } else {
-            Box::pin(agent_credentials(&h.c, &h.a)).await.is_err()
-        };
+        let rejected = verify().await.is_err();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP POLICY t2_extra_select ON {table}"
         )))
@@ -447,6 +432,6 @@ async fn verify_command_tenant_policy(h: &Harness) -> Result<()> {
             "{table} admitted an unexpected effective permissive policy"
         );
     }
-    Box::pin(agent_credentials(&h.c, &h.a)).await?;
+    verify().await?;
     Ok(())
 }

@@ -31,11 +31,7 @@ WITH expected(name,reads) AS (VALUES
  ('rss_da.access_runs'::regclass,'mdm_identity_runtime'::regrole,'INSERT',NULL),
  ('rss_da.credential_runs'::regclass,'mdm_identity_runtime'::regrole,'INSERT',NULL),
  ('rss_da.credential_runs'::regclass,'mdm_identity_runtime'::regrole,'UPDATE','state')
-), management_read AS (
- SELECT oid FROM pg_policy
- WHERE polrelid=to_regclass('rss_da.credential_runs') AND polname='credential_host_management_read'
- AND NOT polpermissive AND polcmd='r' AND polroles=ARRAY['mdm_identity_runtime'::regrole::oid]
- AND pg_get_expr(polqual,polrelid)=$policy$((da_execution IS NOT NULL) OR pg_has_role(CURRENT_USER, 'mdm_access'::name, 'USAGE'::text))$policy$
+
 )
 SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
@@ -53,12 +49,12 @@ SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
    (a.is_grantable OR (a.privilege_type IN ('INSERT','UPDATE','DELETE')
     AND NOT EXISTS(SELECT FROM source_writes w WHERE (w.relid,w.grantee,w.privilege)=(s.relid,a.grantee,a.privilege_type)
      AND (w.col IS NULL OR w.col=s.col))))))
- AND EXISTS(SELECT FROM management_read)
- AND NOT EXISTS(SELECT 1 FROM relations c WHERE
+ -- Deployment checks both DA sources with the same Timeline login through DA task admission.
+ AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relnamespace<>'rss_da'::regnamespace AND (
  EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname<>'tenant'
-  AND p.polcmd IN ('*','r') AND p.oid NOT IN(SELECT oid FROM management_read)
+  AND p.polcmd IN ('*','r')
   AND (0::oid=ANY(p.polroles) OR EXISTS(SELECT FROM pg_roles r WHERE r.oid=ANY(p.polroles) AND pg_has_role(current_user,r.oid,'USAGE'))))
  OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant'
  AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]
  AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'
- AND pg_get_expr(p.polqual,p.polrelid)=pg_get_expr(p.polwithcheck,p.polrelid)))
+ AND pg_get_expr(p.polqual,p.polrelid)=pg_get_expr(p.polwithcheck,p.polrelid))))

@@ -15,7 +15,7 @@ use rss_mdm_recovery_credentials::{
 use serde_json::{Value, json};
 #[path = "../../../../hack/test-support/da_recovery.rs"]
 mod fixture;
-use fixture::SID;
+pub(super) use fixture::{SID, seed as seed_material};
 pub(super) fn envelope(
     task: &w::CredentialTaskSpec,
     subject: &w::CredentialSubject,

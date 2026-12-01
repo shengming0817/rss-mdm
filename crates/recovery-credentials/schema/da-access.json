@@ -32,12 +32,6 @@
     },
     {
       "schema": "rss_da",
-      "table": "credential_runs",
-      "update_policy": "da_executionisnotnull",
-      "delete_policy": null
-    },
-    {
-      "schema": "rss_da",
       "table": "credential_policy_recovery",
       "delete_policy": null
     },
@@ -53,7 +47,10 @@
     }
   ],
   "functions": [
-    {"name":"rss_da.release_targeted_credential","search_path":"search_path=pg_catalog"},
+    {
+      "name": "rss_da.release_targeted_credential",
+      "search_path": "search_path=pg_catalog"
+    },
     {
       "name": "rss_da.credential_save_retired_run",
       "search_path": "search_path=pg_catalog"

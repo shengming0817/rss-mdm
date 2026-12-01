@@ -43,6 +43,12 @@ pub async fn verify_agent_authority(
     c: &mut sqlx::PgConnection,
 ) -> Result<(), sqlx::Error> {
     let sql = crate::storage_profile::sql(profile);
+    // DA run rows use the role-specific task policies verified by the deploying host.
+    let tenant_tables = match profile {
+        rss_mdm_install_support::StorageProfile::Mdm => &sql.task_tables[..],
+        rss_mdm_install_support::StorageProfile::Da => &sql.task_tables[1..],
+    };
+    rss_mdm_install_support::access_admission::verify_task_tables(c, tenant_tables).await?;
     let body = crate::task_relations_sql(profile)
         .split_once(sql.agent_authority_header)
         .expect("owner function")

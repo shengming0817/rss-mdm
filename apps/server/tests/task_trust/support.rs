@@ -9,6 +9,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub fn protection(c: &Context) -> Result<Arc<Protector>> {
+    if let Some(protection) = &c.installed_protection {
+        return Ok(protection.clone());
+    }
     Ok(Arc::new(Protector::with_fingerprint(
         &std::fs::read(c.inputs.directory.join("native.key"))?,
         &[],

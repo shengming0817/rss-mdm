@@ -155,7 +155,7 @@ pub(super) async fn bind_signed_in_principal(
     c: &Context,
     client: &reqwest::Client,
     r: &da::Registration,
-) -> Result<()> {
+) -> Result<(Uuid, Uuid)> {
     let mut tx = c.seed().await?;
     let policy = publish_binding_policy(&mut tx, r).await?;
     tx.commit().await?;
@@ -172,8 +172,7 @@ pub(super) async fn bind_signed_in_principal(
         admin.principal,
         policy.id,
     ))
-    .await?;
-    Ok(())
+    .await
 }
 pub(super) async fn verify(
     c: &Context,

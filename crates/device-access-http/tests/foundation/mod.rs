@@ -61,21 +61,25 @@ async fn installed_journey(
     let (installed_host, stop, running) =
         Box::pin(host::verify(c, &material, &registration, browser, protocol)).await?;
     let token = material::administrator(c).await?;
-    let proof = c
-        .sessions
-        .authenticate(
-            c.execution(),
-            &c.authorization,
-            rss_mdm_authorization_service::credential::RequestCredential::Bearer(
-                rss_identity_core::session::BearerSecret::parse(token.clone())?,
-            ),
-            rss_request_context::Deadline::from_timeout(
-                &rss_mdm_audit_integration::budget::RuntimeTimer,
-                std::time::Duration::from_secs(10),
-            )
-            .expect("bounded fixture deadline"),
+    let authenticate = || async {
+        Ok::<_, anyhow::Error>(
+            c.sessions
+                .authenticate(
+                    c.execution(),
+                    &c.authorization,
+                    rss_mdm_authorization_service::credential::RequestCredential::Bearer(
+                        rss_identity_core::session::BearerSecret::parse(token.clone())?,
+                    ),
+                    rss_request_context::Deadline::from_timeout(
+                        &rss_mdm_audit_integration::budget::RuntimeTimer,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .expect("bounded fixture deadline"),
+                )
+                .await?,
         )
-        .await?;
+    };
+    let proof = authenticate().await?;
     let audit = || {
         rss_mdm_audit_integration::RequestAudit::new(
             rss_mdm_audit_integration::Origin::Request,
@@ -442,6 +446,7 @@ async fn installed_journey(
     assert_eq!(fetched.signature, signed.signature);
     reports::verify(c, &client, &peer, base, &token, &receipt, &signed).await?;
     let request_audit = audit();
+    let proof = authenticate().await?;
     let prepared = trust
         .change_task_trust(
             &proof,

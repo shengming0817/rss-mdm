@@ -50,7 +50,7 @@ pub(crate) async fn advance_in(
     if !done {
         let tenant = tx.tenant_id().to_string();
         let mut rows=tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query_scalar::<_,Uuid>("SELECT r.id FROM rss_da.access_runs r JOIN rss_da.policy_versions v ON(v.tenant_id,v.id)=(r.tenant_id,r.policy_version) WHERE r.tenant_id=$1::uuid AND v.policy=$2 AND ($3::uuid IS NULL OR r.id>$3) ORDER BY r.id LIMIT 33").bind(tenant).bind(id).bind(after).fetch_all(c).await
+            sqlx::query_scalar::<_,Uuid>("SELECT r.id FROM rss_da.access_runs r JOIN rss_da.policy_versions v ON(v.tenant_id,v.id)=(r.tenant_id,r.policy_version) WHERE r.da_target IS NULL AND r.tenant_id=$1::uuid AND v.policy=$2 AND ($3::uuid IS NULL OR r.id>$3) ORDER BY r.id LIMIT 33").bind(tenant).bind(id).bind(after).fetch_all(c).await
         })).await?;
         done = rows.len() <= 32;
         rows.truncate(32);

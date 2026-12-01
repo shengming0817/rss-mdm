@@ -4,7 +4,7 @@ pub async fn execute() -> Result<(), ProcessError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "rss-mdm install|observe-installation|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
+            "rss-mdm install|observe-installation|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-da-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
         );
         return Ok(());
     }
@@ -34,7 +34,7 @@ pub async fn execute() -> Result<(), ProcessError> {
     run(&args[0], std::path::Path::new(&args[2])).await
 }
 
-async fn run(command: &str, path: &std::path::Path) -> Result<(), ProcessError> {
+pub(crate) async fn run(command: &str, path: &std::path::Path) -> Result<(), ProcessError> {
     match command {
         "public-host-config" => {
             let config = config::load(path)?;
@@ -131,6 +131,12 @@ async fn run(command: &str, path: &std::path::Path) -> Result<(), ProcessError> 
 )]
 async fn installation(command: &str, path: &std::path::Path) -> Result<(), ProcessError> {
     match command {
+        #[cfg(unix)]
+        "verify-da-access" => {
+            crate::installation::install::verify_da_deployment(&config::load(path)?)
+                .await
+                .map_err(|error| setup_failure("installation.da_access", error))
+        }
         #[cfg(unix)]
         "maintain-materials" => crate::installation::providers::reconcile::run(config::load(path)?)
             .await

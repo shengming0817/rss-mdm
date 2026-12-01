@@ -10,10 +10,11 @@ GRANT EXECUTE ON FUNCTION rss_da.access_policy(uuid,uuid,bigint) TO mdm_command_
 GRANT EXECUTE ON FUNCTION rss_da.active_access_binding(uuid,bigint,bigint) TO mdm_command_runtime;
 GRANT USAGE ON SCHEMA rss_da TO mdm_command_runtime;
 GRANT SELECT,INSERT ON rss_da.access_runs TO mdm_identity_runtime;
-CREATE POLICY access_host_management_insert ON rss_da.access_runs AS RESTRICTIVE FOR INSERT TO mdm_identity_runtime
- WITH CHECK(da_target IS NOT NULL);
-CREATE POLICY access_host_agent_path ON rss_da.access_runs AS RESTRICTIVE TO mdm_command_runtime,mdm_policy_runtime
- USING(da_target IS NULL) WITH CHECK(da_target IS NULL);
+ALTER POLICY access_read ON rss_da.access_runs TO da_access,da_identity_runtime,mdm_access,mdm_identity_runtime;
+ALTER POLICY access_management_insert ON rss_da.access_runs TO da_identity_runtime,mdm_identity_runtime;
+ALTER POLICY access_agent_path ON rss_da.access_runs TO da_command_runtime,da_policy_runtime,mdm_command_runtime;
+CREATE POLICY access_host_policy_read ON rss_da.access_runs FOR SELECT TO mdm_policy_runtime
+ USING (tenant_id = nullif(current_setting('rss.tenant_id',true),'')::uuid AND da_target IS NULL);
 GRANT SELECT,INSERT ON rss_da.access_runs,rss_da.access_policy_recovery TO mdm_command_runtime;
 GRANT UPDATE(state,result) ON rss_da.access_runs TO mdm_command_runtime;
 GRANT UPDATE(gateway_accepted) ON rss_da.access_runs TO mdm_command_runtime;
@@ -60,15 +61,10 @@ GRANT EXECUTE ON FUNCTION rss_da.current_da_registration(uuid),rss_da.save_retir
 GRANT SELECT ON rss_da.agent_delivery,rss_da.access_runs TO mdm_access;
 GRANT UPDATE(enabled,revision) ON rss_da.agent_delivery TO mdm_access,mdm_command_runtime;
 GRANT SELECT ON rss_da.recovery_recipient_selection,rss_da.recovery_entries,rss_da.recovery_versions,rss_da.recovery_disclosures TO mdm_identity_runtime;
-CREATE POLICY credential_host_agent_path ON rss_da.credential_runs AS RESTRICTIVE
- TO mdm_command_runtime,mdm_policy_runtime USING(da_execution IS NULL) WITH CHECK(da_execution IS NULL);
+ALTER POLICY credential_read ON rss_da.credential_runs TO da_access,mdm_access;
+ALTER POLICY credential_agent_path ON rss_da.credential_runs TO da_command_runtime,da_policy_runtime,mdm_command_runtime,mdm_policy_runtime;
+ALTER POLICY credential_da_management ON rss_da.credential_runs TO da_identity_runtime,mdm_identity_runtime;
 GRANT SELECT,INSERT,UPDATE(state) ON rss_da.credential_runs TO mdm_identity_runtime;
-CREATE POLICY credential_host_management_read ON rss_da.credential_runs AS RESTRICTIVE FOR SELECT TO mdm_identity_runtime
- USING(da_execution IS NOT NULL OR pg_has_role(current_user,'mdm_access','USAGE'));
-CREATE POLICY credential_host_management_insert ON rss_da.credential_runs AS RESTRICTIVE FOR INSERT TO mdm_identity_runtime
- WITH CHECK(da_execution IS NOT NULL);
-CREATE POLICY credential_host_management_update ON rss_da.credential_runs AS RESTRICTIVE FOR UPDATE TO mdm_identity_runtime
- USING(da_execution IS NOT NULL) WITH CHECK(da_execution IS NOT NULL);
 GRANT INSERT ON rss_da.recovery_disclosures TO mdm_identity_runtime;
 GRANT UPDATE(tenant_id) ON rss_da.recovery_entries,rss_da.recovery_versions TO mdm_identity_runtime;
 GRANT SELECT,INSERT ON rss_da.recovery_entries,rss_da.recovery_versions,rss_da.recovery_agent_materials,rss_da.recovery_rss_login_uses TO mdm_command_runtime;

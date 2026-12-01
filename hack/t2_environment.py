@@ -148,7 +148,7 @@ def prepared(root, modules, binary, command, resources, junit):
         values = {}
         try:
             for profile in profiles(modules):
-                if profile in ('installation', 'installation_shared', 'installation_partial', 'installation_command_split', 'shared_telemetry', 'da_split', 'da_shared'):
+                if profile in ('installation', 'installation_shared', 'installation_partial', 'installation_command_split', 'shared_telemetry', 'da_embedded', 'da_split', 'da_shared'):
                     # The installer owns cluster roles as well as databases; an already
                     # migrated shared foundation cannot prove a fresh installation.
                     fresh = Environment(root, group=profile.replace('_','-')+'-t2')

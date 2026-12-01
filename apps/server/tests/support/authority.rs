@@ -80,6 +80,7 @@ impl Inputs {
 }
 
 pub struct Context {
+    pub installed_protection: Option<Arc<rss_mdm_native_protection::Protector>>,
     pub inputs: Inputs,
     pub profile: String,
     pub tenant: TenantId,
@@ -221,6 +222,7 @@ impl Context {
         )
         .await?;
         Ok(Self {
+            installed_protection: None,
             inputs,
             profile: profile.to_owned(),
             tenant,

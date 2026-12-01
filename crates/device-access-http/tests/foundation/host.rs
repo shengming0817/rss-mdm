@@ -182,6 +182,21 @@ pub async fn verify(
     );
     for (grant, revoke, expected) in [
         (
+            "REVOKE INSERT ON rss_da.access_runs FROM da_identity_runtime",
+            "GRANT INSERT ON rss_da.access_runs TO da_identity_runtime",
+            "DA management task grants",
+        ),
+        (
+            "ALTER POLICY access_management_insert ON rss_da.access_runs WITH CHECK (tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)",
+            "ALTER POLICY access_management_insert ON rss_da.access_runs WITH CHECK (tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid AND da_target IS NOT NULL)",
+            "DA management task grants",
+        ),
+        (
+            "GRANT UPDATE(gateway_accepted) ON rss_da.credential_runs TO da_identity_runtime",
+            "REVOKE UPDATE(gateway_accepted) ON rss_da.credential_runs FROM da_identity_runtime",
+            "DA management task grants",
+        ),
+        (
             "GRANT INSERT ON rss_da.report_history TO da_report_projection",
             "REVOKE INSERT ON rss_da.report_history FROM da_report_projection",
             "DA Inventory role or row-policy contract",

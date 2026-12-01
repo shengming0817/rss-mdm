@@ -99,7 +99,7 @@ async fn counts(c: &Context) -> Result<(i64, i64, i64)> {
     reason = "one real Identity proof must survive a rejected target, authorize once, replay and lose authority after Mdm rule revocation"
 )]
 pub(super) async fn authorize(
-    c: &Context,
+    c: &Arc<Context>,
     agent: &DevicePrincipal,
     da: &DaRegistration,
 ) -> Result<()> {
