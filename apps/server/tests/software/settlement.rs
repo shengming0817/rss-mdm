@@ -53,6 +53,18 @@ pub(super) async fn check_dispatch(c: &Context, a: &Fixture, id: Uuid) -> Result
     .await?;
     standby.close().await?;
 
+    check_committed_on_restart(c, a, id, &source, group, before).await
+}
+
+async fn check_committed_on_restart(
+    c: &Context,
+    a: &Fixture,
+    id: Uuid,
+    source: &str,
+    group: &str,
+    before: i64,
+) -> Result<()> {
+    let service = &a.software.service;
     let restarted = reopen(c).await?;
     let owner = &restarted.software.service;
     owner.inject_projection_fault(PgTransactionFault::CommitUnknownAfterAck)?;
@@ -61,16 +73,17 @@ pub(super) async fn check_dispatch(c: &Context, a: &Fixture, id: Uuid) -> Result
         owner.health().relay,
         Some(Phase::Failed(rss_reconcile::ErrorKind::CommitUnknown))
     );
-    command::check_projection_receipt(c, &source, group, true).await?;
+    command::check_projection_receipt(c, source, group, true).await?;
     assert!(accepted_gate(c, id).await?);
     owner.verify_relay().await;
     service.verify_relay().await;
-    assert_eq!(owner.health().relay, Some(Phase::Healthy));
-    assert_eq!(service.health().relay, Some(Phase::Healthy));
-    assert_eq!(service.project_batch(c.execution(), vec![()]).await?, 0);
-    assert_eq!(
-        c.audit_count("mdm.business", &id.to_string()).await?,
-        before + 1
-    );
+    command::check_recovered_projection(
+        c,
+        id,
+        before,
+        [owner.health().relay, service.health().relay],
+        service.project_batch(c.execution(), vec![()]).await?,
+    )
+    .await?;
     restarted.close().await
 }

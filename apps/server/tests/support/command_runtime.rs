@@ -244,6 +244,26 @@ pub(crate) async fn check_projection_receipt(
     }
     Ok(())
 }
+/// Both hosts must resolve their original attempts and a new batch must leave the audit unchanged.
+pub(crate) async fn check_recovered_projection(
+    c: &Context,
+    id: uuid::Uuid,
+    before: i64,
+    hosts: [Option<rss_mdm_recovery_observation::Phase>; 2],
+    replayed: usize,
+) -> Result<()> {
+    assert_eq!(
+        hosts,
+        [Some(rss_mdm_recovery_observation::Phase::Healthy); 2]
+    );
+    assert_eq!(replayed, 0);
+    assert_eq!(
+        c.audit_count("mdm.business", &id.to_string()).await?,
+        before + 1
+    );
+    Ok(())
+}
+
 pub(crate) async fn expire_projection_leases(c: &Context, id: &str, group: &str) -> Result<()> {
     let mut tx = seed_transaction(c).await?;
     let source = sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND message_id=$2 AND status='publishing'")

@@ -86,15 +86,16 @@ async fn check_create(
     evidence(c, id, 1).await
 }
 
+async fn native_state(c: &Context, id: Uuid) -> Result<(String, bool)> {
+    Ok(sqlx::query_as("SELECT c.status,o.gateway_accepted FROM mdm_devices.control_operations o
+            JOIN rss_device_command.commands c ON c.tenant_id=o.tenant_id AND c.command_id=o.id::text
+            WHERE o.tenant_id=$1::uuid AND o.id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?)
+}
+
 async fn check_projection(c: &Context, fixture: &Fixture, id: Uuid) -> Result<()> {
     let service = &fixture.service;
     let source = format!("dispatch.{id}");
     let group = "mdm.device-control.dispatch";
-    let state = async || -> Result<(String, bool)> {
-        Ok(sqlx::query_as("SELECT c.status,o.gateway_accepted FROM mdm_devices.control_operations o
-            JOIN rss_device_command.commands c ON c.tenant_id=o.tenant_id AND c.command_id=o.id::text
-            WHERE o.tenant_id=$1::uuid AND o.id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?)
-    };
     let before = c.audit_count("mdm.business", &id.to_string()).await?;
     let standby = Fixture::open(c).await?;
     command::check_uncommitted_with(
@@ -120,7 +121,7 @@ async fn check_projection(c: &Context, fixture: &Fixture, id: Uuid) -> Result<()
                 executor.health().relay,
                 Some(rss_mdm_recovery_observation::Phase::Failed(kind))
             );
-            assert_eq!(state().await?, ("queued".into(), false));
+            assert_eq!(native_state(c, id).await?, ("queued".into(), false));
             assert_eq!(
                 c.audit_count("mdm.business", &id.to_string()).await?,
                 before
@@ -132,6 +133,18 @@ async fn check_projection(c: &Context, fixture: &Fixture, id: Uuid) -> Result<()
     )
     .await?;
     standby.close().await?;
+    check_committed_on_restart(c, fixture, id, &source, group, before).await
+}
+
+async fn check_committed_on_restart(
+    c: &Context,
+    fixture: &Fixture,
+    id: Uuid,
+    source: &str,
+    group: &str,
+    before: i64,
+) -> Result<()> {
+    let service = &fixture.service;
     let fresh = Fixture::open(c).await?;
     fresh
         .service
@@ -146,23 +159,18 @@ async fn check_projection(c: &Context, fixture: &Fixture, id: Uuid) -> Result<()
             rss_reconcile::ErrorKind::CommitUnknown
         ))
     );
-    assert_eq!(state().await?, ("published".into(), true));
-    command::check_projection_receipt(c, &source, group, true).await?;
+    assert_eq!(native_state(c, id).await?, ("published".into(), true));
+    command::check_projection_receipt(c, source, group, true).await?;
     fresh.service.verify_relay().await;
     service.verify_relay().await;
-    assert_eq!(
-        fresh.service.health().relay,
-        Some(rss_mdm_recovery_observation::Phase::Healthy)
-    );
-    assert_eq!(
-        service.health().relay,
-        Some(rss_mdm_recovery_observation::Phase::Healthy)
-    );
-    assert_eq!(service.project_batch(c.execution(), vec![()]).await?, 0);
-    assert_eq!(
-        c.audit_count("mdm.business", &id.to_string()).await?,
-        before + 1
-    );
+    command::check_recovered_projection(
+        c,
+        id,
+        before,
+        [fresh.service.health().relay, service.health().relay],
+        service.project_batch(c.execution(), vec![()]).await?,
+    )
+    .await?;
     fresh.close().await
 }
 
