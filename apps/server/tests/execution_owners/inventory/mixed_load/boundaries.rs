@@ -17,7 +17,7 @@ fn item(bytes: usize) -> Result<Scalar> {
     Ok(Scalar::Array(parts))
 }
 
-pub(super) async fn write_page_and_resume(h: &Harness) -> Result<()> {
+async fn write_boundary_array(h: &Harness) -> Result<String> {
     let tenant = h.c.tenant;
     let device = h.p.device();
     let small = Scalar::Array(vec![]);
@@ -62,7 +62,12 @@ pub(super) async fn write_page_and_resume(h: &Harness) -> Result<()> {
     let version: String = sqlx::query_scalar("SELECT value_version FROM mdm.manual_assignments WHERE tenant_id=$1::uuid AND device=$2 AND field=$3")
         .bind(tenant.to_string()).bind(device.into_uuid()).bind(field.key.as_str()).fetch_one(&mut *tx).await?;
     tx.commit().await?;
+    Ok(version)
+}
 
+pub(super) async fn write_page_and_resume(h: &Harness) -> Result<()> {
+    let tenant = h.c.tenant;
+    let version = write_boundary_array(h).await?;
     let batches: Vec<(i64,i64,i64)> = sqlx::query_as("SELECT first_ordinal,items,bind_bytes FROM public.trial_arrays WHERE tenant=$1::uuid AND version=$2 ORDER BY first_ordinal")
         .bind(tenant.to_string()).bind(&version).fetch_all(&h.c.operator).await?;
     ensure!(batches.starts_with(&[(0, 2, MIB as i64), (2, 1, MIB as i64 + 1)]));
