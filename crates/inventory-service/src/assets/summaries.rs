@@ -2,11 +2,17 @@
 use super::*;
 use rss_mdm_inventory::{Catalog, CollectionScope, ResolvedArray};
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct DeviceSummary {
-    pub personnel: BTreeMap<FieldKey, super::personnel::Fact>,
     pub scalars: DeviceView,
     pub arrays: BTreeMap<FieldKey, ResolvedArray>,
+}
+impl DeviceSummary {
+    pub(super) fn observed(&self) -> bool {
+        !self.scalars.quality.is_empty()
+            || self.scalars.fields.values().any(|f| !f.sources.is_empty())
+            || self.arrays.values().any(|f| !f.sources.is_empty())
+    }
 }
 impl planning::SnapshotReader {
     pub(super) async fn scoped_summary_devices_on(

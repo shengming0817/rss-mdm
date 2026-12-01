@@ -336,17 +336,14 @@ pub(super) async fn facts_for(
     use rss_mdm_inventory::*;
     let registration = &object.members[0].device;
     let source = match object.members[0].channel {
+        Channel::Mdm if definition.source() == Source::MdmApple => ReportSource::MdmApple,
         Channel::Mdm => ReportSource::MdmWindows,
         Channel::Agent => ReportSource::AgentBuiltin,
     };
     let definition = CollectionDefinition::new(
-        "software-assets",
-        1,
-        if source == ReportSource::MdmWindows {
-            Source::MdmWindows
-        } else {
-            Source::AgentBuiltin
-        },
+        definition.dataset(),
+        definition.version(),
+        Source::parse(source.as_str())?,
         definition.bindings().to_vec(),
     )?;
     let mut tx = crate::command_runtime_t2_support::seed_transaction(c).await?;
@@ -357,7 +354,7 @@ pub(super) async fn facts_for(
         registration,
         source.as_str(),
         epoch,
-        "software-assets",
+        definition.dataset(),
     )?;
     let (sequence, _) = rss_mdm_registration_service::device::store::allocate_report_in(
         rss_mdm_install_support::StorageProfile::Mdm,
@@ -406,7 +403,7 @@ pub(super) async fn facts_for(
             (Some(serde_json::to_string(&value)?), None)
         };
         sqlx::query("INSERT INTO mdm.inventory(tenant_id,journal,generation,scope,coverage,field,value,value_version,batch_id,observed_at,received_at,state,registration,source,epoch,collection_sequence,field_scope) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,'known',$11,$15,$12,$13,$14) ON CONFLICT(tenant_id,journal,generation,scope,field,field_scope) DO UPDATE SET value=excluded.value,value_version=excluded.value_version,batch_id=excluded.batch_id,observed_at=excluded.observed_at,received_at=excluded.received_at,collection_sequence=excluded.collection_sequence,state='known'")
-            .bind(c.tenant.to_string()).bind(projection.source().source()).bind(projection.generation()).bind(scope.encode()?).bind(serde_json::to_string(&definition.coverage()?)?).bind(key).bind(scalar).bind(version).bind(Uuid::new_v4().to_string()).bind(now).bind(registration.into_uuid()).bind(epoch.to_string()).bind(sequence).bind(CollectionScope::Device.canonical()?).bind(source.as_str()).execute(&mut *tx).await?;
+            .bind(c.tenant.to_string()).bind(projection.source().source()).bind(projection.generation()).bind(scope.encode()?).bind(serde_json::to_string(&definition.coverage()?)?).bind(key).bind(scalar).bind(version).bind(Uuid::new_v4().to_string()).bind(now).bind(registration.into_uuid()).bind(epoch.to_string()).bind(sequence).bind(definition.bindings().iter().find(|f| f.definition.key.as_str()==key).context("fixture field scope")?.scope.canonical()?).bind(source.as_str()).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())

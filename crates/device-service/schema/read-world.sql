@@ -33,7 +33,7 @@ SELECT CASE WHEN EXISTS(SELECT FROM context) THEN jsonb_build_object(
  'endpoints',coalesce((SELECT jsonb_agg(e.summary||jsonb_build_object('assetState',coalesce(s.state,'active')) ORDER BY e.id)
   FROM mdm_access.directory_endpoints e LEFT JOIN mdm_devices.asset_states s ON(s.tenant_id,s.device)=(e.tenant_id,e.id)
   WHERE e.tenant_id=(SELECT tenant FROM context) AND e.id=ANY(p_devices)),'[]'::jsonb),
- 'assets',mdm_assets.read_snapshot(p_devices,ARRAY(SELECT field FROM fields),NULL::jsonb,'{"kind":"device"}'::jsonb)) ELSE jsonb_build_object('assets',jsonb_build_object('ok',false)) END
+ 'assets',mdm_assets.read_snapshot(p_devices,ARRAY(SELECT field FROM fields),NULL::jsonb,'{"kind":"device"}'::jsonb,NULL::text[])) ELSE jsonb_build_object('assets',jsonb_build_object('ok',false)) END
 $$;
 REVOKE ALL ON FUNCTION mdm_devices.read_world(uuid[],uuid[],text[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_devices.read_world(uuid[],uuid[],text[]) TO mdm_access,mdm_identity_runtime;

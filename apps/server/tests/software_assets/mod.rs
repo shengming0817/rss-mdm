@@ -1,5 +1,8 @@
 //! Real HTTP handlers, owner roles, immutable arrays and durable query execution.
+mod checkpoint_cost;
+mod counters;
 pub(crate) mod fixture;
+mod planning_limits;
 use crate::{authority_t2_support::Context, planning_t2_support as planning};
 use anyhow::{Context as _, Result};
 use fixture::{Fixture, Http, definitions, facts, installation};
@@ -53,6 +56,270 @@ const ADMIN: &[P] = &[
     P::GroupWrite,
     P::GroupRecompute,
 ];
+
+#[tokio::test]
+#[ignore = "T2: fixed-cut endpoint and two-member association pages split only at actual array objects"]
+async fn sparse_array_pages_follow_the_frozen_order() -> Result<()> {
+    use rss_mdm_inventory_service::assets::{self, planning::SnapshotReader};
+    let c = Context::open("shared", &[]).await?;
+    let def = definitions(&c).await?;
+    let mut objects = Vec::new();
+    for _ in 0..6 {
+        objects.push(planning::endpoint(&c).await?);
+    }
+    objects.sort_by_key(|o| o.members[0].device);
+    let mut pairs = Vec::new();
+    for object in &objects {
+        let agent = fixture::agent_endpoint(&c).await?;
+        pairs.push(rss_mdm_inventory_service::objects::DeviceObject {
+            object: rss_mdm_agent_wire::ObjectRef::Association(object.object.uuid()),
+            association_version: Some(1),
+            verified: true,
+            members: vec![object.members[0].clone(), agent.members[0].clone()],
+        });
+    }
+    for i in [2, 3] {
+        facts(&c, &objects[i], &def, vec![installation("editor", "1")]).await?;
+    }
+    let owner = planning::owner(&c, "mdm_inventory_runtime").await?;
+    let reader = SnapshotReader::bind(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        owner.runtime.clone(),
+    );
+    let budget =
+        rss_mdm_audit_integration::budget::AuditBudget::new(std::time::Duration::from_secs(10));
+    let cut = assets::cut::capture(&c.audit, c.tenant, &budget).await?;
+    let snapshot = Uuid::new_v4();
+    let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    let over_limit: Value = sqlx::query_scalar(
+        "SELECT mdm_assets.read_snapshot('{}'::uuid[],array_fill('field'::text,ARRAY[1025]),$1,'{\"kind\":\"device\"}'::jsonb,NULL::text[])"
+    ).bind(cut.to_json()).fetch_one(&mut *tx).await?;
+    assert_eq!(over_limit["error"], "sources");
+    sqlx::query("INSERT INTO mdm_devices.object_cuts(expected_epoch,tenant_id,id,asset_cut,through) VALUES(current_setting('rss.execution_epoch')::bigint,$1::uuid,$2,$3,1)")
+        .bind(c.tenant.to_string()).bind(snapshot).bind(cut.to_json()).execute(&mut *tx).await?;
+    for pair in &pairs {
+        sqlx::query("INSERT INTO mdm_devices.object_versions(tenant_id,object_kind,object_id,revision,input,devices) VALUES($1::uuid,1,$2,1,$3,$4)")
+            .bind(c.tenant.to_string()).bind(pair.object.uuid()).bind(serde_json::to_value(pair)?)
+            .bind(pair.members.iter().map(|m| m.device.into_uuid()).collect::<Vec<_>>()).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    // This later report must not split the frozen leading prefix.
+    facts(&c, &objects[0], &def, vec![installation("later", "1")]).await?;
+    let condition: assets::InventoryCondition = serde_json::from_value(
+        json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{
+            "kind":"predicate","field":"device.software.installations.id","op":"contains_any","values":[{"kind":"string","value":"editor"}]
+        }}),
+    )?;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    let counts = counters::Counts::default();
+    rss_mdm_group_service::transaction::inspect(
+        &owner.runtime,
+        c.execution(),
+        (reader, cut, condition, objects, pairs, snapshot),
+        |ctx, tx| {
+            Box::pin(async move {
+                let (reader, cut, condition, objects, pairs, snapshot) = ctx;
+                let scope = assets::ReadScope {
+                    devices: Some(objects.iter().map(|o| o.members[0].device).collect()),
+                    ..assets::ReadScope::all()
+                };
+                let frozen = reader.at_in(tx, cut, &scope).await?;
+                let rule = assets::rule(
+                    tx.tenant_id(),
+                    Uuid::nil(),
+                    &condition.criteria,
+                    frozen.catalog(),
+                )?;
+                let plan = Some((&rule, condition.selection()));
+                let mut pages = frozen.pages(assets::planning::PageSource::Endpoints, plan)?;
+                let mut cursor = None;
+                let mut offset = 0;
+                for n in [2, 1, 1, 2] {
+                    let mut page = pages
+                        .page_in(tx, cursor.map(rss_mdm_agent_wire::ObjectRef::Endpoint), 64)
+                        .await?;
+                    assert_eq!(page.count(), n);
+                    assert_eq!(page.more, offset + n < objects.len());
+                    let assets::evaluation::EvaluationStep::Ready(facts) = page
+                        .condition_inputs_in(tx, None, 1, condition.selection(), &rule)
+                        .await?
+                    else {
+                        panic!("single chunk should finish")
+                    };
+                    assert_eq!(facts.objects.len(), n);
+                    for (row, expected) in page.devices().iter().zip(&objects[offset..offset + n]) {
+                        assert_eq!(row.scalars.device, expected.members[0].device);
+                    }
+                    cursor = page.devices().last().map(|d| d.scalars.device);
+                    offset += n;
+                }
+                assert_eq!(offset, objects.len());
+                let reader_scope = assets::ReadScope {
+                    devices: Some(
+                        pairs
+                            .iter()
+                            .flat_map(|o| o.members.iter().map(|m| m.device))
+                            .collect(),
+                    ),
+                    ..assets::ReadScope::all()
+                };
+                let frozen = reader.at_in(tx, cut, &reader_scope).await?;
+                let snapshot = rss_mdm_inventory_service::objects::ObjectSnapshot {
+                    id: *snapshot,
+                    asset_cut: cut.clone(),
+                    version: cut.input_version(),
+                };
+                let reader = rss_mdm_device_service::planning::PlanningObjects;
+                let mut after = None;
+                offset = 0;
+                let mut pages = frozen.pages(
+                    assets::planning::PageSource::Associated {
+                        reader: &reader,
+                        snapshot: &snapshot,
+                        selected: None,
+                    },
+                    plan,
+                )?;
+                for n in [2, 1, 1, 2] {
+                    let mut page = pages.page_in(tx, after, 64).await?;
+                    assert_eq!(page.count(), n);
+                    assert_eq!(page.devices().len(), n * 2);
+                    let assets::evaluation::EvaluationStep::Ready(facts) = page
+                        .condition_inputs_in(tx, None, 1, condition.selection(), &rule)
+                        .await?
+                    else {
+                        panic!("small association arrays should finish")
+                    };
+                    let result = rule
+                        .evaluate_page(
+                            &rss_mdm_group::PageInput {
+                                tenant: tx.tenant_id(),
+                                id: "associations",
+                                version: &cut.input_version(),
+                                dictionary_version: rss_mdm_inventory::DICTIONARY,
+                                coverage: &facts.coverage,
+                                objects: &facts.objects,
+                                after: None,
+                            },
+                            rss_contract::Timepoint::try_from(1).unwrap(),
+                        )
+                        .unwrap();
+                    for (index, decision) in result.objects.iter().enumerate() {
+                        assert_eq!(decision.key.id(), pairs[offset + index].object);
+                        assert_eq!(
+                            decision.decision == rss_mdm_group::Decision::Match,
+                            [2, 3].contains(&(offset + index))
+                        );
+                        after = Some(decision.key.id());
+                    }
+                    offset += n;
+                }
+                assert_eq!(offset, pairs.len());
+                Ok(())
+            })
+        },
+    )
+    .with_subscriber(tracing_subscriber::registry().with(counts.clone()))
+    .await?;
+    assert_eq!(counts.get("probe_devices"), 18);
+    assert_eq!(counts.get("summary_reads"), 8);
+    assert_eq!(counts.get("summary_devices"), 18);
+    assert_eq!(counts.get("indexed_devices"), 12);
+    assert_eq!(counts.get("member_edges"), 12);
+    assert_eq!(counts.get("scope_digests"), 8);
+    eprintln!(
+        "sparse fixture: 12 completed objects, 8 summary calls, {} metadata device visits",
+        counts.get("probe_devices")
+    );
+    c.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: Group preview reaches the last matching device across alternating sparse array pages"]
+async fn group_preview_reaches_a_late_sparse_match() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let account = c.account(ADMIN).await?;
+    let proof = c.authenticate(&account).await?;
+    let owners = super::owner_boundaries_t2::Owners::open(&c).await?;
+    let definition = definitions(&c).await?;
+    let mut devices = Vec::new();
+    for _ in 0..72 {
+        devices.push(planning::endpoint(&c).await?);
+    }
+    devices.sort_by_key(|o| o.object);
+    for i in (1..devices.len()).step_by(2) {
+        let id = if i + 1 == devices.len() {
+            "late"
+        } else {
+            "other"
+        };
+        facts(&c, &devices[i], &definition, vec![installation(id, "1")]).await?;
+    }
+    let request = serde_json::from_value(json!({
+        "assetContext":"endpoint",
+        "criteria":{"selector":{"kind":"device"},"quantifier":"one","criteria":{
+            "kind":"predicate","field":"device.software.installations.id","op":"contains_any",
+            "values":[{"kind":"string","value":"late"}]
+        }}
+    }))?;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    let counts = counters::Counts::default();
+    let result = owners
+        .groups
+        .preview(&proof, &request, &c.request(&proof)?)
+        .with_subscriber(tracing_subscriber::registry().with(counts.clone()))
+        .await?;
+    assert_eq!(result.items, vec![devices.last().unwrap().object]);
+    assert!(result.scan_complete);
+    assert_eq!(counts.get("summary_devices"), devices.len() as u64);
+    assert_eq!(counts.get("probe_devices"), devices.len() as u64);
+    let fixture = Fixture::open(&c).await?;
+    let http = Http::open(&c, &fixture, Arc::new(proof)).await?;
+    let task = Uuid::new_v4();
+    let (status, body) = http.call(reqwest::Method::POST, "/device-queries", Some(json!({
+        "operationId":task,"expectedRevision":0,"input":{"filter":"device.software.installations.id=containsany=(late)"}
+    }))).await?;
+    assert_eq!(status, 202, "{body}");
+    let work_counts = counters::Counts::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(work_counts.clone()));
+    for _ in 0..4 {
+        assert!(
+            !fixture
+                .work(&c, task, 1)
+                .with_subscriber(dispatch.clone())
+                .await?
+        );
+        let total: i64 = sqlx::query_scalar(
+            "SELECT total FROM mdm_assets.asset_query_runs WHERE tenant_id=$1::uuid AND id=$2",
+        )
+        .bind(c.tenant.to_string())
+        .bind(task)
+        .fetch_one(&c.operator)
+        .await?;
+        if total > 0 {
+            assert_eq!(total, 1);
+            break;
+        }
+    }
+    http.close().await;
+    drop(fixture);
+    let restarted = Fixture::open(&c).await?;
+    restarted.settle(&c, task).with_subscriber(dispatch).await?;
+    let totals: (i64,i64,Option<i16>) = sqlx::query_as("SELECT total,matched,evaluation_page_limit FROM mdm_assets.asset_query_runs WHERE tenant_id=$1::uuid AND id=$2 AND completed AND failure IS NULL")
+        .bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
+    assert_eq!(totals, (72, 1, None));
+    assert_eq!(work_counts.get("summary_devices"), 72);
+    assert_eq!(work_counts.get("probe_devices"), 108);
+    eprintln!(
+        "durable sparse worker: 72 completed devices, 108 probe visits, 72 summary devices, one restart, zero capacity retries"
+    );
+
+    c.close().await;
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore = "T2: complete Win32 coverage cannot prove a missing Store list empty for tenant software thresholds"]
@@ -239,7 +506,15 @@ async fn result_recovery_release_and_capacity() -> Result<()> {
     let fixture = Fixture::open(&c).await?;
     let account = c.account(ADMIN).await?;
     let http = Http::open(&c, &fixture, Arc::new(c.authenticate(&account).await?)).await?;
-    let definition = definitions(&c).await?;
+    let definition = fixture::definitions_for(
+        &c,
+        &[
+            s::SoftwareSource::Installations,
+            s::SoftwareSource::WindowsWin32,
+            s::SoftwareSource::WindowsStore,
+        ],
+    )
+    .await?;
     let endpoint = planning::endpoint(&c).await?;
     facts(
         &c,
@@ -250,8 +525,16 @@ async fn result_recovery_release_and_capacity() -> Result<()> {
             .collect(),
     )
     .await?;
+    for source in [
+        s::SoftwareSource::WindowsWin32,
+        s::SoftwareSource::WindowsStore,
+    ] {
+        fixture::facts_for(&c, &endpoint, &definition, source, vec![]).await?;
+    }
     let task = Uuid::new_v4();
-    let input = json!({"operationId":task,"expectedRevision":0,"input":{"context":"endpoint"}});
+    let input = json!({"operationId":task,"expectedRevision":0,"input":{"context":"endpoint","devices":{
+        "filter":"device.software.installations.id=containsany=(editor-1000),device.software.windows.win32.id=containsany=(missing),device.software.windows.store.id=containsany=(missing)"
+    }}});
     let (status, accepted) = http
         .call(
             reqwest::Method::POST,
@@ -266,7 +549,49 @@ async fn result_recovery_release_and_capacity() -> Result<()> {
         response(&http.get(&receipt_path).await?)["receipt"],
         accepted["asset"]
     );
-    assert!(!fixture.work(&c, task, 1).await?);
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    let counts = counters::Counts::default();
+    let measure = tracing::Dispatch::new(tracing_subscriber::registry().with(counts.clone()));
+    let mut pending = None;
+    for _ in 0..8 {
+        assert!(
+            !fixture
+                .work(&c, task, 1)
+                .with_subscriber(measure.clone())
+                .await?
+        );
+        pending = sqlx::query_scalar::<_,i64>("SELECT (state->'scan'->>'next')::bigint FROM mdm_assets.query_evaluation_arrays WHERE tenant_id=$1::uuid AND task=$2 AND NOT (state->'scan'->>'verified')::boolean")
+            .bind(c.tenant.to_string()).bind(task).fetch_optional(&c.operator).await?;
+        if pending.is_some() {
+            break;
+        }
+    }
+    assert!(pending.is_some_and(|n| n > 0 && n < 1001));
+    let mut replay_tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    let saved: (String,String,String) = sqlx::query_as(
+        "SELECT h.binding,a.version,a.state::text FROM mdm_assets.query_evaluations h JOIN mdm_assets.query_evaluation_arrays a USING(tenant_id,task) WHERE h.tenant_id=$1::uuid AND h.task=$2 ORDER BY a.version DESC LIMIT 1"
+    ).bind(c.tenant.to_string()).bind(task).fetch_one(&mut *replay_tx).await?;
+    let save_statement = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/inventory-service/src/assets/save_evaluation.sql"
+    ));
+    for (binding, matches) in [(saved.0.as_str(), true), ("wrong-binding", false)] {
+        let (bound, header, child, bytes): (bool, bool, bool, i32) = sqlx::query_as(save_statement)
+            .bind(c.tenant.to_string())
+            .bind(task)
+            .bind(binding)
+            .bind(&saved.1)
+            .bind(&saved.2)
+            .fetch_one(&mut *replay_tx)
+            .await?;
+        assert_eq!((bound, header, child), (matches, false, false));
+        assert_eq!(
+            bytes as usize,
+            36 + 16 + binding.len() + saved.1.len() + saved.2.len()
+        );
+    }
+    replay_tx.commit().await?;
     // Reconstruct both the owner and HTTP consumer from durable facts.
     http.close().await;
     drop(fixture);
@@ -276,7 +601,48 @@ async fn result_recovery_release_and_capacity() -> Result<()> {
         response(&http.get(&receipt_path).await?)["receipt"],
         accepted["asset"]
     );
-    fixture.settle(&c, task).await?;
+    fixture.settle(&c, task).with_subscriber(measure).await?;
+    assert_eq!(counts.get("checkpoint_commands"), 3);
+    assert_eq!(counts.get("headers_inserted"), 1);
+    assert_eq!(counts.get("child_rows_written"), 3);
+    assert_eq!(
+        counts.get("checkpoint_parameter_bytes"),
+        counts.get("state_parameter_bytes") + 3 * (36 + 16 + 64 + 64)
+    );
+    let mut finished_tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    let (bound, header, child, _): (bool, bool, bool, i32) = sqlx::query_as(save_statement)
+        .bind(c.tenant.to_string())
+        .bind(task)
+        .bind(&saved.0)
+        .bind(&saved.1)
+        .bind(&saved.2)
+        .fetch_one(&mut *finished_tx)
+        .await?;
+    assert_eq!((bound, header, child), (false, false, false));
+    finished_tx.commit().await?;
+    eprintln!(
+        "checkpoint SQL: {} executions, {} parameter payload bytes, {} inserted binding, {} changed children",
+        counts.get("checkpoint_commands"),
+        counts.get("checkpoint_parameter_bytes"),
+        counts.get("headers_inserted"),
+        counts.get("child_rows_written")
+    );
+    assert_eq!(counts.get("serialized_versions"), 3);
+    assert_eq!(counts.get("active_versions_decoded"), 3);
+    assert_eq!(counts.get("earlier_versions_decoded"), 2);
+    assert!(counts.get("state_parameter_bytes") > 0);
+    eprintln!(
+        "checkpoint recovery: 3 changed versions serialized across 3 writes, {} parameter bytes, 3 active decodes and 2 prior rows at publication",
+        counts.get("state_parameter_bytes")
+    );
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mdm_assets.query_evaluations WHERE tenant_id=$1::uuid AND task=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(task)
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(persisted, 0);
     let rows = http
         .get(&format!("/software-asset-queries/{task}/software"))
         .await?;

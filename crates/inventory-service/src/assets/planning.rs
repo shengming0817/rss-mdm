@@ -3,11 +3,8 @@
 use super::*;
 use sqlx::Row;
 
-pub struct AssetPage {
-    pub catalog: rss_mdm_inventory::Catalog,
-    pub devices: Vec<DeviceSummary>,
-    pub next: Option<rss_mdm_agent_wire::DeviceId>,
-}
+mod page;
+pub use page::{AssetPage, FrozenPages, FrozenSnapshot, PageSource};
 #[derive(Clone)]
 pub struct SnapshotReader {
     pub(super) profile: rss_mdm_install_support::StorageProfile,
@@ -54,14 +51,14 @@ impl SnapshotReader {
             .await?;
         Ok(rows.into_iter().collect())
     }
-    pub async fn asset_page_in(
+    pub(super) async fn device_ids_in(
         &self,
         tx: &mut PgTransaction<'_>,
         cut: &rss_mdm_inventory::AssetCut,
         after: Option<rss_mdm_agent_wire::DeviceId>,
         limit: usize,
         scope: &ReadScope,
-    ) -> Result<AssetPage> {
+    ) -> Result<(Vec<rss_mdm_agent_wire::DeviceId>, bool)> {
         let profile = self.profile;
 
         self.check_in(tx, cut)?;
@@ -95,22 +92,9 @@ impl SnapshotReader {
             .await?;
         let more = ids.len() > limit;
         ids.truncate(limit);
-        let next = more.then(|| *ids.last().expect("nonempty lookahead page"));
-        let catalog = catalog_at_in(tx, tx.tenant_id(), cut).await?;
-        let mut devices = self
-            .summary_devices_at_in(tx, cut, &ids, &catalog, &scope.collection_scope)
-            .await?;
-        for device in &mut devices {
-            restrict_fields(&mut device.scalars, &catalog);
-        }
-        Ok(AssetPage {
-            devices,
-            next,
-            catalog,
-        })
+        Ok((ids, more))
     }
-
-    async fn summary_devices_at_in(
+    pub(super) async fn summary_devices_at_in(
         &self,
         tx: &mut PgTransaction<'_>,
         cut: &rss_mdm_inventory::AssetCut,
@@ -120,83 +104,47 @@ impl SnapshotReader {
     ) -> Result<Vec<DeviceSummary>> {
         self.check_in(tx, cut)?;
         let tenant = tx.tenant_id();
-        let reader = self.clone();
-        let ids = ids.to_vec();
-        let catalog = catalog.clone();
-        let collection_scope = collection_scope.clone();
-        tx.with_connection_context(&mut (cut,), move |(cut,), c| {
-            Box::pin(async move {
-                Ok(reader
-                    .scoped_summary_devices_on(tenant, c, cut, &ids, &catalog, &collection_scope)
-                    .await)
-            })
-        })
+        tx.with_connection_context(
+            &mut (self, cut, ids, catalog, collection_scope),
+            move |(reader, cut, ids, catalog, scope), c| {
+                Box::pin(async move {
+                    Ok(reader
+                        .scoped_summary_devices_on(tenant, c, cut, ids, catalog, scope)
+                        .await)
+                })
+            },
+        )
         .await?
     }
 
-    /// Bounded scalar and array summaries borrowed from this runtime's original transaction.
-    pub async fn summary_devices_in(
+    pub async fn at_in(
         &self,
         tx: &mut PgTransaction<'_>,
         cut: &AssetCut,
-        ids: &[rss_mdm_agent_wire::DeviceId],
-        catalog: &rss_mdm_inventory::Catalog,
-    ) -> Result<Vec<DeviceSummary>> {
-        self.summary_devices_at_in(
-            tx,
-            cut,
-            ids,
-            catalog,
-            &rss_mdm_inventory::CollectionScope::Device,
-        )
-        .await
+        authorization: &ReadScope,
+    ) -> Result<FrozenSnapshot> {
+        self.check_in(tx, cut)?;
+        Ok(FrozenSnapshot {
+            reader: self.clone(),
+            cut: cut.clone(),
+            catalog: catalog_at_in(tx, tx.tenant_id(), cut).await?,
+            authorization: authorization.clone(),
+        })
     }
 }
 
-/// Frozen rule input and caller authorization for one bounded asset page.
-pub struct ConditionRequest<'a> {
-    pub cut: &'a rss_mdm_inventory::AssetCut,
-    pub as_of: i64,
-    pub devices: &'a [DeviceSummary],
-    pub catalog: &'a rss_mdm_inventory::Catalog,
-    pub authorization: &'a ReadScope,
-    pub selection: ConditionSelection<'a>,
-    pub rule: &'a rss_mdm_group::Rule,
-    pub associated: Option<&'a [crate::objects::DeviceObject]>,
-}
-impl SnapshotReader {
-    /// Supply isolated contexts; the Group core owns complete predicate evaluation.
-    pub async fn condition_inputs_in(
+impl FrozenSnapshot {
+    async fn scopes_in(
         &self,
         tx: &mut PgTransaction<'_>,
-        progress: Option<evaluation::EvaluationProgress>,
-        request: ConditionRequest<'_>,
-    ) -> Result<evaluation::EvaluationStep> {
-        let profile = self.profile;
-
-        let ConditionRequest {
-            cut,
-            as_of,
-            devices,
-            catalog,
-            authorization,
-            selection,
-            rule,
-            associated,
-        } = request;
-        use rss_mdm_group as g;
+        ids: &[rss_mdm_agent_wire::DeviceId],
+        rule: &rss_mdm_group::Rule,
+        selection: ConditionSelection<'_>,
+    ) -> Result<Vec<rss_mdm_inventory::CollectionScope>> {
         use rss_mdm_inventory::CollectionScope as S;
-        self.check_in(tx, cut)?;
-        selection.validate()?;
-        let ids: Vec<_> = devices.iter().map(|d| d.scalars.device).collect();
-        if authorization
-            .devices
-            .as_ref()
-            .is_some_and(|allowed| ids.iter().any(|id| !allowed.contains(id)))
-        {
-            return Err(Error::Forbidden.into());
-        }
-        filter::require_visible_rule(catalog, rule)?;
+        self.reader.check_in(tx, &self.cut)?;
+        let cut = &self.cut;
+        let profile = self.reader.profile;
         let scopes = if rule.view().fields.is_empty() {
             vec![S::Device]
         } else {
@@ -205,7 +153,7 @@ impl SnapshotReader {
                 ScopeSelector::Exact { scope } => vec![scope.as_ref().clone()],
                 ScopeSelector::LocalUser { .. } | ScopeSelector::AllAuthorized => {
                     let tenant = tx.tenant_id().to_string();
-                    let selected = ids.clone();
+                    let selected = ids.to_vec();
                     let (identity, platform) = match selection.selector {
                         ScopeSelector::LocalUser { platform, identity } => (
                             Some(identity.clone()),
@@ -263,6 +211,38 @@ impl SnapshotReader {
                 }
             }
         };
+        Ok(scopes)
+    }
+}
+impl AssetPage<'_> {
+    /// Evaluate only the frozen identities and authority used to construct this page.
+    pub async fn condition_inputs_in(
+        &mut self,
+        tx: &mut PgTransaction<'_>,
+        progress: Option<evaluation::EvaluationProgress>,
+        as_of: i64,
+        selection: ConditionSelection<'_>,
+        rule: &rss_mdm_group::Rule,
+    ) -> Result<evaluation::EvaluationStep> {
+        use rss_mdm_group as g;
+        let snapshot = self.snapshot;
+        let cut = &snapshot.cut;
+        let catalog = snapshot.catalog();
+        let authorization = &snapshot.authorization;
+        let ids: Vec<_> = self.devices.iter().map(|d| d.scalars.device).collect();
+        snapshot.validate_condition(rule, selection)?;
+        let scopes = snapshot.scopes_in(tx, &ids, rule, selection).await?;
+        for scope in &scopes {
+            if scope != &self.base_scope && !self.other_scopes.contains_key(scope) {
+                let rows = snapshot
+                    .reader
+                    .summary_devices_at_in(tx, cut, &ids, catalog, scope)
+                    .await?;
+                self.other_scopes.insert(scope.clone(), rows);
+            }
+        }
+        let associated = self.associated.as_deref();
+        let devices = self.devices();
         let quantifier = if rule.view().fields.is_empty() {
             g::Quantifier::One
         } else {
@@ -300,125 +280,113 @@ impl SnapshotReader {
             .filter_map(|key| FieldKey::parse(key).ok())
             .filter(|key| rss_mdm_inventory::personnel::attribute(*key).is_some())
             .collect::<Vec<_>>();
-        if keys_to_read.iter().any(|key| {
-            !authorization
-                .personnel
-                .allows(*key, authorization.devices.as_ref())
-        }) {
-            return Err(Error::Forbidden.into());
-        }
         let server_fields = personnel::load_in(tx, cut, as_of, false, &ids, &keys_to_read).await?;
         let mut prepared = Vec::new();
         let mut versions = BTreeMap::new();
         for scope in &scopes {
-            let mut scoped = self
-                .summary_devices_at_in(tx, cut, &ids, catalog, scope)
-                .await?;
-            for device in &mut scoped {
-                if let Some(fields) = server_fields.get(&device.scalars.device) {
-                    device.personnel.clone_from(fields);
+            let scoped = self.scoped_devices(scope).expect("prepared scope");
+            for (v, value) in evaluation::versions(scoped, catalog, rule)? {
+                if versions.get(&v).is_some_and(|old| old != &value) {
+                    return Err(Error::Conflict.into());
                 }
+                versions.insert(v, value);
             }
-            versions.extend(evaluation::versions(&scoped, catalog, rule)?);
             prepared.push(scoped);
         }
         // Persist at most one unfinished object. Scalar-only pages retain normal batching;
         // callers narrow a page needing resumable payload work before any chunk is read.
         if !versions.is_empty() && objects.len() > 1 {
-            return Err(Error::Unavailable(Failure::AssetSourceLimit).into());
-        }
-        let binding = digest(&(
-            "inventory-evaluation-v1",
-            tx.tenant_id().to_string(),
-            cut,
-            &ids,
-            selection,
-            rule.view().version,
-            associated,
-            &prepared,
-        ))?;
-        let mut progress = progress.unwrap_or(evaluation::EvaluationProgress {
-            binding: binding.clone(),
-            arrays: BTreeMap::new(),
-        });
-        if progress.binding != binding {
             return Err(Error::Conflict.into());
         }
-        let wanted = evaluation::operands(rule)?;
-        let tenant = tx.tenant_id();
-        let read_catalog = catalog.clone();
-        let (ready, progress) = tx
-            .with_connection(move |c| {
-                Box::pin(async move {
-                    Ok(async {
-                        let ready = evaluation::advance_on(
-                            c,
-                            tenant,
-                            &versions,
-                            &read_catalog,
-                            &wanted,
-                            &mut progress,
-                        )
-                        .await?;
-                        Ok::<_, crate::transaction::Fault>((ready, progress))
-                    }
-                    .await)
-                })
-            })
-            .await??;
-        if !ready {
-            return Ok(evaluation::EvaluationStep::Pending(progress));
-        }
-        let mut contexts = BTreeMap::new();
-        for (scope, scoped) in scopes.into_iter().zip(prepared) {
-            let facts = if let Some(inputs) = associated {
-                filter::associated_page(tx.tenant_id(), inputs, &scoped, catalog, rule, &progress)?
+        let progress =
+            if versions.is_empty() && progress.is_none() {
+                evaluation::EvaluationProgress::new(String::new())
             } else {
-                filter::page(tx.tenant_id(), &scoped, catalog, rule, &progress)?
+                let binding = digest(&(
+                    "inventory-evaluation-v1",
+                    tx.tenant_id().to_string(),
+                    cut,
+                    &ids,
+                    selection,
+                    rule.view().version,
+                    as_of,
+                    authorization,
+                    &scopes,
+                    associated,
+                    &prepared,
+                    &server_fields,
+                ))?;
+                let progress = progress
+                    .unwrap_or_else(|| evaluation::EvaluationProgress::new(binding.clone()));
+                if progress.binding != binding {
+                    return Err(Error::Conflict.into());
+                }
+                let wanted = evaluation::operands(rule)?;
+                let tenant = tx.tenant_id();
+
+                let step = tx
+                    .with_connection_context(&mut (catalog,), move |(catalog,), c| {
+                        Box::pin(async move {
+                            Ok(evaluation::advance_on(
+                                c, tenant, &versions, catalog, &wanted, progress,
+                            )
+                            .await)
+                        })
+                    })
+                    .await??;
+                match step {
+                    std::ops::ControlFlow::Break(delta) => {
+                        return Ok(evaluation::EvaluationStep::Pending(Box::new(delta)));
+                    }
+                    std::ops::ControlFlow::Continue(complete) => complete,
+                }
+            };
+        let mut context_scopes = BTreeMap::new();
+        for (scope, scoped) in scopes.into_iter().zip(prepared) {
+            let scope_key = digest(&scope)?;
+            tracing::trace!(target:"asset_evaluation", scope_digests=1u64, "scope context");
+            let member_rows = associated
+                .map(|inputs| filter::member_rows(inputs, scoped))
+                .transpose()?;
+            let facts = if let Some((inputs, members)) = associated.zip(member_rows.as_deref()) {
+                filter::associated_page(
+                    tx.tenant_id(),
+                    inputs,
+                    members,
+                    catalog,
+                    rule,
+                    &server_fields,
+                    &progress,
+                )?
+            } else {
+                filter::page(
+                    tx.tenant_id(),
+                    scoped,
+                    catalog,
+                    rule,
+                    &server_fields,
+                    &progress,
+                )?
             };
             for (index, (object, input)) in objects.iter_mut().zip(facts.objects).enumerate() {
-                // Multi-scope universes contain only namespaces observed for this endpoint.
-                // Exact selection retains an empty context, producing Unknown for missing facts.
-                let observed = |device: &DeviceSummary| {
-                    !device.scalars.quality.is_empty()
-                        || device
-                            .scalars
-                            .fields
-                            .values()
-                            .any(|f| !f.sources.is_empty())
-                        || device.arrays.values().any(|f| !f.sources.is_empty())
-                };
-                let exists = associated.map_or_else(
-                    || observed(&scoped[index]),
-                    |inputs| {
-                        scoped
-                            .iter()
-                            .filter(|d| {
-                                inputs[index]
-                                    .members
-                                    .iter()
-                                    .any(|m| m.device == d.scalars.device)
-                            })
-                            .any(observed)
-                    },
+                let exists = member_rows.as_ref().map_or_else(
+                    || scoped[index].observed(),
+                    |rows| rows[index].iter().any(|d| d.observed()),
                 );
                 if quantifier != g::Quantifier::One && !exists {
                     continue;
                 }
-                if associated.is_none() {
-                    contexts.insert(
-                        (scoped[index].scalars.device, digest(&scope)?),
-                        scoped[index].clone(),
-                    );
-                }
                 object.contexts.insert(
-                    digest(&scope)?,
+                    scope_key.clone(),
                     input.contexts.into_values().next().expect("single context"),
                 );
             }
+            if associated.is_none() {
+                context_scopes.insert(scope_key, scope);
+            }
         }
+        self.context_scopes = context_scopes;
         Ok(evaluation::EvaluationStep::Ready(filter::FactPage {
-            contexts,
             coverage: rule.view().fields.keys().cloned().collect(),
             objects,
         }))

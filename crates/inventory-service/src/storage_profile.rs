@@ -150,11 +150,11 @@ COMMIT;
                 object_manifest: concat!(r###"{"tables":[""###, $access_schema, r###"collection_history",""###, $access_schema, r###"collection_items",""###, $access_schema, r###"collection_runs",""###, $access_schema, r###"collection_versions"],"functions":[""###, $access_schema, r###"collection_delivery_scopes",""###, $access_schema, r###"capture_collection_history",""###, $access_schema, r###"capture_collection_metadata",""###, $access_schema, r###"immutable_collection",""###, $access_schema, r###"prune_agent_collections",""###, $asset_reader, r###""],"views":[]}"###),
                 access_contract: concat!(r###"{"tables":[{"###, $contract_table_24, r###","delete_policy":null},{"###, $contract_table_25, r###","delete_policy":null},{"###, $contract_table_26, r###","delete_policy":null},{"###, $contract_table_27, r###","delete_policy":null}"###, $access_contract_tables, r###"],"functions":[{"name":""###, $access_schema, r###"collection_delivery_scopes","search_path":"search_path=pg_catalog, pg_temp"},{"name":""###, $asset_reader, r###"","search_path":"search_path=pg_catalog"},{"name":""###, $access_schema, r###"prune_agent_collections","search_path":"search_path=pg_catalog, pg_temp"},{"name":"mdm.capture_asset_cut","search_path":"search_path=pg_catalog, mdm"},{"name":"mdm.asset_cut_contains","search_path":"search_path=pg_catalog, mdm"},{"name":"mdm.asset_cut_context","search_path":"search_path=pg_catalog, mdm"},{"name":"mdm.asset_context_contains","search_path":"search_path=pg_catalog, mdm"},{"name":"mdm.asset_visible","search_path":"search_path=pg_catalog, mdm"}"###, $access_contract_functions, r###"],"external_relations":["mdm.field_versions","mdm.collection_definitions","mdm.collection_results","mdm.device_hardware_evidence","mdm.array_versions","mdm.array_items","mdm.manual_assignments""###, $access_contract_external_relations, r###"]}"###),
                 read_snapshot_install: concat!(r###"-- Bounded raw facts only. Rust retains field validation, provenance decoding and resolution.
-CREATE FUNCTION "###, $asset_reader, r###"(p_devices uuid[],p_fields text[],p_cut jsonb,p_scope jsonb)
+CREATE FUNCTION "###, $asset_reader, r###"(p_devices uuid[],p_fields text[],p_cut jsonb,p_scope jsonb,p_array_roots text[])
 RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
 WITH context AS (
  SELECT nullif(current_setting('rss.tenant_id',true),'')::uuid AS tenant
- WHERE cardinality(p_devices)<=1024 AND cardinality(p_fields)<=1024 AND (p_cut IS NULL OR (p_cut->>'tenant')::uuid=nullif(current_setting('rss.tenant_id',true),'')::uuid)
+ WHERE (p_cut IS NULL OR (p_cut->>'tenant')::uuid=nullif(current_setting('rss.tenant_id',true),'')::uuid)
 ), catalog AS MATERIALIZED (
  SELECT field,definition FROM (
   SELECT DISTINCT ON(field) field,definition FROM mdm.field_versions
@@ -176,21 +176,25 @@ WITH context AS (
 ), latest AS MATERIALIZED (
  SELECT DISTINCT ON(h.scope_digest,h.field,h.field_scope) h.scope_digest,h.field,h.field_scope,h.document
  FROM sources s JOIN mdm.inventory_history h ON h.scope_digest=sha256(convert_to(jsonb_build_array('mdm.observation.v1'::text,'inventory-projection-v1'::text,s.scope)::text,'UTF8'))
- WHERE h.tenant_id=(SELECT tenant FROM context) AND (p_cut IS NULL OR mdm.asset_visible(p_cut,h.revision)) AND h.field IN(SELECT field FROM catalog)
+ WHERE h.tenant_id=(SELECT tenant FROM context) AND (p_cut IS NULL OR mdm.asset_visible(p_cut,h.revision)) AND h.field IN(SELECT field FROM catalog) AND (p_array_roots IS NULL OR h.field=ANY(p_array_roots))
  ORDER BY h.scope_digest,h.field,h.field_scope,h.revision DESC
 ), observed AS MATERIALIZED (
- SELECT DISTINCT ON(r.scope,r.field,r.field_scope) to_jsonb(r)||jsonb_build_object('definition',d.definition::text) AS document
+ SELECT DISTINCT ON(r.scope,r.field,r.field_scope) r.scope,
+  (f.definition->'sources' ? r.source) AND (r.value_version IS NOT NULL OR r.last_known_version IS NOT NULL) AS has_version,
+ CASE WHEN p_array_roots IS NULL THEN to_jsonb(r)||jsonb_build_object('definition',d.definition::text) END AS document
  FROM latest h CROSS JOIN LATERAL jsonb_populate_record(NULL::mdm.inventory,h.document) r
+ JOIN catalog f ON f.field=r.field
  JOIN mdm.collection_definitions d ON(d.tenant_id,d.coverage,d.source)=(r.tenant_id,r.coverage,r.source)
  WHERE h.document IS NOT NULL AND r.journal='mdm.observation.v1' AND r.generation='inventory-projection-v1'
   AND r.scope IN(SELECT scope FROM sources) AND r.field_scope::jsonb=p_scope
  ORDER BY r.scope,r.field,r.field_scope,r.collection_sequence DESC LIMIT 131073
 ), manual AS MATERIALIZED (
- SELECT document||jsonb_build_object('array',c.definition->'valueType'->>'kind'='array') AS document
+ SELECT device, (c.definition->'sources' ? 'manual') AND (document->>'value_version' IS NOT NULL OR document->>'last_known_version' IS NOT NULL) AS has_version,
+ CASE WHEN p_array_roots IS NULL THEN document||jsonb_build_object('array',c.definition->'valueType'->>'kind'='array') END AS document
  FROM (
-  SELECT DISTINCT ON(device,field) field,document FROM mdm.manual_history
+  SELECT DISTINCT ON(device,field) device,field,document FROM mdm.manual_history
   WHERE tenant_id=(SELECT tenant FROM context) AND device=ANY(p_devices) AND (p_cut IS NULL OR mdm.asset_visible(p_cut,revision))
-   AND field IN(SELECT field FROM catalog) AND p_scope='{"kind":"device"}'::jsonb
+   AND field IN(SELECT field FROM catalog) AND (p_array_roots IS NULL OR field=ANY(p_array_roots)) AND p_scope='{"kind":"device"}'::jsonb
   ORDER BY device,field,revision DESC
  ) h JOIN catalog c USING(field) WHERE document IS NOT NULL LIMIT 131073
 ), versions AS MATERIALIZED (
@@ -212,39 +216,47 @@ WITH context AS (
   AND (h.document->>'result'<>'pending' OR f->'definition'->>'key' NOT IN('channel.agent.installation','channel.mdm.enrollment'))
  ORDER BY h.scope,f->'definition'->>'key',h.sequence DESC,h.run DESC
 ), quality AS MATERIALIZED (
- SELECT jsonb_build_object('scope',h.scope,'sequence',h.sequence,'id',h.run,'result',h.document->>'result',
+ SELECT h.scope,h.sequence,h.run,jsonb_build_object('scope',h.scope,'sequence',h.sequence,'id',h.run,'result',h.document->>'result',
   'metadata',CASE WHEN v.metadata_bytes<=67108864 THEN v.metadata::text END,
   'selected_fields',jsonb_agg(h.field ORDER BY h.field)) AS document
  FROM quality_fields h JOIN "###, $access_schema, r###"collection_versions v ON v.tenant_id=(SELECT tenant FROM context) AND v.version=h.document->>'progress_version'
  GROUP BY h.scope,h.sequence,h.run,h.document,v.metadata,v.metadata_bytes LIMIT 131073
-), budget AS (
- SELECT (SELECT count(*) FROM context)=1 AND (SELECT count(*) FROM sources)<=2000 AND (SELECT count(*) FROM datasets)<=4096
-  AND (SELECT count(*) FROM observed)<=131072 AND (SELECT count(*) FROM manual)<=131072 AND (SELECT count(*) FROM quality)<=131072
-  AND coalesce((SELECT sum(octet_length(document::text)) FROM (
-   SELECT document FROM observed UNION ALL SELECT document FROM manual UNION ALL SELECT document FROM quality UNION ALL SELECT document FROM versions
-  ) bytes),0)<=16777216 AND NOT EXISTS(SELECT FROM versions WHERE format<>1) AS ok
 )
-SELECT CASE WHEN (SELECT ok FROM budget) THEN jsonb_build_object('ok',true,
+SELECT CASE
+ WHEN NOT EXISTS(SELECT FROM context) THEN jsonb_build_object('error','context')
+ WHEN cardinality(p_devices)>1024 OR cardinality(p_fields)>1024
+   OR (SELECT count(*) FROM sources)>2000 OR (SELECT count(*) FROM datasets)>4096
+   OR (SELECT count(*) FROM observed)>131072 OR (SELECT count(*) FROM manual)>131072 THEN jsonb_build_object('error','sources')
+ WHEN p_array_roots IS NOT NULL THEN jsonb_build_object('devices',coalesce((SELECT jsonb_agg(device ORDER BY device)
+  FROM (SELECT s.device FROM observed o JOIN sources s USING(scope) WHERE o.has_version
+        UNION SELECT device FROM manual WHERE has_version) refs),'[]'::jsonb))
+ WHEN EXISTS(SELECT FROM versions WHERE format<>1) THEN jsonb_build_object('error','format')
+ WHEN (SELECT count(*) FROM quality)>131072 THEN jsonb_build_object('error','sources')
+ WHEN coalesce((SELECT sum(octet_length(document::text)) FROM (
+   SELECT document FROM observed UNION ALL SELECT document FROM manual UNION ALL SELECT document FROM quality UNION ALL SELECT document FROM versions
+ ) bytes),0)>16777216 THEN jsonb_build_object('error','bytes')
+ ELSE jsonb_build_object('ok',true,
  'catalog',coalesce((SELECT jsonb_agg(definition ORDER BY field) FROM catalog),'[]'::jsonb),
  'sources',coalesce((SELECT jsonb_agg(to_jsonb(s) ORDER BY scope) FROM sources s),'[]'::jsonb),
  'observed',coalesce((SELECT jsonb_agg(document) FROM observed),'[]'::jsonb),
  'manual',coalesce((SELECT jsonb_agg(document) FROM manual),'[]'::jsonb),
  'versions',coalesce((SELECT jsonb_object_agg(version,document) FROM versions),'{}'::jsonb),
- 'quality',coalesce((SELECT jsonb_agg(document) FROM quality),'[]'::jsonb))
- ELSE jsonb_build_object('ok',false) END
+ 'quality',coalesce((SELECT jsonb_agg(document ORDER BY scope,sequence,run) FROM quality),'[]'::jsonb))
+
+ END
 $$;
-REVOKE ALL ON FUNCTION "###, $asset_reader, r###"(uuid[],text[],jsonb,jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION "###, $asset_reader, "(uuid[],text[],jsonb,jsonb) TO ", $access, ",mdm_identity_runtime,", $inventory_runtime, ",", $scope_runtime, ",", $policy_runtime, ",", $telemetry_runtime, ",", $command_runtime, r###";
+REVOKE ALL ON FUNCTION "###, $asset_reader, r###"(uuid[],text[],jsonb,jsonb,text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION "###, $asset_reader, "(uuid[],text[],jsonb,jsonb,text[]) TO ", $access, ",mdm_identity_runtime,", $inventory_runtime, ",", $scope_runtime, ",", $policy_runtime, ",", $telemetry_runtime, ",", $command_runtime, r###";
 GRANT USAGE ON "###, $asset_schema, " TO ", $command_runtime, r###";
 "###),
-                assets_planning_condition_inputs_in_1: concat!("SELECT DISTINCT (f->'scope')::text AS scope FROM ", $access_schema, "collection_history h JOIN ", $access_schema, "collection_versions v ON v.tenant_id=h.tenant_id AND v.version=h.document->>'progress_version' CROSS JOIN LATERAL jsonb_array_elements(v.metadata->'definition'->'fields') f WHERE h.tenant_id=$1::uuid AND mdm.asset_visible($2,h.revision) AND (h.scope::jsonb->>'registration')::uuid=ANY($3) AND ($4::text IS NULL OR ($5::text='macos' AND ((f->'scope'->>'kind' IN ('macos_applications','macos_brew') AND f->'scope'->>'uid'=$4) OR (f->'scope'->'owner'->>'kind'='macos' AND f->'scope'->'owner'->>'uid'=$4))) OR ($5::text='windows' AND f->'scope'->'owner'->>'kind'='windows' AND f->'scope'->'owner'->>'sid'=$4)) LIMIT 129"),
-                assets_raw_snapshot_read_on_1: concat!("SELECT ", $asset_reader, "($2,$3,$4,$5) WHERE nullif(current_setting('rss.tenant_id',true),'')=$1"),
+                assets_planning_condition_inputs_in_1: concat!("SELECT DISTINCT (f->'scope')::text AS scope FROM ", $access_schema, "collection_history h JOIN ", $access_schema, "collection_versions v ON v.tenant_id=h.tenant_id AND v.version=h.document->>'progress_version' CROSS JOIN LATERAL jsonb_array_elements(v.metadata->'definition'->'fields') f WHERE h.tenant_id=$1::uuid AND mdm.asset_visible($2,h.revision) AND (h.scope::jsonb->>'registration')::uuid=ANY($3) AND ($4::text IS NULL OR ($5::text='macos' AND ((f->'scope'->>'kind' IN ('macos_applications','macos_brew') AND f->'scope'->>'uid'=$4) OR (f->'scope'->'owner'->>'kind'='macos' AND f->'scope'->'owner'->>'uid'=$4))) OR ($5::text='windows' AND f->'scope'->'owner'->>'kind'='windows' AND f->'scope'->'owner'->>'sid'=$4)) ORDER BY scope LIMIT 129"),
+                assets_raw_snapshot_read_on_1: concat!("SELECT ", $asset_reader, "($2,$3,$4,$5,$6) WHERE nullif(current_setting('rss.tenant_id',true),'')=$1"),
                 authority_admission: concat!(r###"-- Only authorization/fencing kernels; bodies come directly from their owner's installation SQL.
 WITH expected(signature,language,result,definer,returns_set,volatility,names,config,body,roles) AS (VALUES
  ('"###, $access_schema, "capture_collection_history()', 'plpgsql', 'trigger', true, false, 'v', ARRAY[]::text[], ARRAY['", $authority_search_path, "']::text[], $1::text, ARRAY['", $owner, r###"']::text[]),
  ('"###, $access_schema, "immutable_collection()', 'plpgsql', 'trigger', false, false, 'v', ARRAY[]::text[], NULL::text[], $2::text, ARRAY['", $owner, r###"']::text[]),
  ('"###, $access_schema, "capture_collection_metadata()', 'plpgsql', 'trigger', true, false, 'v', ARRAY[]::text[], ARRAY['search_path=pg_catalog']::text[], $3::text, ARRAY['", $owner, r###"']::text[]),
- ('"###, $asset_reader, "(uuid[],text[],jsonb,jsonb)', 'sql', 'jsonb', true, false, 's', ARRAY['p_devices','p_fields','p_cut','p_scope']::text[], ARRAY['search_path=pg_catalog']::text[], $4::text, ARRAY['", $access, "','mdm_identity_runtime','", $inventory_runtime, "','", $scope_runtime, "','", $policy_runtime, "','", $telemetry_runtime, "','", $command_runtime, "','", $owner, r###"']::text[])
+ ('"###, $asset_reader, "(uuid[],text[],jsonb,jsonb,text[])', 'sql', 'jsonb', true, false, 's', ARRAY['p_devices','p_fields','p_cut','p_scope','p_array_roots']::text[], ARRAY['search_path=pg_catalog']::text[], $4::text, ARRAY['", $access, "','mdm_identity_runtime','", $inventory_runtime, "','", $scope_runtime, "','", $policy_runtime, "','", $telemetry_runtime, "','", $command_runtime, "','", $owner, r###"']::text[])
 )
 SELECT e.signature FROM expected e
 LEFT JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)

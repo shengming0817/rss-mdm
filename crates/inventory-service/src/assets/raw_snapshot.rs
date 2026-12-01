@@ -11,10 +11,29 @@ struct SourceRow {
     dataset: String,
     scope: String,
 }
+fn check_result(raw: &Value) -> Result<()> {
+    match raw.get("error").and_then(Value::as_str) {
+        None => Ok(()),
+        Some("sources") => Err(Error::Unavailable(Failure::AssetSourceLimit).into()),
+        Some("bytes") => Err(Error::Unavailable(Failure::AssetBytesLimit).into()),
+        Some(_) => Err(Error::Unavailable(Failure::AssetsStorage).into()),
+    }
+}
+
+pub(super) fn resolved<T>(value: std::result::Result<T, rss_mdm_inventory::Invalid>) -> Result<T> {
+    value.map_err(|reason| match reason {
+        rss_mdm_inventory::Invalid::SourceLimit => {
+            Error::Unavailable(Failure::AssetSourceLimit).into()
+        }
+        _ => Error::Unavailable(Failure::AssetsStorage).into(),
+    })
+}
+
 /// The catalog included by the same SQL snapshot as the facts.
 pub fn catalog(value: &Value) -> Result<Catalog> {
+    check_result(value)?;
     if value["ok"] != true {
-        return Err(Error::Unavailable(Failure::AssetSourceLimit).into());
+        return Err(Error::Unavailable(Failure::AssetsStorage).into());
     }
     stored(Catalog::new(stored(serde_json::from_value(
         value["catalog"].clone(),
@@ -30,8 +49,25 @@ pub async fn read_on(
     catalog: &Catalog,
     scope: &CollectionScope,
 ) -> Result<Vec<DeviceSummary>> {
-    if cut.tenant() != Uuid::from_bytes(tenant.octets()) || ids.len() > 1024 {
+    let raw = select_on(profile, c, tenant, cut, ids, catalog, scope, None).await?;
+    decode(profile, tenant, ids, catalog, scope, raw)
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn select_on(
+    profile: rss_mdm_install_support::StorageProfile,
+    c: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    cut: &AssetCut,
+    ids: &[rss_mdm_agent_wire::DeviceId],
+    catalog: &Catalog,
+    scope: &CollectionScope,
+    roots: Option<&[String]>,
+) -> Result<Value> {
+    if cut.tenant() != Uuid::from_bytes(tenant.octets()) {
         return Err(Error::Forbidden.into());
+    }
+    if ids.len() > 1024 {
+        return Err(Error::Unavailable(Failure::AssetSourceLimit).into());
     }
     let keys = catalog
         .fields()
@@ -40,6 +76,7 @@ pub async fn read_on(
         })
         .map(|f| f.key.as_str())
         .collect::<Vec<_>>();
+    tracing::trace!(target:"asset_evaluation", summary_reads=u64::from(roots.is_none()), summary_devices=if roots.is_none(){ids.len()}else{0}, probe_devices=if roots.is_some(){ids.len()}else{0}, "snapshot read");
     let raw: Value =
         sqlx::query_scalar(crate::storage_profile::sql(profile).assets_raw_snapshot_read_on_1)
             .bind(tenant.to_string())
@@ -47,10 +84,13 @@ pub async fn read_on(
             .bind(keys)
             .bind(cut.to_json())
             .bind(stored(serde_json::to_value(scope))?)
+            .bind(roots)
             .fetch_one(c)
             .await?;
-    decode(profile, tenant, ids, catalog, scope, raw)
+    check_result(&raw)?;
+    Ok(raw)
 }
+
 /// Decode a composed SELECT using the same provenance checks and resolvers as standalone reads.
 pub fn decode(
     profile: rss_mdm_install_support::StorageProfile,
@@ -60,8 +100,9 @@ pub fn decode(
     scope: &CollectionScope,
     raw: Value,
 ) -> Result<Vec<DeviceSummary>> {
+    check_result(&raw)?;
     if raw["ok"] != true || ids.len() > 1024 {
-        return Err(Error::Unavailable(Failure::AssetSourceLimit).into());
+        return Err(Error::Unavailable(Failure::AssetsStorage).into());
     }
     let sources: Vec<SourceRow> = stored(serde_json::from_value(raw["sources"].clone()))?;
     let mut subjects = BTreeMap::new();
@@ -195,7 +236,7 @@ pub fn decode(
                         .collect();
                     resolved_arrays.insert(
                         key,
-                        stored(rss_mdm_inventory::resolve_array(definition, facts))?,
+                        resolved(rss_mdm_inventory::resolve_array(definition, facts))?,
                     );
                 } else {
                     let facts = scalars
@@ -204,14 +245,14 @@ pub fn decode(
                         .into_iter()
                         .filter(|f| definition.sources.contains_key(&f.evidence.source))
                         .collect();
-                    device
-                        .fields
-                        .insert(key, stored(rss_mdm_inventory::resolve(definition, facts))?);
+                    device.fields.insert(
+                        key,
+                        resolved(rss_mdm_inventory::resolve(definition, facts))?,
+                    );
                 }
             }
             restrict_fields(&mut device, catalog);
             Ok(DeviceSummary {
-                personnel: Default::default(),
                 scalars: device,
                 arrays: resolved_arrays,
             })

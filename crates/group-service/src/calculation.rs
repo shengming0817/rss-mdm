@@ -410,43 +410,60 @@ impl Groups {
                 .as_ref()
                 .map(|s| stored(rss_mdm_group::ObjectKey::new(tx.tenant_id(), *s)))
                 .transpose()?;
-            let mut limit = if snapshot.is_some() { 250 } else { 1000 };
+            let (cap, mut progress) = self.evaluation(tx, task).await?;
+            let resumed = progress.is_some();
+            let mut limit = if resumed {
+                1
+            } else {
+                cap.unwrap_or(if snapshot.is_some() { 250 } else { 1000 })
+            };
+            let initial = limit;
+            let selected = build.request.changed_objects.as_deref();
+            let mut authorization = assets::ReadScope::all();
+            if snapshot.is_none() {
+                authorization.devices = selected
+                    .map(|ids| {
+                        ids.iter()
+                            .copied()
+                            .map(crate::input::endpoint)
+                            .collect::<Result<_>>()
+                    })
+                    .transpose()?;
+            }
+            let frozen = self
+                .asset_reader()
+                .at_in(tx, asset_cut, &authorization)
+                .await?;
+            let mut pages =
+                self.condition_pages(&frozen, snapshot.as_ref(), selected, &condition, &rule)?;
             loop {
-                let progress = self.evaluation(tx, task).await?;
-                let page = self
-                    .condition_page_in(
+                let page = pages
+                    .read_in(
                         tx,
-                        crate::input::ConditionPageRequest {
-                            as_of: build.request.as_of.unix_seconds(),
-                            cut: asset_cut,
-                            snapshot: snapshot.as_ref(),
-                            condition: &condition,
-                            rule: &rule,
-                            after: build.cursor,
-                            limit,
-                            selected: build.request.changed_objects.clone(),
-                            progress,
-                        },
+                        build.cursor,
+                        limit,
+                        build.request.as_of.unix_seconds(),
+                        progress.take(),
                     )
                     .await;
                 let page = match page {
                     Err(Fault::Request(Error::Unavailable(
                         Failure::AssetBytesLimit | Failure::AssetSourceLimit,
                     ))) if limit > 1 => {
-                        limit = 1;
+                        limit = (limit / 2).max(1);
                         continue;
                     }
                     result => result?,
                 };
                 let mut data = match page.evaluation {
                     assets::evaluation::EvaluationStep::Pending(progress) => {
+                        if limit < initial {
+                            self.save_page_limit(tx, task, limit).await?;
+                        }
                         self.save_evaluation(tx, task, &progress).await?;
                         return Ok(());
                     }
-                    assets::evaluation::EvaluationStep::Ready(facts) => {
-                        self.clear_evaluation(tx, task).await?;
-                        facts
-                    }
+                    assets::evaluation::EvaluationStep::Ready(facts) => facts,
                 };
                 match self
                     .fill_group_sources_in(tx, &build.request.sources, &mut data.objects)
@@ -487,6 +504,12 @@ impl Groups {
                             group_checked(result)?;
                         }
                     }
+                }
+                if resumed {
+                    self.clear_evaluation(tx, task).await?;
+                }
+                if limit < initial {
+                    self.save_page_limit(tx, task, limit).await?;
                 }
                 if !page.more {
                     let total = build

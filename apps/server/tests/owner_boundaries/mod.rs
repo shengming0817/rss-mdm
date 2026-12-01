@@ -400,17 +400,23 @@ async fn fact_readers_reject_cross_runtime_and_tenant_and_keep_the_frozen_cut() 
         (reader, wrong, foreign, refs, before, at),
         |ctx, tx| {
             Box::pin(async move {
-                let catalog = rss_mdm_inventory::Catalog::new(rss_mdm_inventory::builtin::fields())
-                    .expect("builtin catalog");
                 assert!(
                     ctx.1
-                        .summary_devices_in(tx, &ctx.5, &[], &catalog)
+                        .at_in(
+                            tx,
+                            &ctx.5,
+                            &rss_mdm_inventory_service::assets::ReadScope::all()
+                        )
                         .await
                         .is_err()
                 );
                 assert!(
                     ctx.0
-                        .summary_devices_in(tx, &ctx.2, &[first.members[0].device], &catalog)
+                        .at_in(
+                            tx,
+                            &ctx.2,
+                            &rss_mdm_inventory_service::assets::ReadScope::all()
+                        )
                         .await
                         .is_err()
                 );

@@ -8,22 +8,11 @@ fn input() -> Input {
 fn unknown_causes_and_absent_platform_are_not_compliance() {
     let mut input = input();
     let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111").unwrap();
-    let device = rss_mdm_inventory_service::assets::DeviceView {
-        collection_scope: rss_mdm_inventory::CollectionScope::Device,
-        lists: Default::default(),
-        device: rss_mdm_agent_wire::DeviceId::parse("921af465-7e0a-5bc3-80bf-96ae31b07ccd")
-            .unwrap(),
-        channels: Default::default(),
-        fields: Default::default(),
-        quality: vec![],
-        revisions: Default::default(),
-    };
+    let device =
+        rss_mdm_agent_wire::DeviceId::parse("921af465-7e0a-5bc3-80bf-96ae31b07ccd").unwrap();
     let mut result = rss_mdm_group::ObjectEvaluation {
-        key: rss_mdm_group::ObjectKey::new(
-            tenant,
-            rss_mdm_agent_wire::ObjectRef::Endpoint(device.device),
-        )
-        .unwrap(),
+        key: rss_mdm_group::ObjectKey::new(tenant, rss_mdm_agent_wire::ObjectRef::Endpoint(device))
+            .unwrap(),
         decision: rss_mdm_group::Decision::Unknown,
         contexts: [(
             "scope".into(),
@@ -39,15 +28,7 @@ fn unknown_causes_and_absent_platform_are_not_compliance() {
         path: vec![],
         outcome: rss_mdm_group::Outcome::Unknown(rss_mdm_group::UnknownReason::Missing),
     }];
-    let unknown = assessment(
-        &input,
-        &device,
-        &BTreeMap::new(),
-        result.clone(),
-        vec![],
-        vec![],
-    )
-    .unwrap();
+    let unknown = assessment(&input, |_| None, result.clone(), vec![], vec![]).unwrap();
     assert_eq!(unknown.status, rss_mdm_compliance::Status::Unknown);
     assert_eq!(unknown.reason, rss_mdm_compliance::Reason::FactsUnknown);
     assert!(matches!(
@@ -62,20 +43,11 @@ fn unknown_causes_and_absent_platform_are_not_compliance() {
             .unwrap(),
         epoch: "epoch".into(),
     };
-    let value = assessment(
-        &input,
-        &device,
-        &BTreeMap::new(),
-        result.clone(),
-        vec![],
-        vec![],
-    )
-    .unwrap();
+    let value = assessment(&input, |_| None, result.clone(), vec![], vec![]).unwrap();
     assert_eq!(value.reason, rss_mdm_compliance::Reason::PlatformUnknown);
     let value = assessment(
         &input,
-        &device,
-        &BTreeMap::new(),
+        |_| None,
         result.clone(),
         vec![],
         vec![source("mdm.apple")],
@@ -89,8 +61,7 @@ fn unknown_causes_and_absent_platform_are_not_compliance() {
     assert_eq!(
         assessment(
             &input,
-            &device,
-            &BTreeMap::new(),
+            |_| None,
             result,
             vec![],
             vec![source("mdm.windows")]

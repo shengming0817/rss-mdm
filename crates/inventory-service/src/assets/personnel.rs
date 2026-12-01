@@ -74,6 +74,8 @@ pub fn readable(key: FieldKey, proof: &AuthorizedPrincipal, authority: &Snapshot
         }
     })
 }
+pub(super) type Facts = BTreeMap<DeviceId, BTreeMap<FieldKey, Fact>>;
+
 pub(super) async fn load_in(
     tx: &mut PgTransaction<'_>,
     cut: &AssetCut,
@@ -81,7 +83,7 @@ pub(super) async fn load_in(
     current: bool,
     ids: &[DeviceId],
     fields: &[FieldKey],
-) -> Result<BTreeMap<DeviceId, BTreeMap<FieldKey, Fact>>> {
+) -> Result<Facts> {
     if fields.is_empty() || ids.is_empty() {
         return Ok(BTreeMap::new());
     }

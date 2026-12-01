@@ -163,38 +163,80 @@ pub async fn save_dispatch(
 }
 
 /// Frozen input binding and version-specific scan state, owned by one unfinished run.
-pub async fn evaluation(
-    c: &mut PgConnection,
-    t: TenantId,
-    id: Uuid,
-) -> Result<Option<(String, Vec<(String, Value)>)>> {
+pub struct EvaluationRow {
+    pub limit: Option<i16>,
+    pub binding: Option<String>,
+    pub version: Option<String>,
+    pub state: Option<String>,
+}
+pub async fn evaluation(c: &mut PgConnection, t: TenantId, id: Uuid) -> Result<EvaluationRow> {
     tenant(c, t).await?;
-    let binding: Option<String> = sqlx::query_scalar(
-        "SELECT binding FROM mdm_compliance.evaluations WHERE tenant_id=$1::uuid AND task=$2",
+    let (limit, binding, version, state) = sqlx::query_as(
+        "SELECT j.evaluation_page_limit,h.binding,a.version,a.state::text
+           FROM mdm_compliance.runs j
+           LEFT JOIN mdm_compliance.evaluations h ON (h.tenant_id,h.task)=(j.tenant_id,j.id)
+           LEFT JOIN LATERAL (SELECT version,state FROM mdm_compliance.evaluation_arrays
+               WHERE tenant_id=h.tenant_id AND task=h.task ORDER BY version DESC LIMIT 1) a ON true
+           WHERE j.tenant_id=$1::uuid AND j.id=$2 AND NOT j.completed",
     )
     .bind(t.to_string())
     .bind(id)
-    .fetch_optional(&mut *c)
+    .fetch_one(c)
     .await?;
-    let Some(binding) = binding else {
-        return Ok(None);
-    };
-    let arrays=sqlx::query_as("SELECT version,state FROM mdm_compliance.evaluation_arrays WHERE tenant_id=$1::uuid AND task=$2 ORDER BY version").bind(t.to_string()).bind(id).fetch_all(c).await?;
-    Ok(Some((binding, arrays)))
+    Ok(EvaluationRow {
+        limit,
+        binding,
+        version,
+        state,
+    })
+}
+pub async fn earlier(
+    c: &mut PgConnection,
+    t: TenantId,
+    id: Uuid,
+    before: String,
+) -> Result<Vec<(String, String)>> {
+    tenant(c, t).await?;
+    sqlx::query_as(
+        "SELECT version,state::text FROM mdm_compliance.evaluation_arrays
+           WHERE tenant_id=$1::uuid AND task=$2 AND version<$3 ORDER BY version",
+    )
+    .bind(t.to_string())
+    .bind(id)
+    .bind(before)
+    .fetch_all(c)
+    .await
 }
 pub async fn save_evaluation(
     c: &mut PgConnection,
     t: TenantId,
     id: Uuid,
-    binding: &str,
-    arrays: Vec<(String, Value)>,
+    binding: String,
+    version: String,
+    state: String,
+) -> Result<(bool, bool, i32)> {
+    let (bound, header, child, bytes): (bool, bool, bool, i32) =
+        sqlx::query_as(include_str!("save_evaluation.sql"))
+            .bind(t.to_string())
+            .bind(id)
+            .bind(binding)
+            .bind(version)
+            .bind(state)
+            .fetch_one(c)
+            .await?;
+    if !bound {
+        return Err(corrupt());
+    }
+    Ok((header, child, bytes))
+}
+pub async fn save_page_limit(
+    c: &mut PgConnection,
+    t: TenantId,
+    id: Uuid,
+    limit: i16,
 ) -> Result<()> {
     tenant(c, t).await?;
-    if sqlx::query("INSERT INTO mdm_compliance.evaluations(tenant_id,task,binding) SELECT $1::uuid,$2,$3 WHERE EXISTS(SELECT 1 FROM mdm_compliance.runs WHERE tenant_id=$1::uuid AND id=$2 AND NOT completed) ON CONFLICT(tenant_id,task) DO UPDATE SET binding=EXCLUDED.binding WHERE evaluations.binding=EXCLUDED.binding")
-        .bind(t.to_string()).bind(id).bind(binding).execute(&mut *c).await?.rows_affected()!=1 {return Err(corrupt());}
-    for (version, state) in arrays {
-        sqlx::query("INSERT INTO mdm_compliance.evaluation_arrays(tenant_id,task,version,state) VALUES($1::uuid,$2,$3,$4) ON CONFLICT(tenant_id,task,version) DO UPDATE SET state=EXCLUDED.state WHERE evaluation_arrays.state IS DISTINCT FROM EXCLUDED.state").bind(t.to_string()).bind(id).bind(version).bind(state).execute(&mut *c).await?;
-    }
+    if sqlx::query("UPDATE mdm_compliance.runs SET evaluation_page_limit=$3 WHERE tenant_id=$1::uuid AND id=$2 AND NOT completed AND (evaluation_page_limit IS NULL OR evaluation_page_limit>=$3)").bind(t.to_string()).bind(id).bind(limit).execute(c).await?.rows_affected()!=1 {return Err(corrupt())}
     Ok(())
 }
 pub async fn clear_evaluation(c: &mut PgConnection, t: TenantId, id: Uuid) -> Result<()> {

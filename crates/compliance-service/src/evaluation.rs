@@ -151,67 +151,25 @@ impl Compliance {
         if r.desired != Some(task) || !self.fresh(tx, &r, input).await? {
             return self.supersede(binding, tx, task, &r, candidate).await;
         }
-        let mut limit = 32;
-        let (page, rule, facts) = loop {
-            let page = self
-                .asset_reader
-                .asset_page_in(
-                    tx,
-                    &input.asset_cut,
-                    cursor,
-                    limit,
-                    &rss_mdm_inventory_service::assets::ReadScope::all(),
-                )
-                .await?;
-            let rule = rss_mdm_inventory_service::assets::rule(
-                tx.tenant_id(),
-                input.rule,
-                &input.definition.criteria.criteria,
-                &page.catalog,
-            )?;
-            let evaluation_progress = self.evaluation(tx, task).await?;
-            let facts = self
-                .asset_reader
-                .condition_inputs_in(
-                    tx,
-                    evaluation_progress,
-                    rss_mdm_inventory_service::assets::planning::ConditionRequest {
-                        as_of: input.evaluated_at,
-                        cut: &input.asset_cut,
-                        devices: &page.devices,
-                        catalog: &page.catalog,
-                        authorization: &rss_mdm_inventory_service::assets::ReadScope::all(),
-                        selection: input.definition.criteria.selection(),
-                        rule: &rule,
-                        associated: None,
-                    },
-                )
-                .await;
-            let facts = match facts {
-                Err(rss_mdm_inventory_service::transaction::Fault::Request(
-                    rss_mdm_inventory_service::Error::Unavailable(
-                        rss_mdm_inventory_service::Failure::AssetSourceLimit,
-                    ),
-                )) if limit > 1 => {
-                    limit = 1;
-                    continue;
-                }
-                result => result?,
-            };
-            let facts = match facts {
-                rss_mdm_inventory_service::assets::evaluation::EvaluationStep::Pending(
-                    progress,
-                ) => {
-                    self.save_evaluation(tx, task, &progress).await?;
-                    return Ok(());
-                }
-                rss_mdm_inventory_service::assets::evaluation::EvaluationStep::Ready(facts) => {
-                    self.clear_evaluation(tx, task).await?;
-                    facts
-                }
-            };
-            break (page, rule, facts);
-        };
+        let frozen = self
+            .asset_reader
+            .at_in(
+                tx,
+                &input.asset_cut,
+                &rss_mdm_inventory_service::assets::ReadScope::all(),
+            )
+            .await?;
+        let rule = rss_mdm_inventory_service::assets::rule(
+            tx.tenant_id(),
+            input.rule,
+            &input.definition.criteria.criteria,
+            frozen.catalog(),
+        )?;
+        let selection = input.definition.criteria.selection();
+        let (cap, mut progress) = self.evaluation(tx, task).await?;
+        let resumed = progress.is_some();
+        let mut limit = if resumed { 1 } else { cap.unwrap_or(32) };
+        let initial = limit;
         let id = task.to_string();
         let version = input.asset_cut.input_version();
         let after = cursor
@@ -223,25 +181,94 @@ impl Compliance {
                 ))
             })
             .transpose()?;
-        let evaluated = stored(rule.evaluate_page(
-            &rss_mdm_group::PageInput {
-                tenant: tx.tenant_id(),
-                id: &id,
-                version: &version,
-                dictionary_version: rss_mdm_inventory::DICTIONARY,
-                coverage: &facts.coverage,
-                objects: &facts.objects,
-                after: after.as_ref(),
-            },
-            stored(rss_contract::Timepoint::try_from(input.evaluated_at))?,
-        ))?;
-        let targets = self.group_targets(tx, input, &page.devices, cursor).await?;
-        let platforms = self.platforms(tx, input, &page.devices).await?;
-        for (device, e) in page.devices.iter().zip(evaluated.objects) {
+        let mut pages = frozen.pages(
+            rss_mdm_inventory_service::assets::planning::PageSource::Endpoints,
+            Some((&rule, selection)),
+        )?;
+        let (page, evaluated) = loop {
+            let mut page = match pages
+                .page_in(
+                    tx,
+                    cursor.map(rss_mdm_agent_wire::ObjectRef::Endpoint),
+                    limit,
+                )
+                .await
+            {
+                Err(rss_mdm_inventory_service::transaction::Fault::Request(
+                    rss_mdm_inventory_service::Error::Unavailable(
+                        rss_mdm_inventory_service::Failure::AssetBytesLimit
+                        | rss_mdm_inventory_service::Failure::AssetSourceLimit,
+                    ),
+                )) if limit > 1 => {
+                    limit = (limit / 2).max(1);
+                    continue;
+                }
+                result => result?,
+            };
+            let facts = match page
+                .condition_inputs_in(tx, progress.take(), input.evaluated_at, selection, &rule)
+                .await
+            {
+                Err(rss_mdm_inventory_service::transaction::Fault::Request(
+                    rss_mdm_inventory_service::Error::Unavailable(
+                        rss_mdm_inventory_service::Failure::AssetBytesLimit
+                        | rss_mdm_inventory_service::Failure::AssetSourceLimit,
+                    ),
+                )) if limit > 1 => {
+                    limit = (limit / 2).max(1);
+                    continue;
+                }
+                result => result?,
+            };
+            let facts = match facts {
+                rss_mdm_inventory_service::assets::evaluation::EvaluationStep::Pending(delta) => {
+                    if limit < initial {
+                        self.save_page_limit(tx, task, limit).await?;
+                    }
+                    self.save_evaluation(tx, task, &delta).await?;
+                    return Ok(());
+                }
+                rss_mdm_inventory_service::assets::evaluation::EvaluationStep::Ready(facts) => {
+                    facts
+                }
+            };
+            let evaluated = match rule.evaluate_page(
+                &rss_mdm_group::PageInput {
+                    tenant: tx.tenant_id(),
+                    id: &id,
+                    version: &version,
+                    dictionary_version: rss_mdm_inventory::DICTIONARY,
+                    coverage: &facts.coverage,
+                    objects: &facts.objects,
+                    after: after.as_ref(),
+                },
+                stored(rss_contract::Timepoint::try_from(input.evaluated_at))?,
+            ) {
+                Err(rss_mdm_group::Error::LimitExceeded(_)) if limit > 1 => {
+                    limit = (limit / 2).max(1);
+                    continue;
+                }
+                Err(rss_mdm_group::Error::LimitExceeded(_)) => {
+                    return Err(Error::Unavailable(Failure::AssetBytesLimit).into());
+                }
+                result => stored(result)?,
+            };
+            break (page, evaluated);
+        };
+        if limit < initial {
+            self.save_page_limit(tx, task, limit).await?;
+        }
+        if resumed {
+            self.clear_evaluation(tx, task).await?;
+        }
+        let targets = self
+            .group_targets(tx, input, page.devices(), cursor)
+            .await?;
+        let platforms = self.platforms(tx, input, page.devices()).await?;
+        for (device, e) in page.devices().iter().zip(evaluated.objects) {
             let document = assessment(
                 input,
-                &device.scalars,
-                &facts.contexts,
+                |context| page.context_summary(context, device.scalars.device),
                 e,
                 targets
                     .get(&device.scalars.device)
@@ -259,7 +286,13 @@ impl Compliance {
             })
             .await?;
         }
-        if let Some(next) = page.next {
+        if page.more {
+            let next = page
+                .devices()
+                .last()
+                .ok_or(Error::Unavailable(Failure::ComplianceStorage))?
+                .scalars
+                .device;
             self.task_cursor_in(tx, task, Some(next)).await?;
             return Ok(());
         }
@@ -339,13 +372,9 @@ impl Compliance {
     }
 }
 
-fn assessment(
+fn assessment<'a>(
     input: &Input,
-    device: &rss_mdm_inventory_service::assets::DeviceView,
-    contexts: &BTreeMap<
-        (rss_mdm_agent_wire::DeviceId, String),
-        rss_mdm_inventory_service::assets::DeviceSummary,
-    >,
+    context_summary: impl Fn(&str) -> Option<&'a rss_mdm_inventory_service::assets::DeviceSummary>,
     e: rss_mdm_group::ObjectEvaluation,
     groups: Vec<GroupEvidence>,
     sources: Vec<SourceReference>,
@@ -380,7 +409,7 @@ fn assessment(
         .iter()
         .flat_map(|(context, value)| value.provenance.keys().map(move |field| (context, field)))
         .filter_map(|(context, field)| {
-            let summary = contexts.get(&(device.device, context.clone()))?;
+            let summary = context_summary(context)?;
             let evidence = summary
                 .scalars
                 .fields

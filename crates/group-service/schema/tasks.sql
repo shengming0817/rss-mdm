@@ -13,6 +13,7 @@ CREATE POLICY tenant ON mdm_assets.group_selections
 ALTER TABLE mdm_assets.group_selections ADD FOREIGN KEY(tenant_id,group_id,rule_version) REFERENCES mdm_group.rules(tenant_id,group_id,version);
 GRANT SELECT,INSERT ON mdm_assets.group_selections TO mdm_inventory_runtime;
 CREATE TABLE mdm_assets.group_tasks (
+ evaluation_page_limit smallint CHECK(evaluation_page_limit BETWEEN 1 AND 1000),
  tenant_id uuid NOT NULL,id uuid NOT NULL,target uuid NOT NULL,
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
  kind text NOT NULL CHECK(kind IN('group_definition','group')),
@@ -31,7 +32,7 @@ CREATE TABLE mdm_assets.group_evaluations (
  PRIMARY KEY(tenant_id,task),FOREIGN KEY(tenant_id,task) REFERENCES mdm_assets.group_tasks(tenant_id,id)
 );
 CREATE TABLE mdm_assets.group_evaluation_arrays (
- tenant_id uuid NOT NULL,task uuid NOT NULL,version text NOT NULL CHECK(version ~ '^[0-9a-f]{64}$'),
+ tenant_id uuid NOT NULL,task uuid NOT NULL,version text COLLATE pg_catalog."C" NOT NULL CHECK(version ~ '^[0-9a-f]{64}$'),
  state jsonb NOT NULL CHECK(octet_length(state::text)<=1048576),
  PRIMARY KEY(tenant_id,task,version),
  FOREIGN KEY(tenant_id,task) REFERENCES mdm_assets.group_evaluations(tenant_id,task) ON DELETE CASCADE
@@ -45,8 +46,7 @@ DO $$ DECLARE t text; BEGIN
   EXECUTE format('GRANT SELECT,INSERT ON mdm_assets.%I TO mdm_inventory_runtime',t);
  END LOOP;
 END $$;
-GRANT UPDATE(completed,cursor,definition_progress,replacement_task,failure) ON mdm_assets.group_tasks TO mdm_inventory_runtime;
-GRANT UPDATE(binding) ON mdm_assets.group_evaluations TO mdm_inventory_runtime;
+GRANT UPDATE(evaluation_page_limit,completed,cursor,definition_progress,replacement_task,failure) ON mdm_assets.group_tasks TO mdm_inventory_runtime;
 GRANT UPDATE(state) ON mdm_assets.group_evaluation_arrays TO mdm_inventory_runtime;
 GRANT DELETE ON mdm_assets.group_evaluations,mdm_assets.group_evaluation_arrays TO mdm_inventory_runtime;
 CREATE TABLE mdm_assets.group_dispatch (

@@ -285,8 +285,8 @@ impl AssetService {
                 })
                 .await?
             } else {
-                let page = SnapshotReader::bind(StorageProfile::Mdm, self.runtime.clone())
-                    .asset_page_in(
+                let (ids, _) = SnapshotReader::bind(StorageProfile::Mdm, self.runtime.clone())
+                    .device_ids_in(
                         tx,
                         &input.asset_cut,
                         after
@@ -299,8 +299,7 @@ impl AssetService {
                         &input.scope,
                     )
                     .await?;
-                if let Some(device) = page.devices.first() {
-                    let device = device.scalars.device;
+                if let Some(&device) = ids.first() {
                     let cut = &input.asset_cut;
                     Some(
                         tx.with_connection_context(&mut (reader, cut), move |(reader, cut), c| {
@@ -410,39 +409,24 @@ impl AssetService {
         object: crate::objects::DeviceObject,
     ) -> Result<Option<ObjectProgress>> {
         let reader = SnapshotReader::bind(StorageProfile::Mdm, self.runtime.clone());
-        let catalog = assets::catalog_at_in(tx, tx.tenant_id(), &input.asset_cut).await?;
-        let ids: Vec<_> = object
-            .members
-            .iter()
-            .map(|m| m.device)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let devices = reader
-            .summary_devices_in(tx, &input.asset_cut, &ids, &catalog)
+        let frozen = reader.at_in(tx, &input.asset_cut, &input.scope).await?;
+        let catalog = frozen.catalog();
+        let mut page = frozen
+            .object_in(
+                tx,
+                object.clone(),
+                job.query.context == AssetContext::AssociatedDevice,
+            )
             .await?;
         let mut matched = object.verified;
         let mut unknown = !object.verified;
         let mut coverage_unknown = !object.verified;
         if let Some(condition) = &input.query.criteria {
-            let rule = assets::rule(tx.tenant_id(), Uuid::nil(), &condition.criteria, &catalog)?;
-            let saved = self.evaluation(tx, task).await?;
-            let evaluation = reader
-                .condition_inputs_in(
-                    tx,
-                    saved,
-                    assets::planning::ConditionRequest {
-                        as_of: input.as_of,
-                        cut: &input.asset_cut,
-                        devices: &devices,
-                        catalog: &catalog,
-                        authorization: &input.scope,
-                        selection: condition.selection(),
-                        rule: &rule,
-                        associated: (job.query.context == AssetContext::AssociatedDevice)
-                            .then_some(std::slice::from_ref(&object)),
-                    },
-                )
+            let rule = assets::rule(tx.tenant_id(), Uuid::nil(), &condition.criteria, catalog)?;
+            let (_, saved) = self.evaluation(tx, task).await?;
+            let resumed = saved.is_some();
+            let evaluation = page
+                .condition_inputs_in(tx, saved, input.as_of, condition.selection(), &rule)
                 .await?;
             let facts = match evaluation {
                 EvaluationStep::Pending(progress) => {
@@ -450,7 +434,9 @@ impl AssetService {
                     return Ok(None);
                 }
                 EvaluationStep::Ready(facts) => {
-                    self.clear_evaluation(tx, task).await?;
+                    if resumed {
+                        self.clear_evaluation(tx, task).await?;
+                    }
                     facts
                 }
             };
@@ -525,6 +511,7 @@ impl AssetService {
             matched &= decision == Decision::Match;
             unknown |= decision == Decision::Unknown;
         }
+        let devices = page.devices();
         let mut dimensions: BTreeMap<Dimension, Vec<String>> = BTreeMap::new();
         for (dimension, field) in [
             (Dimension::Os, "device.os.name"),
@@ -572,7 +559,7 @@ impl AssetService {
                 }
                 scopes.extend(items.into_iter().map(|i| i.scope));
             }
-            let platform = platform(&device);
+            let platform = platform(device);
             // Coverage is required for every source that can map software on this platform.
             // An unrelated complete list cannot prove a missing mapped source is empty.
             let expected_sources: BTreeSet<_> = job
@@ -584,29 +571,18 @@ impl AssetService {
                 .map(|mapping| mapping.source)
                 .collect();
             for scope in scopes {
-                let tenant = tx.tenant_id();
-                let cut = &input.asset_cut;
-                let selected = vec![*endpoint];
-                let reader = &reader;
-                let catalog = &catalog;
-                let current_scope = &scope;
-                let summaries = tx
-                    .with_connection_context(
-                        &mut (reader, cut, catalog, current_scope),
-                        move |(reader, cut, catalog, scope), c| {
-                            Box::pin(async move {
-                                reader
-                                    .scoped_summary_devices_on(
-                                        tenant, c, cut, &selected, catalog, scope,
-                                    )
-                                    .await
-                                    .map_err(|_| {
-                                        sqlx::Error::Protocol(format!("software snapshot {tenant}"))
-                                    })
-                            })
-                        },
-                    )
-                    .await?;
+                let loaded;
+                let summaries = if let Some(rows) = page.scoped_devices(&scope) {
+                    let index = rows
+                        .binary_search_by_key(endpoint, |row| row.scalars.device)
+                        .map_err(|_| Error::Unavailable(Failure::AssetsStorage))?;
+                    std::slice::from_ref(&rows[index])
+                } else {
+                    loaded = reader
+                        .summary_devices_at_in(tx, &input.asset_cut, &[*endpoint], catalog, &scope)
+                        .await?;
+                    loaded.as_slice()
+                };
                 for summary in summaries {
                     for source in SoftwareSource::ALL {
                         let field =
