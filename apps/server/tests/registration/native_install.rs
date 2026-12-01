@@ -25,29 +25,53 @@ pub(super) async fn cold_command(cancelled: bool) -> Result<()> {
     })
     .await?;
     let fixture = Fixture::with_endpoints(&c, host, Some(endpoints)).await?;
-    let (package, policy, _, _) = support::install_policy(&c, &n).await?;
-    software::native_observation(&c, n.device, vec![package.detection_identity()]).await?;
+    let id = admit_installation(&c, &n, &fixture, pki).await?;
+    project_bootstrap(&c, &fixture, id, cancelled).await?;
+    fixture.close().await?;
+    let changed_pki = support::pki(&c, &n, &materials, connections::REMAINING, &[]).await?;
+    assert_frozen_after_restart(&c, changed_pki, id).await?;
+    c.close().await;
+    Ok(())
+}
+
+async fn admit_installation(
+    c: &Context,
+    n: &identity::Native,
+    fixture: &Fixture,
+    pki: Arc<crate::agent_pki::AgentPki>,
+) -> Result<Uuid> {
+    let (package, policy, _, _) = support::install_policy(c, n).await?;
+    software::native_observation(c, n.device, vec![package.detection_identity()]).await?;
     let target = owner::Target { device: n.device };
-    let deferred = software::accept(&c, &fixture, policy, &target, Uuid::new_v4()).await?;
+    let deferred = software::accept(c, fixture, policy, &target, Uuid::new_v4()).await?;
     anyhow::ensure!(
         !matches!(deferred, w::PolicyEventDecision::Accepted { .. }),
         "unexpected command without an available origin"
     );
     fixture.resources.channels.installation(pki)?;
-    let decision = software::accept(&c, &fixture, policy, &target, Uuid::new_v4()).await?;
+    let decision = software::accept(c, fixture, policy, &target, Uuid::new_v4()).await?;
     let w::PolicyEventDecision::Accepted { operations } = decision else {
         anyhow::bail!("cold installation decision {decision:?}")
     };
     let [w::PolicyEventOperation::Native { id }] = operations.as_slice() else {
         anyhow::bail!("expected one native installation")
     };
+    Ok(*id)
+}
+
+async fn project_bootstrap(
+    c: &Context,
+    fixture: &Fixture,
+    id: Uuid,
+    cancelled: bool,
+) -> Result<()> {
     let bootstrap: Uuid = sqlx::query_scalar("SELECT delivery FROM mdm_access.agent_bootstraps WHERE tenant_id=$1::uuid AND installation=$2")
         .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
     let before = c
         .audit_count("mdm.business", &bootstrap.to_string())
         .await?;
     if cancelled {
-        command::cancel_queued(&c, bootstrap).await?;
+        command::cancel_queued(c, bootstrap).await?;
         assert_eq!(
             fixture
                 .installation
@@ -58,7 +82,7 @@ pub(super) async fn cold_command(cancelled: bool) -> Result<()> {
         );
     } else {
         crate::assembly::execution_owners_t2::settle_registered(
-            &c,
+            c,
             bootstrap,
             "mdm.registration.installation.dispatch",
             Some(fixture.installation.clone()),
@@ -66,7 +90,7 @@ pub(super) async fn cold_command(cancelled: bool) -> Result<()> {
         .await?;
     }
     command::check_owner_projection(
-        &c,
+        c,
         "mdm_registration_tasks.operations",
         bootstrap,
         "mdm.registration.installation.dispatch",
@@ -82,10 +106,6 @@ pub(super) async fn cold_command(cancelled: bool) -> Result<()> {
             .completed,
         0
     );
-    fixture.close().await?;
-    let changed_pki = support::pki(&c, &n, &materials, connections::REMAINING, &[]).await?;
-    assert_frozen_after_restart(&c, changed_pki, *id).await?;
-    c.close().await;
     Ok(())
 }
 

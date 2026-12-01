@@ -1,14 +1,19 @@
 #[path = "fixture.rs"]
 pub(crate) mod fixture;
+use crate::command_runtime_t2_support as receipts;
 use crate::{authority_t2_support::Context, planning_t2_support as planning};
 use anyhow::Result;
 use fixture::Fixture;
+use rss_mdm_agent_wire::DeviceId;
 use rss_mdm_audit_integration::{AuditIntent, RequestAudit};
+use rss_mdm_policy_service::{application::Application, worker::PolicyWork};
 use rss_mdm_policy_service::{
     configuration::{Configuration, Owner, Protected, frozen::Frozen},
     transaction,
 };
+use rss_mdm_work_page::scheduler::Scheduler;
 use rss_reconcile::{DurableStore, ReconcileStep};
+use rss_runtime::ManagedResource;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
@@ -117,53 +122,96 @@ pub(crate) async fn step(
     anyhow::ensure!(applied, "configuration target was not claimed");
     Ok(())
 }
-// A valid historical command on the same RSS device coordinate, already expired.
-// This seeds owner facts only; recovery still runs through each real runtime role.
 
-#[tokio::test]
-#[ignore = "T2: Policy configuration atomic command participation, rollback and restart"]
-async fn configuration_claims_and_commands_share_commit_and_replay_identity() -> Result<()> {
-    configuration_projection(false).await
+struct Projection {
+    policy: Uuid,
+    device: DeviceId,
+    command: Fixture,
+    key: Arc<rss_mdm_native_protection::Protector>,
+    scheduler: Scheduler,
+    resource: crate::scheduler::SchedulerStorage,
 }
-#[tokio::test]
-#[ignore = "T2: policy connection commits permanent rejection and protected capture for a cancelled configuration"]
-async fn cancelled_configuration_is_rejected_on_the_policy_connection() -> Result<()> {
-    configuration_projection(true).await
+
+impl Projection {
+    async fn open(c: &Context) -> Result<Self> {
+        let object = planning::endpoint(c).await?;
+        let published = planning::published(c, &object).await?;
+        let key = crate::device_material_support::protection(c)?;
+        let policy = seed(c, published.scope, &object, &key).await?;
+        let command = Fixture::open(c).await?;
+        let mut scheduler_resource = None;
+        let scheduler = crate::scheduler::SchedulerStorage::open(
+            "mdm-scheduler-postgres",
+            c.inputs
+                .database(&c.profile, "mdm_scheduler_runtime")
+                .options()?,
+            |resource| scheduler_resource = Some(resource),
+        )
+        .await?;
+        Ok(Self {
+            policy,
+            device: object.members[0].device,
+            command,
+            key,
+            scheduler,
+            resource: scheduler_resource.expect("registered scheduler"),
+        })
+    }
+
+    async fn runtime(&self, c: &Context) -> Result<(Arc<Application>, Arc<PolicyWork>)> {
+        let owner = planning::owner(c, "mdm_policy_runtime").await?;
+        let app = crate::assembly::policy::application(
+            &self.command.resources.background,
+            &owner,
+            c.execution(),
+            &[7; 32],
+            Arc::new(crate::clock::SystemClock),
+            self.key.clone(),
+            None,
+        )
+        .await?;
+        let events = crate::assembly::policy::events(
+            c.execution(),
+            app.clone(),
+            self.command.materials.clone(),
+            self.command.software.materials.clone(),
+            self.command.registration.materials.clone(),
+            Vec::new(),
+        )
+        .await?;
+        let worker = rss_mdm_policy_service::worker::PolicyWork::new(
+            c.database.archive_pool(),
+            c.execution().storage(),
+            app.clone(),
+            events,
+            self.scheduler.clone(),
+        );
+        Ok((app, worker))
+    }
+
+    async fn reconcile(&self, c: &Context, app: &Application, worker: &PolicyWork) -> Result<()> {
+        wake(c.execution(), app, &self.device).await?;
+        step(worker, c.tenant, &self.device).await
+    }
+
+    async fn queued(&self, c: &Context, app: &Application, worker: &PolicyWork) -> Result<Uuid> {
+        self.reconcile(c, app, worker).await?;
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM mdm_planning.configuration_operations WHERE tenant_id=$1::uuid AND device=$2")
+        .bind(c.tenant.to_string()).bind(self.device.into_uuid()).fetch_one(&c.operator).await?;
+        Ok(id)
+    }
+
+    async fn close(self) -> Result<()> {
+        self.resource.shutdown().await?;
+        self.command.close().await
+    }
 }
-async fn configuration_projection(cancelled: bool) -> Result<()> {
-    use crate::command_runtime_t2_support as receipts;
-    let c = Context::open(
-        if cancelled {
-            "policy_projection"
-        } else {
-            "shared"
-        },
-        &[],
-    )
-    .await?;
-    let object = planning::endpoint(&c).await?;
-    let sentinel = planning::endpoint(&c).await?;
-    let published = planning::published(&c, &object).await?;
-    let key = crate::device_material_support::protection(&c)?;
-    let policy = seed(&c, published.scope, &object, &key).await?;
-    let device = &object.members[0].device;
-    let command = Fixture::open(&c)
-        .await
-        .map_err(|error| anyhow::anyhow!("configuration command fixture: {error:?}"))?;
-    let owner = planning::owner(&c, "mdm_policy_runtime")
-        .await
-        .map_err(|error| anyhow::anyhow!("configuration policy runtime: {error:?}"))?;
-    let app = crate::assembly::policy::application(
-        &command.resources.background,
-        &owner,
-        c.execution(),
-        &[7; 32],
-        Arc::new(crate::clock::SystemClock),
-        key.clone(),
-        None,
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("configuration application: {error:?}"))?;
+
+async fn assert_reconcile_rollback(
+    c: &Context,
+    app: &Application,
+    device: &DeviceId,
+) -> Result<()> {
     let audit = RequestAudit::new(
         rss_mdm_audit_integration::Origin::Request,
         rss_mdm_audit_integration::StorageProfile::Mdm,
@@ -172,13 +220,13 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
         AuditIntent::Management,
     );
     audit.identify_service("configuration-test");
-    let before = counts(&c, device).await?;
+    let before = counts(c, device).await?;
     let rollback = transaction::run(
-        &owner.audit,
-        &owner.runtime,
+        &app.audit_store,
+        &app.runtime,
         c.execution(),
         &audit,
-        (&app, device, &audit),
+        (app, device, &audit),
         |ctx, tx| {
             Box::pin(async move {
                 ctx.0.audit_store.prepare_in(tx, ctx.2, &[]).await?;
@@ -207,84 +255,60 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
     )
     .await;
     assert!(rollback.is_err());
-    assert_eq!(counts(&c, device).await?, before);
+    assert_eq!(counts(c, device).await?, before);
     let outbox:i64=sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain='mdm.policy.configuration.v1'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
     assert_eq!(outbox, 0);
-    let mut scheduler_resource = None;
-    let scheduler = crate::scheduler::SchedulerStorage::open(
-        "mdm-scheduler-postgres",
-        c.inputs
-            .database(&c.profile, "mdm_scheduler_runtime")
-            .options()?,
-        |resource| scheduler_resource = Some(resource),
-    )
-    .await?;
-    let events = crate::assembly::policy::events(
-        c.execution(),
-        app.clone(),
-        command.materials.clone(),
-        command.software.materials.clone(),
-        command.registration.materials.clone(),
-        Vec::new(),
-    )
-    .await?;
-    let worker = rss_mdm_policy_service::worker::PolicyWork::new(
-        c.database.archive_pool(),
-        c.execution().storage(),
-        app.clone(),
-        events,
-        scheduler.clone(),
-    );
-    wake(c.execution(), &app, device).await?;
-    step(&worker, c.tenant, device).await?;
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM mdm_planning.configuration_operations WHERE tenant_id=$1::uuid AND device=$2")
-        .bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&c.operator).await?;
+    Ok(())
+}
+
+async fn receipt_identity(
+    c: &Context,
+    device: &DeviceId,
+) -> Result<(Uuid, serde_json::Value, String)> {
+    Ok(sqlx::query_as("SELECT o.id, o.authority, r.actor FROM mdm_planning.configuration_operations AS o INNER JOIN mdm_planning.configuration_receipts AS r USING (tenant_id, id) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2").bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&c.operator).await?)
+}
+
+#[tokio::test]
+#[ignore = "T2: Policy configuration atomic command participation, rollback and restart"]
+async fn configuration_claims_and_commands_share_commit_and_replay_identity() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let fixture = Projection::open(&c).await?;
+    let sentinel = planning::endpoint(&c).await?;
+    let device = &fixture.device;
+    let (app, worker) = fixture.runtime(&c).await?;
+    assert_reconcile_rollback(&c, &app, device).await?;
+    let id = fixture.queued(&c, &app, &worker).await?;
     let before = c.audit_count("mdm.business", &id.to_string()).await?;
-    if cancelled {
-        receipts::cancel_queued(&c, id).await?;
-        crate::assembly::execution_owners_t2::settle_registered(
-            &c,
-            id,
-            "mdm.policy.configuration.dispatch",
-            None,
-        )
-        .await?;
-    } else {
-        worker.inject_projection_fault(
-            rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
-        )?;
-        assert_eq!(
-            worker
-                .project_batch(c.execution(), vec![(), ()])
-                .await?
-                .completed,
-            0
-        );
-    }
+    worker.inject_projection_fault(
+        rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
+    )?;
+    assert_eq!(
+        worker
+            .project_batch(c.execution(), vec![(), ()])
+            .await?
+            .completed,
+        0
+    );
     receipts::check_owner_projection(
         &c,
         "mdm_planning.configuration_operations",
         id,
         "mdm.policy.configuration.dispatch",
-        !cancelled,
+        true,
         before,
     )
     .await?;
-    if !cancelled {
-        assert_eq!(
-            app.automation_health().relay,
-            Some(rss_mdm_recovery_observation::Phase::Failed(
-                rss_reconcile::ErrorKind::CommitUnknown
-            ))
-        );
-    }
+    assert_eq!(
+        app.automation_health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Failed(
+            rss_reconcile::ErrorKind::CommitUnknown
+        ))
+    );
     worker.verify_relay().await;
-    if !cancelled {
-        assert_eq!(
-            app.automation_health().relay,
-            Some(rss_mdm_recovery_observation::Phase::Healthy)
-        );
-    }
+    assert_eq!(
+        app.automation_health().relay,
+        Some(rss_mdm_recovery_observation::Phase::Healthy)
+    );
     assert_eq!(
         worker
             .project_batch(c.execution(), vec![()])
@@ -292,59 +316,17 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
             .completed,
         0
     );
-    if cancelled {
-        drop(worker);
-        drop(app);
-        drop(owner);
-        use rss_runtime::ManagedResource;
-        scheduler_resource
-            .expect("registered scheduler")
-            .shutdown()
-            .await?;
-        Fixture::close(command).await?;
-        c.close().await;
-        return Ok(());
-    }
     let committed = counts(&c, device).await?;
     assert_eq!(committed, (2, 2, 1, 1, 1, 1, 1, 1));
-    let identity:(Uuid,serde_json::Value,String)=sqlx::query_as("SELECT o.id, o.authority, r.actor FROM mdm_planning.configuration_operations AS o INNER JOIN mdm_planning.configuration_receipts AS r USING (tenant_id, id) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2").bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&c.operator).await?;
-    assert_eq!(identity.1["policy"], json!(policy));
+    let identity = receipt_identity(&c, device).await?;
+    assert_eq!(identity.1["policy"], json!(fixture.policy));
     drop(worker);
     drop(app);
-    drop(owner);
-    let owner = planning::owner(&c, "mdm_policy_runtime").await?;
-    let app = crate::assembly::policy::application(
-        &command.resources.background,
-        &owner,
-        c.execution(),
-        &[7; 32],
-        Arc::new(crate::clock::SystemClock),
-        key.clone(),
-        None,
-    )
-    .await?;
-    let events = crate::assembly::policy::events(
-        c.execution(),
-        app.clone(),
-        command.materials.clone(),
-        command.software.materials.clone(),
-        command.registration.materials.clone(),
-        Vec::new(),
-    )
-    .await?;
-    let worker = rss_mdm_policy_service::worker::PolicyWork::new(
-        c.database.archive_pool(),
-        c.execution().storage(),
-        app.clone(),
-        events,
-        scheduler.clone(),
-    );
-    wake(c.execution(), &app, device).await?;
-    step(&worker, c.tenant, device).await?;
+    let (app, worker) = fixture.runtime(&c).await?;
+    fixture.reconcile(&c, &app, &worker).await?;
     let replay = counts(&c, device).await?;
     assert_eq!(replay, (3, 3, 1, 1, 1, 1, 1, 1));
-    let after:(Uuid,serde_json::Value,String)=sqlx::query_as("SELECT o.id, o.authority, r.actor FROM mdm_planning.configuration_operations AS o INNER JOIN mdm_planning.configuration_receipts AS r USING (tenant_id, id) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2").bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&c.operator).await?;
-    assert_eq!(after, identity);
+    assert_eq!(receipt_identity(&c, device).await?, identity);
     let foreign:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_planning.configuration_operations WHERE tenant_id=$1::uuid AND device=$2").bind(c.tenant.to_string()).bind(sentinel.members[0].device.into_uuid()).fetch_one(&c.operator).await?;
     assert_eq!(foreign, 0);
     let outbox:i64=sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain='mdm.policy.configuration.v1'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
@@ -367,8 +349,7 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
     let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
     sqlx::query("INSERT INTO rss_device_command.commands SELECT * FROM jsonb_populate_record(NULL::rss_device_command.commands,$1)").bind(&foreign).execute(&mut *tx).await?;
     tx.commit().await?;
-    wake(c.execution(), &app, device).await?;
-    step(&worker, c.tenant, device).await?;
+    fixture.reconcile(&c, &app, &worker).await?;
     let unchanged:i64=sqlx::query_scalar("SELECT version FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2").bind(c.tenant.to_string()).bind(&foreign_id).fetch_one(&c.operator).await?;
     assert_eq!(unchanged, 2);
     // Bypass the FK in this injection transaction only, simulating a corrupt historical row.
@@ -392,8 +373,8 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
     query::prove_batch(
         &c,
         &app,
-        &command.resources.storage.read_pool,
-        &key,
+        &fixture.command.resources.storage.read_pool,
+        &fixture.key,
         identity.0,
     )
     .await?;
@@ -402,8 +383,7 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
     let historical: Uuid = sqlx::query_scalar("UPDATE mdm_planning.configuration_operations SET authority=jsonb_set(authority,'{unit}',to_jsonb('withdrawn-unit'::text)) WHERE tenant_id=$1::uuid AND id=(SELECT o.id FROM mdm_planning.configuration_operations o JOIN rss_device_command.commands c ON (c.tenant_id,c.command_id)=(o.tenant_id,o.id::text) WHERE o.tenant_id=$1::uuid AND o.device=$2 AND o.id<>$3 AND c.status='published' AND c.version=2 ORDER BY o.id LIMIT 1) RETURNING id")
         .bind(c.tenant.to_string()).bind(device.into_uuid()).bind(identity.0).fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    wake(c.execution(), &app, device).await?;
-    step(&worker, c.tenant, device).await?;
+    fixture.reconcile(&c, &app, &worker).await?;
     let cancelled:(String,i64,i64) = sqlx::query_as("SELECT c.status,c.version,o.observed_command_version FROM mdm_planning.configuration_operations o JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text) WHERE o.tenant_id=$1::uuid AND o.id=$2")
         .bind(c.tenant.to_string()).bind(historical).fetch_one(&c.operator).await?;
     assert_eq!(cancelled, ("cancelled".into(), 3, 3));
@@ -415,13 +395,48 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
     recovery_generation::verify(&c, app.runtime.clone(), *device).await?;
     drop(worker);
     drop(app);
-    drop(owner);
-    use rss_runtime::ManagedResource;
-    scheduler_resource
-        .expect("registered scheduler")
-        .shutdown()
-        .await?;
-    Fixture::close(command).await?;
+    fixture.close().await?;
+    c.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: policy connection commits permanent rejection and protected capture for a cancelled configuration"]
+async fn cancelled_configuration_is_rejected_on_the_policy_connection() -> Result<()> {
+    let c = Context::open("policy_projection", &[]).await?;
+    let fixture = Projection::open(&c).await?;
+    let (app, worker) = fixture.runtime(&c).await?;
+    assert_reconcile_rollback(&c, &app, &fixture.device).await?;
+    let id = fixture.queued(&c, &app, &worker).await?;
+    let before = c.audit_count("mdm.business", &id.to_string()).await?;
+    receipts::cancel_queued(&c, id).await?;
+    crate::assembly::execution_owners_t2::settle_registered(
+        &c,
+        id,
+        "mdm.policy.configuration.dispatch",
+        None,
+    )
+    .await?;
+    receipts::check_owner_projection(
+        &c,
+        "mdm_planning.configuration_operations",
+        id,
+        "mdm.policy.configuration.dispatch",
+        false,
+        before,
+    )
+    .await?;
+    worker.verify_relay().await;
+    assert_eq!(
+        worker
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        0
+    );
+    drop(worker);
+    drop(app);
+    fixture.close().await?;
     c.close().await;
     Ok(())
 }
