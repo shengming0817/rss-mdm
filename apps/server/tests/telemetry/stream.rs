@@ -259,6 +259,9 @@ pub(super) async fn exercise(c: &Context, f: &Fixture) -> Result<()> {
         tx.commit().await?;
         let mut ids=Vec::new();
         for page in 0..17 { ids.push(upload(c,&service,&prepared.signing,&principal,epoch,page).await?); }
+        let first_observation:Uuid=sqlx::query_scalar("SELECT observations[1] FROM mdm_telemetry.batches WHERE tenant_id=$1::uuid AND id=$2")
+            .bind(c.tenant.to_string()).bind(ids[0]).fetch_one(&c.operator).await?;
+        anyhow::ensure!(matches!(service.current_observation(&principal,ids[0],first_observation).await?,rss_mdm_telemetry_service::CurrentObservation::Pending));
         let final_batch=ids[16];
         let first_batch=ids[0];
         let later_batch=ids[1];
@@ -277,6 +280,12 @@ pub(super) async fn exercise(c: &Context, f: &Fixture) -> Result<()> {
         cancel.cancel();
         worker.await??;
         delivery??;
+        let rss_mdm_telemetry_service::CurrentObservation::Admitted(report) = service.current_observation(&principal,first_batch,first_observation).await? else {
+            anyhow::bail!("missing sealed telemetry observation");
+        };
+        let expected = rss_mdm_registration_service::device::scope_dataset(rss_mdm_install_support::StorageProfile::Mdm,c.tenant,principal.device(),"agent.script",epoch,&format!("telemetry.{}",Uuid::from_u128(1)))?;
+        anyhow::ensure!(report.scope==expected);
+        anyhow::ensure!(matches!(service.current_observation(&principal,later_batch,first_observation).await,Err(rss_mdm_telemetry_service::Error::Denied)));
         // Repeated historical admissions share an indexed field set. Only one earlier real batch is changed below.
         checkpoints::extend_history(c,later_batch).await?;
         copy_batches(c,final_batch,8192,None,None).await?;

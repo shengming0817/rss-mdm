@@ -300,9 +300,13 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
         2,
         report.observed_at(),
         wire,
-        w::ReportBody::Snapshot(report.values().to_vec()),
+        w::ReportBody::Partial(report.values().to_vec()),
     )?;
     assert_eq!(send(second.canonical()?, true).await?.0, 202);
+    let (code, bytes) = poll(second.report_id(), evidence.clone()).await?;
+    assert_eq!(code, 200);
+    let partial: w::ReportStatus = serde_json::from_slice(&bytes)?;
+    assert_eq!(partial.projection, w::ProjectionStatus::Pending);
     let delivery = collection::store::Delivery::new(h.c.database.inventory(), h.c.audit.clone());
     assert_eq!(delivery.pending_count(&h.c.tenant.to_string()).await?, 2);
     eprintln!(
@@ -589,13 +593,21 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
     ))
     .await?;
 
+    assert_eq!(
+        poll(partial.report_id(), module_certificate.clone())
+            .await?
+            .0,
+        200
+    );
+    let mut revoke = command::seed_transaction(&module_context).await?;
     sqlx::query(
         "UPDATE mdm_access.credentials SET state='revoked' WHERE tenant_id=$1::uuid AND id=$2",
     )
     .bind(module_context.tenant.to_string())
     .bind(peer.credential())
-    .execute(&module_context.operator)
+    .execute(&mut *revoke)
     .await?;
+    revoke.commit().await?;
     assert_eq!(poll(partial.report_id(), module_certificate).await?.0, 401);
     module_context.close().await;
     // A still-valid certificate must not authenticate through either Agent entry after a tenant restore.
@@ -649,7 +661,7 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
             ..
         })
     ));
-    assert_ne!(poll(id, evidence.clone()).await?.0, 200);
+    assert_eq!(poll(id, evidence.clone()).await?.0, 401);
     assert!(lifecycle.shutdown().join().await?.is_clean());
     h.close().await
 }

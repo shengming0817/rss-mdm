@@ -9,7 +9,7 @@ trust_tables AS (
   ('mdm_task_signing.keys',ARRAY['tenant_id','usage','key_id','private_key','max_verify_until'])
  ) expected(name,columns) JOIN pg_class c ON c.oid=expected.name::regclass
 ), collection_columns AS (SELECT
- ARRAY['tenant_id','device','source','epoch','id','scope','sequence','started_at','sealed_at','attempts','result','reason','batch','digest','input_digest'] AS reads,
+ ARRAY['tenant_id','device','source','epoch','id','scope','sealed_at','digest','input_digest'] AS reads,
  ARRAY['tenant_id','device','source','epoch','id','scope','sequence','started_at','sealed_at','attempts','result','reason','batch','digest','input_digest','delivery_pending'] AS inserts
 ), isolated AS (SELECT oid FROM tables UNION SELECT oid FROM trust_tables UNION SELECT 'mdm_access.collection_runs'::regclass)
 SELECT
