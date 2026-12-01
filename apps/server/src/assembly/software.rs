@@ -233,19 +233,9 @@ pub(crate) async fn catalog(
             |_| Err(Error::CommitUnknown),
             |_| Err(Error::Unavailable(Failure::Database)),
         )?;
-    let resources = Arc::new(
-        rss_mdm_resource_postgres::ResourceStore::new(
-            owner.runtime.clone(),
-            probe,
-            rss_mdm_resource_service::transaction::deadline(),
-        )
-        .await
-        .map_err(|_| {
-            Error::Resource(rss_mdm_resource_service::Error::Unavailable(
-                rss_mdm_resource_service::Failure::ResourceAdmission,
-            ))
-        })?,
-    );
+    let resources = Arc::new(rss_mdm_resource_postgres::ResourceStore::new(
+        owner.runtime.clone(),
+    ));
 
     Ok(Arc::new(
         rss_mdm_software_service::management::catalog::Access {

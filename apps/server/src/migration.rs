@@ -95,7 +95,27 @@ impl rss_mdm_install_support::Host for MdmInstallation<'_> {
         Box::pin(async move { apply_schema(tx, self.installation, self.instance, name, sql).await })
     }
     fn verify<'a>(&'a self, c: &'a mut PgConnection) -> rss_mdm_install_support::Pending<'a, ()> {
-        Box::pin(async move { verify_installation(c, self.installation, self.instance).await })
+        Box::pin(async move {
+            verify_installation(c, self.installation, self.instance).await?;
+            let error =
+                || MigrationError::at("software/content", "installed storage contract differs");
+            let tenant_tables: bool =
+                sqlx::query_scalar(include_str!("migration/software-content.sql"))
+                    .fetch_one(&mut *c)
+                    .await
+                    .map_err(|_| error())?;
+            if !tenant_tables
+                || !rss_mdm_content_service::migration::verify_contract(c)
+                    .await
+                    .map_err(|_| error())?
+                || !rss_mdm_content_service::connections::verify_reservation(c)
+                    .await
+                    .map_err(|_| error())?
+            {
+                return Err(error());
+            }
+            Ok(())
+        })
     }
 }
 async fn apply_schema(

@@ -53,11 +53,9 @@ pub async fn maintain(input: Input) -> Result<Receipt> {
         let source = rss_mdm_content_service::Store::open(
             config.native_protector().map_err(|_| Error::Input)?,
             config.content.as_ref().ok_or(Error::Input)?,
-            config.storage_binding.execution(tenant).map_err(|_|Error::Input)?,
             Arc::new(crate::lifecycle::RuntimeTimer),
             pool.clone(),
         )
-        .await
         .map_err(|_| Error::Conflict)?;
         let operation = migration::prepare(config.storage_binding.execution(tenant).map_err(|_|Error::Input)?, &source, input.operation_id)
             .await

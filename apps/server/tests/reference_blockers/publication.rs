@@ -56,13 +56,7 @@ pub(in crate::assembly) async fn withdrawn(
         },
     )?;
     let owner = planning::owner(c, "mdm_publication_login").await?;
-    let store = rss_mdm_software_release_postgres::ReleaseStore::new(
-        owner.runtime.clone(),
-        c.execution(),
-        crate::authority_t2_support::deadline(),
-    )
-    .await
-    .context("admit release owner")?;
+    let store = rss_mdm_software_release_postgres::ReleaseStore::new(owner.runtime.clone());
     store
         .create(
             c.execution(),

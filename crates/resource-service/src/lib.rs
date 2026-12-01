@@ -464,9 +464,7 @@ impl ResourceCatalog {
 
         let directory_cursor = rss_mdm_query::cursor::CursorCodec::new(&key)
             .map_err(|_| Error::Unavailable(Failure::ResourceAdmission))?;
-        let resources = pg::ResourceStore::new(runtime.clone(), probe, deadline())
-            .await
-            .map_err(|_| Error::Unavailable(Failure::ResourceAdmission))?;
+        let resources = pg::ResourceStore::new(runtime.clone());
         runtime
             .local_tx(probe, deadline(), |tx| {
                 Box::pin(async move {

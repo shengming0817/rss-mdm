@@ -247,7 +247,7 @@ let inventory_services=crate::assembly::inventory::Services::new(runtime.clone()
 
 let content_access=if let Some(content)=&content {
 let content_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.content,probe,2,audit_store.clone(),"content-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
-Some(crate::assembly::content::access(&content_owner,&identity,access.authorization_store(),content.clone(),application_clock.clone()).await.map_err(assembly_error)?)
+Some(crate::assembly::content::access(&content_owner,&identity,access.authorization_store(),content.clone(),application_clock.clone()))
 }else{None};
                         let config = &compiled.config;
                         let commands = crate::assembly::host_storage::Storage::open(

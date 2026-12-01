@@ -103,12 +103,8 @@ async fn field_blockers_and_profile_lifecycle() -> Result<()> {
         )?;
         version(&c, v).await?;
         if name == "profile-active" || name == "profile-deprecated" {
-            let store = rss_mdm_resource_postgres::ResourceStore::new(
-                resource_owner.runtime.clone(),
-                c.execution(),
-                crate::authority_t2_support::deadline(),
-            )
-            .await?;
+            let store =
+                rss_mdm_resource_postgres::ResourceStore::new(resource_owner.runtime.clone());
             for (revision, command) in [
                 (
                     2,

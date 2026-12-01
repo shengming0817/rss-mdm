@@ -182,7 +182,6 @@ pub(super) async fn register(
     head: &Option<String>,
     actor: &rel::ActorId,
 ) -> InTransaction<()> {
-    verify(tx).await?;
     {
         let b = &sources.binding;
         let tenant = tx.tenant_id().to_string();
@@ -686,22 +685,6 @@ pub(super) fn record_request(
         },
     })
 }
-async fn verify(tx: &mut PgTransaction<'_>) -> std::result::Result<(), PgError> {
-    let ok = tx
-        .with_connection(|c| {
-            Box::pin(async move {
-                sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
-                    .fetch_one(c)
-                    .await
-            })
-        })
-        .await?;
-    if !ok {
-        return Err(fault());
-    }
-    Ok(())
-}
-
 pub(super) async fn prepare_withdrawal(
     tx: &mut PgTransaction<'_>,
     target: &Target,
