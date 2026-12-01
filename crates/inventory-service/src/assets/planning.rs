@@ -217,7 +217,7 @@ impl FrozenSnapshot {
 impl AssetPage<'_> {
     /// Evaluate only the frozen identities and authority used to construct this page.
     pub async fn condition_inputs_in(
-        &self,
+        &mut self,
         tx: &mut PgTransaction<'_>,
         progress: Option<evaluation::EvaluationProgress>,
         as_of: i64,
@@ -229,11 +229,20 @@ impl AssetPage<'_> {
         let cut = &snapshot.cut;
         let catalog = snapshot.catalog();
         let authorization = &snapshot.authorization;
-        let devices = self.devices();
-        let associated = self.associated.as_deref();
-        let ids: Vec<_> = devices.iter().map(|d| d.scalars.device).collect();
+        let ids: Vec<_> = self.devices.iter().map(|d| d.scalars.device).collect();
         snapshot.validate_condition(rule, selection)?;
         let scopes = snapshot.scopes_in(tx, &ids, rule, selection).await?;
+        for scope in &scopes {
+            if scope != &self.base_scope && !self.other_scopes.contains_key(scope) {
+                let rows = snapshot
+                    .reader
+                    .summary_devices_at_in(tx, cut, &ids, catalog, scope)
+                    .await?;
+                self.other_scopes.insert(scope.clone(), rows);
+            }
+        }
+        let associated = self.associated.as_deref();
+        let devices = self.devices();
         let quantifier = if rule.view().fields.is_empty() {
             g::Quantifier::One
         } else {
@@ -275,16 +284,8 @@ impl AssetPage<'_> {
         let mut prepared = Vec::new();
         let mut versions = BTreeMap::new();
         for scope in &scopes {
-            let mut scoped = if scope == &self.base_scope {
-                std::borrow::Cow::Borrowed(devices)
-            } else {
-                std::borrow::Cow::Owned(
-                    snapshot
-                        .reader
-                        .summary_devices_at_in(tx, cut, &ids, catalog, scope)
-                        .await?,
-                )
-            };
+            let mut scoped =
+                std::borrow::Cow::Borrowed(self.scoped_devices(scope).expect("prepared scope"));
             if !server_fields.is_empty() {
                 for device in scoped.to_mut() {
                     if let Some(fields) = server_fields.get(&device.scalars.device) {

@@ -74,7 +74,6 @@ DO $$ DECLARE t text; BEGIN
  END LOOP;
 END $$;
 GRANT UPDATE(evaluation_page_limit,completed,cursor,started,detail,failure) ON mdm_compliance.runs TO mdm_inventory_runtime;
-GRANT UPDATE(binding) ON mdm_compliance.evaluations TO mdm_inventory_runtime;
 GRANT UPDATE(state) ON mdm_compliance.evaluation_arrays TO mdm_inventory_runtime;
 GRANT DELETE ON mdm_compliance.evaluations,mdm_compliance.evaluation_arrays TO mdm_inventory_runtime;
 CREATE TABLE mdm_compliance.dispatch (

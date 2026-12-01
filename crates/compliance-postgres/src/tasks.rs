@@ -214,23 +214,20 @@ pub async fn save_evaluation(
     binding: String,
     version: String,
     state: String,
-) -> Result<()> {
-    tenant(c, t).await?;
-    let bound:bool=sqlx::query_scalar("WITH bound AS (
-             INSERT INTO mdm_compliance.evaluations(tenant_id,task,binding)
-             SELECT tenant_id,id,$3 FROM mdm_compliance.runs WHERE tenant_id=$1::uuid AND id=$2 AND NOT completed
-             ON CONFLICT(tenant_id,task) DO UPDATE SET binding=EXCLUDED.binding WHERE evaluations.binding=EXCLUDED.binding
-             RETURNING tenant_id,task
-           ), saved AS (
-             INSERT INTO mdm_compliance.evaluation_arrays(tenant_id,task,version,state)
-             SELECT tenant_id,task,$4,$5::text::jsonb FROM bound
-             ON CONFLICT(tenant_id,task,version) DO UPDATE SET state=EXCLUDED.state
-             WHERE evaluation_arrays.state IS DISTINCT FROM EXCLUDED.state
-           ) SELECT EXISTS(SELECT FROM bound)").bind(t.to_string()).bind(id).bind(binding).bind(version).bind(state).fetch_one(c).await?;
+) -> Result<(bool, bool, i32)> {
+    let (bound, header, child, bytes): (bool, bool, bool, i32) =
+        sqlx::query_as(include_str!("save_evaluation.sql"))
+            .bind(t.to_string())
+            .bind(id)
+            .bind(binding)
+            .bind(version)
+            .bind(state)
+            .fetch_one(c)
+            .await?;
     if !bound {
         return Err(corrupt());
     }
-    Ok(())
+    Ok((header, child, bytes))
 }
 pub async fn save_page_limit(
     c: &mut PgConnection,

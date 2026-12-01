@@ -240,7 +240,6 @@ DO $$ DECLARE t text; BEGIN
  END LOOP;
 END $$;
 
-GRANT UPDATE(binding) ON mdm_assets.query_evaluations TO mdm_inventory_runtime;
 
 GRANT UPDATE(state) ON mdm_assets.query_evaluation_arrays TO mdm_inventory_runtime;
 

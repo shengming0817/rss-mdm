@@ -33,12 +33,16 @@ impl Compliance {
         self.runtime.validate_transaction(tx)?;
         let t = tx.tenant_id();
         let (binding, version, state) = stored(delta.encode())?;
-        tx.with_connection(move |c| {
-            Box::pin(pg::tasks::save_evaluation(
-                c, t, task, binding, version, state,
-            ))
-        })
-        .await?;
+        let (header, child, bytes) = tx
+            .with_connection(move |c| {
+                Box::pin(pg::tasks::save_evaluation(
+                    c, t, task, binding, version, state,
+                ))
+            })
+            .await?;
+        rss_mdm_inventory_service::assets::evaluation::record_checkpoint_write(
+            header, child, bytes,
+        );
         Ok(())
     }
     pub(crate) async fn save_page_limit(

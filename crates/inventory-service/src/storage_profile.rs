@@ -179,15 +179,17 @@ WITH context AS (
  WHERE h.tenant_id=(SELECT tenant FROM context) AND (p_cut IS NULL OR mdm.asset_visible(p_cut,h.revision)) AND h.field IN(SELECT field FROM catalog) AND (p_array_roots IS NULL OR h.field=ANY(p_array_roots))
  ORDER BY h.scope_digest,h.field,h.field_scope,h.revision DESC
 ), observed AS MATERIALIZED (
- SELECT DISTINCT ON(r.scope,r.field,r.field_scope) r.scope, r.value_version IS NOT NULL OR r.last_known_version IS NOT NULL AS has_version,
+ SELECT DISTINCT ON(r.scope,r.field,r.field_scope) r.scope,
+  (f.definition->'sources' ? r.source) AND (r.value_version IS NOT NULL OR r.last_known_version IS NOT NULL) AS has_version,
  CASE WHEN p_array_roots IS NULL THEN to_jsonb(r)||jsonb_build_object('definition',d.definition::text) END AS document
  FROM latest h CROSS JOIN LATERAL jsonb_populate_record(NULL::mdm.inventory,h.document) r
+ JOIN catalog f ON f.field=r.field
  JOIN mdm.collection_definitions d ON(d.tenant_id,d.coverage,d.source)=(r.tenant_id,r.coverage,r.source)
  WHERE h.document IS NOT NULL AND r.journal='mdm.observation.v1' AND r.generation='inventory-projection-v1'
   AND r.scope IN(SELECT scope FROM sources) AND r.field_scope::jsonb=p_scope
  ORDER BY r.scope,r.field,r.field_scope,r.collection_sequence DESC LIMIT 131073
 ), manual AS MATERIALIZED (
- SELECT device, (document->>'value_version' IS NOT NULL OR document->>'last_known_version' IS NOT NULL) AS has_version,
+ SELECT device, (c.definition->'sources' ? 'manual') AND (document->>'value_version' IS NOT NULL OR document->>'last_known_version' IS NOT NULL) AS has_version,
  CASE WHEN p_array_roots IS NULL THEN document||jsonb_build_object('array',c.definition->'valueType'->>'kind'='array') END AS document
  FROM (
   SELECT DISTINCT ON(device,field) device,field,document FROM mdm.manual_history

@@ -186,7 +186,7 @@ impl Compliance {
             Some((&rule, selection)),
         )?;
         let (page, facts, evaluated) = loop {
-            let page = match pages
+            let mut page = match pages
                 .page_in(
                     tx,
                     cursor.map(rss_mdm_agent_wire::ObjectRef::Endpoint),

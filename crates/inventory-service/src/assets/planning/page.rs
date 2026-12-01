@@ -13,7 +13,8 @@ pub struct FrozenSnapshot {
 
 pub struct AssetPage<'a> {
     pub(super) snapshot: &'a FrozenSnapshot,
-    devices: Vec<DeviceSummary>,
+    pub(super) devices: Vec<DeviceSummary>,
+    pub(super) other_scopes: BTreeMap<CollectionScope, Vec<DeviceSummary>>,
     pub(super) base_scope: CollectionScope,
     pub(super) associated: Option<Vec<DeviceObject>>,
     pub more: bool,
@@ -22,6 +23,17 @@ impl AssetPage<'_> {
     pub fn devices(&self) -> &[DeviceSummary] {
         &self.devices
     }
+    pub(in crate::assets) fn scoped_devices(
+        &self,
+        scope: &CollectionScope,
+    ) -> Option<&[DeviceSummary]> {
+        if scope == &self.base_scope {
+            Some(&self.devices)
+        } else {
+            self.other_scopes.get(scope).map(Vec::as_slice)
+        }
+    }
+
     pub fn into_devices(self) -> Vec<DeviceSummary> {
         self.devices
     }
@@ -302,6 +314,7 @@ impl FrozenSnapshot {
             .await?;
         Ok(AssetPage {
             snapshot: self,
+            other_scopes: BTreeMap::new(),
             devices,
             base_scope,
             associated,
@@ -373,43 +386,32 @@ impl<'a> FrozenPages<'a> {
     async fn fill_in(&mut self, tx: &mut PgTransaction<'_>, limit: usize) -> Result<()> {
         let snapshot = self.snapshot;
         let plan = self.arrays.as_ref().filter(|_| limit > 1);
-        let first_limit = if plan.is_some() { 1 } else { limit };
-        let (rows, mut more) = self
-            .source
-            .candidates(snapshot, tx, self.after, first_limit)
-            .await?;
-        let mut window: std::collections::VecDeque<_> =
-            rows.into_iter().map(|row| (row, false)).collect();
-        if let Some((rule, selection, roots)) = plan
-            && more
-            && let Some((head, has_array)) = window.front_mut()
-        {
-            let ids: Vec<_> = head
-                .devices()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            *has_array = !snapshot
-                .array_devices_in(tx, &ids, roots, rule, *selection)
-                .await?
-                .is_empty();
-            if !*has_array {
-                let (rest, following) = self
-                    .source
-                    .candidates(snapshot, tx, Some(head.key()), limit - 1)
-                    .await?;
-                more = following;
-                if !rest.is_empty() {
-                    let refs = snapshot
-                        .array_devices_in(tx, &device_ids(&rest), roots, rule, *selection)
-                        .await?;
-                    window.extend(rest.into_iter().map(|row| {
-                        let has_array = row.devices().any(|id| refs.contains(&id));
-                        (row, has_array)
-                    }));
-                }
+        let mut window = std::collections::VecDeque::new();
+        let mut after = self.after;
+        let mut width = if plan.is_some() { 1 } else { limit };
+        // Grow only through array-free prefixes. A future owner transaction may
+        // discard this window, so stop as soon as one segment reaches an array.
+        let more = loop {
+            let (rows, more) = self.source.candidates(snapshot, tx, after, width).await?;
+            let refs = if let Some((rule, selection, roots)) = plan
+                && !rows.is_empty()
+            {
+                snapshot
+                    .array_devices_in(tx, &device_ids(&rows), roots, rule, *selection)
+                    .await?
+            } else {
+                BTreeSet::new()
+            };
+            after = rows.last().map(Candidate::key);
+            window.extend(rows.into_iter().map(|row| {
+                let has_array = row.devices().any(|id| refs.contains(&id));
+                (row, has_array)
+            }));
+            if !more || !refs.is_empty() || window.len() >= limit || after.is_none() {
+                break more;
             }
-        }
+            width = window.len().min(limit - window.len());
+        };
         self.candidates = window;
         self.more = more;
         Ok(())

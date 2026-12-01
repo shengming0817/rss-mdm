@@ -133,7 +133,7 @@ impl AssetService {
         let initial = limit;
         let mut pages = frozen.pages(super::planning::PageSource::Endpoints, condition)?;
         let (page, decisions) = loop {
-            let page = match pages
+            let mut page = match pages
                 .page_in(
                     tx,
                     after.map(rss_mdm_agent_wire::ObjectRef::Endpoint),

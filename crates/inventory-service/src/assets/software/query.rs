@@ -411,14 +411,13 @@ impl AssetService {
         let reader = SnapshotReader::bind(StorageProfile::Mdm, self.runtime.clone());
         let frozen = reader.at_in(tx, &input.asset_cut, &input.scope).await?;
         let catalog = frozen.catalog();
-        let page = frozen
+        let mut page = frozen
             .object_in(
                 tx,
                 object.clone(),
                 job.query.context == AssetContext::AssociatedDevice,
             )
             .await?;
-        let devices = page.devices();
         let mut matched = object.verified;
         let mut unknown = !object.verified;
         let mut coverage_unknown = !object.verified;
@@ -512,6 +511,7 @@ impl AssetService {
             matched &= decision == Decision::Match;
             unknown |= decision == Decision::Unknown;
         }
+        let devices = page.devices();
         let mut dimensions: BTreeMap<Dimension, Vec<String>> = BTreeMap::new();
         for (dimension, field) in [
             (Dimension::Os, "device.os.name"),
@@ -572,8 +572,11 @@ impl AssetService {
                 .collect();
             for scope in scopes {
                 let loaded;
-                let summaries = if scope == CollectionScope::Device {
-                    std::slice::from_ref(device)
+                let summaries = if let Some(rows) = page.scoped_devices(&scope) {
+                    let index = rows
+                        .binary_search_by_key(endpoint, |row| row.scalars.device)
+                        .map_err(|_| Error::Unavailable(Failure::AssetsStorage))?;
+                    std::slice::from_ref(&rows[index])
                 } else {
                     loaded = reader
                         .summary_devices_at_in(tx, &input.asset_cut, &[*endpoint], catalog, &scope)

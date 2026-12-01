@@ -47,7 +47,6 @@ DO $$ DECLARE t text; BEGIN
  END LOOP;
 END $$;
 GRANT UPDATE(evaluation_page_limit,completed,cursor,definition_progress,replacement_task,failure) ON mdm_assets.group_tasks TO mdm_inventory_runtime;
-GRANT UPDATE(binding) ON mdm_assets.group_evaluations TO mdm_inventory_runtime;
 GRANT UPDATE(state) ON mdm_assets.group_evaluation_arrays TO mdm_inventory_runtime;
 GRANT DELETE ON mdm_assets.group_evaluations,mdm_assets.group_evaluation_arrays TO mdm_inventory_runtime;
 CREATE TABLE mdm_assets.group_dispatch (

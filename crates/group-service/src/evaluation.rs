@@ -74,19 +74,24 @@ impl super::Groups {
         let (binding, version, state) = delta
             .encode()
             .map_err(|_| InventoryError::Unavailable(InventoryFailure::GroupStorage))?;
-        let bound:bool=tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar("WITH bound AS (
-             INSERT INTO mdm_assets.group_evaluations(tenant_id,task,binding)
-             SELECT tenant_id,id,$3 FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND id=$2 AND NOT completed
-             ON CONFLICT(tenant_id,task) DO UPDATE SET binding=EXCLUDED.binding WHERE group_evaluations.binding=EXCLUDED.binding
-             RETURNING tenant_id,task
-           ), saved AS (
-             INSERT INTO mdm_assets.group_evaluation_arrays(tenant_id,task,version,state)
-             SELECT tenant_id,task,$4,$5::text::jsonb FROM bound
-             ON CONFLICT(tenant_id,task,version) DO UPDATE SET state=EXCLUDED.state
-             WHERE group_evaluation_arrays.state IS DISTINCT FROM EXCLUDED.state
-           ) SELECT EXISTS(SELECT FROM bound)").bind(t).bind(task).bind(binding).bind(version).bind(state).fetch_one(c).await
-        })).await.map_err(|_|InventoryError::Unavailable(InventoryFailure::GroupStorage))?;
+        let (bound, header, child, bytes): (bool, bool, bool, i32) = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_as(include_str!("save_evaluation.sql"))
+                        .bind(t)
+                        .bind(task)
+                        .bind(binding)
+                        .bind(version)
+                        .bind(state)
+                        .fetch_one(c)
+                        .await
+                })
+            })
+            .await
+            .map_err(|_| InventoryError::Unavailable(InventoryFailure::GroupStorage))?;
+        rss_mdm_inventory_service::assets::evaluation::record_checkpoint_write(
+            header, child, bytes,
+        );
         if !bound {
             return Err(InventoryError::Conflict);
         }

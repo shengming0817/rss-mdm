@@ -31,6 +31,12 @@ impl EvaluationDelta {
     }
 }
 
+/// Results of the completed SQL statement, including SQL parameter payloads before protocol framing.
+pub fn record_checkpoint_write(header: bool, child: bool, bytes: i32) {
+    tracing::trace!(target:"asset_evaluation", checkpoint_commands=1u64, headers_inserted=u64::from(header),
+        child_rows_written=u64::from(child), checkpoint_parameter_bytes=i64::from(bytes) as u64, "checkpoint statement");
+}
+
 pub type EarlierRows<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<Output = std::result::Result<Vec<(String, String)>, sqlx::Error>>

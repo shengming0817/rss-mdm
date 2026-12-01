@@ -49,7 +49,7 @@ impl ConditionPages<'_> {
         as_of: i64,
         progress: Option<EvaluationProgress>,
     ) -> Result<ConditionPage> {
-        let page = self.pages.page_in(tx, after, limit).await?;
+        let mut page = self.pages.page_in(tx, after, limit).await?;
         let count = page.count();
         let more = page.more;
         let evaluation = page
