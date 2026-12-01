@@ -47,7 +47,7 @@ macro_rules! define_storage {
                     CROSS JOIN LATERAL (SELECT source,unknown,input FROM ", $scope_schema, "scope_source_members
                         WHERE tenant_id=$1::uuid AND run=$2 AND input->'members' @> jsonb_build_array(
                             jsonb_build_object('channel',k.channel,'device',k.device))
-                        LIMIT $5) s"),
+                        LIMIT $5) s ORDER BY k.ordinal LIMIT $5"),
                 projection_write: concat!("UPDATE ", $scope_schema, "scope_channel_results r SET
                     matched=p.matched,pending=p.pending,target=p.target,
                     entry_revision=coalesce(old.entry_revision,CASE WHEN p.matched THEN $5::bigint ELSE 0 END)

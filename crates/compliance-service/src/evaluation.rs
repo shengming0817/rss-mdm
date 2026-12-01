@@ -268,7 +268,7 @@ impl Compliance {
         if page.devices().len() != evaluated.objects.len() {
             return Err(Error::Unavailable(Failure::ComplianceStorage).into());
         }
-        let mut results = Vec::with_capacity(page.devices().len());
+        let mut results = pg::ResultPage::default();
         for (device, e) in page.devices().iter().zip(evaluated.objects) {
             let document = assessment(
                 input,
@@ -283,13 +283,17 @@ impl Compliance {
                     .cloned()
                     .unwrap_or_default(),
             )?;
-            results.push((device.scalars.device, document));
+            if !results.push(device.scalars.device, &document)? {
+                return Err(Error::Unavailable(Failure::AssetBytesLimit).into());
+            }
         }
         let t = tx.tenant_id();
-        tx.with_connection(move |c| {
-            Box::pin(async move { pg::results(c, t, task, &results).await })
-        })
-        .await?;
+        if !tx
+            .with_connection(move |c| Box::pin(results.insert(c, t, task)))
+            .await?
+        {
+            return Err(Error::Unavailable(Failure::AssetBytesLimit).into());
+        }
         if page.more {
             let next = page
                 .devices()

@@ -93,7 +93,7 @@ async fn progress(c: &Context, run: Uuid) -> Result<(String, Option<String>, Opt
     Ok(sqlx::query_as("SELECT phase,projection_cursor_channel,projection_cursor,channel_hashes FROM mdm_scope.scope_projection_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(run).fetch_one(&c.operator).await?)
 }
 
-async fn exercise(c: &Context, s: &Scopes, count: usize, faults: bool) -> Result<()> {
+async fn exercise(c: &Context, s: &Scopes, count: usize, faults: bool) -> Result<usize> {
     let (old, run, expected) = stage_page(c, count).await?;
     let start = Instant::now();
     let mut pages = 0;
@@ -163,6 +163,7 @@ async fn exercise(c: &Context, s: &Scopes, count: usize, faults: bool) -> Result
                 .position(|row| Some(&row.0) == after.1.as_ref() && Some(row.1) == after.2)
                 .unwrap()
                 + 1;
+            assert_eq!(last - seen, 64.min(count - seen));
             for row in &expected[seen..last] {
                 let bytes = serde_json::to_vec(&json!([row.1, row.2, row.3, row.4]))?;
                 let mut digest = Sha256::new();
@@ -188,16 +189,19 @@ async fn exercise(c: &Context, s: &Scopes, count: usize, faults: bool) -> Result
         elapsed.as_millis()
     );
     assert_eq!(pages, count.div_ceil(64));
-    Ok(())
+    Ok(page_sql)
 }
 #[tokio::test]
 #[ignore = "T2: mixed channel page boundaries, immutable hash, rollback and lost commit response"]
 async fn frozen_page_boundaries_and_recovery() -> Result<()> {
     let c = Context::open("shared", &[]).await?;
     let s = open(&c).await?;
-    for count in [16, 63, 64, 65] {
-        exercise(&c, &s, count, count == 65).await?;
+    let single_page_sql = exercise(&c, &s, 16, false).await?;
+    assert!(single_page_sql > 0);
+    for count in [63, 64] {
+        assert_eq!(exercise(&c, &s, count, false).await?, single_page_sql);
     }
+    exercise(&c, &s, 65, true).await?;
     drop(s);
     c.close().await;
     Ok(())
@@ -208,6 +212,37 @@ async fn ten_thousand_channel_targets() -> Result<()> {
     let c = Context::open("shared", &[]).await?;
     let s = open(&c).await?;
     exercise(&c, &s, 10_000, false).await?;
+    drop(s);
+    c.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: a high fanout source page commits only complete targets and resumes at the next key"]
+async fn source_row_budget_resumes_between_targets() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let (old, run, expected) = stage_page(&c, 2).await?;
+    let tenant = c.tenant.to_string();
+    let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    sqlx::query("INSERT INTO mdm_scope.scope_source_members(tenant_id,run,source,object_kind,object_id,input,unknown)
+        SELECT m.tenant_id,m.run,m.source,1,k.id,jsonb_set(m.input,'{object}',jsonb_build_object('kind','association','id',k.id)),m.unknown
+        FROM mdm_scope.scope_source_members m CROSS JOIN generate_series(1,8000) i CROSS JOIN LATERAL (SELECT md5(m.object_id::text||':'||i::text)::uuid id) k
+        WHERE m.tenant_id=$1::uuid AND m.run=$2 AND m.source=0").bind(&tenant).bind(run).execute(&mut *tx).await?;
+    // Target keys have already been enumerated; enter the measured projection phase.
+    sqlx::query("UPDATE mdm_scope.scope_projection_runs SET phase='project' WHERE tenant_id=$1::uuid AND id=$2").bind(&tenant).bind(run).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_scope.scope_channel_results(tenant_id,run,channel,device,matched,pending,target,entry_revision) SELECT $1::uuid,$2,m.input->'members'->0->>'channel',m.object_id,false,false,m.input->'members'->0,0 FROM mdm_scope.scope_source_members m WHERE m.tenant_id=$1::uuid AND m.run=$2 AND m.object_kind=0 AND m.source=0").bind(&tenant).bind(run).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let s = open(&c).await?;
+    advance(c.execution(), &s, run, &old.cut, false).await?;
+    let (phase, channel, cursor, _) = progress(&c, run).await?;
+    assert_eq!(
+        (phase.as_str(), channel.as_ref(), cursor),
+        ("project", Some(&expected[0].0), Some(expected[0].1))
+    );
+    advance(c.execution(), &s, run, &old.cut, false).await?;
+    assert_eq!(progress(&c, run).await?.0, "ready");
+    let rows:Vec<PublishedRow>=sqlx::query_as("SELECT channel,device,matched,pending,target,entry_revision FROM mdm_scope.scope_channel_results WHERE tenant_id=$1::uuid AND run=$2 ORDER BY channel,device").bind(tenant).bind(run).fetch_all(&c.operator).await?;
+    assert_eq!(rows, expected);
     drop(s);
     c.close().await;
     Ok(())

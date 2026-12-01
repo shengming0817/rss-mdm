@@ -84,7 +84,7 @@ Inventory 只共享有界数组读取与求值算法。检查点、结果和终�
 与冻结成员结果仍可读取的语义分别检查。
 
 Compliance 的事务 advisory lock 使用 PostgreSQL `hashtextextended(key,3032)`。新建规则按
-`{tenant}:compliance-catalog`、`{tenant}:compliance:{rule}` 的顺序取独占锁，其他规则操作取后者。
+`{tenant}:compliance-catalog`、`{tenant}:compliance:{rule}` 的顺序取独占锁。更新规则、按锁读取规则及推进评估时获取单规则锁。资产失效分发通过版本条件更新 desired。
 引用组按 UUID 升序获取 Group owner 的引用锁。同一种子还用于 Registration 的
 `{tenant}:{channel}` 和 Platform SSO 的 `{tenant}:platform-sso`，资源键与种子共同确定锁身份。
 

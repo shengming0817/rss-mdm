@@ -21,12 +21,32 @@ async fn bounded_reference_capture() -> Result<()> {
         ])
         .await?;
     let proof = c.authenticate(&account).await?;
-    definition(&c).await?;
+    let fields = definition(&c).await?;
+    let device = planning::endpoint(&c).await?.members[0].device;
+    inventory(&c, &device, &fields, true).await?;
     let owners = Owners::open(&c).await?;
     let mut groups = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..14 {
         groups.push(owners.create(&c, &proof, None).await?);
     }
+    members(&c, &owners, &account, groups[0], &device, true).await?;
+    let task:Uuid=sqlx::query_scalar("SELECT id FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND target=$2 AND NOT completed").bind(c.tenant.to_string()).bind(groups[0]).fetch_one(&c.operator).await?;
+    owners.settle(&c, task).await?;
+    let condition = |field: &str| {
+        serde_json::from_value(
+            json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"predicate","field":field,"op":"eq","value":{"kind":"boolean","value":true}}}),
+        )
+    };
+    let first = owners
+        .create(&c, &proof, Some(condition("custom.asset.ready")?))
+        .await?;
+    inventory_field(&c, &device, &fields, "custom.asset.unrelated", true).await?;
+    let second = owners
+        .create(&c, &proof, Some(condition("custom.asset.unrelated")?))
+        .await?;
+    groups.extend([first, second]);
+    let published:Vec<(Uuid,i64,i64,Option<Uuid>,Option<String>)>=sqlx::query_as("SELECT g.id,s.definition_version,g.member_version,g.member_set,CASE WHEN g.kind<>'static' THEN r.input_version END FROM mdm_group.groups g JOIN mdm_group.source_state s ON(s.tenant_id,s.group_id)=(g.tenant_id,g.id) LEFT JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(g.tenant_id,g.member_set) WHERE g.tenant_id=$1::uuid AND g.id=ANY($2)").bind(c.tenant.to_string()).bind(&groups).fetch_all(&c.operator).await?;
+    assert_eq!(published.iter().filter(|row| row.3.is_some()).count(), 3);
     groups.sort_unstable_by(|a, b| b.cmp(a));
     for count in [0, 1, 16] {
         let target = if count == 0 {
@@ -44,10 +64,18 @@ async fn bounded_reference_capture() -> Result<()> {
             .iter()
             .map(|g| {
                 assert_eq!(g["ready"], true);
-                assert_eq!(g["revision"], 1);
-                assert_eq!(g["memberVersion"], 0);
-                assert!(g["memberSet"].is_null());
-                serde_json::from_value(g["id"].clone())
+                let id: Uuid = serde_json::from_value(g["id"].clone())?;
+                let record = published.iter().find(|r| r.0 == id).unwrap();
+                assert_eq!(g["revision"], record.1);
+                assert_eq!(g["memberVersion"], record.2);
+                assert_eq!(g["memberSet"], json!(record.3));
+                let cut = record
+                    .4
+                    .as_deref()
+                    .map(rss_mdm_inventory::AssetCut::from_input_version)
+                    .transpose()?;
+                assert_eq!(g["assetCut"], json!(cut));
+                Ok::<_, anyhow::Error>(id)
             })
             .collect::<Result<_, _>>()?;
         assert_eq!(
@@ -64,6 +92,37 @@ async fn bounded_reference_capture() -> Result<()> {
                     .is_err()
             );
             held.rollback().await?;
+            inventory(&c, &device, &fields, false).await?;
+            let again =
+                put_target_rule(&c, &owners, &account, json!({"kind":"groups","ids":groups}))
+                    .await?;
+            let stale:Vec<Uuid>=sqlx::query_scalar("SELECT (g->>'id')::uuid FROM mdm_compliance.runs, LATERAL jsonb_array_elements(input->'groups') g WHERE tenant_id=$1::uuid AND rule_id=$2 AND NOT (g->>'ready')::bool").bind(c.tenant.to_string()).bind(again).fetch_all(&c.operator).await?;
+            assert_eq!(stale, vec![first]);
+            let foreign = Context::open("shared", &[]).await?;
+            let a = foreign
+                .account(&[
+                    P::GroupRead,
+                    P::GroupWrite,
+                    P::GroupRecompute,
+                    P::InventoryRead,
+                ])
+                .await?;
+            let other = Owners::open(&foreign).await?;
+            let id = other
+                .create(&foreign, &foreign.authenticate(&a).await?, None)
+                .await?;
+            assert!(
+                put_target_rule(
+                    &c,
+                    &owners,
+                    &account,
+                    json!({"kind":"groups","ids":[second,id]})
+                )
+                .await
+                .is_err()
+            );
+            drop(other);
+            foreign.close().await;
         }
     }
     drop(owners);
@@ -105,19 +164,19 @@ async fn assessment_page_settlement() -> Result<()> {
         .await?;
     let other = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
     assert!(
-        pg::results(&mut tx, other, Uuid::new_v4(), &page[..0])
+        write_page(&mut tx, other, Uuid::new_v4(), &page[..0])
             .await
             .is_err()
     );
     assert!(
-        pg::results(&mut tx, tenant, Uuid::new_v4(), &page)
+        write_page(&mut tx, tenant, Uuid::new_v4(), &page)
             .await
             .is_err()
     );
     for width in [32, 64] {
         let task = Uuid::new_v4();
         let part = &page[..width];
-        let (result, count) = planning::measured(pg::results(&mut tx, tenant, task, part)).await;
+        let (result, count) = planning::measured(write_page(&mut tx, tenant, task, part)).await;
         result?;
         assert_eq!(count, 2);
         let bytes: usize = part
@@ -133,10 +192,33 @@ async fn assessment_page_settlement() -> Result<()> {
         expected.sort_by_key(|r| r.0);
         assert_eq!(rows, expected);
     }
+    // Compact JSON can fit before PostgreSQL adds separators when rendering jsonb.
+    let mut oversize = page[0].clone();
+    oversize.1.asset_cut = json!("".to_owned());
+    let overhead = serde_json::to_vec(&oversize.1)?.len();
+    oversize.1.asset_cut = json!("x".repeat(256 * 1024 - overhead));
+    let rejected = Uuid::new_v4();
+    assert!(
+        write_page(
+            &mut tx,
+            tenant,
+            rejected,
+            &[page[1].clone(), oversize.clone()]
+        )
+        .await
+        .is_err()
+    );
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM mdm_compliance.results WHERE task=$1")
+        .bind(rejected)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(kept, 0);
+    oversize.1.asset_cut = json!("x".repeat(256 * 1024));
+    assert!(!pg::ResultPage::default().push(oversize.0, &oversize.1)?);
     let failed = Uuid::new_v4();
     let mut late = page[..32].to_vec();
     late[31].0 = late[0].0;
-    assert!(pg::results(&mut tx, tenant, failed, &late).await.is_err());
+    assert!(write_page(&mut tx, tenant, failed, &late).await.is_err());
     tx.rollback().await?;
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM mdm_compliance.results WHERE tenant_id=$1::uuid")
@@ -243,5 +325,19 @@ async fn assessment_cursor_and_publication_recover_together() -> Result<()> {
     assert_eq!(settlement(&c, task).await?, done);
     drop(owners);
     c.close().await;
+    Ok(())
+}
+
+async fn write_page(
+    c: &mut sqlx::PgConnection,
+    t: rss_request_context::TenantId,
+    task: Uuid,
+    rows: &[(DeviceId, Assessment<Value>)],
+) -> Result<()> {
+    let mut page = pg::ResultPage::default();
+    for (device, document) in rows {
+        anyhow::ensure!(page.push(*device, document)?, "document size");
+    }
+    anyhow::ensure!(page.insert(c, t, task).await?, "stored document size");
     Ok(())
 }

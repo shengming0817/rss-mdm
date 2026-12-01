@@ -17,15 +17,12 @@ struct Target {
     channel: Channel,
     device: DeviceId,
     evidence: FrozenEvidence,
-    source_count: usize,
+    has_source: bool,
 }
 
 impl Target {
     fn observe(&mut self, row: sqlx::postgres::PgRow) -> std::result::Result<(), sqlx::Error> {
-        self.source_count += 1;
-        if self.source_count > SOURCE_ROW_LIMIT {
-            return Err(sqlx::Error::Protocol("Scope source limit exceeded".into()));
-        }
+        self.has_source = true;
         let source = usize::try_from(row.try_get::<i32, _>("source")?)
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let sqlx::types::Json(input): sqlx::types::Json<DeviceObject> = row.try_get("input")?;
@@ -66,9 +63,9 @@ impl ScopeProjection {
                 })
             })
             .await?;
-        let more = keys.len() > PAGE_SIZE;
+        let mut more = keys.len() > PAGE_SIZE;
         keys.truncate(PAGE_SIZE);
-        let next = keys.last().cloned();
+
         let mut targets = Vec::with_capacity(keys.len());
         for (name, id) in &keys {
             let channel = match name.as_str() {
@@ -80,40 +77,55 @@ impl ScopeProjection {
                 channel,
                 device: stored(DeviceId::try_from(*id))?,
                 evidence: FrozenEvidence::default(),
-                source_count: 0,
+                has_source: false,
             });
         }
         if !targets.is_empty() {
             let (channels, devices): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
-            tx.with_connection_context(&mut targets, move |targets, c| {
-                Box::pin(async move {
-                    let mut rows = sqlx::query(sql.projection_sources)
-                        .bind(tenant.to_string())
-                        .bind(run)
-                        .bind(channels)
-                        .bind(devices)
-                        .bind((SOURCE_ROW_LIMIT + 1) as i64)
-                        .fetch(c);
-                    while let Some(row) = rows.try_next().await? {
-                        let index = usize::try_from(row.try_get::<i64, _>("ordinal")? - 1)
-                            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-                        targets
-                            .get_mut(index)
-                            .ok_or(sqlx::Error::RowNotFound)?
-                            .observe(row)?;
-                    }
-                    Ok(())
+            let complete = tx
+                .with_connection_context(&mut targets, move |targets, c| {
+                    Box::pin(async move {
+                        let mut rows = sqlx::query(sql.projection_sources)
+                            .bind(tenant.to_string())
+                            .bind(run)
+                            .bind(channels)
+                            .bind(devices)
+                            .bind((SOURCE_ROW_LIMIT + 1) as i64)
+                            .fetch(c);
+                        let mut count = 0;
+                        while let Some(row) = rows.try_next().await? {
+                            let index = usize::try_from(row.try_get::<i64, _>("ordinal")? - 1)
+                                .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+                            // The extra row identifies the first target whose evidence is incomplete.
+                            if count == SOURCE_ROW_LIMIT {
+                                return Ok(index);
+                            }
+                            count += 1;
+                            targets
+                                .get_mut(index)
+                                .ok_or(sqlx::Error::RowNotFound)?
+                                .observe(row)?;
+                        }
+                        Ok(targets.len())
+                    })
                 })
-            })
-            .await?;
+                .await?;
+            if complete == 0 {
+                return Err(Error::Unavailable(Failure::Capacity).into());
+            }
+            more |= complete < targets.len();
+            targets.truncate(complete);
         }
+        let next = targets
+            .last()
+            .map(|t| (t.channel.as_str(), t.device.into_uuid()));
         let mut hashes: BTreeMap<String, String> =
             stored(serde_json::from_value(progress.try_get("channel_hashes")?))?;
         let mut updates = Vec::with_capacity(targets.len());
         for target in targets {
             // The containment join selects this exact (channel, device). Strictly decoded
             // PrimaryRegistration has precisely those two fields, even across duplicate sources.
-            if target.source_count == 0 {
+            if !target.has_source {
                 return Err(Error::Unavailable(Failure::Storage).into());
             }
             let identity = PrimaryRegistration {
@@ -162,7 +174,7 @@ impl ScopeProjection {
                 sqlx::query(sql.projection_progress)
                     .bind(tenant.to_string())
                     .bind(run)
-                    .bind(next.as_ref().map(|r| &r.0))
+                    .bind(next.as_ref().map(|r| r.0))
                     .bind(next.as_ref().map(|r| r.1))
                     .bind(if more { "project" } else { "ready" })
                     .bind(hashes)

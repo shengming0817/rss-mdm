@@ -1,6 +1,8 @@
 //! Compliance persistence. Every operation borrows the host tenant transaction.
 //! No worker, transaction settlement or audit producer lives here.
 pub mod directory;
+mod results;
+pub use results::{RESULT_PAGE_SIZE, ResultPage};
 pub mod tasks;
 use rss_mdm_compliance::{Assessment, Definition};
 use rss_request_context::TenantId;
@@ -172,39 +174,6 @@ pub async fn publish(
     tenant(c, t).await?;
     Ok(sqlx::query("UPDATE mdm_compliance.rules SET current_run=$4::uuid WHERE tenant_id=$1::uuid AND id=$2::uuid AND revision=$3 AND desired=$4::uuid AND enabled")
  .bind(t.to_string()).bind(id.to_string()).bind(revision).bind(task.to_string()).execute(c).await?.rows_affected()==1)
-}
-/// Maximum devices in one evaluation transaction.
-pub const RESULT_PAGE_SIZE: usize = 64;
-
-/// Append the complete immutable page on the tenant-bound connection.
-pub async fn results<F: Serialize>(
-    c: &mut PgConnection,
-    t: TenantId,
-    task: Uuid,
-    page: &[(rss_mdm_agent_wire::DeviceId, Assessment<F>)],
-) -> Result<()> {
-    tenant(c, t).await?;
-    if page.len() > RESULT_PAGE_SIZE {
-        return Err(corrupt());
-    }
-    if page.is_empty() {
-        return Ok(());
-    }
-    let mut devices = Vec::with_capacity(page.len());
-    let mut documents = Vec::with_capacity(page.len());
-    for (device, assessment) in page {
-        assessment.validate().map_err(|_| corrupt())?;
-        devices.push(device.into_uuid());
-        documents.push(serde_json::to_string(assessment).map_err(|_| corrupt())?);
-    }
-    let written = sqlx::query("INSERT INTO mdm_compliance.results(tenant_id,task,rule_id,rule_revision,device,evaluated_at,document)
-        SELECT $1::uuid,$2,(doc->>'ruleId')::uuid,(doc->>'ruleVersion')::bigint,device,(doc->>'evaluatedAt')::bigint,doc
-        FROM unnest($3::uuid[], $4::text[]) p(device,raw) CROSS JOIN LATERAL (SELECT raw::jsonb AS doc) d")
-        .bind(t.to_string()).bind(task).bind(devices).bind(documents).execute(c).await?;
-    if written.rows_affected() != page.len() as u64 {
-        return Err(corrupt());
-    }
-    Ok(())
 }
 /// Read one result from a specific immutable run.
 pub async fn result_at<F: DeserializeOwned>(
