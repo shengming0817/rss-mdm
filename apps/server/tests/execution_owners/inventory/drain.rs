@@ -18,7 +18,11 @@ pub(super) async fn worker(
     h: &Harness,
     policy: &crate::config::InventoryRuntimeConfig,
     access: Arc<rss_mdm_inventory_service::Store>,
-) -> Result<(rss_runtime::ShutdownStack, Arc<tokio::sync::Notify>)> {
+) -> Result<(
+    rss_runtime::ShutdownStack,
+    Arc<tokio::sync::Notify>,
+    Arc<rt::Readiness>,
+)> {
     let clock = rt::Clock::new(crate::clock::monotonic(), policy.compile()?);
     let stop = tokio_util::sync::CancellationToken::new();
     let control = rss_projection::Control::new(&clock, clock.startup_cutoff(), &stop);
@@ -52,9 +56,10 @@ pub(super) async fn worker(
     launch.stage_resource(rss_runtime::DynManagedResource::new_box(observation));
     launch.stage_resource(rss_runtime::DynManagedResource::new_box(projection));
     let notify = Arc::new(tokio::sync::Notify::new());
+    let readiness = inventory.readiness.clone();
     launch.stage_task_with_token(inventory.registration(notify.clone()));
     launch.finish();
-    Ok((stack, notify))
+    Ok((stack, notify, readiness))
 }
 
 fn value() -> NativeValue {
@@ -175,7 +180,7 @@ async fn fair_drain_and_idle() -> Result<()> {
     policy.pass_seconds = 2;
     policy.drain_seconds = 8;
     let started = Instant::now();
-    let (stack, _disconnected) = worker(&h, &policy, h.c.database.inventory()).await?;
+    let (stack, _disconnected, _) = worker(&h, &policy, h.c.database.inventory()).await?;
     let waiting =
         crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, pid, "").await?;
     let (source,downstream):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE a.usename='mdm_access' AND a.xact_start IS NOT NULL AND
@@ -240,7 +245,7 @@ async fn fair_drain_and_idle() -> Result<()> {
     // The first worker has drained all healthy heads by itself. Start a peer while its
     // next slow attempt is inside Observation. The peer must encounter the same source lock.
     crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, pid, "").await?;
-    let (peer, _) = worker(&h, &policy, h.c.database.inventory()).await?;
+    let (peer, _, _) = worker(&h, &policy, h.c.database.inventory()).await?;
     until_trace(&trace, |rows| {
         rows.iter()
             .any(|r| r["outcome"] == "Busy" && r["report"] == slow[0].to_string())
@@ -293,7 +298,7 @@ async fn fair_drain_and_idle() -> Result<()> {
     ensure!(stack.shutdown().join().await?.is_clean());
     // Restart with a larger budget. The previously oversized batch retains its identity.
     policy.delivery_bytes = charge(&h, oversize).await? as u64;
-    let (stack, notify) = worker(&h, &policy, h.c.database.inventory()).await?;
+    let (stack, notify, _) = worker(&h, &policy, h.c.database.inventory()).await?;
     drained(&h, &[oversize]).await?;
     let empty = |rows: &[Value]| {
         rows.iter()
@@ -391,7 +396,7 @@ async fn hint_timeout_keeps_the_shared_byte_budget() -> Result<()> {
     policy.delivery_bytes = bytes as u64;
     policy.delivery_batch = 2;
     policy.pass_seconds = 2;
-    let (stack, _) = worker(&h, &policy, h.c.database.inventory()).await?;
+    let (stack, _, _) = worker(&h, &policy, h.c.database.inventory()).await?;
     crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, pid, "min(deadline)")
         .await?;
     drained(&h, &[first, second]).await?;
@@ -429,6 +434,77 @@ async fn hint_timeout_keeps_the_shared_byte_budget() -> Result<()> {
     ensure!(stack.shutdown().join().await?.is_clean());
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP POLICY {name} ON mdm_access.collection_runs; DROP FUNCTION public.{name}()"
+    )))
+    .execute(&h.c.operator)
+    .await?;
+    h.close().await
+}
+
+#[tokio::test]
+#[ignore = "T2: a stream seek crossing the pass deadline preserves prior ACKs, zero-progress retries back off"]
+async fn seek_cutoff_after_an_ack() -> Result<()> {
+    let h = Harness::open_in("inventory_capacity").await?;
+    let (trace, _subscriber) = capture()?;
+    let tenant = h.c.tenant.to_string();
+    let a = dataset_report(&h, true, "cutoff-a", value()).await?.0;
+    let b = dataset_report(&h, false, "cutoff-b", value()).await?.0;
+    let ids:Vec<Uuid>=sqlx::query_scalar(r#"SELECT id FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=ANY($2) ORDER BY scope COLLATE "C""#)
+        .bind(&tenant).bind(vec![a,b]).fetch_all(&h.c.operator).await?;
+    let (first, second) = (ids[0], ids[1]);
+    let gate = i64::from_be_bytes(first.as_bytes()[..8].try_into()?);
+    let name = format!("seek_{}", first.simple());
+    let mut hold = h.c.operator.begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock($1)")
+        .bind(gate)
+        .fetch_one(&mut *hold)
+        .await?;
+    // Arm the second seek only after the first Observation receipt is durable. The
+    // original ACK is checked below, independently of the fixture's gate.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION public.{name}(candidate uuid) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$ BEGIN
+        IF candidate='{second}' AND strpos(current_query(),'AS charge')>0 AND EXISTS(SELECT FROM rss_observation.batches WHERE tenant_id='{tenant}' AND batch_id='{first}') THEN PERFORM pg_advisory_xact_lock({gate}::bigint); END IF; RETURN true; END $$;
+        CREATE POLICY {name} ON mdm_access.collection_runs AS RESTRICTIVE FOR SELECT TO mdm_access USING (tenant_id<>'{tenant}'::uuid OR public.{name}(id))")))
+        .execute(&h.c.operator).await?;
+    let mut policy = h.a.resources.config.inventory_runtime.clone();
+    policy.pass_seconds = 1;
+    policy.delivery_batch = 4;
+    let (stack, _, readiness) = worker(&h, &policy, h.c.database.inventory()).await?;
+    let blocked =
+        crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, pid, "AS charge")
+            .await?;
+    ensure!(counts(&h, &[first]).await?.0 == 1);
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let next =
+                crate::authority_t2_support::blocked_attempt(&h.c.operator, pid, "AS charge")
+                    .await?;
+            if next.is_some_and(|w| w != blocked) && readiness.health().is_ready() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("successful slice must immediately re-enter the seek with healthy readiness")??;
+    ensure!(
+        frames(&trace)?
+            .iter()
+            .any(|r| r["tenant"] == tenant && r["acked"] == 1 && r["wait_us"] == 0)
+    );
+    // Leave the gate in place across the next, now zero-progress, slice.
+    timeout(Duration::from_secs(3), async {
+        while readiness.health().is_ready() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("zero-progress seek must become a retryable delivery fault")?;
+    hold.rollback().await?;
+    sleep(Duration::from_millis(200)).await;
+    ensure!(counts(&h, &[second]).await?.0 == 0);
+    drained(&h, &[first, second]).await?;
+    ensure!(stack.shutdown().join().await?.is_clean());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP POLICY {name} ON mdm_access.collection_runs; DROP FUNCTION public.{name}(uuid)"
     )))
     .execute(&h.c.operator)
     .await?;
@@ -500,7 +576,7 @@ async fn recover_original_ack() -> Result<()> {
             rss_mdm_install_support::StorageProfile::Mdm,
             pool.clone(),
         ));
-        let (original, _) = worker(&h, policy, access).await?;
+        let (original, _, _) = worker(&h, policy, access).await?;
         crate::authority_t2_support::wait_for_blocked_attempt(&h.c.operator, blocker, "COMMIT")
             .await?;
         assert_epoch_held(&h).await?;
@@ -529,7 +605,7 @@ async fn recover_original_ack() -> Result<()> {
         )))
         .execute(&h.c.operator)
         .await?;
-        let (restarted, _) = worker(&h, policy, h.c.database.inventory()).await?;
+        let (restarted, _, _) = worker(&h, policy, h.c.database.inventory()).await?;
         drained(&h, &[id]).await?;
         ensure!(receipt().await? == before);
         ensure!(restarted.shutdown().join().await?.is_clean());
@@ -540,7 +616,7 @@ async fn recover_original_ack() -> Result<()> {
     let mut promote = h.c.operator.begin().await?;
     sqlx::query("UPDATE rss_transactional_messaging.tenant_epoch SET epoch=epoch+1 WHERE tenant_id=$1::uuid").bind(&tenant).execute(&mut *promote).await?;
     promote.commit().await?;
-    let (fenced, _) = worker(&h, policy, h.c.database.inventory()).await?;
+    let (fenced, _, _) = worker(&h, policy, h.c.database.inventory()).await?;
     // Wait for an actual completed scan of both old heads (permanent source admission failures).
     let start = Instant::now();
     until_trace(&trace, |rows| {

@@ -105,7 +105,9 @@ impl InventoryRuntime {
             )
             .await
             else {
-                if token.is_cancelled() {
+                // A local cutoff after an ACK is a completed slice. Keep its progress and
+                // cursor. Explicit database failures below still retain their own backoff.
+                if pass.acked > 0 || token.is_cancelled() {
                     break;
                 }
                 return Err(WorkerFailure::PendingReports);

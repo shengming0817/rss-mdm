@@ -474,7 +474,7 @@ async fn report_and_projection_progress_while_a_peer_is_blocked() -> anyhow::Res
         let mut policy = a.a.resources.config.inventory_runtime.clone();
         policy.pass_seconds = 10;
         policy.drain_seconds = 17;
-        let (stack, notify) = drain::worker(&a, &policy, a.c.database.inventory()).await?;
+        let (stack, notify, _) = drain::worker(&a, &policy, a.c.database.inventory()).await?;
         let check=async {
             let attempt=wait_for_blocked_attempt(&a.c.operator,pid,"").await?;
             let pending:bool=sqlx::query_scalar("SELECT delivery_pending FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=$2").bind(a.c.tenant.to_string()).bind(slow).fetch_one(&a.c.operator).await?;
