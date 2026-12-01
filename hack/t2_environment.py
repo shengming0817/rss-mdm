@@ -27,25 +27,40 @@ def residual_cpu(container, since, modules):
     """PostgreSQL ShowUsage reports getrusage deltas for each completed executor."""
     needles = {'operations': 'WITH batch AS(SELECT value AS document FROM jsonb_array_elements(',
                'self_service': 'SELECT row FROM jsonb_array_elements('}
-    stages = {stage: [] for stage, owner in [('operations', 'execution.directory'),
-                                             ('self_service', 'task.composition')] if owner in modules}
-    # Only export numeric usage, never SQL text or statement parameters.
+    stages = {stage for stage, owner in [('operations', 'execution.directory'),
+                                         ('self_service', 'task.composition')] if owner in modules}
+    # The fixture emits server-side markers immediately around each authenticated
+    # request. Unmeasured requests and concurrent directories use disjoint windows.
+    active, samples, usage = {}, {}, {}
+    pid = None
     with subprocess.Popen(['docker', 'logs', '--since', since, container],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
-        usage = None
         for line in process.stdout:
-            if 'LOG:  EXECUTOR STATISTICS' in line:
-                usage = None
+            if match := re.search(r'\[(\d+)\] (?:LOG|DETAIL|STATEMENT):', line):
+                pid = match[1]
+            if marker := re.search(r'LOG:\s+rss_mdm_trial (\w+) ([\w-]+) (begin|end)\s*$', line):
+                route, trial, edge = marker.groups()
+                if edge == 'begin':
+                    require(route not in active and trial not in samples, 'overlapping residual samples')
+                    active[route] = trial
+                    samples[trial] = dict(route=route, executors=[])
+                else:
+                    require(active.pop(route, None) == trial, 'incomplete residual sample')
+            elif 'LOG:  EXECUTOR STATISTICS' in line:
+                usage.pop(pid, None)
             elif match := re.search(r'!\s+([0-9.]+) s user, ([0-9.]+) s system, ([0-9.]+) s elapsed', line):
-                usage = tuple(round(float(v) * 1_000_000) for v in match.groups())
-            elif 'STATEMENT:' in line and usage is not None:
-                for stage in stages:
-                    if line.split('STATEMENT:', 1)[1].lstrip().startswith(needles[stage]):
-                        stages[stage].append(usage)
-                usage = None
+                usage[pid] = [round(float(v) * 1_000_000) for v in match.groups()]
+            elif 'STATEMENT:' in line:
+                cpu = usage.pop(pid, None)
+                statement = line.split('STATEMENT:', 1)[1].lstrip()
+                for stage, trial in active.items():
+                    if statement.startswith(needles[stage]):
+                        require(cpu is not None and pid is not None, 'executor CPU missing for trial ' + trial)
+                        samples[trial]['executors'].append([int(pid), *cpu])
         require(process.wait() == 0, 'PostgreSQL executor evidence unavailable')
-    require(all(stages.values()), 'missing executed residual predicate CPU samples')
-    return dict(kind='postgres-executor', fields=['userUs','systemUs','elapsedUs'], samples=stages)
+    require(not active and all(any(v['route'] == route and v['executors'] for v in samples.values())
+                               for route in stages), 'missing residual predicate CPU samples')
+    return dict(kind='postgres-executor', fields=['backendPid','userUs','systemUs','elapsedUs'], samples=samples)
 
 
 @contextmanager
@@ -56,7 +71,7 @@ def prepared(root, modules, binary, command, resources):
         require(binary_path is not None, f'{", ".join(nginx_modules)} requires nginx on the host PATH')
         version = subprocess.run([binary_path, '-v'], capture_output=True, text=True, check=True)
         resources.append(dict(kind='nginx', identity=version.stderr.strip(), action='host-loopback'))
-    environment = Environment(root, group='foundation-t2')
+    environment = Environment(root, group='foundation-capacity-t2' if 'inventory_mixed' in profiles(modules) else 'foundation-t2')
     if 'inventory_mixed' in profiles(modules):
         # Two complete hosts plus the producer, observer and gated transactions.
         environment.extra = {'MDM_PG_MAX_CONNECTIONS': '512'}
@@ -172,7 +187,7 @@ def prepared(root, modules, binary, command, resources):
                     environment.sql('ALTER DATABASE ' + name + ' SET log_executor_stats=on; '
                                     'ALTER DATABASE ' + name + ' SET log_parameter_max_length=0; '
                                     'ALTER DATABASE ' + name + ' SET log_min_error_statement=log')
-            manifest = directory / 'inputs.json' 
+            manifest = directory / 'inputs.json'
             private(manifest, dict(installation=installation, databases=values, directory=str(directory)))
             inputs = {'RSS_MDM_T2_ENV': str(manifest)}
             since = str(int(time.time()))

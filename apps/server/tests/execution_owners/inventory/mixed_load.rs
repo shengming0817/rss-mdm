@@ -1,5 +1,9 @@
 //! Sample independent production serve processes while the original business UPSERT is waiting.
 //! ref: SQLx v0.9.0 sqlx-core/src/pool/inner.rs (inclusive checkout time).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "T2 measures real wall-clock delays across independent processes"
+)]
 use super::*;
 use anyhow::{Context as _, Result, ensure};
 use std::{
@@ -24,6 +28,7 @@ struct Host {
     pid: u32,
     log: PathBuf,
     budget: u32,
+    application: String,
 }
 impl Host {
     async fn start(c: &Context, dir: &std::path::Path) -> Result<Self> {
@@ -92,7 +97,35 @@ impl Host {
             pid,
             log,
             budget,
+            application: format!("mixed-{id}"),
         })
+    }
+    fn log_size(&self) -> Result<u64> {
+        Ok(std::fs::metadata(&self.log)?.len())
+    }
+    fn waits(&self, from: u64) -> Result<Value> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = File::open(&self.log)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut checkout = Vec::new();
+        let mut permit = Vec::new();
+        for line in BufReader::new(file).lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(&line?) {
+                if let Some(seconds) = v["fields"]["acquired_after_secs"].as_f64() {
+                    checkout.push((seconds * 1e6).round() as u64);
+                }
+                if let Some(us) = v["fields"]["permit_us"].as_u64() {
+                    permit.push(us);
+                }
+            }
+        }
+        let quantiles = |mut values: Vec<u64>| {
+            values.sort_unstable();
+            json!({"n":values.len(),"p50":values.get(values.len()/2),"p95":values.get(values.len()*95/100),"max":values.last()})
+        };
+        Ok(
+            json!({"host":self.application,"projection_checkout_us":quantiles(checkout),"dispatch_permit_us":quantiles(permit)}),
+        )
     }
     async fn stop(mut self) -> Result<()> {
         ensure!(
@@ -107,20 +140,6 @@ impl Host {
                 .await??
                 .success(),
             "unclean host shutdown"
-        );
-        let mut samples = Vec::new();
-        for line in BufReader::new(File::open(self.log)?).lines() {
-            if let Ok(v) = serde_json::from_str::<Value>(&line?)
-                && let Some(seconds) = v["fields"]["acquired_after_secs"].as_f64()
-            {
-                samples.push((seconds * 1e6).round() as u64);
-            }
-        }
-        ensure!(!samples.is_empty(), "Access pool checkout samples missing");
-        samples.sort_unstable();
-        eprintln!(
-            "inventory_access_checkout {}",
-            json!({"pid":self.pid,"n":samples.len(),"p50_us":samples[samples.len()/2],"p95_us":samples[samples.len()*95/100],"max_us":samples.last()})
         );
         Ok(())
     }
@@ -322,12 +341,12 @@ async fn business_latency(h: &Harness, (group, scope): (Uuid, Uuid), from: Insta
 
 async fn command_latency(h: &Harness, version: Uuid) -> Result<()> {
     let id = Uuid::new_v4();
-    let start = Instant::now();
     ensure!(matches!(
         h.admit(version, id).await?,
         w::PolicyEventDecision::Accepted { .. }
     ));
-    timeout(Duration::from_secs(40), async {
+    let start = Instant::now();
+    let (offer, elapsed) = timeout(Duration::from_secs(40), async {
         loop {
             let claim = w::TaskClaimRequest::new(
                 Uuid::new_v4(),
@@ -336,17 +355,30 @@ async fn command_latency(h: &Harness, version: Uuid) -> Result<()> {
             )?;
             if let Some(offer) = h.delivery.claim(&h.p, &claim, &request(&h.c)).await?.task() {
                 ensure!(offer.payload.task_id() == id);
-                break;
+                return Ok::<_, anyhow::Error>((offer.clone(), start.elapsed().as_micros()));
             }
             sleep(Duration::from_millis(25)).await;
         }
-        Ok::<_, anyhow::Error>(())
     })
     .await
     .context("signed command delivery")??;
+    h.event(&offer, w::TaskEvent::Received).await?;
+    h.event(&offer, w::TaskEvent::Start).await?;
+    let at = now();
+    h.event(
+        &offer,
+        w::TaskEvent::Result(w::TaskResult::new(
+            Some(0),
+            w::OutputQuality::Complete,
+            json!({"ok":true}),
+            w::TaskDiagnostics::new(String::new(), String::new(), 1, at, None)?,
+            at,
+        )?),
+    )
+    .await?;
     eprintln!(
         "inventory_command {}",
-        json!({"tenant":h.c.tenant.to_string(),"accepted_to_offer_us":start.elapsed().as_micros()})
+        json!({"tenant":h.c.tenant.to_string(),"accepted_to_offer_us":elapsed})
     );
     Ok(())
 }
@@ -372,6 +404,10 @@ async fn trial(
     business: Option<(Uuid, (Uuid, Uuid))>,
 ) -> Result<()> {
     use crate::authority_t2_support::{blocked_attempt, wait_for_blocked_attempt};
+    let offsets = hosts
+        .iter()
+        .map(|host| host.log_size())
+        .collect::<Result<Vec<_>>>()?;
     let mut base = Vec::new();
     for host in hosts {
         base.push(resident(host.pid).await?);
@@ -404,14 +440,54 @@ async fn trial(
     let a = report(h, false, items, false).await?;
     let sealed = start.elapsed().as_micros();
     let wait = wait_for_blocked_attempt(&observer, pid, "INSERT INTO mdm.inventory").await?;
+    let locked = Instant::now();
+    let application = |pid| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT application_name FROM pg_stat_activity WHERE pid=$1",
+        )
+        .bind(pid)
+        .fetch_one(&observer)
+    };
+    let writer = application(wait.0).await?;
+    ensure!(hosts.iter().any(|h| h.application == writer));
+    let mut writers = vec![writer];
     let b = if let Some((_, peer_pid)) = &second {
-        let b = report(peer, false, 1, true).await?;
-        wait_for_blocked_attempt(&observer, *peer_pid, "INSERT INTO mdm.inventory").await?;
+        // Reserve the second tenant for the other process during discovery only.
+        // Both processes are runnable again before any business latency is timed.
+        let held_host = hosts
+            .iter()
+            .find(|h| h.application == writers[0])
+            .context("projection writer")?;
+        if hosts.len() > 1 {
+            ensure!(
+                Command::new("kill")
+                    .args(["-STOP", &held_host.pid.to_string()])
+                    .status()
+                    .await?
+                    .success()
+            );
+        }
+        let b = report(peer, false, 1, business.is_some()).await?;
+        let (pid, _) =
+            wait_for_blocked_attempt(&observer, *peer_pid, "INSERT INTO mdm.inventory").await?;
+        writers.push(application(pid).await?);
+        if hosts.len() > 1 {
+            ensure!(
+                Command::new("kill")
+                    .args(["-CONT", &held_host.pid.to_string()])
+                    .status()
+                    .await?
+                    .success()
+            );
+            ensure!(
+                writers[0] != writers[1],
+                "independent projection writers required"
+            );
+        }
         Some(b)
     } else {
         None
     };
-    let locked = Instant::now();
     let pending = progress(h, &a).await?;
     ensure!(
         pending == (true, false),
@@ -421,15 +497,26 @@ async fn trial(
     for host in hosts {
         held.push(resident(host.pid).await?);
     }
+    let client_counts:Vec<(String,i64)>=sqlx::query_as("SELECT CASE WHEN application_name LIKE 'mixed-%' THEN application_name ELSE 'other' END,count(*) FROM pg_stat_activity WHERE backend_type='client backend' GROUP BY 1").fetch_all(&observer).await?;
     let mut peer_us = None;
-    if let (Some((gate_b, _)), Some(b), Some((version, group))) = (second, b.as_ref(), business) {
+    if let (Some((gate_b, _)), Some(b)) = (second, b.as_ref()) {
         gate_b.rollback().await?;
         let release = Instant::now();
-        tokio::try_join!(
-            settled(peer, b),
-            business_latency(peer, group, release),
-            command_latency(peer, version)
-        )?;
+        if let Some((version, group)) = business {
+            let commands = async {
+                for _ in 0..5 {
+                    command_latency(peer, version).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(
+                settled(peer, b),
+                business_latency(peer, group, release),
+                commands
+            )?;
+        } else {
+            settled(peer, b).await?;
+        }
         peer_us = Some(release.elapsed().as_micros());
         ensure!(
             blocked_attempt(&observer, pid, "INSERT INTO mdm.inventory").await?
@@ -445,13 +532,24 @@ async fn trial(
     let tx_us:i64=sqlx::query_scalar("SELECT (extract(epoch FROM split_part(w.description,';',1)::timestamptz)*1000000-$1::text::numeric*1000000)::bigint FROM pg_get_wal_records_info($2::text::pg_lsn,pg_current_wal_flush_lsn()) w JOIN mdm.inventory i ON i.xmin=w.xid WHERE i.tenant_id=$3::uuid AND i.batch_id=$4 AND w.resource_manager='Transaction' AND w.record_type='COMMIT' LIMIT 1").bind(wait.1).bind(lsn).bind(h.c.tenant.to_string()).bind(&a.batch).fetch_one(&observer).await?;
     stop.cancel();
     let (samples, peak) = sampler.await??;
+    let waits = hosts
+        .iter()
+        .zip(offsets)
+        .map(|(host, offset)| host.waits(offset))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        waits
+            .iter()
+            .any(|w| w["projection_checkout_us"]["n"].as_u64().unwrap_or(0) > 0),
+        "projection checkout evidence"
+    );
     let mut reports = vec![sizes(h, &a).await?];
     if let Some(b) = b {
         reports.push(sizes(peer, &b).await?);
     }
     eprintln!(
         "inventory_mixed {}",
-        json!({"hosts":hosts.len(),"simultaneous_blocked_tasks":reports.len(),"rss_base":base,"rss_held":held,"rss_peak":peak,"rss_samples":samples,"seal_us":sealed,"slow_settled_us":settled_us,"joint_peer_business_us":peer_us,"lock_observed_us":lock_us,"projection_tx_us":tx_us,"reports":reports})
+        json!({"hosts":hosts.len(),"simultaneous_blocked_tasks":reports.len(),"writers":writers,"pool_waits":waits,"active_clients":client_counts,"rss_base":base,"rss_held":held,"rss_peak":peak,"rss_samples":samples,"seal_us":sealed,"slow_settled_us":settled_us,"joint_peer_business_us":peer_us,"lock_observed_us":lock_us,"projection_tx_us":tx_us,"reports":reports})
     );
     observer.close().await;
     Ok(())
@@ -469,7 +567,9 @@ async fn mixed_host_capacity() -> Result<()> {
                     .without_time()
                     .with_writer(std::io::stderr)
                     .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                        meta.target() == "sqlx::pool::acquire"
+                        (meta.target() == "sqlx::pool::acquire"
+                            || meta.target() == "rss_mdm.inventory_wait")
+                            && *meta.level() == tracing::Level::DEBUG
                     })),
             )
             .try_init()?;
@@ -484,7 +584,12 @@ async fn mixed_host_capacity() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let a = Harness::open_in("inventory_mixed").await?;
     let b = Harness::open_in("inventory_mixed").await?;
+    let started = Instant::now();
     let first = report(&a, true, 1, false).await?;
+    let mut backlog = vec![first];
+    for _ in 0..7 {
+        backlog.push(report(&a, false, 1, false).await?);
+    }
     let other = report(&b, true, 1, false).await?;
     let group = group_scope(&b).await?;
     let claim = w::TaskClaimRequest::new(
@@ -501,9 +606,20 @@ async fn mixed_host_capacity() -> Result<()> {
     );
     let (_, version) = b.policy("mixed-delivery").await?;
     let host = Host::start(&a.c, dir.path()).await?;
-    tokio::try_join!(settled(&a, &first), settled(&b, &other))?;
+    let drain = async {
+        for (n, r) in backlog.iter().enumerate() {
+            settled(&a, r).await?;
+            eprintln!(
+                "inventory_backlog {}",
+                json!({"tenant":a.c.tenant.to_string(),"completed":n+1,"queued":8-n-1,"elapsed_us":started.elapsed().as_micros()})
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(drain, settled(&b, &other))?;
     trial(&[&host], &a, &b, 1, false, None).await?;
     trial(&[&host], &a, &b, LARGE, false, None).await?;
+    trial(&[&host], &a, &b, LARGE, true, None).await?;
     let peer = Host::start(&a.c, dir.path()).await?;
     let available =
         crate::installation::connection_budget(&mut *a.c.operator.acquire().await?).await?;

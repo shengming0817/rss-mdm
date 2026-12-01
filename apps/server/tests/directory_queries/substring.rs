@@ -53,9 +53,10 @@ async fn http_samples(http: &Http, prefix: &str, size: usize) -> Result<Vec<Samp
             if let Some(key) = cursor.as_deref() {
                 pairs.push(("cursor", key));
             }
-            let started = tokio::time::Instant::now();
+            let clock = crate::clock::monotonic();
+            let started = clock.now();
             let (status, body) = http.get("/resources", &pairs).await?;
-            let elapsed = started.elapsed().as_micros();
+            let elapsed = clock.now().duration_since(started).as_micros();
             anyhow::ensure!(status == 200, "resource HTTP {status}: {body}");
             let ids: Vec<_> = body["items"]
                 .as_array()
@@ -139,7 +140,7 @@ async fn read_plans(
         let plan: Value = sql.build_query_scalar().fetch_one(&mut *db).await?;
         eprintln!(
             "resource_plan {}",
-            json!({"candidate":candidate,"tenant":c.tenant.to_string(),"term":sample.term,"after":sample.after.as_ref().map(|p|&p.0),"plan":plan})
+            json!({"candidate":candidate,"tenant":c.tenant.to_string(),"term":sample.term,"after":sample.after.as_ref().map(|p|&p.0),"gin_used":plan.to_string().contains("resource_name_trgm_trial"),"plan":plan})
         );
     }
     Ok(())

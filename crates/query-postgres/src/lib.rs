@@ -314,6 +314,17 @@ pub fn observe_rows(
     Ok(bytes)
 }
 
+/// Record hydration cell sizes only when the query observation is subscribed.
+pub fn observe_hydration(
+    stage: &'static str,
+    rows: &[sqlx::postgres::PgRow],
+) -> std::result::Result<(), sqlx::Error> {
+    if tracing::enabled!(target:"rss_mdm.query_read",tracing::Level::DEBUG) {
+        observe_rows(stage, rows)?;
+    }
+    Ok(())
+}
+
 /// Measure the UTF-8 JSON input to a residual predicate only when its observation is consumed.
 pub fn observe_json_batch(stage: &'static str, rows: &[Value]) {
     if tracing::enabled!(target: "rss_mdm.query_read", tracing::Level::DEBUG) {

@@ -209,8 +209,13 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
         let mut found = Vec::new();
         for n in 0..ids.len() {
             let input = cursor.as_deref();
-            let ((status, page), reads) =
-                super::super::read_cost::measure(source, fetch(source, &filter, input)).await?;
+            let ((status, page), reads) = super::super::read_cost::measure(
+                &h.c,
+                "self_service",
+                &format!("{source}-{n}"),
+                fetch(source, &filter, input),
+            )
+            .await?;
             assert_eq!(status, 200, "{page}");
             assert_eq!(
                 reads["self_service.candidates"][0],

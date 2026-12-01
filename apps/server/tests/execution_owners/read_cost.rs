@@ -40,6 +40,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Reads {
     }
 }
 pub(super) async fn measure<T>(
+    context: &Context,
+    route: &str,
     name: &str,
     attempt: impl std::future::Future<Output = Result<T>>,
 ) -> Result<(T, BTreeMap<String, [u64; 2]>)> {
@@ -47,12 +49,26 @@ pub(super) async fn measure<T>(
     let subscriber = tracing_subscriber::registry().with(reads.clone().with_filter(
         tracing_subscriber::filter::filter_fn(|m| m.target() == "rss_mdm.query_read"),
     ));
-    let start = tokio::time::Instant::now();
-    let value = attempt.with_subscriber(subscriber).await?;
+    let sample = Uuid::new_v4();
+    // The disposable database logs the markers and the measured executor in
+    // PostgreSQL order. Each directory has one sequential observer in this DB.
+    let marker = |edge: &str| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DO $$BEGIN RAISE LOG 'rss_mdm_trial {route} {sample} {edge}'; END$$"
+        )))
+        .execute(&context.operator)
+    };
+    marker("begin").await?;
+    let clock = crate::clock::monotonic();
+    let start = clock.now();
+    let result = attempt.with_subscriber(subscriber).await;
+    let elapsed = clock.now().duration_since(start).as_micros();
+    marker("end").await?;
+    let value = result?;
     let counts = std::mem::take(&mut *reads.0.lock().unwrap());
     eprintln!(
         "directory_read {}",
-        json!({"trial":name,"elapsed_us":start.elapsed().as_micros(),"stage_rows_bytes":counts})
+        json!({"sample":sample,"trial":name,"elapsed_us":elapsed,"stage_rows_bytes":counts})
     );
     Ok((value, counts))
 }

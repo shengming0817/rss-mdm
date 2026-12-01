@@ -296,6 +296,8 @@ async fn verify(h: &mut Harness, peer: &Context) -> Result<()> {
     ] {
         let filter = format!("id!={extra};(id=={needle},authorization.state==blocked)");
         let ((status, page), reads) = super::super::read_cost::measure(
+            &h.c,
+            "operations",
             label,
             http(&router, &path, &[("filter", &filter), ("fields", "id")]),
         )
@@ -307,6 +309,8 @@ async fn verify(h: &mut Harness, peer: &Context) -> Result<()> {
         assert_eq!(reads["operations.classified"][0], 3);
     }
     let ((status, page), reads) = super::super::read_cost::measure(
+        &h.c,
+        "operations",
         "one-over-budget",
         http(
             &router,
@@ -521,6 +525,8 @@ async fn sorted_budget(h: &Harness, device: rss_mdm_agent_wire::DeviceId) -> Res
             Uuid::from_u128(4098)
         );
         let ((status, page), reads) = super::super::read_cost::measure(
+            &h.c,
+            "operations",
             label,
             http(
                 &router,

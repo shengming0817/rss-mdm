@@ -385,6 +385,7 @@ async fn read_snapshot_on(
         .bind(id)
         .fetch_optional(c)
         .await?;
+    rss_mdm_query_postgres::observe_hydration("policy.snapshot", row.as_slice())?;
     row.map(|r| {
         Ok(Policy {
             id,
@@ -433,6 +434,7 @@ async fn version_snapshot_on(
         .bind(id)
         .fetch_optional(c)
         .await?;
+    rss_mdm_query_postgres::observe_hydration("policy.version", row.as_slice())?;
     row.map(|r| {
         Ok(Version {
             id,

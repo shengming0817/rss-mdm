@@ -310,7 +310,7 @@ impl AgentTasks {
             let rows:Vec<Value>=tx.with_connection(move|c|Box::pin(async move{
                 use sqlx::Row;
                 let rows=sql.build().fetch_all(c).await?;
-                rss_mdm_query_postgres::observe_rows("self_service.candidates",&rows)?;
+                rss_mdm_query_postgres::observe_hydration("self_service.candidates",&rows)?;
                 rows.into_iter().map(|row|row.try_get(0)).collect()
             })).await?;
             let page=query.unprojected_page(rows,&service.requests.cursor,&binding).map_err(|_|Error::Malformed)?;

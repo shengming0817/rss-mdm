@@ -49,11 +49,7 @@ impl Database {
         options: PgConnectOptions,
         audit: &crate::config::AuditConfig,
     ) -> Result<Self, Error> {
-        let options_pool = PgPoolOptions::new();
-        #[cfg(test)]
-        let options_pool =
-            options_pool.acquire_time_level("debug".parse().expect("static SQLx log level"));
-        let pool = options_pool
+        let pool = PgPoolOptions::new()
             .max_connections(crate::background::ACCESS_CONNECTIONS)
             .acquire_timeout(Duration::from_secs(1))
             .connect_with(options)
