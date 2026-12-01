@@ -83,3 +83,72 @@ fn expiry_and_absence_never_manufacture_projection_evidence() {
         ReceiptStatus::NoBatch
     ));
 }
+
+#[test]
+#[allow(clippy::disallowed_methods, reason = "test monotonic origin")]
+fn projection_schedule_uses_the_stop_even_without_new_effects() {
+    use rss_projection::{ErrorKind, Position, Report, Stop};
+    let now = std::time::Instant::now();
+    let tenant = uuid::Uuid::nil();
+    let mut retries = BTreeMap::new();
+    let failure = |kind| Stop::Failed(rss_projection::Error::new(kind));
+    // The production page fits every legal RSS event. Exercise its blocked-stop contract here.
+    for (stop, counts, wait) in [
+        (
+            Stop::PayloadBudget {
+                position: Position::new(3).unwrap(),
+                required_bytes: 100,
+            },
+            [0, 0, 0],
+            ProjectionWait::Blocked,
+        ),
+        (Stop::EventLimit, [0, 0, 0], ProjectionWait::Ready),
+        (Stop::CaughtUp, [0, 0, 0], ProjectionWait::Idle),
+        (
+            failure(ErrorKind::Deadline),
+            [1, 0, 0],
+            ProjectionWait::Ready,
+        ),
+        (
+            failure(ErrorKind::Deadline),
+            [0, 1, 0],
+            ProjectionWait::Ready,
+        ),
+        (
+            failure(ErrorKind::Deadline),
+            [0, 0, 1],
+            ProjectionWait::Ready,
+        ),
+        (
+            failure(ErrorKind::Deadline),
+            [0, 0, 0],
+            ProjectionWait::Blocked,
+        ),
+        (
+            failure(ErrorKind::CommitUnknown),
+            [1, 0, 0],
+            ProjectionWait::Blocked,
+        ),
+    ] {
+        let [applied, duplicates, filtered] = counts;
+        let report = Report {
+            applied,
+            duplicates,
+            filtered,
+            position: None,
+            stop,
+        };
+        let action = ProjectionWait::from_report(&report).unwrap_or(ProjectionWait::Blocked);
+        assert_eq!(action, wait);
+        let due = if wait == ProjectionWait::Ready {
+            now
+        } else {
+            now + IDLE
+        };
+        assert_eq!(action.schedule(tenant, now, &mut retries), due);
+        assert_eq!(
+            retries.get(&tenant).copied(),
+            (wait == ProjectionWait::Blocked).then_some(due)
+        );
+    }
+}

@@ -685,7 +685,14 @@ async fn split_command_login_projects_agent_run() -> Result<()> {
     let mut admin = Inputs::load()?.database("installation_command_split", "postgres");
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let installed = Box::pin(fresh(&root, &admin, SPLIT)).await?;
+    let installed = Box::pin(fresh(
+        &root,
+        &admin,
+        SPLIT,
+        "installation_publish",
+        "installation_content",
+    ))
+    .await?;
     admin.name = "mdm_installation_proof".into();
     let runtime = maintenance::desired(&root, installed.first.host_id)?;
     let running = Box::pin(maintenance::Running::open(&runtime)).await?;

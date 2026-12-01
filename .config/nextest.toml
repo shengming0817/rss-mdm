@@ -62,3 +62,9 @@ filter = 'test(assembly::owner_boundaries_t2::frozen_inputs::)'
 threads-required = "num-test-threads"
 slow-timeout = { period = "360s", terminate-after = 1 }
 junit.store-success-output = true
+
+# Both tests start the installation-wide Inventory worker and retain per-pass evidence.
+[[profile.t2.overrides]]
+filter = 'test(assembly::execution_owners_t2::inventory::drain::)'
+threads-required = "num-test-threads"
+junit.store-success-output = true
