@@ -88,10 +88,13 @@ impl Groups {
     ) -> Result<bool> {
         let tenant = tx.tenant_id().to_string();
         Ok(tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query("WITH page AS MATERIALIZED (SELECT device FROM mdm_assets.group_changed_devices
-                WHERE tenant_id=$1::uuid AND task=$2 ORDER BY device LIMIT 1000)
-                DELETE FROM mdm_assets.group_changed_devices k USING page
-                WHERE k.tenant_id=$1::uuid AND k.task=$2 AND k.device=page.device")
+            // A logical-key join can scan the entire remaining task under RLS.
+            // Select and consume the physical row locations within the same statement.
+            sqlx::query("DELETE FROM mdm_assets.group_changed_devices k
+                WHERE k.tenant_id=$1::uuid AND k.task=$2 AND k.ctid=ANY(ARRAY(
+                    SELECT page.ctid FROM mdm_assets.group_changed_devices page
+                    WHERE page.tenant_id=$1::uuid AND page.task=$2
+                    ORDER BY page.device LIMIT 1000))")
                 .bind(&tenant).bind(task).execute(&mut *c).await?;
             sqlx::query_scalar("UPDATE mdm_assets.group_tasks j SET cleanup_pending=EXISTS(
                 SELECT FROM mdm_assets.group_changed_devices k WHERE (k.tenant_id,k.task)=(j.tenant_id,j.id))
