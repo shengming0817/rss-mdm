@@ -204,9 +204,9 @@ pub(super) async fn matches_agent_run(
     b: &Binding,
     device: rss_mdm_agent_wire::DeviceId,
 ) -> Result<bool, Error> {
-    if !mapping(c, b)
+    if mapping(c, b)
         .await?
-        .is_some_and(|(_, agent)| agent.device == device)
+        .is_none_or(|(_, agent)| agent.device != device)
     {
         return Ok(false);
     }

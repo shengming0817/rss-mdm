@@ -479,7 +479,7 @@ async fn check_remapped_projection(c: &Context, run: Uuid) -> Result<()> {
             loop {
                 let retry: bool = sqlx::query_scalar("SELECT o.status='pending' AND o.settlement_disposition IS NOT DISTINCT FROM 'retry'
                     AND NOT r.gateway_accepted AND NOT EXISTS (SELECT FROM rss_transactional_messaging.inbox i
-                      WHERE (i.tenant_id,i.domain,i.message_id)=(o.tenant_id,o.domain,o.message_id) AND i.disposition IS NOT NULL)
+                      WHERE (i.tenant_id,i.message_id)=(o.tenant_id,o.message_id) AND i.consumer_group='mdm.registration.access.dispatch' AND i.disposition IS NOT NULL)
                     FROM rss_da.access_runs r JOIN rss_transactional_messaging.outbox o
                       ON o.tenant_id=r.tenant_id AND o.message_id='access.'||r.id::text
                     WHERE r.tenant_id=$1::uuid AND r.id=$2")
