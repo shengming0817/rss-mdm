@@ -4,7 +4,7 @@ use rss_observation::{Body, Change, Id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Quality of one expected field in one frozen collection.
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,23 +424,26 @@ impl CollectionProgress {
             return None;
         }
         let complete = self.full_snapshot();
-        let mut explicit = Vec::new();
-        let mut missing = Vec::new();
-        for (binding, attempt) in self
+        let mut fields = self
             .0
             .definition
             .into_bindings()
             .into_iter()
-            .zip(self.0.fields.into_values())
-        {
-            if let Some(value) = published(attempt.quality, attempt.value.map(Cow::Owned), complete)
-            {
-                explicit.push((binding, value.into_owned(), attempt.received_at));
-            } else if complete {
-                missing.push((binding, CollectedValue::Deleted, attempt.received_at));
+            .zip(self.0.fields.into_values());
+        let mut missing = VecDeque::new();
+        Some(std::iter::from_fn(move || {
+            for (binding, attempt) in fields.by_ref() {
+                if let Some(value) =
+                    published(attempt.quality, attempt.value.map(Cow::Owned), complete)
+                {
+                    return Some((binding, value.into_owned(), attempt.received_at));
+                }
+                if complete {
+                    missing.push_back((binding, CollectedValue::Deleted, attempt.received_at));
+                }
             }
-        }
-        Some(explicit.into_iter().chain(missing))
+            missing.pop_front()
+        }))
     }
     /// Emit only confirmed outcomes in the frozen namespace.
     pub fn body(&self) -> Result<Option<Body>> {
