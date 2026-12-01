@@ -218,7 +218,11 @@ pub(super) async fn consume_login_nonce(
     now: i64,
 ) -> Result<Uuid, Error> {
     let kid = crypto::signing_key_id(nonce).map_err(|_| Error::Unauthorized)?;
-    let key = rt.keys.get(&kid).ok_or(Error::Unauthorized)?;
+    let key = rt
+        .keys
+        .values()
+        .find(|key| key.id() == kid)
+        .ok_or(Error::Unauthorized)?;
     let bytes = crypto::verified_payload(nonce, &key.public, LOGIN_NONCE_TYPE)
         .map_err(|_| Error::Unauthorized)?;
     let claims: LoginNonce = serde_json::from_slice(&bytes).map_err(|_| Error::Unauthorized)?;
