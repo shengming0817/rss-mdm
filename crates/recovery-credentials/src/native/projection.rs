@@ -99,12 +99,18 @@ impl Owner for Transactions {
                 rss_transactional_messaging::transaction::RejectKind::Invariant,
             ));
         }
-        let command = self
-            .required_command(tx, &op)
-            .await
-            .map_err(storage_error)?;
         let now = self.store.now(tx).await?;
-        if let Some(reason) = check_command(&command, op.coordinate, message, now)? {
+        if let Some(reason) = check_command(
+            &self.store,
+            tx,
+            op.scope,
+            op.id,
+            op.coordinate,
+            message,
+            now,
+        )
+        .await?
+        {
             return Ok(Decision::Reject(reason));
         }
         if !storage::receipt_valid(tx, &op)

@@ -418,6 +418,11 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
     let mut tx = command::seed_transaction(&h.c).await?;
     sqlx::query("UPDATE mdm_recovery_tasks.operations SET input_context='{}' WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(corrupt).execute(&mut *tx).await?;
     tx.commit().await?;
+    let missing = queue_credential(&h.c, &receiver).await?;
+    let missing_before =
+        h.c.audit_count("mdm.business", &missing.to_string())
+            .await?;
+    command::remove_queued_command(&h.c, missing).await?;
     let healthy = queue_credential(&h.c, &receiver).await?;
     let before =
         h.c.audit_count("mdm.business", &healthy.to_string())
@@ -427,7 +432,9 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
         .audit_count("mdm.business", &fenced.to_string())
         .await?;
     let stack = relay_with_credentials(&cold, Arc::default(), 4, Some(receiver.clone())).await?;
-    command::await_projection(&h.c, corrupt, "mdm.recovery.native.dispatch").await?;
+    for id in [corrupt, missing] {
+        command::await_projection(&h.c, id, "mdm.recovery.native.dispatch").await?;
+    }
     command::await_projection(&h.c, healthy, "mdm.recovery.native.dispatch").await?;
     assert!(stack.shutdown().join().await?.is_clean());
     command::check_owner_projection(
@@ -439,18 +446,16 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
         before,
     )
     .await?;
-    let rejected:bool = sqlx::query_scalar("SELECT NOT r.gateway_accepted AND r.dispatch_fingerprint=i.fingerprint AND i.fingerprint=o.fingerprint
-        AND o.status='dead_letter' AND i.disposition='rejected_invariant' AND d.reason=i.disposition AND d.fingerprint=i.fingerprint AND d.capsule IS NOT NULL
-        FROM mdm_recovery_tasks.operations r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id='dispatch.'||r.id::text
-        JOIN rss_transactional_messaging.inbox i ON (i.tenant_id,i.message_id)=(o.tenant_id,o.message_id) JOIN rss_transactional_messaging.consumer_dead_letter d ON (d.tenant_id,d.message_id,d.consumer_group)=(i.tenant_id,i.message_id,i.consumer_group)
-        WHERE r.tenant_id=$1::uuid AND r.id=$2 AND i.consumer_group='mdm.recovery.native.dispatch'")
-        .bind(h.c.tenant.to_string()).bind(corrupt).fetch_one(&h.c.operator).await?;
-    assert!(rejected);
-    assert_eq!(
-        h.c.audit_count("mdm.business", &corrupt.to_string())
-            .await?,
-        corrupt_before
-    );
+    for (id, before) in [(corrupt, corrupt_before), (missing, missing_before)] {
+        command::check_invariant_projection(
+            &h.c,
+            "mdm_recovery_tasks.operations",
+            id,
+            "mdm.recovery.native.dispatch",
+            before,
+        )
+        .await?;
+    }
     let stale:(bool,String,bool,bool) = sqlx::query_as("SELECT r.gateway_accepted,o.status,r.expected_epoch=$3 AND o.fingerprint=r.dispatch_fingerprint,
         NOT EXISTS(SELECT FROM rss_transactional_messaging.inbox i WHERE i.tenant_id=o.tenant_id AND i.message_id=o.message_id)
         FROM mdm_recovery_tasks.operations r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id='dispatch.'||r.id::text WHERE r.tenant_id=$1::uuid AND r.id=$2")

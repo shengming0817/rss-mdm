@@ -607,31 +607,42 @@ async fn relay_with_credentials(
     width: usize,
     credentials: Option<Arc<rss_mdm_recovery_credentials::native::Service>>,
 ) -> Result<rss_runtime::ShutdownStack> {
-    start_relay(&h.c, &h.a, hint, width, credentials, None).await
+    start_relay(
+        &h.c,
+        &h.a,
+        hint,
+        width,
+        credentials.map(RelayOwner::Credentials),
+    )
+    .await
 }
 
-pub(crate) async fn settle_registered(
+pub(crate) enum RelayOwner {
+    Policy(Arc<rss_mdm_policy_service::worker::PolicyWork>),
+    Installation(Arc<rss_mdm_registration_service::installation::Service>),
+    Credentials(Arc<rss_mdm_recovery_credentials::native::Service>),
+}
+
+pub(crate) async fn with_registered(
     c: &Context,
-    id: Uuid,
-    group: &str,
-    installation: Option<Arc<rss_mdm_registration_service::installation::Service>>,
+    owner: RelayOwner,
+    exercise: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
     let a = Fixture::open(c).await?;
-    let stack = start_relay(c, &a, Arc::default(), 4, None, installation).await?;
-    let settled = command::await_projection(c, id, group).await;
+    let stack = start_relay(c, &a, Arc::default(), 4, Some(owner)).await?;
+    let result = exercise.await;
     assert!(stack.shutdown().join().await?.is_clean());
     Fixture::close(a).await?;
-    settled
+    result
 }
 
-async fn start_relay(
+async fn registered_policy(
     c: &Context,
     a: &Fixture,
-    hint: Arc<tokio::sync::Notify>,
-    width: usize,
-    credentials: Option<Arc<rss_mdm_recovery_credentials::native::Service>>,
-    installation: Option<Arc<rss_mdm_registration_service::installation::Service>>,
-) -> Result<rss_runtime::ShutdownStack> {
+) -> Result<(
+    Arc<rss_mdm_policy_service::worker::PolicyWork>,
+    crate::owner_storage::Resource,
+)> {
     let r = &a.resources;
     let owner = planning::owner(c, "mdm_policy_runtime").await?;
     let app = crate::assembly::policy::application(
@@ -664,14 +675,38 @@ async fn start_relay(
         events,
         r.storage.reconcile.clone(),
     );
+    Ok((
+        policy,
+        crate::owner_storage::Resource::new(owner.runtime, "relay-policy-test"),
+    ))
+}
+
+async fn start_relay(
+    c: &Context,
+    a: &Fixture,
+    hint: Arc<tokio::sync::Notify>,
+    width: usize,
+    owner: Option<RelayOwner>,
+) -> Result<rss_runtime::ShutdownStack> {
     let mut stack = rss_runtime::ShutdownStack::try_new(
         rss_runtime::TotalDrainBudget::new(Duration::from_secs(25))?,
         Arc::new(crate::lifecycle::RuntimeTimer),
     )?;
     let mut startup = stack.startup()?;
-    startup.stage_resource(rss_runtime::DynManagedResource::new_box(
-        crate::owner_storage::Resource::new(owner.runtime, "relay-policy-test"),
-    ));
+    let (policy, installation, credentials) = match owner {
+        Some(RelayOwner::Policy(worker)) => (worker, a.registration.native.clone(), None),
+        other => {
+            let (policy, resource) = registered_policy(c, a).await?;
+            startup.stage_resource(rss_runtime::DynManagedResource::new_box(resource));
+            match other {
+                Some(RelayOwner::Installation(service)) => (policy, service, None),
+                Some(RelayOwner::Credentials(service)) => {
+                    (policy, a.registration.native.clone(), Some(service))
+                }
+                _ => (policy, a.registration.native.clone(), None),
+            }
+        }
+    };
     let mut launch = startup.commit();
     launch.stage_task_with_token(
         crate::assembly::task_relay::registration(
@@ -680,7 +715,7 @@ async fn start_relay(
             a.script_work.clone(),
             a.collection_work.clone(),
             a.software.service.clone(),
-            installation.unwrap_or_else(|| a.registration.native.clone()),
+            installation,
             a.registration.worker.clone(),
             a.access_execution.worker.clone(),
             Vec::new(),

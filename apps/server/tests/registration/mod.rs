@@ -205,14 +205,7 @@ async fn native_grant_binds_original_device_and_replays_once() -> Result<()> {
     service.require_connection_origin(&origin)?;
     assert_eq!(support::counts(&c).await?, before);
 
-    native_install::cold_command(false).await?;
     resources.close().await?;
     c.close().await;
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "T2: a cancelled bootstrap delivery rejects its original dispatch without publishing the command"]
-async fn cancelled_bootstrap_projection() -> Result<()> {
-    native_install::cold_command(true).await
 }

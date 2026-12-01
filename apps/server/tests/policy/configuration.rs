@@ -400,44 +400,101 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
     Ok(())
 }
 
+async fn await_policy_relay(
+    app: &Application,
+    phase: rss_mdm_recovery_observation::Phase,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while app.automation_health().relay.as_ref() != Some(&phase) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "policy relay did not reach {phase:?}, observed {:?}",
+            app.automation_health().relay
+        )
+    })
+}
+
 #[tokio::test]
-#[ignore = "T2: policy connection commits permanent rejection and protected capture for a cancelled configuration"]
-async fn cancelled_configuration_is_rejected_on_the_policy_connection() -> Result<()> {
+#[ignore = "T2: registered Policy relay recovers its original unknown commit and isolates cancelled and missing commands"]
+async fn registered_configuration_projects_and_recovers_originals() -> Result<()> {
+    use crate::assembly::execution_owners_t2::{RelayOwner, with_registered};
+    use rss_mdm_recovery_observation::Phase;
+    const GROUP: &str = "mdm.policy.configuration.dispatch";
+    const OPERATIONS: &str = "mdm_planning.configuration_operations";
     let c = Context::open("policy_projection", &[]).await?;
-    let fixture = Projection::open(&c).await?;
-    let (app, worker) = fixture.runtime(&c).await?;
-    assert_reconcile_rollback(&c, &app, &fixture.device).await?;
-    let id = fixture.queued(&c, &app, &worker).await?;
-    let before = c.audit_count("mdm.business", &id.to_string()).await?;
-    receipts::cancel_queued(&c, id).await?;
-    crate::assembly::execution_owners_t2::settle_registered(
-        &c,
-        id,
-        "mdm.policy.configuration.dispatch",
-        None,
-    )
+    let peer = Context::open("policy_projection", &[]).await?;
+    let absent = Context::open("policy_projection", &[]).await?;
+    let live = Projection::open(&c).await?;
+    let cancelled = Projection::open(&peer).await?;
+    let missing = Projection::open(&absent).await?;
+    let (app, worker) = live.runtime(&c).await?;
+    assert_reconcile_rollback(&c, &app, &live.device).await?;
+    let healthy = live.queued(&c, &app, &worker).await?;
+    let (other_app, other_worker) = cancelled.runtime(&peer).await?;
+    let rejected = cancelled.queued(&peer, &other_app, &other_worker).await?;
+    let (absent_app, absent_worker) = missing.runtime(&absent).await?;
+    let absent_id = missing.queued(&absent, &absent_app, &absent_worker).await?;
+    receipts::cancel_queued(&peer, rejected).await?;
+    receipts::remove_queued_command(&absent, absent_id).await?;
+    let before = c.audit_count("mdm.business", &healthy.to_string()).await?;
+    let peer_before = peer
+        .audit_count("mdm.business", &rejected.to_string())
+        .await?;
+    let missing_before = absent
+        .audit_count("mdm.business", &absent_id.to_string())
+        .await?;
+    // SKIP LOCKED leaves only the healthy original eligible for the one-shot commit fault.
+    let mut held = c.operator.begin().await?;
+    let locked: Vec<String> = sqlx::query_scalar("SELECT message_id FROM rss_transactional_messaging.outbox
+        WHERE (tenant_id=$1::uuid AND message_id=$2) OR (tenant_id=$3::uuid AND message_id=$4) FOR UPDATE")
+        .bind(peer.tenant.to_string()).bind(format!("dispatch.{rejected}"))
+        .bind(absent.tenant.to_string()).bind(format!("dispatch.{absent_id}")).fetch_all(&mut *held).await?;
+    assert_eq!(locked.len(), 2);
+    worker.inject_projection_fault(
+        rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
+    )?;
+    with_registered(&c, RelayOwner::Policy(worker.clone()), async {
+        await_policy_relay(&app, Phase::Failed(rss_reconcile::ErrorKind::CommitUnknown)).await?;
+        receipts::await_projection(&c, healthy, GROUP).await?;
+        await_policy_relay(&app, Phase::Healthy).await?;
+        held.commit().await?;
+        receipts::await_projection(&peer, rejected, GROUP).await?;
+        receipts::await_projection(&absent, absent_id, GROUP).await?;
+        Ok(())
+    })
     .await?;
-    receipts::check_owner_projection(
-        &c,
-        "mdm_planning.configuration_operations",
-        id,
-        "mdm.policy.configuration.dispatch",
-        false,
-        before,
-    )
-    .await?;
-    worker.verify_relay().await;
-    assert_eq!(
-        worker
-            .project_batch(c.execution(), vec![()])
-            .await?
-            .completed,
-        0
-    );
-    drop(worker);
-    drop(app);
-    fixture.close().await?;
+    receipts::check_owner_projection(&c, OPERATIONS, healthy, GROUP, true, before).await?;
+    receipts::check_owner_projection(&peer, OPERATIONS, rejected, GROUP, false, peer_before)
+        .await?;
+    receipts::check_invariant_projection(&absent, OPERATIONS, absent_id, GROUP, missing_before)
+        .await?;
+    for context in [&c, &peer, &absent] {
+        assert_eq!(
+            worker
+                .project_batch(context.execution(), vec![()])
+                .await?
+                .completed,
+            0
+        );
+    }
+    drop((
+        worker,
+        app,
+        other_worker,
+        other_app,
+        absent_worker,
+        absent_app,
+    ));
+    live.close().await?;
+    cancelled.close().await?;
+    missing.close().await?;
     c.close().await;
+    peer.close().await;
+    absent.close().await;
     Ok(())
 }
 

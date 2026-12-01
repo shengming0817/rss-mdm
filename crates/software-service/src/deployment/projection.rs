@@ -80,11 +80,17 @@ impl Owner for transactions::Transactions {
                 let op = storage::load(tx, &self.protection, id)
                     .await
                     .map_err(storage_error)?;
-                let command = self
-                    .required_command(tx, &op)
-                    .await
-                    .map_err(storage_error)?;
-                if let Some(reason) = check_command(&command, op.coordinate, message, now)? {
+                if let Some(reason) = check_command(
+                    &self.store,
+                    tx,
+                    op.scope,
+                    op.id,
+                    op.coordinate,
+                    message,
+                    now,
+                )
+                .await?
+                {
                     return Ok(Decision::Reject(reason));
                 }
                 let authorization = storage::authority_decision(

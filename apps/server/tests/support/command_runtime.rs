@@ -254,6 +254,42 @@ pub(crate) async fn cancel_queued(c: &Context, id: uuid::Uuid) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn remove_queued_command(c: &Context, id: uuid::Uuid) -> Result<()> {
+    let mut tx = seed_transaction(c).await?;
+    // Preserve the owner row and original dispatch while injecting a missing command.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await?;
+    let removed = sqlx::query("DELETE FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2 AND status='queued'")
+        .bind(c.tenant.to_string()).bind(id.to_string()).execute(&mut *tx).await?;
+    anyhow::ensure!(removed.rows_affected() == 1, "missing queued fixture {id}");
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn check_invariant_projection(
+    c: &Context,
+    table: &'static str,
+    id: uuid::Uuid,
+    group: &str,
+    audit_before: i64,
+) -> Result<()> {
+    let paired:bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT NOT r.gateway_accepted AND r.dispatch_fingerprint=i.fingerprint AND i.fingerprint=o.fingerprint
+        AND o.status='dead_letter' AND o.projected_group=i.consumer_group AND o.claim_epoch=r.expected_epoch AND i.claim_epoch=r.expected_epoch
+        AND i.disposition='rejected_invariant' AND d.reason=i.disposition AND d.fingerprint=i.fingerprint AND d.capsule IS NOT NULL
+        FROM {table} r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id='dispatch.'||r.id::text
+        JOIN rss_transactional_messaging.inbox i ON (i.tenant_id,i.message_id)=(o.tenant_id,o.message_id)
+        JOIN rss_transactional_messaging.consumer_dead_letter d ON (d.tenant_id,d.message_id,d.consumer_group)=(i.tenant_id,i.message_id,i.consumer_group)
+        WHERE r.tenant_id=$1::uuid AND r.id=$2 AND i.consumer_group=$3")))
+        .bind(c.tenant.to_string()).bind(id).bind(group).fetch_one(&c.operator).await?;
+    anyhow::ensure!(paired, "invariant rejection for original {id}");
+    assert_eq!(
+        c.audit_count("mdm.business", &id.to_string()).await?,
+        audit_before
+    );
+    Ok(())
+}
+
 pub(crate) async fn await_projection(c: &Context, id: uuid::Uuid, group: &str) -> Result<()> {
     let source = format!("dispatch.{id}");
     let wait = tokio::time::timeout(std::time::Duration::from_secs(30), async {

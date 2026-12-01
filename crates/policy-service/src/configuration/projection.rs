@@ -79,12 +79,18 @@ impl Owner for Transactions {
                 rss_transactional_messaging::transaction::RejectKind::Invariant,
             ));
         }
-        let command = self
-            .required_command(tx, &op)
-            .await
-            .map_err(storage_error)?;
         let now = self.store.now(tx).await?;
-        if let Some(reason) = check_command(&command, op.coordinate, message, now)? {
+        if let Some(reason) = check_command(
+            &self.store,
+            tx,
+            op.scope,
+            op.id,
+            op.coordinate,
+            message,
+            now,
+        )
+        .await?
+        {
             return Ok(Decision::Reject(reason));
         }
         if !storage::authority_decision(&self.source, &self.protection, tx, &op, now / 1_000_000)

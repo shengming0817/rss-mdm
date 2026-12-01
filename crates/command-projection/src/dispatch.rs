@@ -151,13 +151,20 @@ pub fn command_matches(command: &dc::Command, envelope: &Envelope) -> bool {
 }
 
 /// Verify the frozen identity and classify only confirmed command facts as terminal.
-pub fn check_command(
-    command: &dc::Command,
+pub async fn check_command(
+    store: &PgStore,
+    tx: &mut PgTransaction<'_>,
+    scope: dc::Scope,
+    operation: Uuid,
     coordinate: dc::Coordinate,
     message: &Envelope,
     now: i64,
 ) -> Result<Option<RejectKind>, PgError> {
-    if !command_matches(command, message) || command.spec().coordinate() != coordinate {
+    let id = dc::CommandId::parse(&operation.to_string()).map_err(|_| PgError::EffectInvariant)?;
+    let Some(command) = store.load(tx, scope, &id).await? else {
+        return Ok(Some(RejectKind::Invariant));
+    };
+    if !command_matches(&command, message) || command.spec().coordinate() != coordinate {
         return Ok(Some(RejectKind::Invariant));
     }
     if command.status().is_terminal() || now >= command.spec().deadline() {
