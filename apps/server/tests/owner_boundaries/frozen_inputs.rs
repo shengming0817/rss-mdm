@@ -22,6 +22,7 @@ macro_rules! args {
     }};
 }
 mod reuse;
+mod transactions;
 
 struct Sample<'a> {
     name: &'a str,
@@ -72,7 +73,7 @@ impl Sample<'_> {
             )
             .fetch_one(db)
             .await?;
-            if self.name.ends_with("/none")
+            if (self.name.ends_with("/none") || self.name == "exclusive_xmax")
                 && matches!(
                     entry,
                     "group_covers"
@@ -566,5 +567,46 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
         assert!(rows[0].try_get::<bool, _>(0)?);
         tx.rollback().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: a fixed cut excludes an entire writer at its exclusive upper bound"]
+async fn fixed_window_excludes_the_boundary_writer_from_the_index_scan() -> Result<()> {
+    let c = &Context::open("frozen_inputs", &[]).await?;
+    let id = Uuid::new_v4();
+    facts(c, 12_000, "custom.asset.ready", id).await?;
+    let writer:String=sqlx::query_scalar("SELECT writer_xid::text FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND identity->>'device'=$2 LIMIT 1")
+        .bind(c.tenant.to_string()).bind(id.to_string()).fetch_one(&c.operator).await?;
+    // Derive a valid fixture snapshot from the observed writer. Concurrent XID
+    // allocation elsewhere in the cluster cannot move this regression's boundary.
+    let mut cut = asset_inputs::cut(c).await?.to_json();
+    cut["snapshot"] = json!(format!("{writer}:{writer}:"));
+    sqlx::query("ANALYZE mdm.asset_changes")
+        .execute(&c.operator)
+        .await?;
+    let pool = c.inputs.pool(&c.profile, "mdm_inventory_runtime").await?;
+    let mut tx = begin(c, &pool, false).await?;
+    let tenant = c.tenant.to_string();
+    let sample = Sample {
+        name: "exclusive_xmax",
+        long: true,
+    };
+    for (entry, sql, args) in [
+        (
+            "group_covers",
+            owner_sql!("group-service/src/covered-group.sql"),
+            args![&tenant, &cut, &cut, id.to_string()],
+        ),
+        (
+            "authority_version",
+            owner_sql!("group-service/src/identity-changed.sql"),
+            args![&tenant, &cut, &cut],
+        ),
+    ] {
+        let rows = sample.query(&mut tx, entry, sql, args).await?;
+        assert!(!rows[0].try_get::<bool, _>(0)?);
+    }
+    tx.rollback().await?;
     Ok(())
 }

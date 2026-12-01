@@ -1212,6 +1212,72 @@ async fn members(
     Ok(())
 }
 #[tokio::test]
+#[ignore = "T2: a rule-only update invalidates an in-group assessment before any worker advances it"]
+async fn rule_only_changes_recheck_frozen_membership_before_evaluation() -> Result<()> {
+    use rss_mdm_compliance::Current;
+    let c = &Context::open("frozen_inputs", &[]).await?;
+    let owners = &Owners::open(c).await?;
+    let account = &c
+        .account(&[
+            P::InventoryRead,
+            P::GroupRead,
+            P::GroupWrite,
+            P::GroupRecompute,
+            P::ComplianceRead,
+            P::ComplianceWrite,
+            P::ComplianceRuleRead,
+        ])
+        .await?;
+    let definition = definition(c).await?;
+    let inside = planning::endpoint(c).await?.members[0].device;
+    let outside = planning::endpoint(c).await?.members[0].device;
+    for (device, member) in [(&inside, true), (&outside, false)] {
+        inventory_field(c, device, &definition, "custom.asset.unrelated", member).await?;
+        inventory(c, device, &definition, true).await?;
+    }
+    let condition = serde_json::from_value(
+        json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{
+        "kind":"predicate","field":"custom.asset.unrelated","op":"eq","value":{"kind":"boolean","value":true}}}),
+    )?;
+    let id = owners
+        .create(c, &c.authenticate(account).await?, Some(condition))
+        .await?;
+    let workers = Workers::start(c, owners, crate::scope_t2::open(c).await?).await?;
+    settled(c).await?;
+    let rule = put_rule(c, owners, account, id).await?;
+    settled(c).await?;
+    workers.close().await?;
+    let coordinates = || {
+        sqlx::query_as::<_, (Uuid, i64)>(
+            "SELECT member_set,member_version FROM mdm_group.groups
+        WHERE tenant_id=$1::uuid AND id=$2",
+        )
+        .bind(c.tenant.to_string())
+        .bind(id)
+        .fetch_one(&c.operator)
+    };
+    let published = coordinates().await?;
+    let evaluation = desired(c, rule).await?;
+    assert_eq!(
+        rule_status(c, owners, account, &inside, rule).await?,
+        Current::Compliant
+    );
+    inventory(c, &outside, &definition, false).await?;
+    assert_eq!(
+        rule_status(c, owners, account, &inside, rule).await?,
+        Current::Compliant
+    );
+    inventory(c, &inside, &definition, false).await?;
+    assert_eq!(
+        rule_status(c, owners, account, &inside, rule).await?,
+        Current::Pending
+    );
+    assert_eq!(coordinates().await?, published);
+    assert_eq!(desired(c, rule).await?, evaluation);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "T2: actual Compliance worker preserves unrelated results, retains Unknown candidates and follows Group entry/exit"]
 async fn compliance_workers_share_candidate_and_freshness_semantics() -> Result<()> {
     use rss_mdm_compliance::Current;
