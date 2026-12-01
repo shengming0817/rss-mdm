@@ -177,43 +177,8 @@ pub(super) async fn verify(
     )
     .await?;
     let account = binding.account.clone().context("fixture account")?;
-    let profile = rss_mdm_agent_wire::enroll::RuntimeProfile {
-        capabilities: vec![
-            w::Capability::InventoryCollectionV1,
-            w::Capability::CredentialsWindowsV1,
-            w::Capability::DeviceAccessV1,
-            w::Capability::DeviceAccessWhfbV1,
-        ],
-        platform: w::TaskPlatform::Windows,
-        architecture: w::TaskArchitecture::X86_64,
-        execution_context: w::SoftwareExecutionContext {
-            revision: 1,
-            msix_sideload: false,
-            msix_unsigned: false,
-            os_version: [10, 0, 26100, 0],
-            system_broker: true,
-            user_helper: true,
-            interactive_user: Some(w::SoftwareInteractiveUser {
-                identity: SID.into(),
-                windows_authority: Some(w::AccessWindowsAuthority::Local),
-                generated_uid: None,
-                session_id: Uuid::new_v4(),
-                administrator: false,
-            }),
-            source_credentials: vec![],
-        },
-    };
-    profile
-        .validate()
-        .context("validate the persisted Agent runtime profile")?;
-    sqlx::query("INSERT INTO mdm_agent.bindings (tenant_id, device, wire_version, capabilities, platform, architecture, execution_context) VALUES ($1, $2, 1, $3, 'windows', 'x86_64', $4)")
-        .bind(tenant).bind(agent.device().into_uuid()).bind(serde_json::to_string(&profile.capabilities)?)
-        .bind(serde_json::to_value(&profile.execution_context)?)
-        .execute(&mut *tx).await?;
     tx.commit().await?;
     let protection = protection(c, "old")?;
-    let owner = Box::pin(access_owner(c, protection.clone())).await?;
-    let account_id = Box::pin(admit_account(c, agent, &binding, &owner)).await?;
     let eligibility = Arc::new(pg::recovery::eligibility::AccessEligibility { admission: None });
     let materials = pg::recovery::AccessMaterials::new(protection.clone(), eligibility.clone());
     let pool = c.inputs.pool(&c.profile, "mdm_command_runtime").await?;
@@ -356,8 +321,6 @@ pub(super) async fn verify(
         protection.clone(),
         &task,
         &escrow,
-        owner,
-        account_id,
     ))
     .await
     .context("recover access and credential runs using their actual owners")?;
@@ -447,7 +410,7 @@ async fn directory_da_target_isolation(
         .bind(serde_json::to_value(rss_mdm_task_state::RunState::new(at+300,at)?)?)
         .bind(serde_json::json!({"installation":agent.installation(),"epoch":epoch,"authority":null}))
         .execute(&mut *tx).await?;
-    sqlx::query("SET LOCAL ROLE mdm_command_runtime")
+    sqlx::query("SET LOCAL ROLE da_service")
         .execute(&mut *tx)
         .await?;
     let q = SCHEMA.parse(&format!("filter=id=={id}"))?;
@@ -492,13 +455,16 @@ async fn directory_da_target_isolation(
     clippy::cognitive_complexity,
     reason = "the same frozen DA and Agent runs must survive recovery while live and lose execution after either registration is revoked"
 )]
-struct AccessOwner {
-    runtime: Arc<rss_transactional_messaging_postgres::PgRuntime>,
-    audit: Arc<rss_mdm_audit_integration::AuditStore>,
-    service: access::execution::Service,
-}
-async fn access_owner(c: &Context, protection: Arc<recovery::Protection>) -> Result<AccessOwner> {
+async fn verify_access_recovery(
+    c: &Context,
+    agent: &DevicePrincipal,
+    binding: &access::Binding,
+    protection: Arc<recovery::Protection>,
+    task: &w::AccessTaskSpec,
+    escrow: &w::CredentialEscrow,
+) -> Result<()> {
     use access::execution;
+    use rss_mdm_task_state::{Cancellation, Execution, RunState};
     let (pg, execution_binding) = crate::identity::runtime_inputs(
         &c.inputs.database(&c.profile, "mdm_command_runtime"),
         &c.inputs.installation.target,
@@ -545,77 +511,7 @@ async fn access_owner(c: &Context, protection: Arc<recovery::Protection>) -> Res
         .await
         .context("bind the DA access execution owner")?,
     );
-    Ok(AccessOwner {
-        runtime,
-        audit,
-        service,
-    })
-}
-
-async fn claim_request(c: &Context, agent: &DevicePrincipal) -> Result<w::TaskClaimRequest> {
-    let context: sqlx::types::Json<w::SoftwareExecutionContext> = sqlx::query_scalar(
-        "SELECT execution_context FROM mdm_agent.bindings WHERE tenant_id=$1::uuid AND device=$2",
-    )
-    .bind(c.tenant.to_string())
-    .bind(agent.device().into_uuid())
-    .fetch_one(&c.operator)
-    .await?;
-    Ok(w::TaskClaimRequest::new(Uuid::new_v4(), vec![], context.0)?)
-}
-
-fn claim_audit(c: &Context) -> rss_mdm_audit_integration::RequestAudit {
-    rss_mdm_audit_integration::RequestAudit::new(
-        rss_mdm_audit_integration::Origin::Request,
-        StorageProfile::Da,
-        c.execution(),
-        "agent_claim",
-        rss_mdm_audit_integration::AuditIntent::Management,
-    )
-}
-
-async fn admit_account(
-    c: &Context,
-    agent: &DevicePrincipal,
-    binding: &access::Binding,
-    owner: &AccessOwner,
-) -> Result<Uuid> {
-    let request = claim_request(c, agent).await?;
-    let audit = claim_audit(c);
-    access::execution::transaction::run(
-        &owner.audit,
-        &owner.runtime,
-        c.execution(),
-        &audit,
-        (&owner.service, agent, &request, &audit),
-        |(service, agent, request, audit), tx| {
-            Box::pin(async move {
-                service.agent_prepare_in(tx, agent).await?;
-                service.agent_admit_in(tx, agent, request, audit).await
-            })
-        },
-    )
-    .await?;
-    Ok(sqlx::query_scalar("SELECT id FROM rss_da.access_runs WHERE tenant_id=$1 AND binding_id=$2 AND device=$3 AND da_target IS NULL")
-        .bind(binding.tenant).bind(binding.id).bind(agent.device().into_uuid()).fetch_one(&c.operator).await?)
-}
-
-async fn verify_access_recovery(
-    c: &Context,
-    agent: &DevicePrincipal,
-    binding: &access::Binding,
-    protection: Arc<recovery::Protection>,
-    task: &w::AccessTaskSpec,
-    escrow: &w::CredentialEscrow,
-    owner: AccessOwner,
-    id: Uuid,
-) -> Result<()> {
-    use access::execution;
-    use rss_mdm_task_state::{Cancellation, Execution, RunState};
-    let AccessOwner {
-        runtime,
-        audit,
-        service,
-    } = owner;
+    let id = Uuid::new_v4();
     let at = now();
     let state = RunState::new(at + 600, at)?;
     let original = serde_json::to_value(&state)?;
@@ -626,10 +522,25 @@ async fn verify_access_recovery(
             revoked_da_credential_id,
             retirement_credential_id,
         ],
-    ) = credential_runs::<3>(c, agent, binding, protection.clone(), &runtime, &audit, at)
-        .await
-        .context("prepare the RSS credential execution owner and frozen run")?;
+    ) = credential_runs::<3>(
+        c,
+        agent,
+        binding,
+        protection.clone(),
+        &runtime,
+        &audit,
+        &original,
+        at,
+    )
+    .await
+    .context("prepare the RSS credential execution owner and frozen run")?;
     directory_da_target_isolation(c, binding, agent, credential_id).await?;
+    let mut tx = seed(c).await?;
+    sqlx::query("INSERT INTO rss_da.access_runs (expected_epoch,tenant_id, id, policy_version, origin, access_binding, device, occurrence, created_at, available_at, deadline, state, dispatch_fingerprint) VALUES (current_setting('rss.execution_epoch')::bigint,$1, $2, $3, '\"policy\"', $4, $5, $6, $7, $7, $8, $9, $10)")
+        .bind(binding.tenant).bind(id).bind(binding.policy_version).bind(serde_json::to_value(binding)?)
+        .bind(agent.device().into_uuid()).bind(format!("binding:{}",binding.id))
+        .bind(at).bind(at+600).bind(&original).bind(vec![7_u8;32]).execute(&mut *tx).await?;
+    tx.commit().await?;
     // Diagnostic lookup uses the actual DA authority and the original frozen registration.
     let account = c
         .account(&[rss_mdm_authorization_service::Permission::OperationRead])
@@ -801,8 +712,11 @@ async fn verify_access_recovery(
         .await?;
     setup.commit().await?;
     // Independent disabled-host state leaves the enabled revocation proofs above meaningful.
-    let (disabled_credential, [disabled_id]) =
-        credential_runs::<1>(c, agent, binding, protection, &runtime, &audit, at).await?;
+    let (disabled_credential, [disabled_id]) = credential_runs::<1>(
+        c, agent, binding, protection, &runtime, &audit, &original, at,
+    )
+    .await?;
+    pending_credential_dispatch(c, disabled_id).await?;
     let disabled_credential = Arc::new(disabled_credential.settlement_only());
     let prepared = crate::command_runtime_t2_support::Prepared::open(c, |_| {}).await?;
     let paused_credentials = recovery::tasks::worker::Worker::new(
@@ -976,6 +890,7 @@ async fn credential_runs<const N: usize>(
     protection: Arc<recovery::Protection>,
     runtime: &Arc<rss_transactional_messaging_postgres::PgRuntime>,
     audit: &Arc<rss_mdm_audit_integration::AuditStore>,
+    state: &serde_json::Value,
     at: i64,
 ) -> Result<(recovery::tasks::Service, [Uuid; N])> {
     use recovery::tasks;
@@ -1013,24 +928,14 @@ async fn credential_runs<const N: usize>(
         sid: SID.into(),
     };
     let schedule = rss_mdm_policy::schedule::Schedule {
-        trigger: rss_mdm_policy::schedule::Trigger::Registration,
+        trigger: rss_mdm_policy::schedule::Trigger::Manual,
         misfire: Default::default(),
         not_before: at - 1,
         until: None,
         jitter_seconds: 0,
         window: None,
     };
-    let object = rss_mdm_inventory_service::objects::DeviceObject {
-        object: rss_mdm_agent_wire::ObjectRef::Endpoint(*agent.device()),
-        association_version: None,
-        verified: true,
-        members: vec![
-            rss_mdm_registration_service::device::endpoints::PrimaryRegistration {
-                device: *agent.device(),
-                channel: rss_mdm_inventory::Channel::Agent,
-            },
-        ],
-    };
+    // Recovery reads the frozen policy and current material authority; it does not recreate Scope admission.
     let definition = rss_mdm_policy::Definition {
         custom_event: None,
         alias: None,
@@ -1059,43 +964,32 @@ async fn credential_runs<const N: usize>(
     };
     // Independent policies keep each revocation/retirement proof on a fresh run. A committed
     // cancellation and its deterministic Audit receipt must never be reset for another scenario.
-    let versions: [Uuid; N] = std::array::from_fn(|_| Uuid::new_v4());
+    let ids = std::array::from_fn(|_| Uuid::new_v4());
+    let definition = serde_json::to_value(definition)?;
     let frozen = serde_json::to_value(frozen)?;
-    for version in versions {
-        let published = crate::planning_t2_support::published(c, &object).await?;
-        let mut definition = definition.clone();
-        definition.scope = published.scope;
-        let definition = serde_json::to_value(definition)?;
-        let policy = published.policy;
-        let mut tx = seed(c).await?;
+    let anchor = recovery::Binding {
+        device: binding.device,
+
+        subject: recovery::Subject::RssLogin {
+            binding: binding.id,
+            binding_generation: binding.generation,
+            sid: SID.into(),
+        },
+    };
+    let mut tx = seed(c).await?;
+    for id in ids {
+        let policy = Uuid::new_v4();
+        let version = Uuid::new_v4();
         sqlx::query("INSERT INTO mdm_policy.policies(tenant_id,id,revision,current_version,version_number,state,definition,author,updated_at) VALUES($1,$2,1,$3,1,'enabled',$4,$5,$6)")
         .bind(binding.tenant).bind(policy).bind(version).bind(&definition)
         .bind(serde_json::to_value(rss_mdm_authorization_service::Actor::Account { user: c.user(binding.person.principal) })?).bind(at).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,frozen,fingerprint) VALUES($1,$2,$3,1,'credential',$4,$5)")
         .bind(binding.tenant).bind(version).bind(policy).bind(&frozen).bind(vec![11_u8;32]).execute(&mut *tx).await?;
-        tx.commit().await?;
+        sqlx::query("INSERT INTO rss_da.credential_runs(expected_epoch,tenant_id,id,policy_version,device,occurrence,available_at,deadline,state,dispatch_fingerprint,created_at,source_objects,origin,material_binding) VALUES(current_setting('rss.execution_epoch')::bigint,$1,$2,$3,$4,'rss-recovery-proof',$5,$6,$7,$8,$5,'[]','\"policy\"',$9)")
+        .bind(binding.tenant).bind(id).bind(version).bind(agent.device().into_uuid())
+        .bind(at).bind(at+600).bind(state).bind(vec![13_u8;32]).bind(serde_json::to_value(&anchor)?).execute(&mut *tx).await?;
     }
-    let request = claim_request(c, agent).await?;
-    let claim = claim_audit(c);
-    tasks::transaction::run(
-        audit,
-        runtime,
-        c.execution(),
-        &claim,
-        (&service, agent, &request, &claim),
-        |(service, agent, request, claim), tx| {
-            Box::pin(async move {
-                service.agent_prepare_in(tx, agent).await?;
-                service.agent_admit_in(tx, agent, request, claim).await
-            })
-        },
-    )
-    .await?;
-    let mut ids = [Uuid::nil(); N];
-    for (id, version) in ids.iter_mut().zip(versions) {
-        *id = sqlx::query_scalar("SELECT id FROM rss_da.credential_runs WHERE tenant_id=$1 AND device=$2 AND policy_version=$3 AND da_execution IS NULL")
-            .bind(binding.tenant).bind(agent.device().into_uuid()).bind(version).fetch_one(&c.operator).await?;
-    }
+    tx.commit().await?;
     Ok((service, ids))
 }
 
@@ -1329,4 +1223,48 @@ async fn retire_credential(
         },
     )
     .await
+}
+
+/// Add the real dispatch identity to the existing minimal pending-run baseline.
+async fn pending_credential_dispatch(c: &Context, id: Uuid) -> Result<()> {
+    use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
+    use rss_transactional_messaging::message::*;
+    use sha2::{Digest, Sha256};
+    let mut tx = seed(c).await?;
+    let (version, device): (Uuid, Uuid) = sqlx::query_as("SELECT policy_version,device FROM rss_da.credential_runs WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(id).fetch_one(&mut *tx).await?;
+    let message = MessageEnvelope::new(
+        MessageId::parse(&format!("credential.{id}"))?,
+        MessageMetadata::new(
+            AuthoredMessageMetadata::new(
+                c.tenant,
+                Timepoint::try_from(now())?,
+                recovery::tasks::actions::production::messaging_domain(StorageProfile::Da),
+                MessageRoute::parse("agent.task")?,
+                ContractIdentity::new(
+                    ContractId::parse("mdm.credential-dispatch")?,
+                    ContractVersion::from_static_major(1),
+                    SchemaDigest::parse(&format!(
+                        "sha256:{:x}",
+                        Sha256::digest(b"mdm.credential-dispatch/v1:policyVersion,taskId,device")
+                    ))?,
+                ),
+            ),
+            MessageMetadataExtensions::default(),
+        ),
+        serde_json::to_vec(
+            &serde_json::json!({"version":1,"policyVersion":version,"taskId":id,"device":device}),
+        )?,
+    );
+    let result: String =
+        sqlx::query_scalar("SELECT rss_transactional_messaging.append_outbox($1,$2)")
+            .bind(message.canonical_bytes())
+            .bind(serde_json::json!({"trace":null,"tenant_authority":null}))
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(result, "inserted");
+    sqlx::query("UPDATE rss_da.credential_runs SET dispatch_fingerprint=$3 WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(id).bind(MessageFingerprint::of(&message).as_bytes().as_slice()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }

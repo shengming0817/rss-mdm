@@ -131,6 +131,10 @@ pub(crate) async fn identity_admission(config: &Config) -> Result<()> {
     if !admitted {
         return Err(Error::AdmissionAt("Identity runtime permissions"));
     }
+    use rss_mdm_device_access_runtime::installation::{TaskWriter, verify_task_writer};
+    verify_task_writer(&mut identity, TaskWriter::Management)
+        .await
+        .map_err(|_| Error::AdmissionAt("DA management task grants"))?;
     if config.platform_sso.is_some() {
         rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut identity)
             .await

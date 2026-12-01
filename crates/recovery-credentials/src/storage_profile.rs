@@ -133,7 +133,7 @@ SELECT session_user=current_user
  AND current_setting('transaction_isolation')='read committed'
  AND NOT EXISTS(SELECT FROM owned o LEFT JOIN pg_class c ON c.oid=to_regclass(o.relation)
  WHERE c.oid IS NULL OR c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
- OR NOT has_table_privilege(current_user,c.oid,'SELECT,INSERT') OR has_table_privilege(current_user,c.oid,'DELETE,TRUNCATE,REFERENCES,TRIGGER')
+ OR NOT has_table_privilege(current_user,c.oid,'SELECT') OR NOT has_table_privilege(current_user,c.oid,'INSERT') OR has_table_privilege(current_user,c.oid,'DELETE,TRUNCATE,REFERENCES,TRIGGER')
  OR c.relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))
  AND has_column_privilege(current_user,'"###, $tasks_runs, "','state','UPDATE') AND has_column_privilege(current_user,'", $tasks_runs, r###"','result','UPDATE')
  AND has_column_privilege(current_user,'"###, $tasks_policy_recovery, r###"','input_revision','UPDATE')

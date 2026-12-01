@@ -182,6 +182,11 @@ pub async fn verify(
     );
     for (grant, revoke, expected) in [
         (
+            "REVOKE INSERT ON rss_da.access_runs FROM da_identity_runtime",
+            "GRANT INSERT ON rss_da.access_runs TO da_identity_runtime",
+            "DA management task grants",
+        ),
+        (
             "GRANT INSERT ON rss_da.report_history TO da_report_projection",
             "REVOKE INSERT ON rss_da.report_history FROM da_report_projection",
             "DA Inventory role or row-policy contract",

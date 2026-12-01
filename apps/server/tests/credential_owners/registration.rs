@@ -1,3 +1,4 @@
+mod shared_tasks;
 use super::*;
 use anyhow::Context as _;
 use rss_mdm_agent_wire::runtime as w;
@@ -46,7 +47,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
     )
     .await?;
     let (device, grant) = material::seed_registration(&c).await?;
-    let p = material::authenticated_agent(
+    let (p, _, _, trust) = material::qualified_agent(
         &c,
         grant,
         &device,
@@ -59,6 +60,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
     )
     .await
     .context("authenticate the Agent runtime profile")?;
+    crate::assembly::registration_installation_t2::support::publish_agent_trust(&c, trust).await?;
     let mut tx = seed(&c).await?;
     rss_mdm_registration_service::device::require_use_in(
         &mut tx,
@@ -240,6 +242,8 @@ async fn embedded_status(
     let provider = provider::Provider::new(&c.inputs.directory).await?;
     let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let origin = format!("https://localhost:{}", address.port());
+    let agents = shared_tasks::Agents::configure(c, agent, &mut config, &provider).await?;
+
     let trust = provider
         .publish(
             &c.operator,
@@ -310,7 +314,7 @@ async fn embedded_status(
         .await
         .context("embedded OIDC employee operation")?;
         Box::pin(lifecycle_http(
-            c, &client, &base, &origin, &provider, &admin, agent,
+            c, &client, &base, &origin, &provider, &admin, &agents,
         ))
         .await
     })
@@ -465,9 +469,10 @@ async fn lifecycle_http(
     origin: &str,
     fixture: &provider::Provider,
     admin: &crate::authority_t2_support::Account,
-    agent: rss_mdm_agent_wire::DeviceId,
+    agents: &shared_tasks::Agents,
 ) -> Result<()> {
     use serde_json::{Value, json};
+    let agent = agents.device;
     let management = format!("{base}/api/v1/tenants/{}/da", c.tenant);
     let protocol = format!("{origin}/api/v1/da");
     let login=browser.post(format!("{base}/api/v1/identity/tenants/{}/login",c.tenant))
@@ -538,7 +543,7 @@ async fn lifecycle_http(
         "{base}/api/v1/tenants/{}/devices/{device}/device-access",
         c.tenant
     );
-    let id = Box::pin(embedded_credential(
+    let (id, binding) = Box::pin(embedded_credential(
         c,
         admin,
         &renewed,
@@ -547,6 +552,7 @@ async fn lifecycle_http(
         agent,
     ))
     .await?;
+    Box::pin(agents.exercise(c, base, &binding, &renewed)).await?;
     let reported = renewed_peer
         .post(format!("{protocol}/status-reports"))
         .json(&report)
@@ -701,7 +707,7 @@ async fn embedded_credential(
     base: &str,
     post: &impl Fn(String) -> reqwest::RequestBuilder,
     agent: rss_mdm_agent_wire::DeviceId,
-) -> Result<Uuid> {
+) -> Result<(Uuid, rss_mdm_device_access_postgres::device_access::Binding)> {
     use serde_json::{Value, json};
     let native = std::fs::read(c.inputs.directory.join("native.key"))?;
     let recipient = super::recipient(c)?;
@@ -756,7 +762,7 @@ async fn embedded_credential(
         assert_eq!(status["state"], "accepted");
         previous = Some(op);
     }
-    previous.context("settled replacement identity")
+    Ok((previous.context("settled replacement identity")?, binding))
 }
 
 /// Hold the Agent registration fence while the live HTTP handler starts, then observe that the DA fence is still available.
