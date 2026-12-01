@@ -149,7 +149,8 @@ async fn queued_admission(
             == ErrorKind::Deadline
     );
     let stop = CancellationToken::new();
-    let cancel = Budget::new(clock, Duration::from_secs(2), &stop);
+    let deadline = rss_reconcile::Timer::now(clock) + Duration::from_secs(2);
+    let cancel = Budget::new(clock, deadline, &stop);
     let mut wait = Box::pin(store.local_tx(scope, &cancel, unexpected_transaction));
     ensure!(futures::poll!(&mut wait).is_pending());
     stop.cancel();

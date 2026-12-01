@@ -94,9 +94,14 @@ impl PublicationService {
             credentials,
             content,
         } = host;
-        let source = super::config::SourceResources::new(logical_source, config).await?;
-        let resources = ResourceStore::new(runtime.clone(), probe, budget(cutoff)).await?;
-        let releases = ReleaseStore::new(runtime.clone(), probe, budget(cutoff)).await?;
+        let source = tokio::time::timeout_at(
+            cutoff.instant().into(),
+            super::config::SourceResources::new(logical_source, config),
+        )
+        .await
+        .map_err(|_| Error::Source)??;
+        let resources = ResourceStore::new(runtime.clone());
+        let releases = ReleaseStore::new(runtime.clone());
         Ok(Self {
             catalog: crate::catalog::Catalog::new(runtime.clone(), audit_store.clone()),
             runtime,

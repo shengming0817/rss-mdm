@@ -132,10 +132,9 @@ fn sync_dir(path: &Path) -> Result<(), Error> {
 }
 impl Store {
     /// Host owns the pool lifetime. No filesystem progress or implicit provider fallback.
-    pub async fn open(
+    pub fn open(
         protection: Arc<rss_mdm_native_protection::Protector>,
         config: &Config,
-        probe: rss_transactional_messaging::fence::ExecutionBinding,
         timer: Arc<dyn Clock>,
         pool: sqlx::PgPool,
     ) -> Result<Arc<Self>, Error> {
@@ -161,16 +160,6 @@ impl Store {
             )
             .map_err(|_| Error::Configuration)?;
         }
-        let mut tx = pool.begin().await.map_err(|_| storage())?;
-        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
-            .bind(probe.tenant().to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| storage())?;
-        if !migration::verify_contract(&mut tx).await? {
-            return Err(Error::Configuration);
-        }
-        tx.rollback().await.map_err(|_| storage())?;
         if !matches!(config.storage, Storage::Volume { .. }) {
             return Err(Error::Configuration);
         }
@@ -348,8 +337,6 @@ pub mod event;
 pub const INSTALL_SQL: &str = include_str!("../schema/install.sql");
 /// Cross-owner references and exact runtime privileges; apply after all owner tables.
 pub const RELATIONS_SQL: &str = include_str!("../schema/relations.sql");
-
-pub const ADMISSION_SQL: &str = include_str!("admission.sql");
 
 pub mod service;
 mod transaction;

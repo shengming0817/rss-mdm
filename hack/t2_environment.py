@@ -198,8 +198,8 @@ def prepared(root, modules, binary, command, resources, junit):
                     'mdm_identity_runtime', 'mdm_identity_maintenance', 'mdm_tenant_registry',
                     'mdm_identity_provisioning', 'mdm_inventory_runtime', 'mdm_scope_runtime',
                     'mdm_policy_runtime', 'mdm_resource_runtime', 'mdm_software_runtime',
-                    'mdm_content_runtime', 'mdm_telemetry_runtime', 'mdm_scheduler_runtime','mdm_wns_runtime',
-                    'mdm_scope_group_consumer', 'mdm_asset_ingress_consumer', 'mdm_webhook_operator', 'mdm_software_driver')}
+                    'mdm_content_login', 'mdm_telemetry_runtime', 'mdm_scheduler_runtime','mdm_wns_runtime',
+                    'mdm_scope_group_consumer', 'mdm_asset_ingress_consumer', 'mdm_webhook_operator', 'mdm_publication_login')}
                 if profile in ('agent_foundation','da_foundation'):
                     environment.sql('ALTER DATABASE ' + name + ' OWNER TO da_owner; GRANT CREATE ON DATABASE ' + name + ' TO mdm_owner; GRANT CREATE ON SCHEMA public TO da_owner;', name)
                     values[profile].update({role: database(name, role) for role in ('da_owner','da_access',

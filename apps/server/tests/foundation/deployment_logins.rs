@@ -44,7 +44,14 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         let mut admin = Inputs::load()?.database(profile, "postgres");
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        let installed = Box::pin(fresh(&root, &admin, logins))
+        let shared = profile == "installation_shared";
+        let publication = "deployment_publication";
+        let content = if shared {
+            publication
+        } else {
+            "deployment_content"
+        };
+        let installed = Box::pin(fresh(&root, &admin, logins, publication, content))
             .await
             .context(profile)?;
         admin.name = "mdm_installation_proof".into();
@@ -55,7 +62,23 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         sqlx::raw_sql("CREATE SCHEMA deployment_reports; CREATE TABLE deployment_reports.totals(day date, total bigint);
             GRANT USAGE ON SCHEMA deployment_reports TO deployment_writer;
             GRANT SELECT,INSERT ON deployment_reports.totals TO deployment_writer").execute(&operator).await?;
-        let runtime = maintenance::desired(&root, installed.first.host_id)?;
+        let mut runtime = maintenance::desired(&root, installed.first.host_id)?;
+        ensure!(runtime["publication"]["database"]["user"] == publication);
+        ensure!(runtime["business_databases"]["content"]["user"] == content);
+        ensure!(
+            (runtime["publication"]["database"]["password_file"]
+                == runtime["business_databases"]["content"]["password_file"])
+                == shared
+        );
+        if shared {
+            publication_proof::missing_upload_grant(
+                &operator,
+                &installed.source,
+                diagnostics.path(),
+            )
+            .await?;
+            publication_proof::configure(&mut runtime);
+        }
         let partial = profile == "installation_partial";
         if partial {
             sqlx::query("ALTER ROLE deployment_receiver BYPASSRLS")
@@ -81,6 +104,9 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         business
             .login(&tenant.to_string(), "administrator", FIRST_PASSWORD)
             .await?;
+        if shared {
+            publication_proof::upload_and_publish(&mut business, tenant, &operator).await?;
+        }
         let mut reader = exercise(
             &mut business,
             tenant,
