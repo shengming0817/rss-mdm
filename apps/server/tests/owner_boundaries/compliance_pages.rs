@@ -148,3 +148,100 @@ async fn assessment_page_settlement() -> Result<()> {
     c.close().await;
     Ok(())
 }
+
+async fn run_page(c: &Context, owners: &Owners, task: Uuid, rollback: bool) -> Result<()> {
+    let binding = c.execution();
+    compliance::transaction::inspect(
+        &owners.storage.runtime,
+        binding,
+        owners,
+        move |owners, tx| {
+            Box::pin(async move {
+                let state = owners.compliance.read_task_in(tx, task).await?;
+                if !state.completed {
+                    owners
+                        .compliance
+                        .advance(
+                            binding,
+                            tx,
+                            task,
+                            &state.input,
+                            state.cursor,
+                            &state.input.asset_cut,
+                        )
+                        .await?;
+                }
+                if rollback {
+                    tx.with_connection(|c| {
+                        Box::pin(async move {
+                            sqlx::query("SELECT 1/0").execute(c).await?;
+                            Ok(())
+                        })
+                    })
+                    .await?;
+                }
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+async fn settlement(
+    c: &Context,
+    task: Uuid,
+) -> Result<(i64, Option<Uuid>, Option<Uuid>, bool, i64)> {
+    Ok(sqlx::query_as("SELECT (SELECT count(*) FROM mdm_compliance.results p WHERE (p.tenant_id,p.task)=(j.tenant_id,j.id)),j.cursor,r.current_run,j.completed,(SELECT count(*) FROM mdm_webhook.compliance_sources w WHERE w.tenant_id=j.tenant_id AND w.document->>'run'=j.id::text) FROM mdm_compliance.runs j JOIN mdm_compliance.rules r ON(r.tenant_id,r.id)=(j.tenant_id,j.rule_id) WHERE j.tenant_id=$1::uuid AND j.id=$2").bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?)
+}
+
+#[tokio::test]
+#[ignore = "T2: incomplete and final assessment pages settle with cursor, publication and webhook"]
+async fn assessment_cursor_and_publication_recover_together() -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let account = c
+        .account(&[
+            P::InventoryRead,
+            P::ComplianceRead,
+            P::ComplianceRuleRead,
+            P::ComplianceWrite,
+        ])
+        .await?;
+    definition(&c).await?;
+    let mut seed = crate::command_runtime_t2_support::seed_transaction(&c).await?;
+    let mut devices = Vec::new();
+    for _ in 0..65 {
+        devices.push(
+            planning::endpoint_in(&mut seed, c.tenant, &c.inputs.installation.instance_id)
+                .await?
+                .members[0]
+                .device
+                .into_uuid(),
+        );
+    }
+    seed.commit().await?;
+    devices.sort_unstable();
+    let owners = Owners::open(&c).await?;
+    let rule = put_target_rule(&c, &owners, &account, json!({"kind":"all"})).await?;
+    let task = desired(&c, rule).await?;
+    let before = settlement(&c, task).await?;
+    assert_eq!(before, (0, None, None, false, 0));
+    assert!(run_page(&c, &owners, task, true).await.is_err());
+    assert_eq!(settlement(&c, task).await?, before);
+    run_page(&c, &owners, task, false).await?;
+    let first = settlement(&c, task).await?;
+    assert_eq!(first, (64, Some(devices[63]), None, false, 0));
+    assert!(run_page(&c, &owners, task, true).await.is_err());
+    assert_eq!(settlement(&c, task).await?, first);
+    owners.storage.runtime.inject_next_transaction_fault(
+        rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
+    );
+    assert!(run_page(&c, &owners, task, false).await.is_err());
+    let done = settlement(&c, task).await?;
+    assert_eq!((done.0, done.2, done.3, done.4), (65, Some(task), true, 1));
+    run_page(&c, &owners, task, false).await?;
+    assert_eq!(settlement(&c, task).await?, done);
+    drop(owners);
+    c.close().await;
+    Ok(())
+}
