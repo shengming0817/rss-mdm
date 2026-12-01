@@ -27,6 +27,30 @@ struct Sample<'a> {
     name: &'a str,
     long: bool,
 }
+// EXPLAIN reports per-loop averages. This deliberately loose check catches a
+// whole-history scan even when the planner changes its join algorithm.
+fn examined_assets(node: &Value) -> u64 {
+    let scanned = if node["Relation Name"] == "asset_changes" {
+        [
+            "Actual Rows",
+            "Rows Removed by Filter",
+            "Rows Removed by Index Recheck",
+        ]
+        .iter()
+        .filter_map(|key| node[*key].as_u64())
+        .sum::<u64>()
+            * node["Actual Loops"].as_u64().unwrap_or(0)
+    } else {
+        0
+    };
+    scanned
+        + node["Plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(examined_assets)
+            .sum::<u64>()
+}
 impl Sample<'_> {
     async fn query(
         &self,
@@ -48,6 +72,23 @@ impl Sample<'_> {
             )
             .fetch_one(db)
             .await?;
+            if self.name.ends_with("/none")
+                && matches!(
+                    entry,
+                    "group_covers"
+                        | "authority_version"
+                        | "publish"
+                        | "memberships"
+                        | "capture"
+                        | "inputs_current"
+                )
+            {
+                let examined = examined_assets(&plan[0]["Plan"]);
+                assert!(
+                    examined < 1_000,
+                    "{entry} examined {examined} event rows for an empty window"
+                );
+            }
             eprintln!(
                 "frozen_plan {}",
                 json!({"sample":self.name,"entry":entry,"returned":rows.len(),"query_us":elapsed,"plan":plan})
