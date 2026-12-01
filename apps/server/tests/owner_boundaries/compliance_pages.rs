@@ -50,11 +50,17 @@ async fn bounded_reference_capture() -> Result<()> {
     let published: Vec<PublishedGroup> =sqlx::query_as("SELECT g.id,s.definition_version,g.member_version,g.member_set,CASE WHEN g.kind<>'static' THEN r.input_version END FROM mdm_group.groups g JOIN mdm_group.source_state s ON(s.tenant_id,s.group_id)=(g.tenant_id,g.id) LEFT JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(g.tenant_id,g.member_set) WHERE g.tenant_id=$1::uuid AND g.id=ANY($2)").bind(c.tenant.to_string()).bind(&groups).fetch_all(&c.operator).await?;
     assert_eq!(published.iter().filter(|row| row.3.is_some()).count(), 3);
     groups.sort_unstable_by(|a, b| b.cmp(a));
-    for count in [0, 1, 16] {
+    let mut query_counts = [0; 3];
+    for (queries_for_refs, references) in
+        query_counts
+            .iter_mut()
+            .zip([&groups[..0], std::slice::from_ref(&first), &groups[..]])
+    {
+        let count = references.len();
         let target = if count == 0 {
             json!({"kind":"all"})
         } else {
-            json!({"kind":"groups","ids":&groups[..count]})
+            json!({"kind":"groups","ids":references})
         };
         let (rule, queries) =
             planning::measured(put_target_rule(&c, &owners, &account, target.clone())).await;
@@ -80,10 +86,8 @@ async fn bounded_reference_capture() -> Result<()> {
                 Ok::<_, anyhow::Error>(id)
             })
             .collect::<Result<_, _>>()?;
-        assert_eq!(
-            ids,
-            groups[..count].iter().rev().copied().collect::<Vec<_>>()
-        );
+        assert_eq!(ids, references.iter().rev().copied().collect::<Vec<_>>());
+        *queries_for_refs = queries;
         eprintln!("compliance rule put groups={count} sql={queries}");
         if count == 16 {
             let mut held = c.operator.begin().await?;
@@ -127,6 +131,11 @@ async fn bounded_reference_capture() -> Result<()> {
             foreign.close().await;
         }
     }
+    let [all_devices, one_group, sixteen_groups] = query_counts;
+    assert!(all_devices > 0);
+    // Both group requests include a dynamic build. Each additional reference needs one index write.
+    assert!(one_group <= all_devices + 5, "{query_counts:?}");
+    assert!(sixteen_groups <= one_group + 15, "{query_counts:?}");
     drop(owners);
     c.close().await;
     Ok(())
@@ -286,12 +295,16 @@ async fn assessment_cursor_and_publication_recover_together() -> Result<()> {
     let account = c
         .account(&[
             P::InventoryRead,
+            P::GroupRead,
+            P::GroupWrite,
+            P::GroupRecompute,
+            P::ComplianceRecompute,
             P::ComplianceRead,
             P::ComplianceRuleRead,
             P::ComplianceWrite,
         ])
         .await?;
-    definition(&c).await?;
+    let fields = definition(&c).await?;
     let mut seed = crate::command_runtime_t2_support::seed_transaction(&c).await?;
     let mut devices = Vec::new();
     for _ in 0..65 {
@@ -306,7 +319,30 @@ async fn assessment_cursor_and_publication_recover_together() -> Result<()> {
     seed.commit().await?;
     devices.sort_unstable();
     let owners = Owners::open(&c).await?;
-    let rule = put_target_rule(&c, &owners, &account, json!({"kind":"all"})).await?;
+    let group = owners
+        .create(&c, &c.authenticate(&account).await?, None)
+        .await?;
+    for index in [0, 40, 64] {
+        let device = DeviceId::try_from(devices[index])?;
+        members(&c, &owners, &account, group, &device, true).await?;
+        settle_members(&c, &owners, group).await?;
+    }
+    inventory(&c, &DeviceId::try_from(devices[40])?, &fields, true).await?;
+    inventory(&c, &DeviceId::try_from(devices[64])?, &fields, false).await?;
+    let member_set: Uuid = sqlx::query_scalar(
+        "SELECT member_set FROM mdm_group.groups WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(group)
+    .fetch_one(&c.operator)
+    .await?;
+    let rule = put_target_rule(
+        &c,
+        &owners,
+        &account,
+        json!({"kind":"groups","ids":[group]}),
+    )
+    .await?;
     let task = desired(&c, rule).await?;
     let before = settlement(&c, task).await?;
     assert_eq!(before, (0, None, None, false, 0));
@@ -325,8 +361,84 @@ async fn assessment_cursor_and_publication_recover_together() -> Result<()> {
     assert_eq!((done.0, done.2, done.3, done.4), (65, Some(task), true, 1));
     run_page(&c, &owners, task, false).await?;
     assert_eq!(settlement(&c, task).await?, done);
+    verify_group_documents(&c, task, group, member_set, &devices).await?;
+    let proof = c.authenticate(&account).await?;
+    owners
+        .compliance
+        .execute(
+            &compliance::Command::Recompute {
+                id: rule,
+                request: compliance::operation::Operation {
+                    operation_id: Uuid::new_v4(),
+                    expected_revision: 1,
+                    input: compliance::Empty {},
+                },
+            },
+            &c.request(&proof)?,
+            &proof,
+        )
+        .await?;
+    let stale = desired(&c, rule).await?;
+    assert_ne!(stale, task);
+    run_page(&c, &owners, stale, false).await?;
+    assert_eq!(
+        settlement(&c, stale).await?,
+        (64, Some(devices[63]), Some(task), false, 0)
+    );
+    members(
+        &c,
+        &owners,
+        &account,
+        group,
+        &DeviceId::try_from(devices[64])?,
+        false,
+    )
+    .await?;
+    settle_members(&c, &owners, group).await?;
+    run_page(&c, &owners, stale, false).await?;
+    assert_eq!(
+        settlement(&c, stale).await?,
+        (64, Some(devices[63]), Some(task), true, 0)
+    );
+    let failure: String = sqlx::query_scalar(
+        "SELECT failure FROM mdm_compliance.runs WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(stale)
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(failure, "superseded");
+    assert_eq!(settlement(&c, task).await?, done);
     drop(owners);
     c.close().await;
+    Ok(())
+}
+
+async fn verify_group_documents(
+    c: &Context,
+    task: Uuid,
+    group: Uuid,
+    member_set: Uuid,
+    devices: &[Uuid],
+) -> Result<()> {
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as("SELECT device, document FROM mdm_compliance.results WHERE tenant_id=$1::uuid AND task=$2 ORDER BY device")
+        .bind(c.tenant.to_string()).bind(task).fetch_all(&c.operator).await?;
+    assert_eq!(rows.len(), devices.len());
+    for (index, (device, doc)) in rows.into_iter().enumerate() {
+        assert_eq!(device, devices[index]);
+        let (decision, status, reason) = match index {
+            0 => ("match", "unknown", "facts_unknown"),
+            40 => ("match", "compliant", "rule_satisfied"),
+            64 => ("match", "non_compliant", "rule_failed"),
+            _ => ("no_match", "not_applicable", "group_not_applicable"),
+        };
+        assert_eq!(
+            doc["applicability"]["groups"],
+            json!([{"id":group,"memberSet":member_set,"decision":decision}])
+        );
+        assert_eq!(doc["status"], status);
+        assert_eq!(doc["reason"], reason);
+    }
     Ok(())
 }
 
