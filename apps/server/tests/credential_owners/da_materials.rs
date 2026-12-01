@@ -727,14 +727,19 @@ async fn verify_access_recovery(
     .await?;
     pending_credential_dispatch(c, disabled_id).await?;
     let disabled_credential = Arc::new(disabled_credential.settlement_only());
-    let prepared = crate::command_runtime_t2_support::Prepared::open(c, |_| {}).await?;
+    let pool = c.inputs.pool(&c.profile, "mdm_command_runtime").await?;
+    let timer = rss_mdm_policy_service::clock::Timer::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let control = rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(6), &cancel);
+    let scheduler = rss_mdm_work_page::scheduler::Scheduler::new(pool.clone(), &control).await?;
+    let capacity = rss_mdm_work_page::capacity::Capacity::new(std::num::NonZeroUsize::MIN);
     let paused_credentials = recovery::tasks::worker::Worker::new(
-        prepared.storage.discovery_pool.clone(),
+        c.database.archive_pool(),
         c.execution().storage(),
         StorageProfile::Da,
         disabled_credential.clone(),
-        prepared.storage.reconcile.clone(),
-        prepared.storage.worker_budget.clone(),
+        scheduler.clone(),
+        capacity.clone(),
     )?;
     assert!(paused_credentials.relay_page(None).await?.is_empty());
     assert_eq!(paused_credentials.health().relay, None);
@@ -785,11 +790,11 @@ async fn verify_access_recovery(
     let context: w::SoftwareExecutionContext = serde_json::from_value(context)?;
     let service = Arc::new(service.settlement_only());
     let paused_access = execution::worker::Worker::new(
-        prepared.storage.discovery_pool.clone(),
+        c.database.archive_pool(),
         c.execution().storage(),
         service.clone(),
-        prepared.storage.reconcile.clone(),
-        prepared.storage.worker_budget.clone(),
+        scheduler.clone(),
+        capacity.clone(),
     )?;
     assert!(paused_access.relay_page(None).await?.is_empty());
     assert_eq!(paused_access.health().relay, None);
@@ -880,7 +885,7 @@ async fn verify_access_recovery(
     .context("retire the RSS credential run using its frozen DA authority")?;
     drop(paused_access);
     drop(paused_credentials);
-    prepared.close().await?;
+    pool.close().await;
     drop(disabled_credential);
     drop(service);
     drop(credential);

@@ -187,22 +187,40 @@ impl Agents {
             .account(&[rss_mdm_authorization_service::Permission::OperationRead])
             .await?;
         let mut tx = seed(c).await?;
-        let pending = super::super::da_materials::seed_windows_binding(
-            &mut tx,
-            r.tenant,
-            r.service_id,
-            &rss_mdm_registration_service::device::endpoints::DaRegistration { device: r.device },
-            Uuid::parse_str(&person.user.principal_id)?,
-            access::account_delivery::Target::Agent {
+        // A device has one selected policy and each live binding owns a distinct local SID.
+        let account = w::AccessAccount::Windows {
+            sid: "S-1-5-21-1-2-3-1002".into(),
+            authority: w::AccessWindowsAuthority::Local,
+        };
+        let pending = access::Binding {
+            id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4(),
+            person: rss_mdm_device_access::Person {
+                instance: r.service_id,
+                principal: Uuid::parse_str(&person.user.principal_id)?,
+            },
+            intent: rss_mdm_device_access::AccountIntent::Existing {
+                account: account.clone(),
+            },
+            account: Some(account),
+            state: rss_mdm_device_access::State::Pending,
+            received_revision: None,
+            applied_revision: None,
+            applied_windows: None,
+            effect: None,
+            account_delivery: Some(access::account_delivery::Target::Agent {
                 agent: rss_mdm_device_access_postgres::delivery::Agent {
                     installation: r.service_id,
                     device: self.device,
                 },
                 epoch,
                 revision: 1,
-            },
-        )
-        .await?;
+            }),
+            ..binding.clone()
+        };
+        access::storage::insert_in(&mut tx, &pending)
+            .await
+            .context("seed pending binding on selected device policy")?;
         tx.commit().await?;
         let object = serde_json::from_value(
             json!({"object":ObjectRef::Endpoint(self.device),"associationVersion":null,"verified":true,"members":[{"device":self.device,"channel":"agent"}]}),
