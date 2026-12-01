@@ -144,74 +144,12 @@ impl Relay {
     }
 }
 
-async fn settle<E>(
-    claims: Vec<(
-        rss_transactional_messaging::outbox::OutboxMessage,
-        impl Future<Output = rss_mdm_work_page::relay::Attempt<E>>,
-    )>,
-    slots: Vec<Slot>,
-    observe: impl Fn(
-        &rss_transactional_messaging::outbox::OutboxMessage,
-        &rss_mdm_work_page::relay::Attempt<E>,
-    ),
-) -> usize {
-    let count = claims.len();
-    assert!(count <= slots.len(), "owner exceeded the admitted batch");
-    let work = claims
-        .into_iter()
-        .zip(slots)
-        .map(|((message, claim), slot)| {
-            let observe = &observe;
-            async move {
-                let _slot = slot;
-                let attempt = claim.await;
-                observe(&message, &attempt);
-                usize::from(rss_mdm_work_page::relay::progressed(&attempt))
-            }
-        });
-    futures::future::join_all(work).await.into_iter().sum()
-}
-
-macro_rules! batch {
-    (projection, $owner:ident, $binding:ident, $slots:ident) => {
-        $owner
-            .project_batch($binding, $slots)
-            .await
-            .map(|progress| scan_delay(progress.completed, progress.scan))
-    };
-    (relay, $owner:ident, $binding:ident, $slots:ident) => {{
-        let started = $owner.relay_mark();
-        let limit = NonZeroUsize::new($slots.len()).expect("admitted heads");
-        let claims = match $owner.claim_relay($binding, limit).await.into_result() {
-            Ok(claims) => {
-                $owner.observe_claim($binding, started, Ok(()));
-                claims
-            }
-            Err(error) => {
-                let error = Arc::new(error);
-                $owner.observe_claim($binding, started, Err(error.clone()));
-                return Err(error);
-            }
-        };
-        let completed = settle(claims, $slots, |message, attempt| {
-            $owner.observe_relay(message, started, attempt)
-        })
-        .await;
-        Ok(scan_delay(
-            completed,
-            rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
-        ))
-    }};
-}
 // The owners retain their concrete error types, epoch validation and scope health.
 macro_rules! owner {
     ($name:ident, $owner:ty) => {
-        owner!($name, $owner, |_: &$owner| stringify!($name), relay);
+        owner!($name, $owner, |_: &$owner| stringify!($name));
     };
     ($name:ident, $owner:ty, $identity:expr) => {
-        owner!($name, $owner, $identity, relay);
-    };
-    ($name:ident, $owner:ty, $identity:expr, $mode:ident) => {
         pub(super) async fn $name(relay: &Arc<Relay>, owner: Arc<$owner>) {
             let source = owner.clone();
             let stop = relay.stop.clone();
@@ -232,7 +170,10 @@ macro_rules! owner {
                             if stop.is_cancelled() {
                                 return Ok(IDLE);
                             }
-                            batch!($mode, owner, binding, slots)
+                            owner
+                                .project_batch(binding, slots)
+                                .await
+                                .map(|progress| scan_delay(progress.completed, progress.scan))
                         }
                     },
                 )
@@ -240,18 +181,8 @@ macro_rules! owner {
         }
     };
 }
-owner!(
-    device,
-    rss_mdm_device_service::control::Service,
-    |_| "device",
-    projection
-);
-owner!(
-    policy,
-    rss_mdm_policy_service::worker::PolicyWork,
-    |_| "policy",
-    projection
-);
+owner!(device, rss_mdm_device_service::control::Service);
+owner!(policy, rss_mdm_policy_service::worker::PolicyWork);
 owner!(script, rss_mdm_script_service::worker::Worker);
 owner!(
     inventory,
@@ -259,21 +190,15 @@ owner!(
 );
 owner!(
     software,
-    rss_mdm_software_service::deployment::SoftwareService,
-    |_| "software",
-    projection
+    rss_mdm_software_service::deployment::SoftwareService
 );
 owner!(
     installation,
-    rss_mdm_registration_service::installation::Service,
-    |_| "installation",
-    projection
+    rss_mdm_registration_service::installation::Service
 );
 owner!(
     enrollment,
-    rss_mdm_registration_service::enrollment::tasks::worker::Worker,
-    |_| "enrollment",
-    projection
+    rss_mdm_registration_service::enrollment::tasks::worker::Worker
 );
 owner!(
     device_access,
@@ -294,9 +219,7 @@ owner!(
 );
 owner!(
     native_credentials,
-    rss_mdm_recovery_credentials::native::Service,
-    |_| "native_credentials",
-    projection
+    rss_mdm_recovery_credentials::native::Service
 );
 #[expect(
     clippy::too_many_arguments,
@@ -367,61 +290,6 @@ mod tests {
         assert_eq!(scan_delay(0, Complete), IDLE);
         assert!((Duration::ZERO..IDLE).contains(&scan_delay(0, RetryLater)));
         assert!(!scan_delay(0, RetryLater).is_zero());
-    }
-
-    #[tokio::test]
-    async fn failed_batches_back_off_and_mixed_batches_count_only_confirmed_progress() {
-        use rss_transactional_messaging::{
-            message::*, outbox::OutboxMessage, transaction::LocalTxAttempt as A,
-        };
-        for healthy in [false, true] {
-            let capacity = Capacity::commands(NonZeroUsize::new(4).unwrap());
-            let tenant = Uuid::new_v4();
-            let stop = CancellationToken::new();
-            let slots = capacity.acquire("test", tenant, &stop).await.unwrap();
-            let binding = ExecutionBinding::new(
-                StorageIdentity::new([1; 16], [2; 16]).unwrap(),
-                rss_request_context::TenantId::parse(&tenant.to_string()).unwrap(),
-                Epoch::new(1).unwrap(),
-            );
-            let claims = [false, healthy]
-                .into_iter()
-                .enumerate()
-                .map(|(i, committed)| {
-                    let message = OutboxMessage {
-                        binding,
-                        domain: MessagingDomain::parse("jobs").unwrap(),
-                        id: MessageId::parse(&format!("message-{i}")).unwrap(),
-                        fingerprint: MessageFingerprint::from_bytes([i as u8; 32]),
-                        partition: None,
-                    };
-                    (
-                        message,
-                        std::future::ready(rss_mdm_work_page::relay::Attempt {
-                            business: if committed {
-                                A::committed(())
-                            } else if i == 0 {
-                                A::commit_unknown(())
-                            } else {
-                                A::rolled_back(())
-                            },
-                            settlement: (committed || i == 1).then(|| Arc::new(A::committed(()))),
-                            recovery: None,
-                        }),
-                    )
-                })
-                .collect();
-            let observed = std::cell::Cell::new(0);
-            assert_eq!(
-                settle(claims, slots, |_, _| observed.set(observed.get() + 1)).await,
-                usize::from(healthy)
-            );
-            assert_eq!(observed.get(), 2);
-            assert_eq!(
-                capacity.acquire("test", tenant, &stop).await.unwrap().len(),
-                2
-            );
-        }
     }
 
     #[tokio::test]

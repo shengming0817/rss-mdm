@@ -30,7 +30,16 @@ impl Worker {
     ) -> std::result::Result<Self, Error> {
         let domain = super::admission::messaging_domain();
         let readiness = rss_mdm_command_projection::Health::new(domain.as_str(), true, false);
-        let projection = rss_mdm_command_projection::Projection::new(service.transactions.runtime.clone(), protection, domain, super::projection::GROUP, service.clone(), storage).await.map_err(|_| Error::Unavailable(crate::Failure::PlanningStorage))?;
+        let projection = rss_mdm_command_projection::Projection::new(
+            service.transactions.runtime.clone(),
+            protection,
+            domain,
+            super::projection::GROUP,
+            service.clone(),
+            storage,
+        )
+        .await
+        .map_err(|_| Error::Unavailable(crate::Failure::PlanningStorage))?;
         Ok(Self {
             read_pool,
             storage,

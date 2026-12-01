@@ -31,7 +31,9 @@ fn storage_error(error: Fault) -> PgError {
 
 impl Owner for Service {
     const ROUTES: Routes = Routes::Run(rss_mdm_command_projection::gate::RunRoute {
-        prefix: "enrollment", route: "agent.enrollment", audit_prefix: "enrollment",
+        prefix: "enrollment",
+        route: "agent.enrollment",
+        audit_prefix: "enrollment",
     });
     const SERVICE: &'static str = "enrollment-dispatch";
     fn profile(&self) -> StorageProfile {

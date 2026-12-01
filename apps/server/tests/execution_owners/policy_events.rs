@@ -123,7 +123,7 @@ async fn retry_member(h: &Harness, worker: &PolicyWork, batch: Uuid) -> Result<(
 async fn check_historical_credential(h: &Harness, events: &Events) -> Result<()> {
     use rss_mdm_policy_service::{Error, Failure, transaction};
     let state = rss_mdm_task_state::RunState::new(now() + 300, now())?;
-    let id = super::super::retirement::credential_run(h, &state).await?;
+    let id = super::super::retirement::credential_run(h, &state, true).await?;
     let reference = w::PolicyEventOperation::Run { id };
     let read = |runtime| {
         transaction::inspect(
@@ -379,6 +379,45 @@ async fn original_parent_receipt_and_member_progress() -> Result<()> {
             .await?
             .0,
         404
+    );
+    let native_id: Uuid = serde_json::from_value(row["id"].clone())?;
+    assert_eq!(
+        h.a.collection_work
+            .project_batch(h.c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    command::check_projection_receipt(
+        &h.c,
+        &format!("collection.{native_id}"),
+        "mdm.collection.dispatch",
+        true,
+    )
+    .await?;
+    let binding = h.c.execution();
+    script::transaction::run(
+        &h.audit,
+        &h.a.resources.storage.runtime,
+        binding,
+        &request(&h.c),
+        (&h.a.collections, binding),
+        |(service, binding), tx| {
+            Box::pin(async move {
+                rss_mdm_inventory_service::collection::execution::recovery::recover_one(
+                    *binding, service, tx, native_id,
+                )
+                .await?;
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    let prepared:bool=sqlx::query_scalar("SELECT gateway_accepted AND native_delivery='prepared' AND collection_run IS NOT NULL FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(h.c.tenant.to_string()).bind(native_id).fetch_one(&h.c.operator).await?;
+    assert!(
+        prepared,
+        "native Collection did not prepare the accepted run"
     );
     contended_software_member(&h, &events, &worker).await?;
     let mut invalid = command::seed_transaction(&h.c).await?;

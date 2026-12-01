@@ -31,8 +31,21 @@ impl Worker {
         budget: Arc<rss_mdm_work_page::capacity::Capacity>,
     ) -> std::result::Result<Self, Error> {
         let domain = super::messaging_domain(service.profile());
-        let readiness = rss_mdm_command_projection::Health::new(domain.as_str(), service.accepts_new_work(), false);
-        let projection = rss_mdm_command_projection::Projection::new(service.transactions.runtime.clone(), protection, domain, super::projection::group(service.profile()), service.clone(), storage).await.map_err(|_| Error::Unavailable)?;
+        let readiness = rss_mdm_command_projection::Health::new(
+            domain.as_str(),
+            service.accepts_new_work(),
+            false,
+        );
+        let projection = rss_mdm_command_projection::Projection::new(
+            service.transactions.runtime.clone(),
+            protection,
+            domain,
+            super::projection::group(service.profile()),
+            service.clone(),
+            storage,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
         Ok(Self {
             read_pool,
             storage,
@@ -517,7 +530,9 @@ impl Worker {
         rss_mdm_command_projection::BatchProgress,
         rss_mdm_command_projection::BatchFailure,
     > {
-        if !self.service.accepts_new_work() { return Ok(rss_mdm_command_projection::BatchProgress::default()); }
+        if !self.service.accepts_new_work() {
+            return Ok(rss_mdm_command_projection::BatchProgress::default());
+        }
         self.projection.batch(&self.readiness, binding, slots).await
     }
     pub async fn verify_relay(&self) {

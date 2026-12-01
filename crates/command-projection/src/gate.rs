@@ -38,9 +38,7 @@ impl Routes {
         }
         match (self, kind) {
             (Self::Native | Self::NativeAndAction, "dispatch") => Some(Dispatch::Native(uuid)),
-            (Self::NativeAndAction, "action") => {
-                Some(Dispatch::Action(uuid))
-            }
+            (Self::NativeAndAction, "action") => Some(Dispatch::Action(uuid)),
             (Self::Run(run), prefix) if prefix == run.prefix => Some(Dispatch::Action(uuid)),
             _ => None,
         }

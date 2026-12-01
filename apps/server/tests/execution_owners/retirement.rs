@@ -222,7 +222,7 @@ async fn cleanup_waits_for_script_and_agent_collection() -> Result<()> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    let credential = credential_run(&h, &running).await?;
+    let credential = credential_run(&h, &running, true).await?;
     Box::pin(super::super::directory_queries_t2::history::seal(
         &h.c,
         h.p.device(),
@@ -557,6 +557,7 @@ pub(super) async fn native(
 pub(super) async fn credential_run(
     h: &Harness,
     state: &rss_mdm_task_state::RunState,
+    accepted: bool,
 ) -> Result<Uuid> {
     use rss_mdm_recovery_credentials::tasks::{
         credential_tasks::FrozenCredential,
@@ -600,8 +601,8 @@ pub(super) async fn credential_run(
     .await?;
     let id = Uuid::new_v4();
     let mut tx = command::seed_transaction(&h.c).await?;
-    sqlx::query("INSERT INTO mdm_recovery_tasks.runs(expected_epoch,tenant_id,id,policy_version,origin,source_objects,device,occurrence,created_at,available_at,deadline,state,dispatch_fingerprint,gateway_accepted) VALUES(current_setting('rss.execution_epoch')::bigint,$1::uuid,$2,$3,'\"policy\"',$4,$5,$6,$7,$7,$8,$9,$10,true)")
-        .bind(h.c.tenant.to_string()).bind(id).bind(version).bind(json!([h.object])).bind(h.p.device().into_uuid()).bind(id.to_string()).bind(now()).bind(now()+300).bind(serde_json::to_value(state)?).bind(vec![0u8;32]).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_recovery_tasks.runs(expected_epoch,tenant_id,id,policy_version,origin,source_objects,device,occurrence,created_at,available_at,deadline,state,dispatch_fingerprint,gateway_accepted) VALUES(current_setting('rss.execution_epoch')::bigint,$1::uuid,$2,$3,'\"policy\"',$4,$5,$6,$7,$7,$8,$9,$10,$11)")
+        .bind(h.c.tenant.to_string()).bind(id).bind(version).bind(json!([h.object])).bind(h.p.device().into_uuid()).bind(id.to_string()).bind(now()).bind(now()+300).bind(serde_json::to_value(state)?).bind(vec![0u8;32]).bind(accepted).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(id)
 }

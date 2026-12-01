@@ -260,47 +260,15 @@ impl Harness {
         id: Uuid,
         device: rss_mdm_agent_wire::DeviceId,
     ) -> Result<w::PolicyEventDecision> {
-        let transactions = script::Transactions::bind(
-            self.a.resources.storage.runtime.clone(),
-            self.c.execution(),
-            self.audit.clone(),
-            Arc::new(script::Materials {
-                agent_store: Arc::new(super::agent_facts::AgentFacts),
-                source: Arc::new(rss_mdm_scope_service::channels::ChannelTargets::new(
-                    rss_mdm_install_support::StorageProfile::Mdm,
-                    Some(Arc::new(rss_mdm_device_service::planning::PlanningObjects)),
-                )),
-                capacity: Arc::new(super::capacity::Capacity),
-                instance: self.c.inputs.installation.instance_id.clone(),
-            }),
-        )
-        .await?;
-        let target = script::Target { device };
-        Ok(script::transaction::run(
-            &self.audit,
+        admit_script(
+            &self.c,
             &self.a.resources.storage.runtime,
-            self.c.execution(),
-            &request(&self.c),
-            (transactions, target, self.c.execution()),
-            move |ctx, tx| {
-                Box::pin(async move {
-                    ctx.0
-                        .accept_event_in(
-                            ctx.2,
-                            tx,
-                            version,
-                            &ctx.1,
-                            (
-                                id,
-                                rss_mdm_audit_integration::activity::ActivityOrigin::Policy,
-                            ),
-                            now() + 300,
-                        )
-                        .await
-                })
-            },
+            &self.audit,
+            version,
+            id,
+            device,
         )
-        .await?)
+        .await
     }
     async fn state(&self, id: Uuid) -> Result<Value> {
         Ok(sqlx::query_scalar(
@@ -320,3 +288,117 @@ mod scheduled;
 mod command_recovery;
 
 mod read_cost;
+
+async fn admit_script(
+    c: &Context,
+    runtime: &Arc<rss_transactional_messaging_postgres::PgRuntime>,
+    audit: &Arc<AuditStore>,
+    version: Uuid,
+    id: Uuid,
+    device: rss_mdm_agent_wire::DeviceId,
+) -> Result<w::PolicyEventDecision> {
+    let transactions = script::Transactions::bind(
+        runtime.clone(),
+        c.execution(),
+        audit.clone(),
+        Arc::new(script::Materials {
+            agent_store: Arc::new(super::agent_facts::AgentFacts),
+            source: Arc::new(rss_mdm_scope_service::channels::ChannelTargets::new(
+                rss_mdm_install_support::StorageProfile::Mdm,
+                Some(Arc::new(rss_mdm_device_service::planning::PlanningObjects)),
+            )),
+            capacity: Arc::new(super::capacity::Capacity),
+            instance: c.inputs.installation.instance_id.clone(),
+        }),
+    )
+    .await?;
+    let target = script::Target { device };
+    Ok(script::transaction::run(
+        audit,
+        runtime,
+        c.execution(),
+        &request(c),
+        (transactions, target, c.execution()),
+        move |ctx, tx| {
+            Box::pin(async move {
+                ctx.0
+                    .accept_event_in(
+                        ctx.2,
+                        tx,
+                        version,
+                        &ctx.1,
+                        (
+                            id,
+                            rss_mdm_audit_integration::activity::ActivityOrigin::Policy,
+                        ),
+                        now() + 300,
+                    )
+                    .await
+            })
+        },
+    )
+    .await?)
+}
+
+/// The installer owns the pool credentials. The running host discovers and consumes this source.
+pub(crate) async fn installed_script_projection(
+    c: &Context,
+    config: &crate::config::Config,
+) -> Result<()> {
+    let (device, grant) = material::seed_registration(c).await?;
+    let caps = vec![
+        w::Capability::InventoryCollectionV1,
+        w::Capability::TaskExecuteV1,
+    ];
+    let _principal = material::authenticated_agent(c, grant, &device, caps.clone()).await?;
+    let input = w::TaskClaimRequest::new(
+        Uuid::new_v4(),
+        vec![w::ExecutorProfile::PowerShell7],
+        context(),
+    )?;
+    let mut tx = command::seed_transaction(c).await?;
+    sqlx::query("INSERT INTO mdm_agent.bindings(tenant_id,device,wire_version,capabilities,platform,architecture,execution_context,announcement) VALUES($1::uuid,$2,1,$3,'windows','x86_64',$4,$5)")
+        .bind(c.tenant.to_string()).bind(device.into_uuid()).bind(serde_json::to_string(&caps)?).bind(serde_json::to_value(context())?).bind(serde_json::to_value(input)?).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let object = serde_json::from_value(
+        json!({"object":{"kind":"endpoint","id":device},"associationVersion":null,"verified":true,"members":[{"device":device,"channel":"agent"}]}),
+    )?;
+    let scope = planning::published(c, &object).await?.scope;
+    let (_, version) = Harness::script_policy(c, scope, "installed-script", "system").await?;
+    let runtime = crate::identity::open_runtime(
+        &config.command_database,
+        &config.storage_binding.target,
+        &config.storage_binding.lineage,
+        2,
+    )
+    .await?;
+    let audit = Arc::new(
+        c.audit
+            .on_runtime(
+                runtime.clone(),
+                c.execution(),
+                &rss_mdm_audit_integration::budget::AuditBudget::new(
+                    std::time::Duration::from_secs(5),
+                )
+                .control(),
+            )
+            .await?,
+    );
+    let id = Uuid::new_v4();
+    let outcome = admit_script(c, &runtime, &audit, version, id, device).await?;
+    assert!(
+        matches!(outcome, w::PolicyEventDecision::Accepted { .. }),
+        "{outcome:?}"
+    );
+    command::wait_for_run_projection(
+        c,
+        "mdm_script.runs",
+        id,
+        "script",
+        "mdm.script.dispatch",
+        true,
+    )
+    .await?;
+    runtime.close().await;
+    Ok(())
+}

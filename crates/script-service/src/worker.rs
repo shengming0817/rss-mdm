@@ -29,7 +29,16 @@ impl Worker {
     ) -> std::result::Result<Self, Error> {
         let domain = crate::admission::messaging_domain();
         let readiness = rss_mdm_command_projection::Health::new(domain.as_str(), true, false);
-        let projection = rss_mdm_command_projection::Projection::new(service.transactions.runtime.clone(), protection, domain, super::projection::GROUP, service.clone(), storage).await.map_err(|_| Error::Unavailable)?;
+        let projection = rss_mdm_command_projection::Projection::new(
+            service.transactions.runtime.clone(),
+            protection,
+            domain,
+            super::projection::GROUP,
+            service.clone(),
+            storage,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
         Ok(Self {
             read_pool,
             storage,

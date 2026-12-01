@@ -21,20 +21,18 @@ async fn start_rechecks_current_profile_without_creating_another_attempt() -> Re
         h.admit(version, id).await?,
         w::PolicyEventDecision::Accepted { .. }
     ));
-    let claims =
+    let progress =
         h.a.script_work
-            .claim_relay(h.c.execution(), std::num::NonZeroUsize::MIN)
-            .await
-            .into_result()?;
-    assert_eq!(claims.len(), 1);
-    for (_, publish) in claims {
-        assert!(
-            publish
-                .await
-                .kind(|_| rss_reconcile::ErrorKind::Transient)
-                .is_none()
-        );
-    }
+            .project_batch(h.c.execution(), vec![()])
+            .await?;
+    assert_eq!(progress.completed, 1);
+    crate::command_runtime_t2_support::check_projection_receipt(
+        &h.c,
+        &format!("script.{id}"),
+        "mdm.script.dispatch",
+        true,
+    )
+    .await?;
     let claim = w::TaskClaimRequest::new(
         Uuid::new_v4(),
         vec![w::ExecutorProfile::PowerShell7],

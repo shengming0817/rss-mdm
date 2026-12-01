@@ -371,6 +371,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         business.defaults(&first.tenant_id.to_string()).await?;
         deployment_logins::exercise(&mut business, first.tenant_id, &operator, None).await?;
         deployment_logins::verify_command(&serde_json::from_slice(&runtime_before)?, first.tenant_id).await?;
+        deployment_logins::installed_agent(&serde_json::from_slice(&runtime_before)?, &db, first.tenant_id).await?;
         let (status, before) = business.call(Method::GET, "/readyz", None, None).await?;
         ensure!(matches!(status, 200 | 503) && before["observation"].is_object(), "original process observation unavailable: {status}: {before}");
         let operation = Uuid::new_v4();

@@ -292,6 +292,10 @@ pub(crate) async fn check_invariant_projection(
 
 pub(crate) async fn await_projection(c: &Context, id: uuid::Uuid, group: &str) -> Result<()> {
     let source = format!("dispatch.{id}");
+    await_source(c, &source, group).await
+}
+
+async fn await_source(c: &Context, source: &str, group: &str) -> Result<()> {
     let wait = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let settled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_transactional_messaging.inbox WHERE tenant_id=$1::uuid AND message_id=$2 AND consumer_group=$3 AND disposition IS NOT NULL)")
@@ -317,8 +321,16 @@ pub(crate) async fn check_owner_projection(
     accepted: bool,
     audit_before: i64,
 ) -> Result<()> {
-    let run = table == "mdm_registration_tasks.runs";
-    let source = format!("{}.{id}", if run { "enrollment" } else { "dispatch" });
+    let prefix = match table {
+        "mdm_registration_tasks.runs" => "enrollment",
+        "mdm_script.runs" => "script",
+        "mdm_inventory.collection_tasks" => "collection",
+        "rss_da.access_runs" => "access",
+        "mdm_recovery_tasks.runs" | "rss_da.credential_runs" => "credential",
+        _ => "dispatch",
+    };
+    let run = prefix != "dispatch";
+    let source = format!("{prefix}.{id}");
     let (gate, paired): (bool,bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT r.gateway_accepted, r.dispatch_fingerprint=i.fingerprint AND i.fingerprint=o.fingerprint
          AND o.projected_group=i.consumer_group AND o.claim_epoch=r.expected_epoch AND i.claim_epoch=r.expected_epoch
@@ -342,7 +354,15 @@ pub(crate) async fn check_owner_projection(
         .bind(c.tenant.to_string()).bind(id.to_string()).fetch_optional(&c.operator).await?;
     assert_eq!(dispatch, (!run).then_some(accepted));
     assert_eq!(
-        c.audit_count("mdm.business", &id.to_string()).await?,
+        c.audit_count(
+            if table.starts_with("rss_da.") {
+                "da.business"
+            } else {
+                "mdm.business"
+            },
+            &id.to_string()
+        )
+        .await?,
         audit_before + i64::from(accepted)
     );
     Ok(())
@@ -378,6 +398,107 @@ pub(crate) async fn expire_projection_leases(c: &Context, id: &str, group: &str)
         source.rows_affected() == 1 && inbox.rows_affected() == 1,
         "missing original claims for {id}"
     );
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Observe completion through persistent records, including the owner's original receipt.
+pub(crate) async fn wait_for_run_projection(
+    c: &Context,
+    table: &'static str,
+    id: uuid::Uuid,
+    prefix: &str,
+    group: &str,
+    accepted: bool,
+) -> Result<()> {
+    let source = format!("{prefix}.{id}");
+    await_source(c, &source, group).await?;
+    let (gate,paired,disposition):(bool,bool,String)=sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT r.gateway_accepted,r.dispatch_fingerprint=i.fingerprint AND i.fingerprint=o.fingerprint AND i.claim_epoch=r.expected_epoch AND o.claim_epoch=r.expected_epoch,i.disposition
+         FROM {table} r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id=$3
+         JOIN rss_transactional_messaging.inbox i ON (i.tenant_id,i.message_id,i.consumer_group)=(o.tenant_id,o.message_id,o.projected_group)
+         WHERE r.tenant_id=$1::uuid AND r.id=$2 AND i.consumer_group=$4")))
+        .bind(c.tenant.to_string()).bind(id).bind(source).bind(group).fetch_one(&c.operator).await?;
+    anyhow::ensure!(
+        paired
+            && gate == accepted
+            && disposition
+                == if accepted {
+                    "succeeded"
+                } else {
+                    "rejected_permanent"
+                },
+        "{group}/{id}: {gate}, {paired}, {disposition}"
+    );
+    Ok(())
+}
+
+/// Attach the producer's V1 message to a prepared run before starting its registered consumer.
+pub(crate) async fn queue_run_source(
+    c: &Context,
+    table: &'static str,
+    id: uuid::Uuid,
+) -> Result<()> {
+    use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
+    use rss_transactional_messaging::message::*;
+    use sha2::{Digest, Sha256};
+    let (domain, prefix, contract) = match table {
+        "mdm_recovery_tasks.runs" => (
+            "mdm.recovery.credentials.v1",
+            "credential",
+            "mdm.credential-dispatch",
+        ),
+        "rss_da.credential_runs" => (
+            "da.recovery.credentials.v1",
+            "credential",
+            "mdm.credential-dispatch",
+        ),
+        "rss_da.access_runs" => (
+            "mdm.registration.access.v1",
+            "access",
+            "mdm.access-dispatch",
+        ),
+        _ => anyhow::bail!("unexpected run table {table}"),
+    };
+    let mut tx = seed_transaction(c).await?;
+    let (version, device): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT policy_version,device FROM {table} WHERE tenant_id=$1::uuid AND id=$2"
+    )))
+    .bind(c.tenant.to_string())
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let envelope = MessageEnvelope::new(
+        MessageId::parse(&format!("{prefix}.{id}"))?,
+        MessageMetadata::new(
+            AuthoredMessageMetadata::new(
+                c.tenant,
+                Timepoint::try_from(time::OffsetDateTime::now_utc().unix_timestamp())?,
+                MessagingDomain::parse(domain)?,
+                MessageRoute::parse("agent.task")?,
+                ContractIdentity::new(
+                    ContractId::parse(contract)?,
+                    ContractVersion::from_static_major(1),
+                    SchemaDigest::parse(&format!(
+                        "sha256:{:x}",
+                        Sha256::digest(format!("{contract}/v1:policyVersion,taskId,device"))
+                    ))?,
+                ),
+            ),
+            MessageMetadataExtensions::default(),
+        ),
+        serde_json::to_vec(
+            &json!({"version":1,"policyVersion":version,"taskId":id,"device":device}),
+        )?,
+    );
+    let result: String =
+        sqlx::query_scalar("SELECT rss_transactional_messaging.append_outbox($1,$2)")
+            .bind(envelope.canonical_bytes())
+            .bind(json!({"trace":null,"tenant_authority":null}))
+            .fetch_one(&mut *tx)
+            .await?;
+    anyhow::ensure!(result == "inserted", "source {prefix}.{id}: {result}");
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET dispatch_fingerprint=$3 WHERE tenant_id=$1::uuid AND id=$2 AND NOT gateway_accepted"))).bind(c.tenant.to_string()).bind(id).bind(MessageFingerprint::of(&envelope).as_bytes().as_slice()).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }

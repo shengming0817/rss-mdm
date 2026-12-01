@@ -97,6 +97,7 @@ impl Fixture {
                 storage.runtime.clone(),
                 c.execution(),
                 storage.audit.clone(),
+                protection.clone(),
                 None,
                 storage.reconcile.clone(),
                 storage.worker_budget.clone(),
@@ -106,6 +107,7 @@ impl Fixture {
             let (scripts, _) = assembly::script::assemble(
                 config,
                 storage,
+                protection.clone(),
                 source.clone(),
                 resources.sessions.clone(),
             )

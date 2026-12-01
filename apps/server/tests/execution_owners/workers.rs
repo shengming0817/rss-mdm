@@ -393,10 +393,12 @@ async fn actual_owner_scan_is_required_to_clear_readiness_failure() -> Result<()
     let worker = script::worker::Worker::new(
         h.c.database.archive_pool(),
         h.c.execution().storage(),
+        h.a.resources.protection.clone(),
         h.a.scripts.clone(),
         store,
         rss_mdm_work_page::capacity::Capacity::new(std::num::NonZeroUsize::new(1).unwrap()),
-    )?;
+    )
+    .await?;
     let held = pool.acquire().await?;
     let scope = script::wake::scope(h.c.tenant);
     assert!(
@@ -541,13 +543,17 @@ async fn recoverable_batch_scan_failure_does_not_stop_other_tenants() -> Result<
     let force = CancellationToken::new();
     let control = rss_reconcile::Control::new(&timer, Duration::from_secs(6), &force);
     let store = rss_mdm_work_page::scheduler::Scheduler::new(pool.clone(), &control).await?;
-    let worker = Arc::new(script::worker::Worker::new(
-        h.c.database.archive_pool(),
-        h.c.execution().storage(),
-        h.a.scripts.clone(),
-        store,
-        rss_mdm_work_page::capacity::Capacity::new(std::num::NonZeroUsize::new(1).unwrap()),
-    )?);
+    let worker = Arc::new(
+        script::worker::Worker::new(
+            h.c.database.archive_pool(),
+            h.c.execution().storage(),
+            h.a.resources.protection.clone(),
+            h.a.scripts.clone(),
+            store,
+            rss_mdm_work_page::capacity::Capacity::new(std::num::NonZeroUsize::new(1).unwrap()),
+        )
+        .await?,
+    );
     let held = pool.acquire().await?;
     let mut stack = rss_runtime::ShutdownStack::try_new(
         rss_runtime::TotalDrainBudget::new(Duration::from_secs(25))?,
@@ -625,11 +631,11 @@ pub(crate) enum RelayOwner {
 
 pub(crate) async fn with_registered(
     c: &Context,
-    owner: RelayOwner,
+    owner: impl Into<Option<RelayOwner>>,
     exercise: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
     let a = Fixture::open(c).await?;
-    let stack = start_relay(c, &a, Arc::default(), 4, Some(owner)).await?;
+    let stack = start_relay(c, &a, Arc::default(), 4, owner.into()).await?;
     let result = exercise.await;
     assert!(stack.shutdown().join().await?.is_clean());
     Fixture::close(a).await?;
@@ -681,6 +687,28 @@ async fn registered_policy(
     ))
 }
 
+async fn agent_credentials(
+    c: &Context,
+    a: &Fixture,
+) -> Result<crate::assembly::credential_execution::Assembly> {
+    let r = &a.resources;
+    crate::assembly::credential_execution::assemble(
+        r.storage.discovery_pool.clone(),
+        &r.config,
+        &r.background,
+        r.storage.runtime.clone(),
+        c.execution(),
+        r.storage.audit.clone(),
+        r.protection.clone(),
+        crate::assembly::credential_owners_t2::protection(c, "old")?,
+        r.source.clone(),
+        r.storage.reconcile.clone(),
+        r.storage.worker_budget.clone(),
+    )
+    .await
+    .map_err(Into::into)
+}
+
 async fn start_relay(
     c: &Context,
     a: &Fixture,
@@ -718,7 +746,7 @@ async fn start_relay(
             installation,
             a.registration.worker.clone(),
             a.access_execution.worker.clone(),
-            Vec::new(),
+            agent_credentials(c, a).await?.worker,
             credentials,
             width,
             c.execution().storage(),
@@ -794,37 +822,6 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         .fetch_one(&mut *lock)
         .await?;
     let hint = Arc::new(tokio::sync::Notify::new());
-    // The second host observed an uncertain outcome for b. Its own readback
-    // must distinguish b's publication from the other pending or leased heads.
-    let binding = h.c.execution();
-    let receipt: (String, Vec<u8>) = sqlx::query_as(
-        "SELECT domain,fingerprint FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND message_id=$2",
-    ).bind(Uuid::from_bytes(h.c.tenant.octets())).bind(format!("script.{b}")).fetch_one(&h.c.operator).await?;
-    let message = rss_transactional_messaging::outbox::OutboxMessage {
-        binding,
-        partition: Some(relay_outcomes::healthy_partition(&h)?),
-        domain: rss_transactional_messaging::message::MessagingDomain::parse(&receipt.0)?,
-        id: rss_transactional_messaging::message::MessageId::parse(&format!("script.{b}"))?,
-        fingerprint: rss_transactional_messaging::message::MessageFingerprint::from_bytes(
-            receipt
-                .1
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid outbox fingerprint"))?,
-        ),
-    };
-    let observer = &late.a.script_work;
-    let unknown = rss_mdm_recovery_observation::RelayAttempt {
-        business: rss_transactional_messaging::transaction::LocalTxAttempt::commit_unknown(
-            script::Error::Unavailable,
-        ),
-        settlement: None,
-        recovery: None,
-    };
-    observer.observe_relay(&message, observer.relay_mark(), &unknown);
-    assert!(matches!(
-        observer.health().relay,
-        Some(rss_mdm_recovery_observation::Phase::Failed(_))
-    ));
     let stack = registered_relay(&h, hint.clone(), 4).await?;
     let status = |message: String| {
         sqlx::query_scalar::<_, String>(
@@ -901,53 +898,13 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     .fetch_one(&h.c.operator)
     .await?;
     assert!(accepted);
-    let mut receipt_tx = command::seed_transaction(&h.c).await?;
-    sqlx::query(
-        "UPDATE mdm_script.runs SET gateway_accepted=false WHERE tenant_id=$1::uuid AND id=$2",
+    command::check_projection_receipt(
+        &h.c,
+        &format!("collection.{collection}"),
+        "mdm.collection.dispatch",
+        true,
     )
-    .bind(h.c.tenant.to_string())
-    .bind(b)
-    .execute(&mut *receipt_tx)
     .await?;
-    receipt_tx.commit().await?;
-    let observer_hint = Arc::new(tokio::sync::Notify::new());
-    let readbacks = observer.relay_readbacks();
-    let observer_stack = registered_relay(&late, observer_hint.clone(), 1).await?;
-    // Wait for a completed readback invoked by the actual registered owner loop.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while observer.relay_readbacks() == readbacks {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    assert!(
-        matches!(
-            observer.health().relay,
-            Some(rss_mdm_recovery_observation::Phase::Failed(_))
-        ),
-        "publication alone must not stand in for the business receipt"
-    );
-    let mut receipt_tx = command::seed_transaction(&h.c).await?;
-    sqlx::query(
-        "UPDATE mdm_script.runs SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2",
-    )
-    .bind(h.c.tenant.to_string())
-    .bind(b)
-    .execute(&mut *receipt_tx)
-    .await?;
-    receipt_tx.commit().await?;
-    observer_hint.notify_one();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while observer.health().relay != Some(rss_mdm_recovery_observation::Phase::Healthy) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    assert!(observer_stack.shutdown().join().await?.is_clean());
-    assert_eq!(
-        observer.health().relay,
-        Some(rss_mdm_recovery_observation::Phase::Healthy)
-    );
     late.close().await?;
     h.close().await
 }
@@ -1072,21 +1029,7 @@ async fn locked_policy_admits_peer(owner: TaskOwner) -> Result<()> {
             notify.clone(),
         ),
         TaskOwner::Credentials(profile) => {
-            let r = &a.a.resources;
-            let assembly = crate::assembly::credential_execution::assemble(
-                r.storage.discovery_pool.clone(),
-                &r.config,
-                &r.background,
-                r.storage.runtime.clone(),
-                a.c.execution(),
-                r.storage.audit.clone(),
-                r.protection.clone(),
-                crate::assembly::credential_owners_t2::protection(&a.c, "old")?,
-                r.source.clone(),
-                r.storage.reconcile.clone(),
-                r.storage.worker_budget.clone(),
-            )
-            .await?;
+            let assembly = agent_credentials(&a.c, &a.a).await?;
             assembly
                 .worker
                 .into_iter()
@@ -1246,10 +1189,12 @@ async fn registered_owners_share_capacity_and_drain() -> Result<()> {
     let peer_worker = collection::worker::Worker::new(
         discovery.clone(),
         storage.storage,
+        a.a.resources.protection.clone(),
         a.a.collections.clone(),
         storage.reconcile.clone(),
         storage.worker_budget.clone(),
-    )?;
+    )
+    .await?;
     armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let collection = start_owner(Arc::new(peer_worker).registration(
         config.tasks,
@@ -1318,10 +1263,12 @@ async fn registered_owners_share_capacity_and_drain() -> Result<()> {
     let serial = script::worker::Worker::new(
         storage.discovery_pool.clone(),
         storage.storage,
+        a.a.resources.protection.clone(),
         a.a.scripts.clone(),
         storage.reconcile.clone(),
         rss_mdm_work_page::capacity::Capacity::new(std::num::NonZeroUsize::MIN),
-    )?;
+    )
+    .await?;
     let task =
         start_owner(Arc::new(serial).registration(policy()?, config.tasks_drain, Arc::default()))?;
     tokio::time::timeout(Duration::from_secs(4), async {
