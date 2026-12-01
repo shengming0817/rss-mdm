@@ -50,7 +50,7 @@ impl Compliance {
                                 sqlx::query_scalar(include_str!("capture-dirty.sql"))
                                     .bind(tenant)
                                     .bind(at.to_json())
-                                    .bind(id.to_string())
+                                    .bind(id)
                                     .fetch_one(c)
                                     .await
                             })

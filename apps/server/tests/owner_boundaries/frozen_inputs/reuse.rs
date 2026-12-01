@@ -64,7 +64,7 @@ impl Lookup<'_> {
             .await?;
         let args = args![
             tenant,
-            self.group,
+            self.group.to_string(),
             self.build.rule_version.as_deref(),
             version,
             self.base,

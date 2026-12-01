@@ -213,7 +213,7 @@ impl Window<'_> {
                 &mut tx,
                 "group_covers",
                 owner_sql!("group-service/src/covered-group.sql"),
-                args![&tenant, &from, &to, group],
+                args![&tenant, &from, &to, group.to_string()],
             )
             .await?;
         assert_eq!(rows[0].try_get::<bool, _>(0)?, fixed_dirty);
