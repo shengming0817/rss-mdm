@@ -128,6 +128,7 @@ impl Harness {
             w::Capability::InventoryNativeV1,
         ];
         caps.extend_from_slice(extra);
+        caps.sort_unstable();
         let p = material::authenticated_agent(c, grant, &device, caps.clone()).await?;
         material::seed_ack(c, trust, &device).await?;
         let mut tx = command::seed_transaction(c).await?;

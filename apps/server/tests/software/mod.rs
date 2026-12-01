@@ -48,7 +48,8 @@ pub(in crate::assembly) async fn seed_retirement_installation(
         rss_mdm_resource::SoftwareExport::Disabled,
         "Acme.RetirementFixture",
         |spec| {
-            spec["behavior"]["uninstall"] = spec["behavior"]["install"].clone();
+            spec["behavior"]["uninstall"] =
+                json!({"installer":"package", "invocation":spec["behavior"]["install"]});
         },
     )
     .await?;

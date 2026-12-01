@@ -272,8 +272,6 @@ async fn independent_dispatches(c: &Context, fixture: &Fixture) -> Result<()> {
 async fn busy_then_isolated_by_another_host(c: &Context) -> Result<()> {
     use rss_mdm_authorization_service::Permission;
     use rss_mdm_device_service::control::device_control::Action;
-    use rss_mdm_recovery_observation::Phase;
-
     let first = Fixture::open(c).await?;
     let second = Fixture::open(c).await?;
     let device = windows_control_device(c).await?;
@@ -295,26 +293,39 @@ async fn busy_then_isolated_by_another_host(c: &Context) -> Result<()> {
             &c.request(&proof)?,
         )
         .await?;
+    confirmed_busy_yields(c, &first, &device, id).await?;
+    verify_inconsistent_gate(c, &first, id, &source).await?;
+    verify_source_takeover(c, &first, &second, id, &source, group).await?;
+    first.close().await?;
+    second.close().await
+}
+
+async fn confirmed_busy_yields(
+    c: &Context,
+    fixture: &Fixture,
+    device: &DeviceId,
+    id: Uuid,
+) -> Result<()> {
+    use rss_mdm_recovery_observation::Phase;
     let mut occupied = command::seed_transaction(c).await?;
     rss_mdm_registration_service::lifecycle::lock_device_in(
         rss_mdm_install_support::StorageProfile::Mdm,
         &mut occupied,
         &c.tenant.to_string(),
-        &device,
+        device,
     )
     .await?;
-    let deferred = first.service.project_batch(c.execution(), vec![()]).await?;
+    let deferred = fixture
+        .service
+        .project_batch(c.execution(), vec![()])
+        .await?;
     assert_eq!(
-        (deferred.completed, first.service.health().relay),
+        (deferred.completed, fixture.service.health().relay),
         (0, Some(Phase::Healthy))
     );
     assert_eq!(native_state(c, id).await?, ("queued".into(), false));
     occupied.rollback().await?;
-
-    verify_inconsistent_gate(c, &first, id, &source).await?;
-    verify_source_takeover(c, &first, &second, id, &source, group).await?;
-    first.close().await?;
-    second.close().await
+    Ok(())
 }
 
 async fn retry_ready(c: &Context, source: &str) -> Result<()> {
