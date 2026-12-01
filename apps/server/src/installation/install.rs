@@ -792,7 +792,10 @@ async fn initialize_platform(
         &coordinates(input, saved),
     )
     .await
-    .map_err(|_| Error::Storage)?;
+    .map_err(|error| {
+        tracing::error!(%error, "MDM database installation failed");
+        Error::Storage
+    })?;
     crate::migration::device_access::install(
         &input.database("da_owner")?.options().map_err(invalid)?,
         &coordinates(input, saved),

@@ -178,9 +178,15 @@ async fn expire_candidate(db: &sqlx::PgPool, tenant: Uuid, digest: &[u8; 32]) ->
     ensure!(rows == 1, "uploaded manifest must be eligible for cleanup");
     sqlx::query("UPDATE mdm_content.uploads SET expires=0 WHERE tenant_id=$1 AND document->'value'->'upload'->'binding'->'sha256'=$2")
         .bind(tenant).bind(json!(digest)).execute(&mut *tx).await?;
-    let pinned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_content.pins WHERE tenant_id=$1 AND sha256=$2 AND expires>extract(epoch FROM clock_timestamp()))")
-        .bind(tenant).bind(digest.as_slice()).fetch_one(&mut *tx).await?;
-    ensure!(!pinned, "an active pin would mask the reference check");
     tx.commit().await?;
+    // Dropping a publication pin schedules its removal on the Content pool.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pinned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_content.pins WHERE tenant_id=$1 AND sha256=$2 AND expires>extract(epoch FROM clock_timestamp()))")
+                .bind(tenant).bind(digest.as_slice()).fetch_one(db).await?;
+            if !pinned { return Ok::<_, sqlx::Error>(()); }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.context("an active pin would mask the reference check")??;
     Ok(())
 }

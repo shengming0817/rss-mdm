@@ -97,22 +97,34 @@ impl rss_mdm_install_support::Host for MdmInstallation<'_> {
     fn verify<'a>(&'a self, c: &'a mut PgConnection) -> rss_mdm_install_support::Pending<'a, ()> {
         Box::pin(async move {
             verify_installation(c, self.installation, self.instance).await?;
-            let error =
-                || MigrationError::at("software/content", "installed storage contract differs");
-            let tenant_tables: bool =
+            let issue: Option<String> =
                 sqlx::query_scalar(include_str!("migration/software-content.sql"))
-                    .fetch_one(&mut *c)
+                    .fetch_optional(&mut *c)
                     .await
-                    .map_err(|_| error())?;
-            if !tenant_tables
-                || !rss_mdm_content_service::migration::verify_contract(c)
-                    .await
-                    .map_err(|_| error())?
-                || !rss_mdm_content_service::connections::verify_reservation(c)
-                    .await
-                    .map_err(|_| error())?
+                    .map_err(|_| {
+                        MigrationError::at("software/content", "cannot inspect installed tables")
+                    })?;
+            if let Some(issue) = issue {
+                tracing::error!(%issue, "software/content installation rejected");
+                return Err(MigrationError::at(
+                    "software/content",
+                    "installed storage contract differs",
+                ));
+            }
+            if !rss_mdm_content_service::migration::verify_contract(c)
+                .await
+                .map_err(|_| MigrationError::at("content", "cannot inspect generation functions"))?
             {
-                return Err(error());
+                return Err(MigrationError::at("content", "generation functions differ"));
+            }
+            if !rss_mdm_content_service::connections::verify_reservation(c)
+                .await
+                .map_err(|_| MigrationError::at("content", "cannot inspect reservation function"))?
+            {
+                return Err(MigrationError::at(
+                    "content",
+                    "reservation function differs",
+                ));
             }
             Ok(())
         })
