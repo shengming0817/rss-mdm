@@ -649,7 +649,7 @@ include da-browser-upstream.conf;
 
 网关必须直接观察客户端 TCP 地址，且 `$remote_addr` 必须来自该连接。网关逐请求覆盖来源，处于同一 NAT 出口的客户端共享租户内来源额度。在网关模式下，Cookie 登录与近期认证要求网关客户端证书和单值 IP；程序化客户端直连 DA，按真实 TCP 对端执行原有来源与凭据规则。直连也须使用 `browser.origin` 的 Host（含非默认端口）。例如使用分流 DNS 让程序化客户端以公开域名直达 DA，并让 DA 证书覆盖该名称；网关仍可使用证书覆盖的内部 DNS 名校验上游。沿用 DA 的 Cookie Origin、CSRF 及设备注册证书配置。
 
-独立冷备入口为 `backup-installation --config`，包含操作 ID、独立归档目录、安装目录、runtime 文件、管理员数据库连接和完整在线/离线 CA 材料。先停止应用、CA 和所有写入进程，并在恢复完成前隔离目标库的业务流量。原账户和投影核验期间，只有配置的业务登录临时获准连接；服务按恢复标记拒绝启动。若恢复进程被强制终止，保持隔离并以同一操作重入，入口会先重新收紧 CONNECT。备份保留原数据库、Identity、签名回执、Audit/可选 Ledger、保护钥、配置和 CA 身份；失败后保持数据库 CONNECT fencing，使用同一操作查询/重入。`restore-installation` 必须提供独立保存的 manifest SHA-256、原数据库坐标、操作 ID，以及每个原租户管理员的 `tenant/principal/login/password_file`；仅接受空目标或同一恢复操作的中断状态。恢复核验原 owner、原 Audit 链和原账户，不能用于迁移历史结构或覆盖已推进的数据。
+独立冷备入口为 `backup-installation --config`，包含操作 ID、独立归档目录、安装目录、runtime 文件、管理员数据库连接和完整在线/离线 CA 材料。先停止应用、CA 和所有写入进程，并在恢复完成前隔离目标库的业务流量。原账户和投影核验期间，只有配置的业务登录临时获准连接；服务按恢复标记拒绝启动。若恢复进程被强制终止，保持隔离并以同一操作重入，入口会先重新收紧 CONNECT。备份保留原数据库、Identity、签名回执、Audit/可选 Ledger、保护钥、配置和 CA 身份；失败后保持数据库 CONNECT fencing，使用同一操作查询/重入。`restore-installation` 必须提供独立保存的 manifest SHA-256、原数据库坐标、操作 ID，以及每个原租户管理员的 `tenant/principal/login/password_file`；仅接受空目标或同一恢复操作的中断状态。同一集群重建空库可复用原角色，现有冷恢复验收覆盖此路径。替换 PostgreSQL 集群时，先在原坐标准备空目标库，使用原安装的 `database.json`、运行配置和原密码文件执行 `prepare-database`，以恢复原 owner、权限组、LOGIN 和成员关系。按原部署另行准备独立维护登录与归档所需的集群级角色，并核对确为原安装的凭据，再运行恢复。单库归档不含集群角色和密码。恢复核验原 owner、原 Audit 链和原账户。
 
 独立 DA 撤销登记时关闭旧流的上报入口。重新注册通过新 grant 建立独立设备 UUID、登记代际和报告流。已接受的状态和应用报告仍按序交付，最后一次确认后由后台持久退休对应流；设备可以一直离线。仅轮换同一登记的证书时沿用原流。每条流在关闭时固定当时的 `reports.historySeconds`（默认 30 天），从关闭和最后交付确认的较晚时间计算。Observation 另行检查重试和安全窗口。
 

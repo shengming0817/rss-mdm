@@ -180,6 +180,27 @@ pub async fn verify(
         denied.is_err(),
         "Inventory admission accepted a worker unable to acknowledge reports"
     );
+    for (grant, revoke, expected) in [
+        (
+            "GRANT INSERT ON rss_da.report_history TO da_report_projection",
+            "REVOKE INSERT ON rss_da.report_history FROM da_report_projection",
+            "DA Inventory role or row-policy contract",
+        ),
+        (
+            "GRANT UPDATE(facts) ON rss_da.inventory_assets TO da_identity_runtime",
+            "REVOKE UPDATE(facts) ON rss_da.inventory_assets FROM da_identity_runtime",
+            "Identity runtime permissions",
+        ),
+    ] {
+        sqlx::query(grant).execute(&c.operator).await?;
+        let denied =
+            rss_da_app::maintenance::diagnose(rss_da_app::config::load(runtime_file)?).await;
+        sqlx::query(revoke).execute(&c.operator).await?;
+        anyhow::ensure!(
+            matches!(denied,Err(rss_da_app::Error::AdmissionAt(reason)) if reason==expected),
+            "expected {expected}, got {denied:?}"
+        );
+    }
     drop((browser, protocol));
     let oidc = super::device_oidc::Keycloak::start(&c.inputs.directory, &origin).await?;
     super::gateway::verify(

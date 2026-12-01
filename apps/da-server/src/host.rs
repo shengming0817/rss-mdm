@@ -710,8 +710,16 @@ pub(crate) async fn identity_admission(config: &Config) -> Result<()> {
     let mut identity = sqlx::PgConnection::connect_with(&config.identity_database.options()?)
         .await
         .map_err(|_| Error::AdmissionAt("Identity login"))?;
-    let admitted: bool = sqlx::query_scalar("SELECT has_schema_privilege(current_user,'rss_da','USAGE') AND has_table_privilege(current_user,'rss_da.inventory_assets','SELECT') AND has_table_privilege(current_user,'identity_authority.sessions','INSERT')")
-            .fetch_one(&mut identity).await.map_err(|_| Error::AdmissionAt("Identity runtime permissions"))?;
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT has_schema_privilege(current_user,'rss_da','USAGE')
+            AND has_table_privilege(current_user,'identity_authority.sessions','INSERT')
+            AND has_table_privilege(current_user,assets,'SELECT')
+            AND (current_user::text=$1 OR (
+                NOT has_any_column_privilege(current_user,assets,'INSERT,UPDATE,REFERENCES')
+                AND NOT has_table_privilege(current_user,assets,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')))
+         FROM (SELECT 'rss_da.inventory_assets'::regclass AS assets) a")
+        .bind(&config.inventory_database.user)
+        .fetch_one(&mut identity).await.map_err(|_| Error::AdmissionAt("Identity runtime permissions"))?;
     if !admitted {
         return Err(Error::AdmissionAt("Identity runtime permissions"));
     }
@@ -744,6 +752,7 @@ pub(crate) async fn inventory_admission(
                 config.installation.instance,
                 binding,
                 config.projection_page_bytes,
+                &config.database.user,
                 cutoff,
                 Arc::new(Timer),
             )

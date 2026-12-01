@@ -123,6 +123,7 @@ impl Admission {
         installation: Uuid,
         binding: ExecutionBinding,
         page_bytes: u32,
+        access_login: &str,
         deadline: Deadline,
         timer: Arc<dyn rss_request_context::Clock>,
     ) -> Result<Self, Error> {
@@ -140,6 +141,7 @@ impl Admission {
             .await
             .map_err(crate::database::db)?;
         let allowed: bool = sqlx::query_scalar(include_str!("inventory/admission.sql"))
+            .bind(access_login)
             .fetch_one(&mut *probe)
             .await
             .map_err(crate::database::db)?;

@@ -537,6 +537,7 @@ pub(super) async fn fenced_backpressure(
         device.service_id,
         c.execution(),
         MIN_PAGE_BYTES,
+        &c.inputs.database("da_access").user,
         cutoff,
         Arc::new(context::Timer),
     )

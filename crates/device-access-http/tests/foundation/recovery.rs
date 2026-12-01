@@ -292,6 +292,23 @@ pub async fn verify(
         .execute(&mut operator)
         .await?;
     operator.close().await?;
+    let held = Journal::open(&material.directory)?;
+    anyhow::ensure!(matches!(
+        Box::pin(backup::restore(serde_json::from_value(restore.clone())?)).await,
+        Err(rss_da_app::Error::Storage)
+    ));
+    let mut operator = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    let closed: bool = sqlx::query_scalar("SELECT NOT complete AND NOT EXISTS(
+        SELECT FROM unnest($1::text[]) login WHERE has_database_privilege(login,current_database(),'CONNECT'))
+        FROM public.da_restore_operation")
+        .bind([&runtime.database.user,&runtime.identity_database.user,&runtime.inventory_database.user].map(String::as_str).as_slice())
+        .fetch_one(&mut operator).await?;
+    assert!(
+        closed,
+        "a busy installation journal must keep the restore incomplete and fenced"
+    );
+    operator.close().await?;
+    drop(held);
     Box::pin(backup::restore(serde_json::from_value(restore.clone())?))
         .await
         .context("resume verified restore")?;

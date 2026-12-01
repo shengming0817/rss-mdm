@@ -129,6 +129,7 @@ async fn exercise(c: &Context, name: &str) -> Result<()> {
             install,
             c.execution(),
             MIN_PAGE_BYTES,
+            &c.inputs.database("da_access").user,
             deadline(),
             Arc::new(context::Timer),
         )
@@ -165,6 +166,7 @@ async fn exercise(c: &Context, name: &str) -> Result<()> {
             install,
             c.execution(),
             MIN_PAGE_BYTES,
+            &c.inputs.database("da_access").user,
             short,
             Arc::new(context::Timer),
         ),

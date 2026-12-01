@@ -12,6 +12,10 @@ SELECT current_user=session_user
                   WHERE NOT has_column_privilege(current_user,assets.oid,c.col,'UPDATE'))
   AND has_table_privilege(current_user,history.oid,'SELECT')
   AND has_column_privilege(current_user,history.oid,'delivery_pending','UPDATE')
+  AND (current_user::text=$1 OR (NOT has_any_column_privilege(current_user,history.oid,'INSERT')
+                                 AND NOT has_table_privilege(current_user,history.oid,'DELETE')))
+  AND NOT has_any_column_privilege(current_user,assets.oid,'REFERENCES')
+  AND NOT has_any_column_privilege(current_user,history.oid,'REFERENCES')
   -- No runtime capability may discard all tenants' data or rewrite a committed asset's identity.
   AND NOT has_table_privilege(current_user,assets.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
   AND NOT has_table_privilege(current_user,history.oid,'TRUNCATE,TRIGGER,MAINTAIN')
@@ -19,7 +23,7 @@ SELECT current_user=session_user
       ((a.attrelid=assets.oid AND a.attname NOT IN ('sequence','position','received_at','facts'))
        OR (a.attrelid=history.oid AND a.attname<>'delivery_pending'))
       AND has_column_privilege(current_user,a.attrelid,a.attnum,'UPDATE'))
-  AND (SELECT relrowsecurity AND relforcerowsecurity AND relowner<>current_user::regrole FROM pg_class WHERE oid=assets.oid)
+  AND (SELECT relrowsecurity AND relforcerowsecurity AND relowner<>(SELECT oid FROM pg_roles WHERE rolname=current_user) FROM pg_class WHERE oid=assets.oid)
   AND (SELECT count(*)=1 AND bool_and(polcmd='*' AND polpermissive AND polroles=ARRAY[0::oid] AND
     replace(lower(regexp_replace(pg_get_expr(polqual,polrelid),'[[:space:]()]','','g')),'::text','')='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'
     AND pg_get_expr(polqual,polrelid)=pg_get_expr(polwithcheck,polrelid)) FROM pg_policy WHERE polrelid=assets.oid)

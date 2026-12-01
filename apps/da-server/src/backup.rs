@@ -498,6 +498,8 @@ authorities(&frozen,&config)?;
         if !connected {return Err(Error::Admission)}
     }
     sqlx::query("UPDATE public.da_restore_operation SET complete=true WHERE singleton").execute(&mut *finish).await.map_err(|_|Error::Storage)?;
+  let root=Journal::open(&frozen.request.installation_directory).map_err(storage)?;
+  root.save("backup-operation.json",&Option::<Uuid>::None).map_err(storage)?;
     finish.commit().await.map_err(|_|Error::Storage)?;
     Ok::<(),Error>(())
   }.await;
@@ -505,8 +507,6 @@ authorities(&frozen,&config)?;
       fence::connection_fence(&mut c,&journal,true).await.map_err(storage)?;
       return Err(error)
   }
-  let root=Journal::open(&frozen.request.installation_directory).map_err(storage)?;
-  root.save("backup-operation.json",&Option::<Uuid>::None).map_err(storage)?;
   Ok(())
  }.await;
 

@@ -171,7 +171,7 @@ def prepared(root, modules, binary, command, resources, junit):
                         for role in roles:
                             login = role
                             if role in ('da_access', 'da_identity_runtime', 'da_report_projection'):
-                                login = 'business_shared' if profile == 'da_shared' else 'business_' + role
+                                login = 'BusinessShared' if profile == 'da_shared' else 'Business_' + role
                             path = directory / (login + '-password')
                             private(path, login + '-fixture')
                             values[profile][role] = dict(admin, user=login, password_file=str(path))
