@@ -57,7 +57,10 @@ CREATE TABLE rss_da.brokers (
  phase text NOT NULL CHECK(phase IN('preparing','retryable','awaiting_proof','completing','unknown','ready','consumed','cancelled','expired','failed')),
  PRIMARY KEY(tenant_id,id)
 );
-CREATE INDEX enterprise_brokers_active ON rss_da.brokers(tenant_id,expires_at,phase);
+CREATE INDEX enterprise_brokers_active ON rss_da.brokers(tenant_id,expires_at)
+ WHERE phase IN ('preparing','awaiting_proof','completing','ready','unknown');
+CREATE INDEX enterprise_brokers_waiting ON rss_da.brokers(tenant_id,expires_at) WHERE phase='retryable';
+CREATE INDEX enterprise_brokers_sealed ON rss_da.brokers(tenant_id,expires_at,id) WHERE sealed IS NOT NULL;
 ALTER TABLE rss_da.brokers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rss_da.brokers FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON rss_da.brokers USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);

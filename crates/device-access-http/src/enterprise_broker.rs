@@ -176,7 +176,7 @@ async fn begin(
     Json(input): Json<wire::Begin>,
 ) -> Result<BrowserResponse<wire::Challenge>, crate::identity::ChallengeError> {
     use rss_identity_postgres::AuthorityError;
-    use rss_mdm_device_access_postgres::enterprise::broker::Preparation;
+    use rss_mdm_device_access_postgres::enterprise::broker::{Preparation, RetryAdmission};
     let browser = browser(&s, &h, false, true)?;
     let client = client(&s, execution, &input.relying_party)?;
     let preparation = s
@@ -214,10 +214,14 @@ async fn begin(
                         retry_after_seconds,
                     },
                 ) => {
-                    s.registration
+                    let admission = s
+                        .registration
                         .broker_rate_limited(input.operation_id, &browser, retry_after_seconds, &a)
                         .await?;
-                    return Err(error.into());
+                    return Err(match admission {
+                        RetryAdmission::Queued => error.into(),
+                        RetryAdmission::QueueFull => Error::BrokerWaitQueueFull.into(),
+                    });
                 }
                 Err(error) => return Err(error.into()),
             };

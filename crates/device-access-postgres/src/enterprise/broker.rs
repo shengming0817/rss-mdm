@@ -8,15 +8,22 @@ use rss_mdm_agent_wire::{
 };
 use rss_mdm_native_protection::ProtectionContext;
 use std::{future::Future, num::NonZeroU32, pin::Pin};
+use zeroize::Zeroizing;
 
 const PREPARATION_SECONDS: i64 = 120;
+const ACTIVE_LIMIT: i64 = 1024;
+const WAITING_LIMIT: i64 = 1024;
 
 pub enum Preparation {
     Start,
     Replay(wire::Challenge),
     Limited(NonZeroU32),
 }
-use zeroize::Zeroizing;
+/// Durable disposition of a definite Identity rate limit.
+pub enum RetryAdmission {
+    Queued,
+    QueueFull,
+}
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 /// Configured backend client. No browser input chooses its issuer, credentials or scopes.
@@ -153,6 +160,23 @@ async fn save(c: &mut PgConnection, value: &Context, sealed: Option<&[u8]>) -> R
         .bind(serde_json::to_value(value.phase).map_err(|_|Error::Corrupt)?.as_str().ok_or(Error::Corrupt)?).execute(c).await.map_err(db)?;
     Ok(())
 }
+// Called under the tenant registration admission lock, for both new and resumed work.
+async fn require_active_slot(c: &mut PgConnection, tenant: Uuid, now: i64) -> Result<(), Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rss_da.brokers WHERE tenant_id=$1 AND expires_at>$2
+         AND phase IN ('preparing','awaiting_proof','completing','ready','unknown')",
+    )
+    .bind(tenant)
+    .bind(now)
+    .fetch_one(c)
+    .await
+    .map_err(db)?;
+    if count >= ACTIVE_LIMIT {
+        return Err(Error::Capacity);
+    }
+    Ok(())
+}
+
 async fn qualify(
     c: &mut PgConnection,
     context: &Context,
@@ -250,6 +274,7 @@ impl Service {
                             let retry_at = old.retry_at.ok_or(Error::Corrupt)?;
                             if now >= retry_at {
                                 qualify(c, &old, *admission).await?;
+                                require_active_slot(c, tenant, now).await?;
                                 old.phase = wire::Phase::Preparing;
                                 old.retry_at = None;
                                 old.expires_at = now + PREPARATION_SECONDS;
@@ -269,8 +294,7 @@ impl Service {
             }
             // Preserve operation receipts; expired backend tokens are the only material discarded here.
             sqlx::query("UPDATE rss_da.brokers SET sealed=NULL WHERE tenant_id=$1 AND id IN(SELECT id FROM rss_da.brokers WHERE tenant_id=$1 AND expires_at<=$2 AND sealed IS NOT NULL LIMIT 128)").bind(tenant).bind(now).execute(&mut *c).await.map_err(db)?;
-            let count:i64=sqlx::query_scalar("SELECT count(*) FROM rss_da.brokers WHERE tenant_id=$1 AND expires_at>$2 AND phase NOT IN('consumed','cancelled','failed','expired')").bind(tenant).bind(now).fetch_one(&mut *c).await.map_err(db)?;
-            if count>=1024{return Err(Error::Capacity);}
+            require_active_slot(c, tenant, now).await?;
             let candidate=crate::device_access::storage::get_in(c,tenant,input.binding_id).await?;
             let binding=crate::device_access::storage::require_active_in(c,tenant,input.binding_id,candidate.generation).await?;
             crate::device_access::lifecycle::require_subject_on(c,tenant,&binding.person).await?;
@@ -293,7 +317,7 @@ impl Service {
         browser: &Secret,
         delay: NonZeroU32,
         audit: &RequestAudit,
-    ) -> Result<(), Error> {
+    ) -> Result<RetryAdmission, Error> {
         audit.operation(
             id,
             "enterprise_broker_rate_limited",
@@ -312,7 +336,8 @@ impl Service {
             |ctx, c| {
                 Box::pin(async move {
                     let (id, browser, delay, audit) = ctx;
-                    let (mut operation, _) = load(c, tenant(audit.binding()?)?, *id, true).await?;
+                    let tenant = tenant(audit.binding()?)?;
+                    let (mut operation, _) = load(c, tenant, *id, true).await?;
                     browser_matches(&operation, browser)?;
                     let now = rss_mdm_webhook_service::events::now_on(c)
                         .await
@@ -320,13 +345,32 @@ impl Service {
                     if terminal_phase(&operation, now) != wire::Phase::Preparing {
                         return Err(Error::Conflict);
                     }
-                    let retry_at = now + i64::from(delay.get());
-                    operation.phase = wire::Phase::Retryable;
-                    operation.retry_at = Some(retry_at);
-                    operation.expires_at = retry_at + PREPARATION_SECONDS;
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM rss_da.brokers
+                         WHERE tenant_id=$1 AND expires_at>$2 AND phase='retryable'",
+                    )
+                    .bind(tenant)
+                    .bind(now)
+                    .fetch_one(&mut *c)
+                    .await
+                    .map_err(db)?;
+                    let disposition = if waiting >= WAITING_LIMIT {
+                        audit.set_action(
+                            "enterprise_broker_wait_queue_full",
+                            rss_mdm_audit_integration::AuditIntent::Management,
+                        );
+                        operation.phase = wire::Phase::Failed;
+                        RetryAdmission::QueueFull
+                    } else {
+                        let retry_at = now + i64::from(delay.get());
+                        operation.phase = wire::Phase::Retryable;
+                        operation.retry_at = Some(retry_at);
+                        operation.expires_at = retry_at + PREPARATION_SECONDS;
+                        RetryAdmission::Queued
+                    };
                     save(c, &operation, None).await?;
                     Ok(AuditedChange {
-                        value: (),
+                        value: disposition,
                         replay: false,
                     })
                 })

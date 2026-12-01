@@ -21,6 +21,7 @@ pub enum Error {
     CursorInvalidated,
     ReadConflict,
     RegistrationLimit,
+    BrokerWaitQueueFull,
     EnrollmentPaused,
     Classified(Failure),
 }
@@ -57,6 +58,7 @@ impl IntoResponse for Error {
             Self::CursorInvalidated => (409, "query_cursor_invalidated"),
             Self::ReadConflict => (409, "query_read_conflict"),
             Self::RegistrationLimit => (409, "registration_limit"),
+            Self::BrokerWaitQueueFull => (503, "broker_wait_queue_full"),
             Self::EnrollmentPaused => (409, "enrollment_paused"),
         };
         let mut response = (
