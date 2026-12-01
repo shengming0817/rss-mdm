@@ -91,14 +91,23 @@ impl DispatchV1 {
     }
 }
 
+/// Product fields frozen by the Agent task producer and checked against the locked run.
+pub fn run_payload(policy: Uuid, task: Uuid, device: rss_mdm_agent_wire::DeviceId) -> serde_json::Value {
+    serde_json::json!({"version": 1, "policyVersion": policy, "taskId": task, "device": device})
+}
+
+pub fn matches_run(message: &Envelope, policy: Uuid, task: Uuid, device: rss_mdm_agent_wire::DeviceId) -> bool {
+    serde_json::from_slice::<serde_json::Value>(message.payload()).ok() == Some(run_payload(policy, task, device))
+}
+
 pub enum Decision {
-    Accept(Box<Activity>),
+    Accept(Option<Box<Activity>>),
     Reject(RejectKind),
 }
 
 impl Decision {
     pub fn accept(activity: Activity) -> Self {
-        Self::Accept(Box::new(activity))
+        Self::Accept(Some(Box::new(activity)))
     }
 }
 
@@ -228,11 +237,7 @@ impl<T: Owner> Effect<T> {
             Dispatch::Native(_) => "command",
             Dispatch::Action(_) => {
                 audit.target(&id.to_string());
-                if matches!(T::ROUTES, Routes::Enrollment) {
-                    "enrollment"
-                } else {
-                    "action"
-                }
+                match T::ROUTES { Routes::Run(route) => route.audit_prefix, _ => "action" }
             }
         };
         // RSS owns this transaction. The batch reports its canonical settlement after the ACK.
@@ -252,9 +257,11 @@ impl<T: Owner> Effect<T> {
         };
         gate.accept(tx, id).await?;
         let key = format!("{prefix}:{id}:dispatch");
-        let fact = Fact::business(&audit, operation, &key, 200, "success", None)
-            .and_then(|f| f.with_activity(&activity))
+        let mut fact = Fact::business(&audit, operation, &key, 200, "success", None)
             .map_err(|_| PgError::EffectInvariant)?;
+        if let Some(activity) = activity {
+            fact = fact.with_activity(&activity).map_err(|_| PgError::EffectInvariant)?;
+        }
         self.owner.audit().append_in(tx, &fact).await?;
         Ok(TerminalDisposition::Succeeded)
     }
