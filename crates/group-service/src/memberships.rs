@@ -195,9 +195,13 @@ impl Groups {
                     true,
                 )
             };
-            let id = item["id"].as_str().ok_or(Error::Conflict)?;
-            let dirty:bool=sqlx::query_scalar("WITH asset_cut_2 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)) SELECT EXISTS(SELECT FROM mdm.asset_changes e WHERE e.tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,e.source_epoch,e.writer_xid) FROM asset_cut_2),false) AND (e.kind IN('device','source','credential') OR EXISTS(SELECT FROM mdm_assets.group_fields f WHERE f.tenant_id=e.tenant_id AND f.group_id=$3::uuid AND f.field=ANY(e.fields))))")
-                .bind(p.binding().tenant().to_string()).bind(cut.to_json()).bind(id).fetch_one(&mut *c).await?;
+            let id = stored(Uuid::parse_str(item["id"].as_str().ok_or(Error::Conflict)?))?;
+            let dirty: bool = sqlx::query_scalar(include_str!("group-dirty.sql"))
+                .bind(p.binding().tenant().to_string())
+                .bind(cut.to_json())
+                .bind(id)
+                .fetch_one(&mut *c)
+                .await?;
             let input_current = complete && !dirty;
             item["associationCurrent"] = if associated {
                 serde_json::json!(resolved.current)

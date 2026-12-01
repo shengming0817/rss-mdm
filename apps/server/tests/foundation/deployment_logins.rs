@@ -118,6 +118,7 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         personnel(&mut business, &mut reader, &installed.first, &operator).await?;
         let config = serde_json::from_value(runtime)?;
         verify_command(&config, tenant).await?;
+        installed_agent(&config, &admin, tenant).await?;
         if !partial {
             assert_wake_read_boundary(&operator, tenant).await?;
             sqlx::query("GRANT mdm_access TO deployment_writer")
@@ -655,4 +656,45 @@ async fn personnel(
             == 401
     );
     Ok(())
+}
+
+async fn installed_agent(
+    config: &crate::config::Config,
+    primary: &crate::config::Database,
+    tenant: Uuid,
+) -> Result<()> {
+    let tenant = rss_request_context::TenantId::parse(&tenant.to_string())?;
+    let inputs = Inputs::load()?;
+    let c = Box::pin(super::telemetry::device_context(
+        config,
+        primary,
+        &inputs.directory,
+        tenant,
+    ))
+    .await?;
+    let result =
+        Box::pin(crate::assembly::execution_owners_t2::installed_script_projection(&c, config))
+            .await;
+    c.close().await;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "T2: a fresh installation with split deployment credentials projects the original Agent run"]
+async fn split_command_login_projects_agent_run() -> Result<()> {
+    let mut admin = Inputs::load()?.database("installation_command_split", "postgres");
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let installed = Box::pin(fresh(&root, &admin, SPLIT)).await?;
+    admin.name = "mdm_installation_proof".into();
+    let runtime = maintenance::desired(&root, installed.first.host_id)?;
+    let running = Box::pin(maintenance::Running::open(&runtime)).await?;
+    let result = Box::pin(installed_agent(
+        &serde_json::from_value(runtime)?,
+        &admin,
+        installed.first.tenant_id,
+    ))
+    .await;
+    running.close().await?;
+    result
 }

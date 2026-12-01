@@ -76,14 +76,12 @@ pub enum RelayEvidence<R = ()> {
         attempt: Arc<LocalTxFailure<OutboxFailure>>,
         recovery: R,
     },
-    Delivery(RelayAttempt<rss_reconcile::ErrorKind, R>),
     Projection(ProjectionAttempt<R>),
 }
 impl<R> RelayEvidence<R> {
     pub fn recovery(&self) -> Option<&R> {
         match self {
             Self::Runtime(failure) => failure.recovery(),
-            Self::Delivery(attempt) => attempt.recovery.as_deref(),
             Self::Projection(attempt) => Some(&attempt.recovery),
             Self::Claim(_) => None,
             Self::Source { recovery, .. } => Some(recovery),
@@ -153,56 +151,6 @@ impl<'a, R> RelayCheck<'a, R> {
     }
 }
 
-/// The original business attempt and its independent source settlement.
-/// Keeping both facts prevents cleanup failures from replacing business certainty.
-#[must_use = "inspect both the business attempt and its independent source settlement"]
-pub struct RelayAttempt<E, R = ()> {
-    pub business: rss_transactional_messaging::transaction::LocalTxAttempt<(), E>,
-    pub settlement: Option<
-        std::sync::Arc<
-            rss_transactional_messaging::transaction::LocalTxAttempt<
-                (),
-                rss_transactional_messaging::outbox::OutboxFailure,
-            >,
-        >,
-    >,
-    pub recovery: Option<std::sync::Arc<R>>,
-}
-impl<E, R> RelayAttempt<E, R> {
-    pub fn diagnostic(
-        &self,
-        classify: impl FnOnce(&E) -> rss_reconcile::ErrorKind,
-    ) -> RelayAttempt<rss_reconcile::ErrorKind, R> {
-        RelayAttempt {
-            business: self.business.as_ref().map(|()| ()).map_err(classify),
-            settlement: self.settlement.clone(),
-            recovery: self.recovery.clone(),
-        }
-    }
-    pub fn kind(
-        &self,
-        classify: impl FnOnce(&E) -> rss_reconcile::ErrorKind,
-    ) -> Option<rss_reconcile::ErrorKind> {
-        let business = attempt_kind(self.business.as_ref(), classify);
-        let settlement = self
-            .settlement
-            .as_ref()
-            .and_then(|attempt| attempt_kind(attempt.as_ref().as_ref(), |e| outbox_kind(e.kind())));
-        // Every unknown remains visible, including a failed cleanup after a business rejection.
-        [settlement, business]
-            .into_iter()
-            .flatten()
-            .find(|kind| {
-                matches!(
-                    kind,
-                    rss_reconcile::ErrorKind::CommitUnknown
-                        | rss_reconcile::ErrorKind::RollbackFailed
-                )
-            })
-            .or(settlement)
-            .or(business)
-    }
-}
 pub fn outbox_kind(
     kind: rss_transactional_messaging::error::MessagingErrorKind,
 ) -> rss_reconcile::ErrorKind {
@@ -257,23 +205,6 @@ pub(crate) fn log_claim(
         tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="claim", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status, ?cause, "relay claim failed");
     }
 }
-pub(crate) fn log_delivery<R>(
-    owner: &str,
-    message: &OutboxMessage,
-    attempt: &RelayAttempt<rss_reconcile::ErrorKind, R>,
-) {
-    if let Err(failure) = attempt.business.as_ref().into_result() {
-        let cause = failure.error();
-        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="accept", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status=status(attempt.business.as_ref()), ?cause, "relay business attempt failed");
-    }
-    if let Some(source) = &attempt.settlement
-        && let Err(failure) = source.as_ref().as_ref().into_result()
-    {
-        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="settle", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status=status(failure.as_attempt()), cause=?failure.error().kind(), "relay source settlement failed");
-    }
-}
-
-/// Stable correlation values; partition keys and payloads never enter the product sink.
 pub fn fingerprint(message: &OutboxMessage) -> String {
     use std::fmt::Write;
     message

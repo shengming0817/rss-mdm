@@ -126,6 +126,32 @@ pub async fn lock_devices_in(
     Ok(())
 }
 
+/// Share the registration fence with Agent Offer, Start and retirement inside the projection transaction.
+pub async fn try_lock_endpoint(
+    tx: &mut rss_transactional_messaging_postgres::PgTransaction<'_>,
+    device: uuid::Uuid,
+) -> Result<bool, rss_transactional_messaging_postgres::PgError> {
+    let tenant = tx.tenant_id().to_string();
+    tx.with_connection(move |c| Box::pin(async move { try_lock_one(c, &tenant, device).await }))
+        .await
+}
+
+async fn try_lock_one(
+    c: &mut sqlx::PgConnection,
+    tenant: &str,
+    id: uuid::Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT pg_try_advisory_xact_lock(",
+        crate::endpoint_lock_key_sql!("$1::text", "$2::uuid"),
+        ")"
+    ))
+    .bind(tenant)
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await
+}
+
 /// Try an endpoint page without waiting behind device writers while a caller holds directory locks.
 /// Roll back partial multi-endpoint acquisition before returning false. The caller
 /// still owns transaction settlement; successful fences live until that settlement.
@@ -144,16 +170,9 @@ pub async fn try_lock_devices_in(
             .map_err(crate::database::db)?;
     }
     for id in ids {
-        let locked: bool = sqlx::query_scalar(concat!(
-            "SELECT pg_try_advisory_xact_lock(",
-            crate::endpoint_lock_key_sql!("$1::text", "$2::uuid"),
-            ")"
-        ))
-        .bind(tenant)
-        .bind(id)
-        .fetch_one(&mut *c)
-        .await
-        .map_err(crate::database::db)?;
+        let locked = try_lock_one(c, tenant, id)
+            .await
+            .map_err(crate::database::db)?;
         if !locked {
             if batch {
                 sqlx::query("ROLLBACK TO SAVEPOINT mdm_endpoint_fences")

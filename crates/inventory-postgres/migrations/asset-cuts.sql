@@ -19,7 +19,7 @@ REVOKE ALL ON FUNCTION mdm.capture_asset_cut(uuid) FROM PUBLIC;
 -- this one-row result and evaluate visibility from the outer event's epoch and XID.
 CREATE FUNCTION mdm.asset_cut_context(cut jsonb)
 RETURNS TABLE(epoch uuid,visibility pg_snapshot,ancestors uuid[])
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,mdm AS $$
+LANGUAGE plpgsql STABLE SECURITY DEFINER ROWS 1 SET search_path=pg_catalog,mdm AS $$
 BEGIN
  IF cut IS NULL THEN
   RETURN QUERY SELECT NULL::uuid,NULL::pg_snapshot,ARRAY[]::uuid[];
@@ -49,6 +49,20 @@ END $$;
 REVOKE ALL ON FUNCTION mdm.asset_cut_context(jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm.asset_cut_context(jsonb)
  TO mdm_runtime,mdm_access,mdm_identity_runtime,mdm_inventory_runtime,mdm_scope_runtime,mdm_policy_runtime,mdm_resource_runtime,mdm_telemetry_runtime,mdm_command_runtime;
+
+-- A lower cut can miss its in-flight writers, later writers, and epochs outside
+-- its lineage. Return index bounds only; the caller reads events under its RLS
+-- and rechecks visibility using the original context. NULL denotes an empty cut.
+CREATE FUNCTION mdm.asset_change_ranges(cut_epoch uuid, visibility pg_snapshot, ancestors uuid[])
+RETURNS TABLE(event_epoch uuid, lo xid8, hi xid8)
+LANGUAGE sql STABLE SECURITY DEFINER ROWS 3 SET search_path=pg_catalog,mdm AS $$
+ SELECT cut_epoch,pg_snapshot_xmax(visibility),'18446744073709551615'::xid8 WHERE cut_epoch IS NOT NULL
+ UNION ALL SELECT cut_epoch,x,x FROM pg_snapshot_xip(visibility) x
+ UNION ALL SELECT e.id,'0'::xid8,'18446744073709551615'::xid8 FROM mdm.asset_epochs e
+   WHERE e.id IS DISTINCT FROM cut_epoch AND NOT e.id=ANY(ancestors)
+$$;
+REVOKE ALL ON FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mdm.asset_change_ranges(uuid,pg_snapshot,uuid[]) TO mdm_inventory_runtime,mdm_access;
 
 -- One interpretation for decoded contexts and call sites with a JSON cut.
 CREATE FUNCTION mdm.asset_context_contains(epoch uuid, visibility pg_snapshot, ancestors uuid[], event_epoch uuid, event_xid xid8) RETURNS boolean

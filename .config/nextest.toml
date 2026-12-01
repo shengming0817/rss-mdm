@@ -55,3 +55,10 @@ junit.store-success-output = true
 [[profile.t2.overrides]]
 filter = 'test(=assembly::directory_queries_t2::public_business_fields_reach_objects_beyond_the_first_page) | test(scoped_pages_and_statistics_charge_only_eligible_history) | test(authenticated_self_service_filters_typed_fields_and_business_search) | test(assembly::execution_owners_t2::inventory::projection::grouped::)'
 junit.store-success-output = true
+
+# The private database isolates relation I/O counters and the long-history trial.
+[[profile.t2.overrides]]
+filter = 'test(assembly::owner_boundaries_t2::frozen_inputs::)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "360s", terminate-after = 1 }
+junit.store-success-output = true

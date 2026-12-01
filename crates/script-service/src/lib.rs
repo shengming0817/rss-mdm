@@ -42,6 +42,7 @@ pub const RELATIONS_SQL: &str = include_str!("../schema/relations.sql");
 
 pub mod policy_recovery;
 
+mod projection;
 pub mod worker;
 
 pub mod events;

@@ -18,7 +18,6 @@ CREATE TABLE mdm_script.runs (
     state jsonb NOT NULL CHECK(octet_length(state::text)<=4096),
     gateway_accepted boolean NOT NULL DEFAULT false,
     dispatch_fingerprint bytea NOT NULL CHECK(octet_length(dispatch_fingerprint)=32),
-    dispatch_failure jsonb CHECK(dispatch_failure IS NULL OR octet_length(dispatch_failure::text)<=8192),
     result jsonb CHECK(result IS NULL OR octet_length(result::text)<=1114112),
     invocation jsonb CHECK(invocation IS NULL OR (jsonb_typeof(invocation)='object' AND octet_length(invocation::text)<=131072)),
     PRIMARY KEY(tenant_id,id),
