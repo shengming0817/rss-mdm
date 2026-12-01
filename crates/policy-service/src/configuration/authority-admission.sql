@@ -1,7 +1,7 @@
 -- Privileged kernels: exact bodies come from the corresponding owner's installation SQL.
 WITH expected(signature,language,result,definer,returns_set,volatility,names,config,body) AS (VALUES
  ('mdm_planning.configuration_device_key(uuid)','sql','text',false,false,'i',ARRAY['p_device']::text[],ARRAY['search_path=pg_catalog']::text[],$1::text),
- ('mdm_planning.configuration_windows_pending_operations(uuid,uuid)','sql','record',true,true,'v',ARRAY['p_device','p_after','id','device','input_context','request','authority']::text[],ARRAY['search_path=pg_catalog']::text[],$2::text)
+ ('mdm_planning.configuration_windows_command_pending(uuid)','sql','boolean',true,false,'s',ARRAY['p_operation']::text[],ARRAY['search_path=pg_catalog']::text[],$2::text)
 )
 SELECT e.signature FROM expected e
 LEFT JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)

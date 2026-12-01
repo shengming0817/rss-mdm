@@ -1,7 +1,7 @@
 pub async fn verify_authority(c: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     let bodies = [
         "configuration_device_key",
-        "configuration_windows_pending_operations",
+        "configuration_windows_command_pending",
     ]
     .map(|name| {
         super::INSTALL_SQL

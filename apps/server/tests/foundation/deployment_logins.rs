@@ -80,7 +80,7 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         let config = serde_json::from_value(runtime)?;
         verify_command(&config, tenant).await?;
         if !partial {
-            assert_deployment_function_grants(&operator).await?;
+            assert_wake_read_boundary(&operator, tenant).await?;
             sqlx::query("GRANT mdm_access TO deployment_writer")
                 .execute(&operator)
                 .await?;
@@ -229,29 +229,31 @@ pub(super) async fn verify_command(config: &crate::config::Config, tenant: Uuid)
     assert_browser_grant(db, tenant, false).await
 }
 
-async fn assert_deployment_function_grants(operator: &sqlx::PgPool) -> Result<()> {
-    for statement in [
-        "GRANT EXECUTE ON FUNCTION mdm_planning.configuration_windows_pending_operations(uuid,uuid) TO mdm_resource_runtime",
-        "GRANT EXECUTE ON FUNCTION mdm_recovery_tasks.native_status(uuid) TO PUBLIC",
-        "GRANT EXECUTE ON FUNCTION mdm_registration_tasks.save_retired_run(uuid,uuid,jsonb,jsonb) TO mdm_access WITH GRANT OPTION",
-        "REVOKE EXECUTE ON FUNCTION mdm_planning.configuration_device_key(uuid) FROM mdm_policy_runtime",
-    ] {
-        let mut tx = operator.begin().await?;
-        sqlx::query(statement).execute(&mut *tx).await?;
-        let rejected = crate::migration::verify_projection_grants(&mut tx)
+async fn assert_wake_read_boundary(pool: &sqlx::PgPool, tenant: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(
+        "GRANT EXECUTE ON FUNCTION mdm_planning.configuration_windows_command_pending(uuid)
+         TO mdm_resource_runtime;
+         SET LOCAL ROLE mdm_resource_runtime",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+        .bind(tenant.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let pending: bool =
+        sqlx::query_scalar("SELECT mdm_planning.configuration_windows_command_pending($1)")
+            .bind(Uuid::new_v4())
+            .fetch_one(&mut *tx)
+            .await?;
+    ensure!(!pending);
+    let denied =
+        sqlx::query("SELECT request, authority FROM mdm_planning.configuration_operations")
+            .execute(&mut *tx)
             .await
             .unwrap_err();
-        ensure!(
-            matches!(rejected, sqlx::Error::Protocol(_)),
-            "unexpected deployment error {rejected}"
-        );
-        tx.rollback().await?;
-    }
-    let mut tx = operator.begin().await?;
-    sqlx::raw_sql("GRANT mdm_policy_runtime TO deployment_writer;
-        GRANT EXECUTE ON FUNCTION mdm_planning.configuration_windows_pending_operations(uuid,uuid) TO deployment_writer")
-        .execute(&mut *tx).await?;
-    crate::migration::verify_projection_grants(&mut tx).await?;
+    ensure!(denied.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"));
     tx.rollback().await?;
     Ok(())
 }

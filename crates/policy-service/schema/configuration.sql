@@ -120,21 +120,17 @@ CREATE POLICY tenant ON mdm_planning.configuration_recovery USING(tenant_id=null
 CREATE INDEX configuration_operations_device_directory ON mdm_planning.configuration_operations(tenant_id,device,id);
 COMMIT;
 
-CREATE FUNCTION mdm_planning.configuration_windows_pending_operations(p_device uuid, p_after uuid)
- RETURNS TABLE(id uuid, device uuid, input_context jsonb, request bytea, authority text)
- LANGUAGE sql SECURITY DEFINER SET search_path TO 'pg_catalog'
+CREATE FUNCTION mdm_planning.configuration_windows_command_pending(p_operation uuid) RETURNS boolean
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog'
  AS $$
- SELECT o.id,o.device,o.input_context,o.request,o.authority::text FROM mdm_planning.configuration_operations o
- JOIN rss_device_command.commands d ON d.tenant_id=o.tenant_id AND d.command_id=o.id::text
- JOIN mdm_access.devices r ON(r.tenant_id,r.id)=(o.tenant_id,o.device)
- WHERE o.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid
-  AND o.device=p_device AND o.id>p_after
-  AND r.state='active' AND o.gateway_accepted AND o.dispatch_failure IS NULL
-  AND o.input_context->>'platform'='windows' AND d.status IN ('published','received')
-  AND (o.input_context->>'deadline')::bigint>extract(epoch FROM clock_timestamp())
- ORDER BY o.id LIMIT 64;
+ SELECT EXISTS (
+  SELECT FROM mdm_planning.configuration_operations o
+  JOIN rss_device_command.commands d ON d.tenant_id=o.tenant_id AND d.command_id=o.id::text
+  WHERE o.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid AND o.id=p_operation
+   AND o.input_context->>'platform'='windows' AND d.status IN ('published','received')
+ );
 $$;
-REVOKE ALL ON FUNCTION mdm_planning.configuration_windows_pending_operations(uuid,uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION mdm_planning.configuration_windows_command_pending(uuid) FROM PUBLIC;
 
 -- Discovery starts with work, never with every installed push channel. Authority
 -- is still rechecked by the configuration owner in the eventual claimant's transaction.

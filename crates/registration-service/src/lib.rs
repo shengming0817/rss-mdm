@@ -68,12 +68,6 @@ pub const fn directory_sql(profile: rss_mdm_install_support::StorageProfile) -> 
 }
 
 mod storage_authority;
-/// First-install function grants for the complete Registration owner.
-pub fn installation_function_grants(
-    profile: rss_mdm_install_support::StorageProfile,
-) -> &'static [(&'static str, &'static [&'static str])] {
-    storage_profile::sql(profile).function_grants
-}
 pub use storage_authority::{verify_authority, verify_common_authority};
 
 pub mod command_authority;
