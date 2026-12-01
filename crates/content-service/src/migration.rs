@@ -729,7 +729,7 @@ async fn recover_orphan_deletions(
     Ok(())
 }
 
-/// Validate the bounded definer bodies and their exact executable role sets at admission.
+/// Verify installed definer bodies and their required grants during deployment.
 pub async fn verify_contract(c: &mut PgConnection) -> Result<bool, Error> {
     for (signature, tag, roles) in [
         (
@@ -775,8 +775,26 @@ pub async fn verify_contract(c: &mut PgConnection) -> Result<bool, Error> {
             .split(tag)
             .nth(1)
             .ok_or(Error::Invariant)?;
-        let valid:bool=sqlx::query_scalar("SELECT count(*)=1 AND coalesce(bool_and(p.prosrc=$2 AND p.proowner='mdm_owner'::regrole AND p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp'] AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 OR a.is_grantable OR (pg_get_userbyid(a.grantee)<>'mdm_owner' AND NOT pg_get_userbyid(a.grantee)=ANY($3::text[])))),false) FROM pg_proc p WHERE p.oid=to_regprocedure($1)")
-            .bind(signature).bind(body).bind(roles).fetch_one(&mut *c).await.map_err(|_|storage())?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM pg_proc p WHERE p.oid=to_regprocedure($1)
+                AND p.prosrc=$2 AND p.proowner='mdm_owner'::regrole AND p.prosecdef
+                AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+                AND NOT EXISTS (
+                    SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                    WHERE a.grantee=0 OR a.is_grantable
+                       OR (a.grantee<>p.proowner AND NOT pg_get_userbyid(a.grantee)=ANY($3::text[])))
+                AND NOT EXISTS (
+                    SELECT FROM unnest($3::text[]) required(name)
+                    LEFT JOIN pg_roles r ON r.rolname=required.name
+                    WHERE has_function_privilege(r.oid,p.oid,'EXECUTE') IS NOT TRUE))",
+        )
+        .bind(signature)
+        .bind(body)
+        .bind(roles)
+        .fetch_one(&mut *c)
+        .await
+        .map_err(|_| storage())?;
         if !valid {
             return Ok(false);
         }

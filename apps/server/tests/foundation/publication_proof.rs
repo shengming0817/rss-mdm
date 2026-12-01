@@ -24,6 +24,20 @@ pub(super) async fn missing_upload_grant(
     diagnostics: &Path,
 ) -> Result<()> {
     use crate::installation::install::install;
+    // The installer inspects these definer contracts on its own connection.
+    // Roll back the isolated fixture change before exercising the re-entry path.
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "REVOKE EXECUTE ON FUNCTION mdm_content.lock_generation(uuid) FROM mdm_content_runtime",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let functions_valid = rss_mdm_content_service::migration::verify_contract(&mut tx).await?;
+    tx.rollback().await?;
+    ensure!(
+        !functions_valid,
+        "deployment accepted missing generation-lock execution"
+    );
     let input = serde_json::from_value(source.clone())?;
     sqlx::query("REVOKE INSERT ON mdm_content.uploads FROM mdm_content_runtime")
         .execute(db)
