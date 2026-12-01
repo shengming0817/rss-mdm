@@ -24,7 +24,9 @@ WITH expected(name,reads) AS (VALUES
 )
 SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
-  OR NOT row_security_active(c.oid)
+  OR NOT row_security_active(c.oid) OR pg_has_role(current_user,c.relowner,'USAGE')
+  OR has_table_privilege(current_user,c.oid,'TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(current_user,c.oid,'REFERENCES')
+  OR has_table_privilege('mdm_access',c.oid,'INSERT,UPDATE,DELETE') OR has_any_column_privilege('mdm_access',c.oid,'INSERT,UPDATE')
   OR NOT has_schema_privilege(current_user,c.relnamespace,'USAGE')
   OR CASE WHEN c.reads IS NULL THEN NOT has_table_privilege(current_user,c.oid,'SELECT') ELSE
    has_table_privilege(current_user,c.oid,'SELECT')
@@ -32,9 +34,9 @@ SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
    OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
     AND has_column_privilege(current_user,c.oid,a.attnum,'SELECT') IS DISTINCT FROM (a.attname::text=ANY(c.reads))) END)
  AND NOT EXISTS(SELECT 1 FROM relations c JOIN pg_attribute col ON col.attrelid=c.oid,LATERAL aclexplode(col.attacl) a
-  WHERE a.grantee=0 OR a.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND a.is_grantable)
+  WHERE a.grantee=0 OR a.is_grantable AND pg_has_role(current_user,a.grantee,'USAGE'))
  AND NOT EXISTS(SELECT 1 FROM relations c,LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
-  WHERE a.grantee=0 OR a.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND a.is_grantable)
+  WHERE a.grantee=0 OR a.is_grantable AND pg_has_role(current_user,a.grantee,'USAGE'))
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE
  EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname<>'tenant'
   AND p.polpermissive AND p.polcmd IN ('*','r')

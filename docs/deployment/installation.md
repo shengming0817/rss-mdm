@@ -49,7 +49,7 @@ for name in database-password platform-password administrator-password; do opens
 
 首次安装时，`database.identity`、`database.access`、`database.inventory`、`database.command`、`database.scope_group` 和 `database.asset_input` 分别配置 Identity 运行、Access、Inventory/Group 写入、命令、Scope 接收 Group 事件以及资产输入接收连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。这些连接使用同一产品数据库。共用登录的服务持有其承担的所有权限组，各服务分别持有自己的连接池。
 
-Compose 部署通过 `MDM_IDENTITY_LOGIN`、`MDM_ACCESS_LOGIN`、`MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置登录名，默认各自独立。需要共用时，把对应变量设为相同名称。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
+Compose 部署通过 `MDM_IDENTITY_LOGIN`、`MDM_ACCESS_LOGIN`、`MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置登录名，默认各自独立。Identity、Access、Inventory 支持全分离、任意两者共用和三者共用。Inventory 与 Command、Scope Group、Asset Input 的既有组合也可按需共用。将需要共用的变量设为同一名称。Command 的 Agent 任务写入范围和请求载荷权限要求它与 Identity、Access 使用不同登录。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
 
 候选归档通过 `docker load -i server.oci.tar`、`docker load -i installer.oci.tar` 和 `docker load -i identity-ui.image.tar` 导入。按 candidate.json 的固定镜像选择设置环境；Compose 使用当前 Docker context，无宿主 socket 路径准备：
 
@@ -261,7 +261,7 @@ Identity callback 固定 `/api/v1/identity/oidc/callback`，其它 API 保留后
 | `database.scope_group` | `mdm_scope_group_consumer` |
 | `database.asset_input` | `mdm_asset_ingress_consumer` |
 
-对每一行执行 `GRANT <权限组> TO <实际登录> WITH INHERIT TRUE`。同一登录承接多行时逐项授权。为每个登录执行 `GRANT CONNECT ON DATABASE <目标库> TO <实际登录>` 和 `ALTER ROLE <实际登录> SET default_transaction_isolation TO 'read committed'`。将占位符替换为正确引用的 PostgreSQL 标识符。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
+对每一行执行 `GRANT <权限组> TO <实际登录> WITH INHERIT TRUE`。同一登录承接多行时逐项授权，遵循上述入口组合约束。为每个登录执行 `GRANT CONNECT ON DATABASE <目标库> TO <实际登录>` 和 `ALTER ROLE <实际登录> SET default_transaction_isolation TO 'read committed'`。将占位符替换为正确引用的 PostgreSQL 标识符。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
 
 Audit 与 Ledger 的组件 SQL 分别由 `mdm_audit_owner`、`mdm_ledger_owner` 安装，两个 owner 均为 NOLOGIN、NOSUPERUSER、NOBYPASSRLS。管理员须对目标数据库执行 `audit-roles.sql` 中的 CREATE 授权。实际业务运行角色只取得组件表 SELECT 和固定追加函数 EXECUTE；业务状态、操作回执与最终审计共同提交。Plain 默认安装不创建 Ledger schema，显式 Ledger 才安装和授予其能力。
 

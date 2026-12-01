@@ -194,7 +194,18 @@ mod deployment_logins;
 
 async fn verify_rejected_inputs(root: &Path, installation_input: &Value) -> Result<()> {
     use crate::installation::install::install;
-    for name in ["mdm_api", "mdm_group_runtime", "pg_deployment", " "] {
+    for name in [
+        "mdm_api",
+        "mdm_group_runtime",
+        "pg_deployment",
+        " ",
+        installation_input["database"]["identity"]["user"]
+            .as_str()
+            .context("Identity login")?,
+        installation_input["database"]["access"]["user"]
+            .as_str()
+            .context("Access login")?,
+    ] {
         let mut invalid = installation_input.clone();
         invalid["database"]["command"]["user"] = json!(name);
         ensure!(matches!(
