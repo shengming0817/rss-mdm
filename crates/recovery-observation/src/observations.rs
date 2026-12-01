@@ -18,6 +18,7 @@ enum Key {
     Scan(Scope),
     Attempt(Target),
     RelayRound(String),
+    IsolatedSource(Scope, i64, rss_transactional_messaging::message::MessageId),
     Relay(Scope, i64, Option<OutboxMessage>),
     Inputs(Scope),
 }
@@ -26,7 +27,7 @@ impl Key {
         match self {
             Self::Discovery(_) => Some(0),
             Self::Scan(_) => Some(1),
-            Self::RelayRound(_) | Self::Relay(..) => Some(2),
+            Self::RelayRound(_) | Self::Relay(..) | Self::IsolatedSource(..) => Some(2),
             Self::Inputs(_) => Some(3),
             Self::Attempt(_) => None,
         }
@@ -167,12 +168,33 @@ impl<R> Observations<R> {
         }
         self.record(key.clone(), outcome, None, at);
         if let Some(f) = self.failures.get_mut(&key) {
-            f.terminal = matches!(evidence.as_deref(), Some(RelayEvidence::Delivery(attempt))
+            f.terminal = matches!(
+                evidence.as_deref(),
+                Some(RelayEvidence::Projection(attempt)) if attempt.rejected()
+            ) || matches!(evidence.as_deref(), Some(RelayEvidence::Delivery(attempt))
                 if crate::attempt_kind(attempt.business.as_ref(), |kind| *kind) == Some(ErrorKind::Permanent)
                     && attempt.settlement.as_ref().is_some_and(|a| a.as_ref().as_ref().into_result().is_ok()));
             f.relay = evidence;
         }
     }
+    pub(crate) fn projection(
+        &mut self,
+        scope: Scope,
+        message: OutboxMessage,
+        started: u128,
+        attempt: crate::ProjectionAttempt<R>,
+    ) {
+        let outcome = attempt.observe(&message);
+        let key = Key::Relay(scope, message.binding.epoch().get(), Some(message));
+        self.relay_record(
+            key,
+            started,
+            outcome,
+            Some(Arc::new(RelayEvidence::Projection(attempt))),
+            None,
+        );
+    }
+
     pub fn relay_attempt(
         &mut self,
         scope: &Scope,
@@ -207,6 +229,31 @@ impl<R> Observations<R> {
         outcome: Result<(), Arc<LocalTxFailure<OutboxFailure>>>,
         at: Option<i64>,
     ) {
+        self.source_attempt(scope, binding, started, outcome, None, at);
+    }
+
+    pub(crate) fn isolated_source(
+        &mut self,
+        scope: Scope,
+        binding: ExecutionBinding,
+        id: rss_transactional_messaging::message::MessageId,
+    ) {
+        self.record(
+            Key::IsolatedSource(scope, binding.epoch().get(), id),
+            Err(ErrorKind::Permanent),
+            None,
+            None,
+        );
+    }
+    pub(crate) fn source_attempt(
+        &mut self,
+        scope: &Scope,
+        binding: ExecutionBinding,
+        started: u128,
+        outcome: Result<(), Arc<LocalTxFailure<OutboxFailure>>>,
+        recovery: Option<R>,
+        at: Option<i64>,
+    ) {
         let key = Key::Relay(scope.clone(), binding.epoch().get(), None);
         match outcome {
             Ok(()) => {
@@ -224,7 +271,13 @@ impl<R> Observations<R> {
                     crate::attempt_kind(failure.as_attempt(), |e| crate::outbox_kind(e.kind()))
                         .expect("unsuccessful claim");
                 let messages = failure.error().messages();
-                let evidence = Arc::new(RelayEvidence::Claim(failure.clone()));
+                let evidence = Arc::new(match recovery {
+                    Some(recovery) => RelayEvidence::Source {
+                        attempt: failure.clone(),
+                        recovery,
+                    },
+                    None => RelayEvidence::Claim(failure.clone()),
+                });
                 if messages.is_empty() {
                     if self.failures.get(&key).is_some_and(|f| {
                         matches!(f.kind, ErrorKind::CommitUnknown | ErrorKind::RollbackFailed)

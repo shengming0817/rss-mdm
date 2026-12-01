@@ -10,7 +10,7 @@ rss-transactional-messaging-runtime = { workspace = true, features = ["producer"
 tracing.workspace = true
 sha2.workspace = true
 rss-reconcile.workspace = true
-rss-transactional-messaging.workspace = true
+rss-transactional-messaging = { workspace = true, features = ["consumer"] }
 rss-runtime.workspace = true
 uuid.workspace = true
 

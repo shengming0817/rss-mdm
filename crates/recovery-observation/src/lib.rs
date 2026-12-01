@@ -11,8 +11,8 @@ mod observations;
 mod relay;
 pub use observations::{Attempt, Observations, Scan, Snapshot};
 pub use relay::{
-    RelayAttempt, RelayCheck, RelayEvidence, attempt_kind, discovery_failed, fingerprint,
-    outbox_kind, status,
+    ProjectionAttempt, RelayAttempt, RelayCheck, RelayEvidence, attempt_kind, discovery_failed,
+    fingerprint, outbox_kind, status,
 };
 mod store;
 pub use store::ObservedStore;
@@ -159,6 +159,46 @@ impl<R> Readiness<R> {
     }
     pub fn relay_check(&self) -> Option<RelayCheck<'_, R>> {
         RelayCheck::begin(&self.rounds, &self.domain)
+    }
+    pub fn projection(
+        &self,
+        message: rss_transactional_messaging::outbox::OutboxMessage,
+        started: u128,
+        attempt: ProjectionAttempt<R>,
+    ) {
+        let scope = Scope::new(message.binding.tenant(), &self.domain).expect("owner domain");
+        self.rounds
+            .lock()
+            .expect("relay observations")
+            .projection(scope, message, started, attempt);
+    }
+    pub fn isolated_source(
+        &self,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        id: rss_transactional_messaging::message::MessageId,
+    ) {
+        let scope = Scope::new(binding.tenant(), &self.domain).expect("owner domain");
+        self.rounds
+            .lock()
+            .expect("relay observations")
+            .isolated_source(scope, binding, id);
+    }
+    pub fn source_failure(
+        &self,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        started: u128,
+        failure: std::sync::Arc<
+            rss_transactional_messaging::transaction::LocalTxFailure<
+                rss_transactional_messaging::outbox::OutboxFailure,
+            >,
+        >,
+        recovery: Option<R>,
+    ) {
+        let scope = Scope::new(binding.tenant(), &self.domain).expect("owner domain");
+        self.rounds
+            .lock()
+            .expect("relay observations")
+            .source_attempt(&scope, binding, started, Err(failure), recovery, None);
     }
     pub fn relay_attempt(
         &self,

@@ -8,7 +8,12 @@ publish.workspace = true
 [dependencies]
 rss-transactional-messaging.workspace = true
 rss-transactional-messaging-runtime = { workspace = true, features = ["producer"] }
-rss-transactional-messaging-postgres.workspace = true
+rss-transactional-messaging-postgres = { workspace = true, features = ["recovery"] }
+rss-mdm-native-protection.workspace = true
+tracing.workspace = true
+rss-device-command.workspace = true
+rss-device-command-postgres.workspace = true
+rss-mdm-audit-integration.workspace = true
 rss-mdm-recovery-observation.workspace = true
 futures.workspace = true
 sqlx.workspace = true
@@ -24,3 +29,6 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
+
+[features]
+integration = ["rss-transactional-messaging-postgres/integration"]

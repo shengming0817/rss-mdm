@@ -8,18 +8,69 @@ use rss_transactional_messaging::{
 };
 use std::sync::{Arc, Mutex};
 
+pub struct ProjectionAttempt<R> {
+    pub business: rss_transactional_messaging::transaction::LocalTxAttempt<
+        rss_transactional_messaging::transaction::TerminalDisposition,
+        Option<rss_transactional_messaging::transaction::FailureClass>,
+    >,
+    pub recovery: R,
+    pub cleanup: Option<LocalTxFailure<OutboxFailure>>,
+}
+
+impl<R> ProjectionAttempt<R> {
+    pub fn committed(&self) -> bool {
+        self.business.as_ref().into_result().is_ok()
+    }
+    pub(crate) fn rejected(&self) -> bool {
+        matches!(
+            self.business.as_ref().into_result(),
+            Ok(rss_transactional_messaging::transaction::TerminalDisposition::Rejected(_))
+        )
+    }
+    pub(crate) fn observe(&self, message: &OutboxMessage) -> Result<(), rss_reconcile::ErrorKind> {
+        use rss_reconcile::ErrorKind as K;
+        use rss_transactional_messaging::transaction::FailureClass as F;
+        let business = attempt_kind(self.business.as_ref(), |class| match class {
+            Some(F::PermissionDenied) => K::StorageContract,
+            Some(F::Permanent) => K::Invariant,
+            _ => K::Transient,
+        })
+        .or_else(|| self.rejected().then_some(K::Permanent));
+        if let Some(cause) = business {
+            tracing::error!(target: "rss_mdm_app::storage_diagnostic", phase="projection", tenant=%message.binding.tenant(),
+                epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(),
+                fingerprint=%fingerprint(message), partition=?partition(message), status=status(self.business.as_ref()),
+                ?cause, "command projection requires observation");
+        }
+        let cleanup = self.cleanup.as_ref().and_then(|failure| {
+            tracing::error!(target: "rss_mdm_app::storage_diagnostic", phase="projection_cleanup", tenant=%message.binding.tenant(),
+                epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message),
+                status=status(failure.as_attempt()), cause=?failure.error().kind(), "command projection cleanup failed");
+            attempt_kind(failure.as_attempt(), |e| outbox_kind(e.kind()))
+        });
+        cleanup.or(business).map_or(Ok(()), Err)
+    }
+}
+
 /// Evidence is read-only and must never be used to authorize claims or retries.
 pub enum RelayEvidence<R = ()> {
     Runtime(Arc<rss_transactional_messaging_runtime::relay::RelayFailure<R>>),
     Claim(Arc<LocalTxFailure<OutboxFailure>>),
+    Source {
+        attempt: Arc<LocalTxFailure<OutboxFailure>>,
+        recovery: R,
+    },
     Delivery(RelayAttempt<rss_reconcile::ErrorKind, R>),
+    Projection(ProjectionAttempt<R>),
 }
 impl<R> RelayEvidence<R> {
     pub fn recovery(&self) -> Option<&R> {
         match self {
             Self::Runtime(failure) => failure.recovery(),
             Self::Delivery(attempt) => attempt.recovery.as_deref(),
+            Self::Projection(attempt) => Some(&attempt.recovery),
             Self::Claim(_) => None,
+            Self::Source { recovery, .. } => Some(recovery),
         }
     }
 }
