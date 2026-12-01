@@ -391,13 +391,13 @@ async fn condition_scope_capacity() -> Result<()> {
 #[ignore = "T2: Group preview stops at exactly 1000 distinct objects even when a 1001st endpoint exists"]
 async fn preview_distinct_object_limit() -> Result<()> {
     let c = Context::open("shared", &[]).await?;
+    for _ in 0..1001 {
+        planning::endpoint(&c).await?;
+    }
     let account = c.account(ADMIN).await?;
     let proof = c.authenticate(&account).await?;
     let owners = super::super::owner_boundaries_t2::Owners::open(&c).await?;
     let empty = owners.create(&c, &proof, None).await?;
-    for _ in 0..1001 {
-        planning::endpoint(&c).await?;
-    }
     let req = serde_json::from_value(
         json!({"assetContext":"endpoint","criteria":{"selector":{"kind":"device"},"quantifier":"one",
         "criteria":{"kind":"group","groupId":empty,"op":"member_of"}}}),
