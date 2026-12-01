@@ -1,34 +1,22 @@
 use super::*;
-use crate::authority_t2_support::Account;
 use rss_mdm_group_postgres::BuildRequest;
 use tokio::sync::Notify;
 
 const REUSE: &str = owner_sql!("group-service/src/reuse-calculation.sql");
 
-async fn history(c: &Context, task: Uuid, n: i32) -> Result<()> {
+async fn history(c: &Context, group: Uuid, n: i32) -> Result<AssetCut> {
     let mut tx = seed_transaction(c).await?;
-    // Clone the actual serialized request. Change the operation identity, retain
-    // its specific definition and source list, and recompute the storage digest.
-    let added=sqlx::query("WITH copies AS MATERIALIZED (
-        SELECT md5($2::text||':'||i)::uuid id FROM generate_series(1,$3::int) i
-      ), added AS (
-        INSERT INTO mdm_group.member_runs(tenant_id,id,group_id,base_revision,rule_version,input_version,
-            fingerprint,input,phase,as_of,base_calculation,floor_revision)
-        SELECT b.tenant_id,x.id,b.group_id,b.base_revision,b.rule_version,b.input_version,sha256(doc.body),doc.body,
-            'superseded',b.as_of,b.base_calculation,b.floor_revision
-        FROM mdm_group.member_runs b CROSS JOIN copies x CROSS JOIN LATERAL
-            (SELECT convert_to(jsonb_set(convert_from(b.input,'UTF8')::jsonb,'{id}',to_jsonb(x.id))::text,'UTF8') body) doc
-        WHERE b.tenant_id=$1::uuid AND b.id=$2::text::uuid RETURNING tenant_id,id)
-        INSERT INTO mdm_assets.group_tasks(tenant_id,id,target,expected_epoch,kind,input,completed,failure)
-        SELECT a.tenant_id,a.id,j.target,j.expected_epoch,j.kind,j.input,true,'superseded'
-        FROM added a JOIN mdm_assets.group_tasks j ON j.tenant_id=a.tenant_id AND j.id=$2::text::uuid")
-        .bind(c.tenant.to_string()).bind(task.to_string()).bind(n).execute(&mut *tx).await?;
-    assert_eq!(added.rows_affected(), n as u64);
+    let cut: Value = sqlx::query_scalar(include_str!("history.sql"))
+        .bind(c.tenant.to_string())
+        .bind(group)
+        .bind(n)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
     sqlx::raw_sql("ANALYZE mdm_group.member_runs; ANALYZE mdm_assets.group_tasks")
         .execute(&c.operator)
         .await?;
-    Ok(())
+    Ok(AssetCut::from_json(cut)?)
 }
 
 async fn io(c: &Context) -> Result<(i64, i64)> {
@@ -41,9 +29,18 @@ struct Lookup<'a> {
     group: Uuid,
     base: i64,
     covered: i64,
-    authority: Value,
+    authority: &'a Value,
+    generic: bool,
 }
 impl Lookup<'_> {
+    async fn plan_mode(&self, db: &mut PgConnection) -> Result<()> {
+        if self.generic {
+            sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
+                .execute(db)
+                .await?;
+        }
+        Ok(())
+    }
     async fn measure(
         &self,
         sample: &Sample<'_>,
@@ -59,6 +56,7 @@ impl Lookup<'_> {
             .await?;
         let before = io(self.c).await?;
         let mut tx = sqlx::Acquire::begin(&mut *conn).await?;
+        self.plan_mode(&mut tx).await?;
         let tenant = self.c.tenant.to_string();
         sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
             .bind(&tenant)
@@ -74,7 +72,7 @@ impl Lookup<'_> {
             None::<i64>,
             automatic,
             self.covered,
-            &self.authority,
+            self.authority,
             true
         ];
         let clock = crate::clock::monotonic();
@@ -91,6 +89,18 @@ impl Lookup<'_> {
         let after = io(self.c).await?;
         if sample.long {
             let mut tx = begin(self.c, pool, false).await?;
+            self.plan_mode(&mut tx).await?;
+            let candidates: i64 = sqlx::query_scalar("SELECT count(*) FROM mdm_group.member_runs b
+                JOIN mdm_assets.group_tasks j USING(tenant_id,id)
+                JOIN mdm_group.groups g ON (g.tenant_id,g.id)=(b.tenant_id,b.group_id)
+                WHERE b.tenant_id=$1::uuid AND b.group_id=$2 AND b.rule_version IS NOT DISTINCT FROM $3
+                  AND b.input_version=$4 AND j.kind='group' AND j.failure IS NULL
+                  AND (j.input->>'covered_inputs')::bigint=$5 AND j.input->'authority'=$6
+                  AND ((b.base_calculation=$7 AND b.phase IN('reading','diff','ready') AND ($8 OR NOT j.completed))
+                    OR ($8 AND b.id=g.member_set))")
+                .bind(self.c.tenant.to_string()).bind(self.group).bind(&self.build.rule_version)
+                .bind(version).bind(self.covered).bind(self.authority).bind(self.base).bind(automatic)
+                .fetch_one(&mut *tx).await?;
             sample.query(&mut tx, "reuse", REUSE, args.clone()).await?;
             // Separate diagnostic replay. Local counters include both the sources and manual-selection conversions.
             sqlx::raw_sql("CREATE FUNCTION pg_temp.frozen_decode(value bytea, enc name) RETURNS text
@@ -112,9 +122,14 @@ impl Lookup<'_> {
                 .await?;
             assert_eq!(probe, got);
             let (calls,bytes):(i64,i64)=sqlx::query_as("SELECT current_setting('trial.calls')::bigint,current_setting('trial.bytes')::bigint").fetch_one(&mut *tx).await?;
+            assert!(
+                calls <= 2 * candidates,
+                "decoded beyond eligible runs in {}",
+                sample.name
+            );
             eprintln!(
                 "frozen_reuse {}",
-                json!({"sample":sample.name,"task":got,"query_us":us,"toast_hits":after.0-before.0,"toast_reads":after.1-before.1,"probe_calls":calls,"probe_bytes":bytes,"probe_plan":plan})
+                json!({"sample":sample.name,"task":got,"structural_candidates":candidates,"query_us":us,"toast_hits":after.0-before.0,"toast_reads":after.1-before.1,"probe_calls":calls,"probe_bytes":bytes,"probe_plan":plan})
             );
             tx.rollback().await?;
         }
@@ -122,12 +137,20 @@ impl Lookup<'_> {
     }
 }
 
-pub(super) async fn exercise(
-    c: &Context,
-    owners: &Owners,
-    account: &Account,
-    long: bool,
-) -> Result<()> {
+#[tokio::test]
+#[ignore = "T2: admission and exact source matching against retained group calculations"]
+async fn frozen_job_reuse() -> Result<()> {
+    let long = std::env::var("RSS_MDM_FROZEN_INPUT_TRIAL").as_deref() == Ok("1");
+    let c = &Context::open("frozen_inputs", &[]).await?;
+    let owners = &Owners::open(c).await?;
+    let account = &c
+        .account(&[
+            P::InventoryRead,
+            P::GroupRead,
+            P::GroupWrite,
+            P::GroupRecompute,
+        ])
+        .await?;
     let proof = c.authenticate(account).await?;
     // Empty static sources are valid production coordinates. Only the dependent
     // rule, its frozen build and the competing admissions need the service path.
@@ -149,18 +172,19 @@ pub(super) async fn exercise(
     )?;
     let group = owners.create(c, &proof, Some(criteria)).await?;
     publish_initial(c, owners, group).await?;
-    let cut = asset_inputs::cut(c).await?;
+    let n = if long { 2048 } else { 16 };
+    let cut = history(c, group, n).await?;
     let task = competing_starts(c, owners, &proof, group, &cut).await?;
     let (body,covered,authority,base):(Vec<u8>,i64,Value,i64)=sqlx::query_as("SELECT b.input,(j.input->>'covered_inputs')::bigint,j.input->'authority',g.calculation_revision
         FROM mdm_group.member_runs b JOIN mdm_assets.group_tasks j USING(tenant_id,id)
         JOIN mdm_group.groups g ON (g.tenant_id,g.id)=(b.tenant_id,b.group_id) WHERE b.tenant_id=$1::uuid AND b.id=$2")
         .bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
     let build: BuildRequest = serde_json::from_slice(&body)?;
-    let n = if long { 2048 } else { 16 };
-    history(c, task, n).await?;
+
     let (total,outside,narrow):(i64,i64,i64)=sqlx::query_as("SELECT count(*),count(pg_column_toast_chunk_id(b.input)),count(*) FILTER(WHERE b.rule_version IS NOT DISTINCT FROM $3 AND b.input_version=$4 AND b.base_calculation=$5 AND b.phase IN ('reading','diff','ready') AND j.failure IS NULL)
         FROM mdm_group.member_runs b JOIN mdm_assets.group_tasks j USING(tenant_id,id) WHERE b.tenant_id=$1::uuid AND b.group_id=$2")
         .bind(c.tenant.to_string()).bind(group).bind(&build.rule_version).bind(&build.input_version).bind(base).fetch_one(&c.operator).await?;
+    assert_eq!(total, i64::from(n) + 2);
     assert_eq!(narrow, 1);
     if long {
         assert!(outside > 0, "expected on-disk TOAST");
@@ -170,55 +194,126 @@ pub(super) async fn exercise(
         json!({"runs":total,"out_of_line":outside,"narrow_active":narrow,"sources":build.sources.len(),"active_bytes":body.len()})
     );
     let pool = c.inputs.pool(&c.profile, "mdm_inventory_runtime").await?;
-    let lookup = Lookup {
-        c,
-        build: &build,
-        group,
-        base,
-        covered,
-        authority,
-    };
     let exact = serde_json::to_value(&build.sources)?;
     let mut near = exact.clone();
     near[0]["coordinates"]["authorityVersion"] =
         json!(build.sources[0].coordinates.authority_version + 1);
     let other = asset_inputs::cut(c).await?.input_version();
     assert_ne!(other, build.input_version);
-    for (name, source, version, hit) in [
-        ("no_input", exact.clone(), other.as_str(), None),
-        ("near_source", near, build.input_version.as_str(), None),
-        (
-            "active",
-            exact.clone(),
-            build.input_version.as_str(),
-            Some(task),
-        ),
-    ] {
-        lookup
-            .measure(&Sample { name, long }, &pool, source, version, false, hit)
-            .await?;
+    let published: Uuid = sqlx::query_scalar(
+        "SELECT member_set FROM mdm_group.groups WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(group)
+    .fetch_one(&c.operator)
+    .await?;
+    assert_ne!(published, task);
+    for generic in [false, true].into_iter().take(if long { 2 } else { 1 }) {
+        let lookup = Lookup {
+            c,
+            build: &build,
+            group,
+            base,
+            covered,
+            authority: &authority,
+            generic,
+        };
+        let mode = if generic { "generic" } else { "auto" };
+        for (case, source, version, automatic, hit) in [
+            ("no_input", exact.clone(), other.as_str(), false, None),
+            (
+                "near_source",
+                near.clone(),
+                build.input_version.as_str(),
+                false,
+                None,
+            ),
+            (
+                "active",
+                exact.clone(),
+                build.input_version.as_str(),
+                false,
+                Some(task),
+            ),
+            (
+                "near_automatic",
+                near.clone(),
+                build.input_version.as_str(),
+                true,
+                None,
+            ),
+            // Automatic admission prefers the current published set over a
+            // matching active request for the same frozen sources.
+            (
+                "published",
+                exact.clone(),
+                build.input_version.as_str(),
+                true,
+                Some(published),
+            ),
+        ] {
+            let name = format!("{mode}/{case}");
+            lookup
+                .measure(
+                    &Sample { name: &name, long },
+                    &pool,
+                    source,
+                    version,
+                    automatic,
+                    hit,
+                )
+                .await?;
+        }
     }
-    owners.settle(c, task).await?;
-    let published = Lookup {
-        base: base + 1,
-        ..lookup
-    };
-    published
-        .measure(
-            &Sample {
-                name: "published",
-                long,
-            },
-            &pool,
-            exact,
-            &build.input_version,
-            true,
-            Some(task),
-        )
+    if long {
+        observe_admission(c, owners, &proof, group, &cut, false, task).await?;
+    }
+    observe_admission(c, owners, &proof, group, &cut, true, published).await?;
+    Ok(())
+}
+
+// Observe the actual target lock on a separate connection during unchanged
+// admission. Sampling returns a lower bound. The entire request bounds it above.
+async fn observe_admission(
+    c: &Context,
+    owners: &Owners,
+    proof: &AuthorizedPrincipal,
+    group: Uuid,
+    cut: &AssetCut,
+    automatic: bool,
+    expected: Uuid,
+) -> Result<()> {
+    let mut monitor = c.operator.acquire().await?;
+    let key: i64 = sqlx::query_scalar("SELECT hashtextextended($1,2387)")
+        .bind(format!("group:{}:{group}", c.tenant))
+        .fetch_one(&mut *monitor)
         .await?;
-    assert_eq!(
-        group_delta::start(owners, c, &proof, group, &cut, true, 0).await?,
-        task
+    let clock = crate::clock::monotonic();
+    let start = clock.now();
+    let mut first = None;
+    let mut last = None;
+    let admission = group_delta::start(owners, c, proof, group, cut, automatic, 0);
+    tokio::pin!(admission);
+    loop {
+        let sample_start = clock.now();
+        tokio::select! {
+            result = &mut admission => { assert_eq!(result?,expected); break; },
+            result = sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND classid=(($1::bigint >> 32) & 4294967295)::oid AND objid=($1 & 4294967295)::oid AND objsubid=1 AND granted)")
+                .bind(key).fetch_one(&mut *monitor) => {
+                if result? {
+                    first.get_or_insert_with(|| clock.now());
+                    last=Some(sample_start);
+                }
+            }
+        }
+    }
+    let lower = first
+        .zip(last)
+        .map(|(a, b)| b.saturating_duration_since(a))
+        .unwrap_or_default();
+    eprintln!(
+        "frozen_lock {}",
+        json!({"trial":if automatic {"published"}else{"active"},"observed":first.is_some(),"held_lower_us":lower.as_micros(),"transaction_upper_us":clock.now().saturating_duration_since(start).as_micros()})
     );
     Ok(())
 }
@@ -274,16 +369,21 @@ async fn competing_starts(
         tokio::time::timeout(std::time::Duration::from_secs(6), ready.notified()).await?;
         let clock = crate::clock::monotonic();
         let start = clock.now();
-        let held: bool =
-            sqlx::query_scalar("SELECT NOT pg_try_advisory_xact_lock(hashtextextended($1,2387))")
-                .bind(format!("group:{}:{id}", c.tenant))
-                .fetch_one(&c.operator)
-                .await?;
-        let loser = group_delta::start(owners, c, proof, id, cut, false, 0).await;
+        let observation = async {
+            let held: bool = sqlx::query_scalar(
+                "SELECT NOT pg_try_advisory_xact_lock(hashtextextended($1,2387))",
+            )
+            .bind(format!("group:{}:{id}", c.tenant))
+            .fetch_one(&c.operator)
+            .await?;
+            let loser = group_delta::start(owners, c, proof, id, cut, false, 0).await;
+            assert!(held);
+            assert!(loser.is_err(), "competing admission unexpectedly succeeded");
+            Ok::<_, anyhow::Error>(clock.now().saturating_duration_since(start))
+        }
+        .await;
         release.notify_one();
-        assert!(held);
-        assert!(loser.is_err(), "competing admission unexpectedly succeeded");
-        Ok::<_, anyhow::Error>(clock.now().saturating_duration_since(start))
+        observation
     };
     let clock = crate::clock::monotonic();
     let begin = clock.now();

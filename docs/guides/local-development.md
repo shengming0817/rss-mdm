@@ -16,6 +16,8 @@ make ci-plan CI_BASE=origin/develop
 
 Resource 的常规目录 T2 复用现有 50,000 行 keyset 夹具，检查子串语义、租户边界和前两页。`RSS_MDM_RESOURCE_INDEX_TRIAL=1 make t2 MODULE=directory.query` 额外遍历全部子串结果，并在可回滚事务中对照正式角色的执行计划、GIN 大小与写入 WAL。JUnit 分别记录 HTTP 和计划／写入对照耗时。
 
+`RSS_MDM_FROZEN_INPUT_TRIAL=1 make t2 MODULE=planning.owners` 在独立 PostgreSQL 数据库运行冻结输入实验。热租户有 40,000 条历史事件和 8 组规则，冷租户有 64 条和 1 组规则。任务复用实验以真实启动请求生成冻结来源，保留 2,048 条已发布或已取代的历史。JUnit 的 `frozen_plan` 保存业务角色的原始执行计划，`frozen_reuse` 保存单次查询的 TOAST 访问和单独重放的解码字节，`frozen_lock` 给出从另一连接观测的持锁时间上下界。常规 T2 以较小数据量验证相同决策。
+
 发现、执行日志、JUnit、资源动作和当前源码状态写入 `artifacts/local-t2`，CI 组合执行写入其自有 `t2` 子目录。显式模块零发现、漏跑、业务失败和清理失败均阻断；合法 affected 空选择记录 `skipped/no-modules-selected`。共享环境按数据库实际代际、schema 清单、角色输入和有效 TLS 材料核对后复用，专属库在 finally 中清理。
 
 当前 `all` 仅表示全部活跃登记的证明：当前授权、授权/Audit 原事务、敏感 HTTP 响应审计门、租户使用屏障、恢复 reservation/资产 epoch 幂等、宿主启停，以及 Task Trust 滚动激活、逐设备当前世代 ACK/CAS、真实签名绑定、原操作回放与待用签名退役屏障，以及 Agent 真实认证领取、Windows TLS 会话重启续传和逐字节重放、Apple CommandUUID/UserID 回执与 DDM 同步提交。协议测试不证明真实操作系统效果；Windows 测试直接使用 TLS listener，不覆盖生产网关部署。恢复例不验证 pg_dump/pg_restore、文件/密钥恢复或恢复后启用。完整安装、整包备份恢复、API key 轮换、网络策略、first-use、用户资料和 baseline 恢复尚未重建；其它领域和 T3 独立，不能由该集合宣称产品全覆盖。`script.delivery`、`inventory.collection`、`task.composition`、`task.locking`、`task.recovery` 与 `device.retirement` 分别验证 Script 的 Offer/Start 资格变化、持久 Unknown 与原 attempt 迟到回执、跨 owner 容量和自助回执，以及 Inventory 报告预留／封存与投影分离。`software.deployment` 验证关联端点跨渠道／别名防重、持久 Unknown 屏障和 rollout 同快照计数；`registration.installation` 验证真实 Bootstrap 证书绑定原安装及注册身份后的唯一 grant 准入与回放。纯模型沿用 owner T1；settings 聚合与纯 HTTP 错误适配没有独立持久动作，不新增重复 T2。

@@ -155,12 +155,14 @@ impl Window<'_> {
             )
             .await?;
         assert_eq!(rows.len(), 1);
+        assert!(rows[0].try_get::<i64, _>(0)? > 0);
+        let required: Value = rows[0].try_get(1)?;
         let rows = sample
             .query(
                 &mut tx,
                 "covers_cut",
                 owner_sql!("inventory-service/src/assets/planning/covers-cut.sql"),
-                args![&from, &to],
+                args![&required, &to],
             )
             .await?;
         assert!(rows[0].try_get::<bool, _>(0)?);
@@ -174,7 +176,7 @@ impl Window<'_> {
             .await?;
         assert_eq!(rows[0].try_get::<bool, _>(0)?, fixed_dirty);
         for (entry, sql) in [
-            ("publish", owner_sql!("group-service/src/publish-dirty.sql")),
+            ("publish", owner_sql!("group-service/src/group-dirty.sql")),
             (
                 "capture",
                 owner_sql!("compliance-service/src/capture-dirty.sql"),
@@ -197,10 +199,26 @@ impl Window<'_> {
             .await?;
         assert!(!rows[0].try_get::<bool, _>(0)?);
         let inputs: Vec<_> = self.rules.iter().map(|g| &g.input).collect();
-        let memberships: Vec<_> = inputs.iter().map(|x| {
+        let coordinates: Vec<_> = inputs.iter().map(|x| {
             let g = &x["groups"][0];
-            json!({"id":g["id"],"revision":g["revision"],"member_set":g["memberSet"],"member_version":g["memberVersion"],"assetCut":g["assetCut"]})
+            json!({"id":g["id"],"revision":g["revision"],"member_set":g["memberSet"],"member_version":g["memberVersion"]})
         }).collect();
+        let current = sample
+            .query(
+                &mut tx,
+                "current_memberships",
+                owner_sql!("group-postgres/src/current-memberships.sql"),
+                args![&tenant, serde_json::to_string(&coordinates)?],
+            )
+            .await?;
+        let memberships = current.iter().map(|row| -> Result<Value> {
+            let version: Option<String> = row.try_get(4)?;
+            let cut = version.as_deref().map(AssetCut::from_input_version).transpose()?;
+            Ok(json!({"id":row.try_get::<Uuid,_>(0)?, "revision":row.try_get::<i64,_>(1)?,
+                "member_set":row.try_get::<Option<Uuid>,_>(2)?, "member_version":row.try_get::<i64,_>(3)?,
+                "assetCut":cut}))
+        }).collect::<Result<Vec<_>>>()?;
+        assert_eq!(memberships.len(), self.rules.len());
         let rows = sample
             .query(
                 &mut tx,
@@ -229,7 +247,7 @@ impl Window<'_> {
                 .query(
                     &mut read,
                     "memberships",
-                    owner_sql!("group-service/src/membership-dirty.sql"),
+                    owner_sql!("group-service/src/group-dirty.sql"),
                     args![&tenant, &from, g.id],
                 )
                 .await?;
@@ -305,7 +323,7 @@ impl Window<'_> {
     }
 }
 #[tokio::test]
-#[ignore = "T2: frozen asset decisions and job reuse with a private PostgreSQL history"]
+#[ignore = "T2: frozen asset decisions with a private PostgreSQL history"]
 async fn frozen_decisions_with_long_history() -> Result<()> {
     let long = std::env::var("RSS_MDM_FROZEN_INPUT_TRIAL").as_deref() == Ok("1");
     let hot = Context::open("frozen_inputs", &[]).await?;
@@ -348,6 +366,11 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
             from: asset_inputs::cut(c).await?,
             device,
         };
+        let mut demand = seed_transaction(c).await?;
+        sqlx::query("UPDATE mdm_group.groups SET input_revision=input_revision+1,input_cut=$3 WHERE tenant_id=$1::uuid AND id=$2")
+            .bind(c.tenant.to_string()).bind(rules[0].id).bind(window.from.to_json())
+            .execute(&mut *demand).await?;
+        demand.commit().await?;
         let mut events = 0;
         let mut matching = 0;
         for (case, n, field) in [
@@ -377,7 +400,7 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
                     .check(
                         &Sample {
                             name: "late_to_fixed",
-                            long: false,
+                            long,
                         },
                         &window.from,
                         (0, 0, true),
@@ -385,9 +408,22 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
                     .await?;
             }
         }
-        if prefix == "hot" {
-            reuse::exercise(c, &owners, &account, long).await?;
+        planning::endpoint(c).await?;
+        let upper = asset_inputs::cut(c).await?;
+        let mut tx = begin(c, &window.pool, false).await?;
+        let rows = Sample {
+            name: "first_identity",
+            long,
         }
+        .query(
+            &mut tx,
+            "authority_version",
+            owner_sql!("group-service/src/identity-changed.sql"),
+            args![c.tenant.to_string(), None::<Value>, upper.to_json()],
+        )
+        .await?;
+        assert!(rows[0].try_get::<bool, _>(0)?);
+        tx.rollback().await?;
     }
     Ok(())
 }

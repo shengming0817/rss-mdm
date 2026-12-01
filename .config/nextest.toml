@@ -59,5 +59,6 @@ junit.store-success-output = true
 # The private database isolates relation I/O counters and the long-history trial.
 [[profile.t2.overrides]]
 filter = 'test(assembly::owner_boundaries_t2::frozen_inputs::)'
+threads-required = "num-test-threads"
 slow-timeout = { period = "360s", terminate-after = 1 }
 junit.store-success-output = true
