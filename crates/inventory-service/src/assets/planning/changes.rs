@@ -34,6 +34,21 @@ impl SnapshotReader {
         })).await?)
     }
 
+    /// Time can invalidate personnel evidence even when neither cut gains an asset event.
+    pub async fn personnel_expiry_in(&self, tx: &mut PgTransaction<'_>, cut: &AssetCut,
+        roots: &[String], first: i64, second: i64) -> Result<bool> {
+        self.check_in(tx, cut)?;
+        let (tenant,cut,roots) = (tx.tenant_id().to_string(),cut.to_json(),roots.to_vec());
+        Ok(tx.with_connection(move |c| Box::pin(async move {
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_assets.personnel_history h
+                WHERE h.tenant_id=$1::uuid AND h.field=ANY($3) AND h.valid_until>$4 AND h.valid_until<=$5
+                AND mdm.asset_visible($2,h.revision) AND h.value IS NOT NULL AND NOT EXISTS(
+                SELECT FROM mdm_assets.personnel_history n WHERE (n.tenant_id,n.device,n.field)=(h.tenant_id,h.device,h.field)
+                AND n.revision>h.revision AND mdm.asset_visible($2,n.revision)))")
+                .bind(tenant).bind(cut).bind(roots).bind(first.min(second)).bind(first.max(second)).fetch_one(c).await
+        })).await?)
+    }
+
     /// Distinct changed endpoint keys, independent of their existence in the target cut.
     pub async fn changed_devices_in(&self, tx: &mut PgTransaction<'_>, from: &AssetCut, to: &AssetCut,
         roots: &[String], after: Option<rss_mdm_agent_wire::DeviceId>, limit: usize) -> Result<Vec<rss_mdm_agent_wire::DeviceId>> {

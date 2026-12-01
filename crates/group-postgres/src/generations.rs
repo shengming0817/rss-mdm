@@ -46,12 +46,17 @@ pub enum BuildSelection {
     /// Enumerate the full object universe at the target cut.
     Full(FullReason),
     /// Enumerate changed keys between this immutable published run and the target.
-    Delta(OperationId),
+    Delta {
+        /// Immutable lower bound.
+        baseline: OperationId,
+        /// Normalized catalog roots used to select endpoint changes.
+        roots: Vec<String>,
+    },
 }
 impl BuildSelection {
     /// Published lower bound for a sparse run.
     pub fn baseline(&self) -> Option<OperationId> {
-        match self { Self::Delta(id) => Some(*id), _ => None }
+        match self { Self::Delta { baseline, .. } => Some(*baseline), _ => None }
     }
     /// Static membership edits, including an automatic empty patch.
     pub fn patch(&self) -> Option<&MemberPatch> {
