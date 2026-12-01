@@ -1,7 +1,6 @@
 //! Per-request observations from the actual prefilter and the hydrated residual batch.
 use super::*;
 use std::{collections::BTreeMap, sync::Mutex};
-use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
 
 #[derive(Clone, Default)]
@@ -45,10 +44,19 @@ pub(super) async fn measure<T>(
     name: &str,
     attempt: impl std::future::Future<Output = Result<T>>,
 ) -> Result<(T, BTreeMap<String, [u64; 2]>)> {
-    let reads = Reads::default();
-    let subscriber = tracing_subscriber::registry().with(reads.clone().with_filter(
-        tracing_subscriber::filter::filter_fn(|m| m.target() == "rss_mdm.query_read"),
-    ));
+    // nextest runs each T2 case in a process. The HTTP gateway spawns the
+    // authorized operation, so its observer must also cover the spawned task.
+    static PROCESS: std::sync::OnceLock<Reads> = std::sync::OnceLock::new();
+    let reads = PROCESS.get_or_init(|| {
+        let reads = Reads::default();
+        let subscriber = tracing_subscriber::registry().with(reads.clone().with_filter(
+            tracing_subscriber::filter::filter_fn(|m| m.target() == "rss_mdm.query_read"),
+        ));
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("one directory observer per case");
+        reads
+    });
+    reads.0.lock().unwrap().clear();
     let sample = Uuid::new_v4();
     // The disposable database logs the markers and the measured executor in
     // PostgreSQL order. Each directory has one sequential observer in this DB.
@@ -61,7 +69,7 @@ pub(super) async fn measure<T>(
     marker("begin").await?;
     let clock = crate::clock::monotonic();
     let start = clock.now();
-    let result = attempt.with_subscriber(subscriber).await;
+    let result = attempt.await;
     let elapsed = clock.now().duration_since(start).as_micros();
     marker("end").await?;
     let value = result?;

@@ -41,6 +41,7 @@ impl Host {
         cfg["background"]["device_concurrency"] = json!(2);
         cfg["inventory_runtime"]["pass_seconds"] = json!(65);
         cfg["inventory_runtime"]["drain_seconds"] = json!(66);
+        cfg["http"]["total_drain_seconds"] = json!(90);
         let config: crate::config::Config = serde_json::from_value(cfg.clone())?;
         let budget = config.background.compile(&config)?.connection_limit;
         let path = dir.join(format!("{id}.json"));

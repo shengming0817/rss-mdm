@@ -587,9 +587,6 @@ async fn resource_change(
 
 pub(super) async fn execution_plans(c: &Context) -> Result<()> {
     let mut tx = seed_transaction(c).await?;
-    sqlx::query("SET LOCAL ROLE mdm_resource_runtime")
-        .execute(&mut *tx)
-        .await?;
     for (label, filter, expected) in [
         ("name", "presentation.name=icontains=éclair", 2),
         ("category", "presentation.category==Tools", 2),
