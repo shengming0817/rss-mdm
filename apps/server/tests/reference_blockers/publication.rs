@@ -55,7 +55,7 @@ pub(in crate::assembly) async fn withdrawn(
             at,
         },
     )?;
-    let owner = planning::owner(c, "mdm_software_driver").await?;
+    let owner = planning::owner(c, "mdm_publication_login").await?;
     let store = rss_mdm_software_release_postgres::ReleaseStore::new(
         owner.runtime.clone(),
         c.execution(),

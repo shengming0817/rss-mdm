@@ -35,14 +35,14 @@ pub(crate) async fn configuration(
     configuration["webhooks"]["recovery_database"] =
         serde_json::to_value(inputs.database(profile, "mdm_webhook_operator"))?;
     configuration["publication"]["database"] =
-        serde_json::to_value(inputs.database(profile, "mdm_software_driver"))?;
+        serde_json::to_value(inputs.database(profile, "mdm_publication_login"))?;
     for (owner, role) in [
         ("inventory", "mdm_inventory_runtime"),
         ("scope", "mdm_scope_runtime"),
         ("policy", "mdm_policy_runtime"),
         ("resource", "mdm_resource_runtime"),
         ("software", "mdm_software_runtime"),
-        ("content", "mdm_content_runtime"),
+        ("content", "mdm_content_login"),
         ("telemetry", "mdm_telemetry_runtime"),
         ("scheduler", "mdm_scheduler_runtime"),
         ("wns", "mdm_wns_runtime"),

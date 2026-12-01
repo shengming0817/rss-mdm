@@ -24,11 +24,9 @@ const FIXED_LOGINS: &[&str] = &[
     "mdm_policy_runtime",
     "mdm_resource_runtime",
     "mdm_software_runtime",
-    "mdm_content_runtime",
     "mdm_telemetry_runtime",
     "mdm_scheduler_runtime",
     "mdm_wns_runtime",
-    "mdm_software_driver",
     "mdm_webhook_operator",
     "mdm_tenant_registry",
     "mdm_identity_provisioning",
@@ -48,17 +46,21 @@ pub struct DatabaseInput {
     pub identity: Login,
     pub access: Login,
     pub inventory: Login,
+    pub publication: Login,
+    pub content: Login,
     pub command: Login,
     pub scope_group: Login,
     pub asset_input: Login,
 }
 impl DatabaseInput {
     // Installation grants only. Messaging domains and consumer groups are bound by the product.
-    pub(super) fn grants(&self) -> [(&str, &Login); 6] {
+    pub(super) fn grants(&self) -> [(&str, &Login); 8] {
         [
             ("mdm_identity_runtime", &self.identity),
             ("mdm_access", &self.access),
             ("mdm_inventory_runtime", &self.inventory),
+            ("mdm_software_driver", &self.publication),
+            ("mdm_content_runtime", &self.content),
             ("mdm_command_runtime", &self.command),
             ("mdm_scope_group_consumer", &self.scope_group),
             ("mdm_asset_ingress_consumer", &self.asset_input),
@@ -763,8 +765,8 @@ fn runtime(
         "access_database":input.database(&input.database.access.user)?,"runtime_database":input.database("mdm_runtime")?,"command_database":input.database(&input.database.command.user)?,
         "storage_binding":{"target":saved.target,"lineage":saved.lineage,"epoch":1},
         "telemetry":[],
-        "business_databases":{"inventory":input.database(&input.database.inventory.user)?,"scope":input.database("mdm_scope_runtime")?,"policy":input.database("mdm_policy_runtime")?,"resource":input.database("mdm_resource_runtime")?,"software":input.database("mdm_software_runtime")?,"content":input.database("mdm_content_runtime")?,"telemetry":input.database("mdm_telemetry_runtime")?,"scheduler":input.database("mdm_scheduler_runtime")?,"wns":input.database("mdm_wns_runtime")?},
-        "publication":{"database":input.database("mdm_software_driver")?,"sources":[]},
+        "business_databases":{"inventory":input.database(&input.database.inventory.user)?,"scope":input.database("mdm_scope_runtime")?,"policy":input.database("mdm_policy_runtime")?,"resource":input.database("mdm_resource_runtime")?,"software":input.database("mdm_software_runtime")?,"content":input.database(&input.database.content.user)?,"telemetry":input.database("mdm_telemetry_runtime")?,"scheduler":input.database("mdm_scheduler_runtime")?,"wns":input.database("mdm_wns_runtime")?},
+        "publication":{"database":input.database(&input.database.publication.user)?,"sources":[]},
         "tenant_administration":{"registry_database":input.database("mdm_tenant_registry")?,"provisioning_database":input.database("mdm_identity_provisioning")?,"fingerprint_key_file":journal.path("operation.key")?},
         "scope_group_database":input.database(&input.database.scope_group.user)?,"asset_input_database":input.database(&input.database.asset_input.user)?,"webhooks":{"networks":[],"recovery_database":input.database("mdm_webhook_operator")?},"content":null,"recovery_credentials":null
     }))

@@ -262,7 +262,8 @@ class Environment:
         sources = [ROOT/f'apps/server/schema/{name}-roles.sql'
                    for name in ('business','software-publication','commands','identity','audit','webhook')]
         sources.append(ROOT/'crates/device-access-runtime/schema/roles.sql')
-        fingerprint = hashlib.sha256(b''.join(p.read_bytes() for p in sources)).hexdigest()
+        business_logins = {'mdm_publication_login': 'mdm_software_driver', 'mdm_content_login': 'mdm_content_runtime'}
+        fingerprint = hashlib.sha256(b''.join(p.read_bytes() for p in sources) + json.dumps(business_logins, sort_keys=True).encode()).hexdigest()
         marker = self.root/'roles.sha256'
         present = self.sql("SELECT count(*) FROM pg_roles WHERE rolname='mdm_owner'") == '1'
         if present:
@@ -277,8 +278,10 @@ class Environment:
             sql += source.read_text()
         sql += "GRANT rss_tmsg_relay TO da_owner;"
         for role in ('mdm_policy_runtime','mdm_resource_runtime','mdm_software_release_runtime','mdm_group_runtime',
-                     'mdm_observation_maintenance','mdm_inventory_runtime','mdm_scope_runtime','mdm_software_runtime','mdm_content_runtime','mdm_telemetry_runtime','mdm_scheduler_runtime','mdm_wns_runtime','mdm_command_runtime','mdm_software_driver','mdm_webhook_operator','mdm_scope_group_consumer','mdm_asset_ingress_consumer'):
+                     'mdm_observation_maintenance','mdm_inventory_runtime','mdm_scope_runtime','mdm_software_runtime','mdm_telemetry_runtime','mdm_scheduler_runtime','mdm_wns_runtime','mdm_command_runtime','mdm_webhook_operator','mdm_scope_group_consumer','mdm_asset_ingress_consumer'):
             sql += f"ALTER ROLE {role} LOGIN PASSWORD 'runtime-fixture';"
+        for login, group in business_logins.items():
+            sql += f"CREATE ROLE {login} LOGIN PASSWORD 'runtime-fixture' IN ROLE {group};"
         for role, password in [('mdm_identity_runtime','identity-runtime-fixture'),('mdm_identity_maintenance','identity-maintenance-fixture'),('mdm_tenant_registry','tenant-registry-fixture'),('mdm_identity_provisioning','identity-provisioning-fixture')]:
             sql += f"ALTER ROLE {role} LOGIN PASSWORD '{password}';"
         for role in ['da_owner', 'da_access', 'da_command_runtime', 'da_policy_runtime', 'da_inventory_runtime', 'da_report_projection', 'da_observation_maintenance', 'da_scope_runtime', 'da_telemetry_runtime', 'da_identity_runtime', 'da_identity_maintenance', 'da_identity_provisioning', 'da_resource_runtime', 'da_software_runtime', 'da_content_runtime', 'da_software_driver', 'da_runtime', 'da_api']:
@@ -396,9 +399,10 @@ class Environment:
         config['identity']['database']=database(runtime,'mdm_identity_runtime')
         config['command_database']=database(runtime,'mdm_command_runtime')
         config['webhooks']['recovery_database']=database(runtime,'mdm_webhook_operator')
-        for owner in ('inventory','scope','policy','resource','software','content','telemetry','scheduler','wns'):
+        for owner in ('inventory','scope','policy','resource','software','telemetry','scheduler','wns'):
             config['business_databases'][owner]=database(runtime,'mdm_'+owner+'_runtime')
-        config['publication']['database']=database(runtime,'mdm_software_driver')
+        config['business_databases']['content']=database(runtime,'mdm_content_login')
+        config['publication']['database']=database(runtime,'mdm_publication_login')
         config['scope_group_database']=database(runtime,'mdm_scope_group_consumer')
         config['asset_input_database']=database(runtime,'mdm_asset_ingress_consumer')
         private(runtime/'runtime.json',config)
