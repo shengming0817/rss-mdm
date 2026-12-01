@@ -1,7 +1,8 @@
+mod page;
 use crate::{
     Error, Failure,
     sources::{Pending, ResultDetail, ResultDevices, ResultPage, ScopeInput},
-    transaction::{Fault, Result, checked_input, stored},
+    transaction::{Fault, Result, stored},
 };
 use rss_mdm_scope_postgres::{Publication, ScopeBinding};
 use rss_transactional_messaging_postgres::{PgRuntime, PgTransaction};
@@ -54,7 +55,12 @@ impl ScopeProjection {
         .await?;
         Ok(())
     }
-    async fn advance(&self, tx: &mut PgTransaction<'_>, p: &Publication) -> Result<bool> {
+    async fn advance(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        p: &Publication,
+        frozen: &ScopeInput,
+    ) -> Result<bool> {
         let profile = self.profile();
 
         self.admit(tx).await?;
@@ -112,9 +118,7 @@ impl ScopeProjection {
                 Ok(false)
             }
             "project" => {
-                let run = self.scope.run_in(tx, id).await?.ok_or(Error::NotFound)?;
-                let input: ScopeInput = stored(serde_json::from_value(run.input))?;
-                self.project(tx, id, &input, &row).await?;
+                self.project(tx, id, frozen, &row).await?;
                 Ok(false)
             }
             "ready" => Ok(true),
@@ -157,134 +161,6 @@ impl ScopeProjection {
                     .bind(last.map(|r| r.1))
                     .bind(last.map(|r| r.2))
                     .bind(if more { "sources" } else { "project" })
-                    .execute(c)
-                    .await?;
-                Ok(())
-            })
-        })
-        .await?;
-        Ok(())
-    }
-    async fn project(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        id: Uuid,
-        frozen: &ScopeInput,
-        progress: &sqlx::postgres::PgRow,
-    ) -> Result<()> {
-        let profile = self.profile();
-
-        let after_channel: Option<String> = progress.try_get("projection_cursor_channel")?;
-        let after: Option<Uuid> = progress.try_get("projection_cursor")?;
-        if after_channel.is_some() != after.is_some() {
-            return Err(Error::Conflict.into());
-        }
-        let previous: Option<Uuid> = progress.try_get("previous_resolution")?;
-        let epoch: i64 = progress.try_get("next_entry")?;
-        let hashes: serde_json::Value = progress.try_get("channel_hashes")?;
-        let tenant = tx.tenant_id();
-        let page = tx
-            .with_connection(move |c| {
-                Box::pin(async move {
-                    sqlx::query_as::<_, (String, Uuid)>(
-                        crate::storage_profile::sql(profile).projection_project_1,
-                    )
-                    .bind(tenant.to_string())
-                    .bind(id)
-                    .bind(after_channel)
-                    .bind(after)
-                    .fetch_all(c)
-                    .await
-                })
-            })
-            .await?;
-        let mut hashes: std::collections::BTreeMap<String, String> =
-            stored(serde_json::from_value(hashes))?;
-        for (channel, device) in page.iter().take(16) {
-            let channel = match channel.as_str() {
-                "agent" => rss_mdm_inventory::Channel::Agent,
-                "mdm" => rss_mdm_inventory::Channel::Mdm,
-                _ => return Err(Error::Malformed.into()),
-            };
-            let device = stored(rss_mdm_agent_wire::DeviceId::try_from(*device))?;
-            let frozen = frozen.clone();
-            let row_hash = tx
-                .with_connection(move |c| {
-                    Box::pin(async move {
-                        let result = crate::channels::targets::explanation_on(
-                            profile, c, tenant, id, &frozen, channel, &device, None,
-                        )
-                        .await
-                        .map_err(|_| sqlx::Error::Protocol("scope projection invalid".into()))?;
-                        let identities: Vec<serde_json::Value> = sqlx::query_scalar(
-                            crate::storage_profile::sql(profile).projection_project_2,
-                        )
-                        .bind(tenant.to_string())
-                        .bind(id)
-                        .bind(channel.as_str())
-                        .bind(device.into_uuid())
-                        .fetch_all(&mut *c)
-                        .await?;
-                        let target = identities
-                            .first()
-                            .ok_or_else(|| sqlx::Error::Protocol("scope target missing".into()))?
-                            .clone();
-                        let (matched, pending) = crate::channels::targets::qualification(
-                            result.as_ref(),
-                            identities.len(),
-                        );
-                        let entry = if matched || pending {
-                            sqlx::query_scalar::<_, i64>(
-                                crate::storage_profile::sql(profile).projection_project_3,
-                            )
-                            .bind(tenant.to_string())
-                            .bind(previous)
-                            .bind(channel.as_str())
-                            .bind(device.into_uuid())
-                            .bind(&target)
-                            .fetch_optional(&mut *c)
-                            .await?
-                            .unwrap_or(if matched { epoch } else { 0 })
-                        } else {
-                            0
-                        };
-                        sqlx::query(crate::storage_profile::sql(profile).projection_project_4)
-                            .bind(tenant.to_string())
-                            .bind(id)
-                            .bind(channel.as_str())
-                            .bind(device.into_uuid())
-                            .bind(matched)
-                            .bind(pending)
-                            .bind(&target)
-                            .bind(entry)
-                            .execute(c)
-                            .await?;
-                        Ok(serde_json::json!([device, matched, pending, target]))
-                    })
-                })
-                .await?;
-            use sha2::Digest;
-            let key = channel.as_str();
-            let old = hashes.get(key).ok_or(Error::Malformed)?;
-            let bytes = checked_input(serde_json::to_vec(&row_hash))?;
-            let mut digest = sha2::Sha256::new();
-            digest.update(old.as_bytes());
-            digest.update((bytes.len() as u64).to_be_bytes());
-            digest.update(bytes);
-            hashes.insert(key.into(), format!("{:x}", digest.finalize()));
-        }
-        let hashes = checked_input(serde_json::to_value(hashes))?;
-        let next = page.iter().take(16).next_back().map(|r| (r.0.clone(), r.1));
-        let more = page.len() > 16;
-        tx.with_connection(move |c| {
-            Box::pin(async move {
-                sqlx::query(crate::storage_profile::sql(profile).projection_project_5)
-                    .bind(tenant.to_string())
-                    .bind(id)
-                    .bind(next.as_ref().map(|r| r.0.clone()))
-                    .bind(next.map(|r| r.1))
-                    .bind(if more { "project" } else { "ready" })
-                    .bind(hashes)
                     .execute(c)
                     .await?;
                 Ok(())
@@ -354,8 +230,9 @@ impl ScopeProjection {
         &'a self,
         tx: &'a mut PgTransaction<'_>,
         p: &'a Publication,
+        frozen: &'a ScopeInput,
     ) -> Pending<'a, bool, Fault> {
-        Box::pin(self.advance(tx, p))
+        Box::pin(self.advance(tx, p, frozen))
     }
     pub(crate) fn publish_in<'a>(
         &'a self,

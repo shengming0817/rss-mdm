@@ -159,7 +159,7 @@ impl Scopes {
                     definition_revision: run.definition_revision,
                     previous_resolution: head.resolution,
                 };
-                if self.projection.advance_in(tx, &publication).await? {
+                if self.projection.advance_in(tx, &publication, &input).await? {
                     self.store.phase_in(tx, id, "ready").await?;
                 }
                 Ok(())
