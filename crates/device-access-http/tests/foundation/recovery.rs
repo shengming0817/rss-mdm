@@ -274,6 +274,23 @@ pub async fn verify(
     sqlx::query("GRANT UPDATE(delivery_pending) ON rss_da.report_history TO da_report_projection")
         .execute(&mut operator)
         .await?;
+    sqlx::query("REVOKE SELECT ON rss_da.inventory_assets FROM da_identity_runtime")
+        .execute(&mut operator)
+        .await?;
+    operator.close().await?;
+    anyhow::ensure!(matches!(
+        Box::pin(backup::restore(serde_json::from_value(restore.clone())?)).await,
+        Err(rss_da_app::Error::AdmissionAt(
+            "Identity runtime permissions"
+        ))
+    ));
+    let mut operator = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    let fenced:bool=sqlx::query_scalar("SELECT NOT complete AND NOT has_database_privilege($1::text,current_database(),'CONNECT') FROM public.da_restore_operation")
+        .bind(&runtime.identity_database.user).fetch_one(&mut operator).await?;
+    assert!(fenced);
+    sqlx::query("GRANT SELECT ON rss_da.inventory_assets TO da_identity_runtime")
+        .execute(&mut operator)
+        .await?;
     operator.close().await?;
     Box::pin(backup::restore(serde_json::from_value(restore.clone())?))
         .await

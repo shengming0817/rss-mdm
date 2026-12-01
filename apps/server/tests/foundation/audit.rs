@@ -395,7 +395,7 @@ async fn verify_full_identity_restore(
     let tenants = [c.tenant.to_string()];
     let options = c.inputs.options(profile, "postgres")?;
     let heads = rss_mdm_audit_integration::backup::verify_operator(
-        rss_mdm_install_support::StorageProfile::Mdm,
+        "mdm_access",
         integrity.clone(),
         key_id,
         &tenants,
@@ -425,7 +425,7 @@ async fn verify_full_identity_restore(
     );
     assert!(
         rss_mdm_audit_integration::backup::verify_operator(
-            rss_mdm_install_support::StorageProfile::Mdm,
+            "mdm_access",
             integrity,
             key_id,
             &tenants,

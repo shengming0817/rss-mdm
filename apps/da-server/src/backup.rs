@@ -474,6 +474,7 @@ authorities(&frozen,&config)?;
   if expected!=supplied||input.accounts.len()!=expected.len(){return Err(Error::Configuration)}
   let verifiers = [&config.database.user,&config.identity_database.user,&config.inventory_database.user]
       .into_iter().collect::<std::collections::BTreeSet<_>>();
+  let verify=async {
   let mut permissions = c.begin().await.map_err(|_|Error::Storage)?;
   for login in &verifiers {
       let grant: String = sqlx::query_scalar("SELECT format('GRANT CONNECT ON DATABASE %I TO %I',current_database(),$1::text)")
@@ -481,9 +482,8 @@ authorities(&frozen,&config)?;
       sqlx::raw_sql(sqlx::AssertSqlSafe(grant)).execute(&mut *permissions).await.map_err(|_|Error::Storage)?;
   }
   permissions.commit().await.map_err(|_|Error::Storage)?;
-
-  let verify=async {
     let deadline=rss_request_context::Deadline::from_timeout(&crate::host::Timer,std::time::Duration::from_secs(30)).map_err(|_|Error::Configuration)?;
+    tokio::time::timeout_at(deadline.instant().into(),crate::host::identity_admission(&config)).await.map_err(|_|Error::AdmissionAt("Identity admission timeout"))??;
     let (pool,admission)=crate::host::inventory_admission(&config,deadline).await?;
     drop(admission);
     pool.close().await;

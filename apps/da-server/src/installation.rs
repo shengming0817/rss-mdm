@@ -127,6 +127,15 @@ pub async fn prepare_database(input: DatabaseInput) -> Result<()> {
         if old.as_deref() != Some(&marker) {
             return Err(Error::Admission);
         }
+        let prepared: bool = sqlx::query_scalar("SELECT NOT EXISTS (
+            SELECT FROM jsonb_each_text($1::jsonb) g(capability,login)
+            LEFT JOIN pg_roles r ON r.rolname=g.login WHERE r.oid IS NULL OR NOT r.rolcanlogin
+            OR NOT pg_has_role(r.oid,g.capability,'USAGE') OR NOT has_database_privilege(r.oid,current_database(),'CONNECT'))")
+            .bind(serde_json::to_string(&grants).map_err(|_|Error::Configuration)?)
+            .fetch_one(&mut *tx).await.map_err(|_|Error::Storage)?;
+        if !prepared {
+            return Err(Error::Admission);
+        }
     } else {
         let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND c.relkind IN('r','p','v','m','S','f'))")
             .fetch_one(&mut *tx).await.map_err(|_| Error::Storage)?;

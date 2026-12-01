@@ -1,10 +1,7 @@
 use super::*;
 use anyhow::ensure;
 use rss_da_app::{config, reclaim};
-use rss_mdm_install_support::{
-    StorageProfile,
-    maintenance::{archive, journal::Journal},
-};
+use rss_mdm_install_support::maintenance::{archive, journal::Journal};
 use serde_json::{Value, json};
 use sha2::Digest;
 use sqlx::Connection;
@@ -16,7 +13,7 @@ mod wrong_fact;
 
 async fn checkpoint(req: &reclaim::Request, db: &config::Database) -> Result<Value> {
     let heads = rss_mdm_audit_integration::backup::verify_operator(
-        StorageProfile::Da,
+        &req.audit_database.user,
         req.audit.integrity()?,
         Some("da-foundation"),
         &[req.tenant.to_string()],
