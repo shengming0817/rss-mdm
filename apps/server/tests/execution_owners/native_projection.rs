@@ -103,7 +103,7 @@ async fn observed_unenrolled(h: &Harness) -> Result<()> {
 }
 async fn queue_enrollment(h: &Harness, scope: Uuid) -> Result<Uuid> {
     let organization = Uuid::from_bytes(h.c.tenant.octets());
-    let schedule = super::super::mixed::interval();
+    let schedule = crate::assembly::software_t2::support::schedule();
     let definition = serde_json::from_value(json!({"scope":scope,"action":{
         "kind":"request_mdm_enrollment","organization":organization,"schedule":schedule,"runLifetimeSeconds":300}}))?;
     let frozen = Published::Enrollment {
@@ -128,6 +128,13 @@ async fn queue_enrollment(h: &Harness, scope: Uuid) -> Result<Uuid> {
         serde_json::to_value(frozen)?,
     )
     .await?;
+    // A device receives its first automatic Enrollment run once. Explicit policy
+    // triggers authorize the independent runs used for the ordered partition.
+    let mut tx = command::seed_transaction(&h.c).await?;
+    let at = now();
+    sqlx::query("INSERT INTO mdm_policy.triggers(tenant_id,id,version,created_at,deadline,admitted) VALUES($1::uuid,$2,$3,$4,$5,1)")
+        .bind(h.c.tenant.to_string()).bind(Uuid::new_v4()).bind(version).bind(at).bind(at + 300).execute(&mut *tx).await?;
+    tx.commit().await?;
     let input = w::TaskClaimRequest::new(
         Uuid::new_v4(),
         vec![w::ExecutorProfile::PowerShell7],
