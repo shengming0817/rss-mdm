@@ -306,6 +306,45 @@ async fn page_writes(
     Ok((groups, chunks))
 }
 
+async fn sample_page(
+    h: &Harness,
+    hot: &mut Host,
+    observer: &sqlx::PgPool,
+    reports: &[Report],
+    gates: [(sqlx::Transaction<'static, sqlx::Postgres>, i32); 2],
+) -> Result<(Value, String)> {
+    let [(first_gate, first_blocker), (large_gate, blocker)] = gates;
+    crate::authority_t2_support::wait_for_blocked_attempt(
+        observer,
+        first_blocker,
+        "INSERT INTO mdm.inventory",
+    )
+    .await?;
+    let base = rss(&[hot]).await?;
+    let (stop, sampler) = sample(&[hot]);
+    first_gate.rollback().await?;
+    let (writer, started) = crate::authority_t2_support::wait_for_blocked_attempt(
+        observer,
+        blocker,
+        "INSERT INTO mdm.inventory",
+    )
+    .await?;
+    ensure!(application(observer, writer).await? == hot.application);
+    let held = rss(&[hot]).await?;
+    large_gate.rollback().await?;
+    hot.ready().await?;
+    for report in reports {
+        settled(h, report).await?;
+    }
+    stop.cancel();
+    let (samples, peak) = sampler.await??;
+    ensure!(samples > 0);
+    Ok((
+        json!({"before_large":base,"large_locked":held,"peak":peak,"samples":samples}),
+        started,
+    ))
+}
+
 async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) -> Result<()> {
     let reports = queued_reports(h).await?;
     let observer = h.c.inputs.pool(&h.c.profile, "postgres").await?;
@@ -316,39 +355,22 @@ async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) ->
     let middle = &reports[1].batch;
     let (large_gate, blocker) = batch_gate(&observer, middle).await?;
     let mut hot = Host::launch(&h.c, dir, agent).await?;
-    crate::authority_t2_support::wait_for_blocked_attempt(
+    let (residency, started) = sample_page(
+        h,
+        &mut hot,
         &observer,
-        first_blocker,
-        "INSERT INTO mdm.inventory",
+        &reports,
+        [(first_gate, first_blocker), (large_gate, blocker)],
     )
     .await?;
-    let base = rss(&[&hot]).await?;
-    let (stop, sampler) = sample(&[&hot]);
-    first_gate.rollback().await?;
-    let (writer, started) = crate::authority_t2_support::wait_for_blocked_attempt(
-        &observer,
-        blocker,
-        "INSERT INTO mdm.inventory",
-    )
-    .await?;
-    ensure!(application(&observer, writer).await? == hot.application);
-    let held = rss(&[&hot]).await?;
-    large_gate.rollback().await?;
-    hot.ready().await?;
-    for report in &reports {
-        settled(h, report).await?;
-    }
-    stop.cancel();
-    let (samples, peak) = sampler.await??;
     let waits = hot.waits(0)?;
     ensure!(waits["projection_checkout_us"]["n"].as_u64().unwrap_or(0) > 0);
     let timing = writer_times(&observer, middle, &started, &lsn).await?;
     let (groups, chunks) = page_writes(h, &observer, &reports).await?;
-    ensure!(samples > 0);
     observer.close().await;
     eprintln!(
         "inventory_queued_page {}",
-        json!({"reports":reports.len(),"reports_by_writer":groups,"rss_before_large":base,"rss_large_locked":held,"rss_peak":peak,"samples":samples,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
+        json!({"reports":reports.len(),"reports_by_writer":groups,"rss":residency,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
     );
     hot.stop().await
 }
