@@ -13,7 +13,9 @@ const HOST_CONFIG: &str = "RSS_MDM_T2_MIXED_HOST";
 const CASE: &str = "assembly::execution_owners_t2::inventory::mixed_load::mixed_host_capacity";
 const LARGE: usize = 248; // 15.5 MiB of values under the product's 16 MiB encoded value budget.
 
+mod boundaries;
 mod host;
+mod latency;
 use host::{AgentClient, Host, RssSamples, rss};
 mod report;
 use report::*;
@@ -314,9 +316,9 @@ async fn page_writes(
     let middle = &reports[1].batch;
     let groups:Vec<i64>=sqlx::query_scalar("SELECT count(DISTINCT document->>'batch_id') FROM mdm.inventory_history WHERE tenant_id=$1::uuid AND document->>'batch_id'=ANY($2) GROUP BY xmin::text ORDER BY 1 DESC").bind(h.c.tenant.to_string()).bind(batches.as_slice()).fetch_all(&h.c.operator).await?;
     ensure!(groups == [3], "mixed report effects by writer: {groups:?}");
-    let chunks:Vec<i64>=sqlx::query_scalar("SELECT bind_bytes FROM public.trial_arrays WHERE xmin=(SELECT xmin FROM public.trial_fields WHERE batch=$1) ORDER BY bind_bytes DESC").bind(middle).fetch_all(observer).await?;
-    ensure!(chunks.len() == 4);
-    Ok((groups, chunks))
+    let chunks:Vec<(i64,i64)>=sqlx::query_as("SELECT items,bind_bytes FROM public.trial_arrays WHERE xmin=(SELECT xmin FROM public.trial_fields WHERE batch=$1) ORDER BY bind_bytes DESC").bind(middle).fetch_all(observer).await?;
+    ensure!(chunks.iter().map(|row| row.0).sum::<i64>() == LARGE as i64 + 2);
+    Ok((groups, chunks.into_iter().map(|row| row.1).collect()))
 }
 
 async fn sample_page(
@@ -470,6 +472,7 @@ async fn mixed_host_capacity() -> Result<()> {
     trial(&[&host], &a, &b, LARGE, None, None).await?;
     trial(&[&host], &a, &b, LARGE, Some(1), None).await?;
     trial(&[&host], &a, &b, LARGE, Some(LARGE), None).await?;
+    latency::sample(&host, &a, &b).await?;
     let peer = Host::start(&a.c, dir.path(), &agent).await?;
     let available =
         crate::installation::connection_budget(&mut *a.c.operator.acquire().await?).await?;
@@ -496,6 +499,7 @@ async fn mixed_host_capacity() -> Result<()> {
     .await?;
     tokio::try_join!(host.stop(), peer.stop())?;
     queued_page(&a, dir.path(), &agent).await?;
+    boundaries::write_page_and_resume(&a).await?;
     c.close().await?;
     b.close().await?;
     a.close().await

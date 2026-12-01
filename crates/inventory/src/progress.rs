@@ -404,24 +404,37 @@ impl CollectionProgress {
         self.0.finished && self.full_snapshot()
     }
     fn full_snapshot(&self) -> bool {
-        self.0.complete_coverage && self.0.fields.values().all(|f| {
-            matches!(f.quality, Quality::Success | Quality::Unsupported | Quality::Deleted)
-        })
+        self.0.complete_coverage
+            && self.0.fields.values().all(|f| {
+                matches!(
+                    f.quality,
+                    Quality::Success | Quality::Unsupported | Quality::Deleted
+                )
+            })
     }
     fn received(&self) -> bool {
         self.0.fields.values().any(|f| f.received_at.is_some())
     }
     /// Consume confirmed fields in projection order. Implicit snapshot deletions follow
     /// explicit changes. A received report with no applicable changes yields an empty iterator.
-    pub fn into_projection_fields(self) -> Option<impl Iterator<Item = (crate::CollectionField, CollectedValue, Option<i64>)>> {
+    pub fn into_projection_fields(
+        self,
+    ) -> Option<impl Iterator<Item = (crate::CollectionField, CollectedValue, Option<i64>)>> {
         if !self.received() {
             return None;
         }
         let complete = self.full_snapshot();
         let mut explicit = Vec::new();
         let mut missing = Vec::new();
-        for (binding, attempt) in self.0.definition.into_bindings().into_iter().zip(self.0.fields.into_values()) {
-            if let Some(value) = published(attempt.quality, attempt.value.map(Cow::Owned), complete) {
+        for (binding, attempt) in self
+            .0
+            .definition
+            .into_bindings()
+            .into_iter()
+            .zip(self.0.fields.into_values())
+        {
+            if let Some(value) = published(attempt.quality, attempt.value.map(Cow::Owned), complete)
+            {
                 explicit.push((binding, value.into_owned(), attempt.received_at));
             } else if complete {
                 missing.push((binding, CollectedValue::Deleted, attempt.received_at));
@@ -464,7 +477,11 @@ impl CollectionProgress {
 }
 
 // The wire body borrows values; the local projection takes ownership of the same selection.
-fn published(quality: Quality, value: Option<Cow<'_, CollectedValue>>, complete: bool) -> Option<Cow<'_, CollectedValue>> {
+fn published(
+    quality: Quality,
+    value: Option<Cow<'_, CollectedValue>>,
+    complete: bool,
+) -> Option<Cow<'_, CollectedValue>> {
     match quality {
         Quality::Success | Quality::Unknown => value,
         Quality::Unsupported => Some(Cow::Owned(CollectedValue::Unsupported)),

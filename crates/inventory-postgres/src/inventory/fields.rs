@@ -1,7 +1,5 @@
 use crate::arrays;
-use rss_mdm_inventory::{
-    CollectedValue, CollectionField, FieldKey, Scalar, Source, UnknownReason,
-};
+use rss_mdm_inventory::{CollectedValue, CollectionField, FieldKey, Scalar, Source, UnknownReason};
 use rss_request_context::TenantId;
 use sqlx::{PgConnection, postgres::PgBindIterExt};
 use std::collections::HashSet;
@@ -59,8 +57,10 @@ impl FieldRow {
                     .canonical_value(value)
                     .map_err(|_| sqlx::Error::Protocol("invalid asset value".into()))?;
                 if let Scalar::Array(items) = value {
-                    row.array =
-                        Some(arrays::prepare_canonical(definition, items).map_err(arrays::storage_error)?);
+                    row.array = Some(
+                        arrays::prepare_canonical(definition, items)
+                            .map_err(arrays::storage_error)?,
+                    );
                 } else {
                     row.value =
                         Some(serde_json::to_string(&value).expect("canonical scalar encoding"));
@@ -129,7 +129,9 @@ impl Report {
             let cost = row.bind_bytes();
             // Version references are short even when the retained canonical array is large.
             let input = row.array.as_ref().map_or(0, |array| array.metadata.bytes);
-            if !rows.is_empty() && (rows.len() == ROWS || bound + cost > BYTES || array_bytes + input > BYTES) {
+            if !rows.is_empty()
+                && (rows.len() == ROWS || bound + cost > BYTES || array_bytes + input > BYTES)
+            {
                 self.flush(conn, &rows).await?;
                 rows.clear();
                 bound = fixed;
@@ -181,4 +183,3 @@ impl Report {
         Ok(())
     }
 }
-

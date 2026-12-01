@@ -97,18 +97,22 @@ pub async fn assign_in(
     };
     let value_version = array.as_ref().map(|a| &a.metadata.version);
     let (document, last_version) = if let Some(version) = value_version {
-        (serde_json::json!({
-            "state": {"kind": "known"},
-            "evidence": evidence,
-            "lastKnown": {"evidence": evidence}
-        }), Some(version.clone()))
+        (
+            serde_json::json!({
+                "state": {"kind": "known"},
+                "evidence": evidence,
+                "lastKnown": {"evidence": evidence}
+            }),
+            Some(version.clone()),
+        )
     } else {
         let mut document = serde_json::to_value(&resolved.sources[0])?;
         let last_version = if let State::Known(value) = state {
             document["lastKnown"] = serde_json::json!({"value":value,"evidence":evidence});
             None
         } else if let Some(old) = &old {
-            document["lastKnown"] = old.try_get::<serde_json::Value, _>("fact")?["lastKnown"].take();
+            document["lastKnown"] =
+                old.try_get::<serde_json::Value, _>("fact")?["lastKnown"].take();
             old.try_get("last_known_version")?
         } else {
             None

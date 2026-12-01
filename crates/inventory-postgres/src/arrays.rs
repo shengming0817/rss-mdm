@@ -6,13 +6,13 @@ use rss_request_context::TenantId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row, postgres::PgBindIterExt};
-use std::io::{self, Write};
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 mod scan;
 pub use scan::{ArrayScanState, ScanChunk, advance_scan, start_scan};
 const PREFIX: &[u8] = b"{\"kind\":\"array\",\"value\":[";
 const SUFFIX: &[u8] = b"]}";
- 
+
 const MAX_ITEMS_PER_WRITE: usize = 128;
 const WRITE_BYTES: usize = 1024 * 1024;
 // Sixfold JSON text escaping and structural overhead within the whole-value scalar budget.
@@ -53,15 +53,23 @@ struct CanonicalHash {
 }
 impl Write for CanonicalHash {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.bytes = self.bytes.checked_add(buf.len()).ok_or_else(|| io::Error::other("array byte overflow"))?;
+        self.bytes = self
+            .bytes
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::other("array byte overflow"))?;
         self.hash.update(buf);
         Ok(buf.len())
     }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Both producers supply the owned output of canonical_value for this frozen definition.
-pub(crate) fn prepare_canonical(definition: &FieldDefinition, items: Vec<Scalar>) -> Result<Prepared> {
+pub(crate) fn prepare_canonical(
+    definition: &FieldDefinition,
+    items: Vec<Scalar>,
+) -> Result<Prepared> {
     let field = definition.key;
     let definition = serde_json::to_vec(definition)?;
     ensure!(
@@ -78,7 +86,10 @@ pub(crate) fn prepare_canonical(definition: &FieldDefinition, items: Vec<Scalar>
         }
         let start = encoded.bytes;
         serde_json::to_writer(&mut encoded, item)?;
-        ensure!(encoded.bytes - start <= MAX_CANONICAL_ITEM, "array item size");
+        ensure!(
+            encoded.bytes - start <= MAX_CANONICAL_ITEM,
+            "array item size"
+        );
         ends.push(i64::try_from(encoded.bytes - PREFIX.len())?);
     }
     encoded.write_all(SUFFIX)?;
@@ -105,7 +116,11 @@ pub(crate) fn prepare_canonical(definition: &FieldDefinition, items: Vec<Scalar>
 
 impl Prepared {
     fn item_bytes(&self, ordinal: usize) -> usize {
-        let start = if ordinal == 0 { 0 } else { self.ends[ordinal - 1] + 1 };
+        let start = if ordinal == 0 {
+            0
+        } else {
+            self.ends[ordinal - 1] + 1
+        };
         (self.ends[ordinal] - start) as usize
     }
 
@@ -300,7 +315,8 @@ mod tests {
         definition
     }
     fn prepare(definition: &FieldDefinition, items: &[Scalar]) -> Result<Prepared> {
-        let Scalar::Array(items) = definition.canonical_value(Scalar::Array(items.to_vec()))? else {
+        let Scalar::Array(items) = definition.canonical_value(Scalar::Array(items.to_vec()))?
+        else {
             anyhow::bail!("expected array");
         };
         prepare_canonical(definition, items)

@@ -128,7 +128,8 @@ impl<C: rss_observation::Clock> PgEffect for Inventory<C> {
         let coverage = serde_json::to_string(record.batch().coverage())
             .map_err(|error| rejected(event.position(), error))?;
         let tenant_id = projection.source().tenant();
-        let fields = progress.into_projection_fields()
+        let fields = progress
+            .into_projection_fields()
             .ok_or_else(|| rejected(event.position(), rss_projection::ErrorKind::SourceContract))?;
         let report = fields::Report {
             tenant: tenant_id,
@@ -150,10 +151,8 @@ impl<C: rss_observation::Clock> PgEffect for Inventory<C> {
             sequence: i64::try_from(record.batch().sequence())
                 .map_err(|e| rejected(event.position(), e))?,
         };
-        tx.with_connection(move |conn| {
-            Box::pin(async move { report.write(conn, fields).await })
-        })
-        .await?;
+        tx.with_connection(move |conn| Box::pin(async move { report.write(conn, fields).await }))
+            .await?;
         Ok(PgEffectOutcome::Applied)
     }
 }
