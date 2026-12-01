@@ -24,14 +24,14 @@ pub(crate) async fn metadata(
         sqlx::query(r#"WITH wanted AS (
           SELECT group_id,base_calculation,floor_revision FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2::uuid
         ), latest AS (
-          SELECT DISTINCT ON(r.object_kind,r.object_id) r.object_kind,r.object_id,r.run_id,r.matched,octet_length(r.evidence) AS bytes
+          SELECT DISTINCT ON(r.object_kind,r.object_id) r.object_kind,r.object_id,r.run_id,r.matched,octet_length(r.evidence) AS bytes,convert_from(r.evidence,'UTF8')::jsonb->>'decision' AS decision
           FROM mdm_group.member_rows r JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(r.tenant_id,r.run_id)
           JOIN wanted w ON b.group_id=w.group_id
           WHERE r.tenant_id=$1::uuid AND (b.id=$2::uuid OR (b.phase='published' AND b.base_calculation>=w.floor_revision AND b.base_calculation<w.base_calculation))
           AND ($3::smallint IS NULL OR (r.object_kind,r.object_id)>($3,$4::uuid))
           AND ($5::smallint[] IS NULL OR EXISTS(SELECT FROM unnest($5::smallint[],$6::uuid[]) s(kind,id) WHERE (s.kind,s.id)=(r.object_kind,r.object_id)))
           ORDER BY r.object_kind,r.object_id,b.base_calculation DESC
-        ) SELECT * FROM latest WHERE NOT $8 OR matched ORDER BY object_kind,object_id LIMIT $7"#)
+        ) SELECT * FROM latest WHERE bytes IS NOT NULL AND (NOT $8 OR matched) ORDER BY object_kind,object_id LIMIT $7"#)
             .bind(tenant).bind(id.to_string()).bind(after.map(ObjectRef::kind)).bind(after.map(ObjectRef::uuid))
             .bind(selected_kinds).bind(selected_ids).bind(limit as i64).bind(matched_only).fetch_all(c).await
     })).await

@@ -6,7 +6,8 @@ use crate::{
     store::input,
 };
 use rss_contract::Timepoint;
-use rss_mdm_group::{Decision, PageInput};
+use rss_mdm_agent_wire::ObjectRef;
+use rss_mdm_group::PageInput;
 use rss_mdm_group::{GroupId, GroupSource, OperationId};
 use rss_transactional_messaging_postgres::PgTransaction;
 use serde::{Deserialize, Serialize};
@@ -24,12 +25,10 @@ pub struct BuildRequest {
     pub expected: Revision,
     /// Published calculation captured at admission, independent of descriptive edits.
     pub base_calculation: i64,
-    /// Exact device changes; absent requests a full rule evaluation.
-    pub changed_objects: Option<Vec<rss_mdm_agent_wire::ObjectRef>>,
+    /// Immutable selection used for all pages of this build.
+    pub selection: BuildSelection,
     /// Rule selected when the input was frozen.
     pub rule_version: Option<String>,
-    /// Static membership patch, absent for a dynamic build.
-    pub patch: Option<MemberPatch>,
     /// Frozen host input identity, unchanged across all pages and retries.
     pub input_version: String,
     /// Frozen source groups, in unique identity order; never filled from latest during recovery.
@@ -38,6 +37,47 @@ pub struct BuildRequest {
     #[serde(with = "time")]
     pub as_of: Timepoint,
 }
+/// How this run obtains its input keys.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BuildSelection {
+    /// Apply the user's bounded edit.
+    Static(MemberPatch),
+    /// Enumerate the full object universe at the target cut.
+    Full(FullReason),
+    /// Enumerate changed keys between this immutable published run and the target.
+    Delta(OperationId),
+}
+impl BuildSelection {
+    /// Published lower bound for a sparse run.
+    pub fn baseline(&self) -> Option<OperationId> {
+        match self { Self::Delta(id) => Some(*id), _ => None }
+    }
+    /// Static membership edits, including an automatic empty patch.
+    pub fn patch(&self) -> Option<&MemberPatch> {
+        match self { Self::Static(patch) => Some(patch), _ => None }
+    }
+}
+/// Reason recorded when admission selects a full enumeration.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FullReason {
+    /// The caller requested full input.
+    Requested,
+    /// First published calculation.
+    Initial,
+    /// The definition no longer matches the baseline.
+    RuleChanged,
+    /// Asset changes cannot account for the frozen group references.
+    GroupSources,
+    /// A referenced catalog root changed.
+    CatalogChanged,
+    /// A time-dependent personnel field may have expired.
+    EvaluationTime,
+    /// The proposed input does not cover the published baseline.
+    NonMonotonicCut,
+}
+
 /// A bounded explicit membership edit, applied to a frozen prior member set.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemberPatch {
@@ -53,7 +93,7 @@ fn check_build(group: &Group, request: &BuildRequest) -> CommandOutcome<()> {
     {
         return Err(Rejection::VersionConflict);
     }
-    if (group.kind == GroupKind::Static) != request.patch.is_some() {
+    if (group.kind == GroupKind::Static) != request.selection.patch().is_some() {
         return Err(Rejection::KindMismatch);
     }
     Ok(())
@@ -85,7 +125,7 @@ fn check_page_selection(
     tenant: rss_request_context::TenantId,
     request: &BuildRequest,
 ) -> CommandOutcome<()> {
-    if let Some(patch) = &request.patch {
+    if let Some(patch) = request.selection.patch() {
         if patch.add.len() + patch.remove.len() > 1024
             || patch.add.iter().any(|id| patch.remove.contains(id))
         {
@@ -94,17 +134,6 @@ fn check_page_selection(
         for id in patch.add.iter().chain(&patch.remove) {
             rss_mdm_group::ObjectKey::new(tenant, rss_mdm_agent_wire::ObjectRef::Endpoint(*id))
                 .map_err(crate::store::core_rejection)?;
-        }
-    }
-    if let Some(devices) = &request.changed_objects {
-        if request.patch.is_some()
-            || devices.len() > 1024
-            || devices.windows(2).any(|v| v[0] >= v[1])
-        {
-            return Err(Rejection::InvalidInput);
-        }
-        for device in devices {
-            rss_mdm_group::ObjectKey::new(tenant, *device).map_err(crate::store::core_rejection)?;
         }
     }
     Ok(())
@@ -283,22 +312,16 @@ impl GroupStore {
         input!(check_page_selection(tx.tenant_id(), request));
         let tenant = tx.tenant_id().to_string();
         let r = request.clone();
-        let base_members = if request.changed_objects.is_some() {
-            group.member_count as i64
-        } else {
-            0
-        };
-        let base_objects = if request.changed_objects.is_some() {
-            let previous =
-                input!(self.current_member_set_in(tx, group.id).await?).ok_or_else(stored_shape)?;
-            input!(self.build_in(tx, previous).await?).objects as i64
-        } else {
-            0
-        };
+        let (base_members, base_objects) = if let Some(previous) = request.selection.baseline() {
+            if input!(self.current_member_set_in(tx, group.id).await?) != Some(previous) {
+                return Ok(Err(Rejection::VersionConflict));
+            }
+            (group.member_count as i64, input!(self.build_in(tx, previous).await?).objects as i64)
+        } else { (0, 0) };
         tx.with_connection(move |c| Box::pin(async move {
             sqlx::query("INSERT INTO mdm_group.member_runs(tenant_id,id,group_id,base_revision,rule_version,input_version,fingerprint,input,phase,as_of,base_calculation,floor_revision,member_count,object_count) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8,'reading',$9,$10,CASE WHEN $11 THEN (SELECT b.floor_revision FROM mdm_group.groups g JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(g.tenant_id,g.member_set) WHERE g.tenant_id=$1::uuid AND g.id=$3::uuid) ELSE $10 END,$12,$13)")
                 .bind(tenant).bind(r.id.to_string()).bind(r.group.to_string()).bind(r.expected.get()).bind(r.rule_version)
-                .bind(r.input_version).bind(fingerprint).bind(document).bind(r.as_of.unix_seconds()).bind(r.base_calculation).bind(r.changed_objects.is_some()).bind(base_members).bind(base_objects).execute(c).await?;
+                .bind(r.input_version).bind(fingerprint).bind(document).bind(r.as_of.unix_seconds()).bind(r.base_calculation).bind(r.selection.baseline().is_some()).bind(base_members).bind(base_objects).execute(c).await?;
             Ok(())
         })).await?;
         self.build_in(tx, request.id).await
@@ -320,6 +343,7 @@ impl GroupStore {
         tx: &mut PgTransaction<'_>,
         id: OperationId,
         page: &PageInput<'_>,
+        selected: Option<&[ObjectRef]>,
     ) -> InTransaction<MemberBuild> {
         input!(self.check_transaction(tx)?);
         let build = input!(self.build_in(tx, id).await?);
@@ -339,9 +363,6 @@ impl GroupStore {
         {
             return Ok(Err(Rejection::VersionConflict));
         }
-        let Some(first) = page.objects.first() else {
-            return Ok(Err(Rejection::InvalidInput));
-        };
         let rule = db::rule(
             tx,
             g.id,
@@ -354,54 +375,18 @@ impl GroupStore {
             ),
         )
         .await?;
-        if let Some(devices) = &build.request.changed_objects
-            && page
-                .objects
-                .iter()
-                .any(|o| devices.binary_search(&o.key.id()).is_err())
-        {
-            return Ok(Err(Rejection::InvalidInput));
-        }
-        let evaluated = input!(
-            rule.evaluate_page(page, build.request.as_of)
-                .map_err(crate::store::core_rejection)
-        );
+        let decisions = if page.objects.is_empty() {
+            Vec::new()
+        } else {
+            input!(rule.evaluate_page(page, build.request.as_of).map_err(crate::store::core_rejection))
+                .objects.into_iter().map(crate::decisions::evaluated).collect()
+        };
+        let after = page.after.map(|k| k.id());
         let fingerprint = db::fingerprint(&[
             &input!(crate::codec::encode_page(page).map_err(|_| Rejection::PageBudgetExceeded)),
-            &data(serde_json::to_vec(&page.after.map(|k| k.id())))?,
+            &data(serde_json::to_vec(&(after, selected)))?,
         ]);
-        let tenant = tx.tenant_id().to_string();
-        let first_id = first.key.id().to_owned();
-        let old=tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query_scalar::<_,Vec<u8>>("SELECT fingerprint FROM mdm_group.member_pages WHERE tenant_id=$1::uuid AND run_id=$2::uuid AND (first_kind,first_id)=($3,$4)")
-                .bind(tenant).bind(id.to_string()).bind(first_id.kind()).bind(first_id.uuid()).fetch_optional(c).await
-        })).await?;
-        if let Some(old) = old {
-            return Ok(if old == fingerprint {
-                Ok(build)
-            } else {
-                Err(Rejection::IdentityConflict)
-            });
-        }
-        if build.input_sealed || build.cursor != page.after.map(|k| k.id()) {
-            return Ok(Err(Rejection::InvalidInput));
-        }
-        if build.request.changed_objects.is_none() && !page_fits(build.objects, page.objects.len())
-        {
-            return Ok(Err(Rejection::CapacityExceeded));
-        }
-        let mut ids = Vec::new();
-        let mut matches = Vec::new();
-        let mut evidence = Vec::new();
-        for object in evaluated.objects {
-            ids.push(object.key.id().to_owned());
-            matches.push(object.decision == Decision::Match);
-            evidence.push(data(serde_json::to_vec(&crate::decisions::evaluated(
-                object,
-            )))?);
-        }
-        self.store_page_in(tx, id, ids, matches, evidence, fingerprint)
-            .await
+        self.store_page_in(tx, build, after, selected, &decisions, fingerprint).await
     }
     /// Persist one lifecycle page using the same cursor, recovery and publication as rule builds.
     /// The product supplies fixed-cut decisions; no manual patch may enter this path.
@@ -409,7 +394,8 @@ impl GroupStore {
         &self,
         tx: &mut PgTransaction<'_>,
         id: OperationId,
-        after: Option<&rss_mdm_agent_wire::ObjectRef>,
+        after: Option<ObjectRef>,
+        selected: Option<&[ObjectRef]>,
         decisions: &[crate::DecisionRecord],
     ) -> InTransaction<MemberBuild> {
         input!(self.check_transaction(tx)?);
@@ -421,102 +407,75 @@ impl GroupStore {
         );
         let build = input!(self.build_in(tx, id).await?);
         input!(check_build(&group, &build.request));
-        if group.kind != GroupKind::System
-            || decisions.is_empty()
-            || decisions.len() > 1024
-            || decisions.windows(2).any(|v| v[0].object >= v[1].object)
-            || decisions.iter().any(|d| {
-                d.origin != crate::DecisionOrigin::System
-                    || rss_mdm_group::ObjectKey::new(tx.tenant_id(), d.object).is_err()
-                    || after.is_some_and(|a| &d.object <= a)
-                    || build
-                        .request
-                        .changed_objects
-                        .as_ref()
-                        .is_some_and(|v| v.binary_search(&d.object).is_err())
-            })
+        if group.kind != GroupKind::System || decisions.iter().any(|d| d.origin != crate::DecisionOrigin::System) {
+            return Ok(Err(Rejection::InvalidInput));
+        }
+        let bytes = input!(serde_json::to_vec(&(after, selected, decisions)).map_err(|_| Rejection::PageBudgetExceeded));
+        self.store_page_in(tx, build, after, selected, decisions, digest(&bytes)).await
+    }
+
+    // The cursor and replay fingerprint cover the entire consumed key prefix, including
+    // objects that disappeared. Only a present object has decision evidence.
+    async fn store_page_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        build: MemberBuild,
+        after: Option<ObjectRef>,
+        selected: Option<&[ObjectRef]>,
+        decisions: &[crate::DecisionRecord],
+        fingerprint: Vec<u8>,
+    ) -> InTransaction<MemberBuild> {
+        let id = build.request.id;
+        let live: Vec<_> = decisions.iter().map(|d| d.object).collect();
+        let keys = selected.unwrap_or(&live);
+        if build.request.selection.baseline().is_some() != selected.is_some()
+            || keys.is_empty() || keys.len() > 1000 || keys.windows(2).any(|w| w[0] >= w[1])
+            || live.windows(2).any(|w| w[0] >= w[1])
+            || live.iter().any(|key| keys.binary_search(key).is_err())
+            || after.is_some_and(|after| keys[0] <= after)
+            || keys.iter().any(|key| rss_mdm_group::ObjectKey::new(tx.tenant_id(), *key).is_err())
         {
             return Ok(Err(Rejection::InvalidInput));
         }
-        let bytes = input!(
-            serde_json::to_vec(&(after, decisions)).map_err(|_| Rejection::PageBudgetExceeded)
-        );
-        let fingerprint = digest(&bytes);
         let tenant = tx.tenant_id().to_string();
-        let first = decisions[0].object;
+        let first = keys[0];
         let old = tx.with_connection(move|c|Box::pin(async move {
             sqlx::query_scalar::<_,Vec<u8>>("SELECT fingerprint FROM mdm_group.member_pages WHERE tenant_id=$1::uuid AND run_id=$2::uuid AND (first_kind,first_id)=($3,$4)")
                 .bind(tenant).bind(id.to_string()).bind(first.kind()).bind(first.uuid()).fetch_optional(c).await
         })).await?;
         if let Some(old) = old {
-            return Ok(if old == fingerprint {
-                Ok(build)
-            } else {
-                Err(Rejection::IdentityConflict)
-            });
+            return Ok(if old == fingerprint { Ok(build) } else { Err(Rejection::IdentityConflict) });
         }
-        if build.input_sealed || build.cursor.as_ref() != after {
-            return Ok(Err(Rejection::InvalidInput));
+        if build.input_sealed || build.cursor != after { return Ok(Err(Rejection::InvalidInput)); }
+        let mut evidence = Vec::with_capacity(keys.len());
+        let mut matches = Vec::with_capacity(keys.len());
+        let mut iter = decisions.iter().peekable();
+        for key in keys {
+            let decision = iter.next_if(|d| d.object == *key);
+            matches.push(decision.is_some_and(|d| d.decision == crate::DecisionValue::Match));
+            evidence.push(decision.map(|d| data(serde_json::to_vec(d))).transpose()?);
         }
-        if build.request.changed_objects.is_none() && !page_fits(build.objects, decisions.len()) {
-            return Ok(Err(Rejection::CapacityExceeded));
-        }
-        let evidence = decisions
-            .iter()
-            .map(|d| data(serde_json::to_vec(d)))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.store_page_in(
-            tx,
-            id,
-            decisions.iter().map(|d| d.object).collect(),
-            decisions
-                .iter()
-                .map(|d| d.decision == crate::DecisionValue::Match)
-                .collect(),
-            evidence,
-            fingerprint,
-        )
-        .await
-    }
-
-    async fn store_page_in(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        id: OperationId,
-        ids: Vec<rss_mdm_agent_wire::ObjectRef>,
-        matches: Vec<bool>,
-        evidence: Vec<Vec<u8>>,
-        fingerprint: Vec<u8>,
-    ) -> InTransaction<MemberBuild> {
-        if evidence.iter().any(|bytes| bytes.len() > 1024 * 1024)
-            || evidence
-                .iter()
-                .map(|bytes| bytes.len() + 1024)
-                .sum::<usize>()
-                > 16 * 1024 * 1024
+        if evidence.iter().flatten().any(|bytes| bytes.len() > 1024 * 1024)
+            || evidence.iter().flatten().map(Vec::len).sum::<usize>() + 1024 * keys.len() > 16 * 1024 * 1024
         {
             return Ok(Err(Rejection::PageBudgetExceeded));
         }
-        let hashes: Vec<_> = evidence.iter().map(|bytes| digest(bytes)).collect();
-        let count = ids.len() as i64;
+        let hashes: Vec<_> = evidence.iter().map(|v| v.as_ref().map(|bytes| digest(bytes))).collect();
+        let count = live.len() as i64;
         let mut members = matches.iter().filter(|v| **v).count() as i64;
         let mut objects = count;
-        let build = input!(self.build_in(tx, id).await?);
-        if build.request.changed_objects.is_some() {
-            let previous = input!(self.current_member_set_in(tx, build.request.group).await?)
-                .ok_or_else(stored_shape)?;
-            let old = crate::history::metadata(tx, previous, None, Some(ids.clone()), 1000, false)
-                .await?;
+        if let Some(previous) = build.request.selection.baseline() {
+            let old = crate::history::metadata(tx, previous, None, Some(keys.to_vec()), keys.len(), false).await?;
             objects -= old.len() as i64;
-            for row in old {
-                members -= i64::from(row.try_get::<bool, _>("matched")?);
-            }
+            for row in old { members -= i64::from(row.try_get::<bool, _>("matched")?); }
+        } else if !page_fits(build.objects, live.len()) {
+            return Ok(Err(Rejection::CapacityExceeded));
         }
         let tenant = tx.tenant_id().to_string();
-        let first = *ids.first().ok_or_else(stored_shape)?;
-        let last = *ids.last().ok_or_else(stored_shape)?;
-        let kinds = ids.iter().map(|o| o.kind()).collect::<Vec<_>>();
-        let uuids = ids.iter().map(|o| o.uuid()).collect::<Vec<_>>();
+        let first = *keys.first().ok_or_else(stored_shape)?;
+        let last = *keys.last().ok_or_else(stored_shape)?;
+        let kinds = keys.iter().map(|o| o.kind()).collect::<Vec<_>>();
+        let uuids = keys.iter().map(|o| o.uuid()).collect::<Vec<_>>();
         tx.with_connection(move |c|Box::pin(async move {
             sqlx::query("INSERT INTO mdm_group.member_rows(tenant_id,run_id,object_kind,object_id,matched,evidence,evidence_digest) SELECT $1::uuid,$2::uuid,* FROM unnest($3::smallint[],$4::uuid[],$5::boolean[],$6::bytea[],$7::bytea[])")
                 .bind(&tenant).bind(id.to_string()).bind(kinds).bind(uuids).bind(matches).bind(evidence).bind(hashes).execute(&mut *c).await?;
@@ -545,7 +504,7 @@ impl GroupStore {
         );
         let build = input!(self.build_in(tx, id).await?);
         input!(check_build(&group, &build.request));
-        let patch = input!(build.request.patch.clone().ok_or(Rejection::KindMismatch));
+        let patch = input!(build.request.selection.patch().cloned().ok_or(Rejection::KindMismatch));
         if build.input_sealed {
             return Ok(Ok(build));
         }
@@ -617,7 +576,6 @@ impl GroupStore {
             return Ok(Err(Rejection::IncompleteSnapshot));
         }
         if !build.input_sealed {
-            input!(self.seal_missing_delta_in(tx, id, &build).await?);
             let tenant = tx.tenant_id().to_string();
             tx.with_connection(move |c|Box::pin(async move {
                 sqlx::query("UPDATE mdm_group.member_runs SET phase='diff' WHERE tenant_id=$1::uuid AND id=$2::uuid AND phase='reading'")
@@ -656,8 +614,8 @@ impl GroupStore {
         if let Some(step) = input!(self.static_difference_in(tx, id, &build, previous).await?) {
             return Ok(Ok(step));
         }
-        if build.request.changed_objects.is_some() {
-            return self.delta_difference_in(tx, id, &build, previous).await;
+        if build.request.selection.patch().is_none() {
+            return self.decision_difference_in(tx, &build, previous).await;
         }
         let after = build.difference_cursor;
         let old = if let Some(previous) = previous {
@@ -666,26 +624,17 @@ impl GroupStore {
             vec![]
         };
         let new = input!(self.build_members_in(tx, id, after, 1000).await?);
-        let DifferencePage {
-            devices,
-            ids,
-            changes,
-            more,
-        } = difference_page(old, new);
-        let last = devices.last().cloned().or(after);
-        let added = changes.iter().filter(|v| **v).count() as i64;
-        let removed = changes.len() as i64 - added;
+        let mut devices: Vec<_> = old.iter().chain(&new).copied().collect();
+        devices.sort_unstable();
+        devices.dedup();
+        let more = old.len() == 1000 || new.len() == 1000 || devices.len() > 1000;
+        devices.truncate(1000);
+        let last = devices.last().copied().or(after);
         let tenant = tx.tenant_id().to_string();
-        let dynamic = build.request.patch.is_none();
-        let kinds = ids.iter().map(|o| o.kind()).collect::<Vec<_>>();
-        let uuids = ids.iter().map(|o| o.uuid()).collect::<Vec<_>>();
-        tx.with_connection(move |c|Box::pin(async move {
-            if dynamic {
-                sqlx::query("INSERT INTO mdm_group.member_changes(tenant_id,run_id,object_kind,object_id,group_id,revision,added) SELECT r.tenant_id,r.id,k,d,r.group_id,r.base_calculation+1,v FROM mdm_group.member_runs r CROSS JOIN unnest($3::smallint[],$4::uuid[],$5::boolean[]) AS p(k,d,v) WHERE r.tenant_id=$1::uuid AND r.id=$2::uuid")
-                    .bind(&tenant).bind(id.to_string()).bind(kinds).bind(uuids).bind(changes).execute(&mut *c).await?;
-            }
-            sqlx::query("UPDATE mdm_group.member_runs SET diff_cursor_kind=$3,diff_cursor=$4,added=added+$5,removed=removed+$6,phase=$7 WHERE tenant_id=$1::uuid AND id=$2::uuid")
-                .bind(tenant).bind(id.to_string()).bind(last.map(|o|o.kind())).bind(last.map(|o|o.uuid())).bind(if dynamic {added}else{0}).bind(if dynamic {removed}else{0}).bind(if more {"diff"}else{"ready"}).execute(c).await?;Ok(())
+        tx.with_connection(move|c|Box::pin(async move {
+            sqlx::query("UPDATE mdm_group.member_runs SET diff_cursor_kind=$3,diff_cursor=$4,phase=$5 WHERE tenant_id=$1::uuid AND id=$2::uuid")
+                .bind(tenant).bind(id.to_string()).bind(last.map(ObjectRef::kind)).bind(last.map(ObjectRef::uuid)).bind(if more {"diff"} else {"ready"}).execute(c).await?;
+            Ok(())
         })).await?;
         let build = input!(self.build_in(tx, id).await?);
         Ok(Ok(DifferenceStep { build, devices }))
@@ -701,7 +650,7 @@ impl GroupStore {
         // A static edit already has its complete difference. If the host's
         // immutable input is unchanged, only edited identities need refreshing;
         // prior identity authority remains valid for every unchanged member.
-        if build.request.patch.is_some() {
+        if build.request.selection.patch().is_some() {
             let same_input = match previous {
                 None => true,
                 Some(previous) => {
@@ -728,27 +677,6 @@ impl GroupStore {
             }
         }
         Ok(Ok(None))
-    }
-
-    async fn member_semantics_changed_in(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        build: &MemberBuild,
-        added: usize,
-        removed: usize,
-    ) -> Result<bool, rss_transactional_messaging_postgres::PgError> {
-        let tenant = tx.tenant_id().to_string();
-        let owner = build.request.group.to_string();
-        let id = build.request.id;
-        let sparse = build.request.changed_objects.is_some();
-        Ok(if build.request.patch.is_some() {
-            added != 0 || removed != 0
-        } else {
-            tx.with_connection(move |c| Box::pin(async move {
-                sqlx::query_scalar::<_,bool>("WITH latest AS (SELECT DISTINCT ON(m.object_kind,m.object_id) m.object_kind,m.object_id,convert_from(m.evidence,'UTF8')::jsonb->>'decision' AS decision FROM mdm_group.member_rows m JOIN mdm_group.member_runs r ON(r.tenant_id,r.id)=(m.tenant_id,m.run_id) WHERE m.tenant_id=$1::uuid AND r.group_id=$2::uuid AND (NOT $4 OR (m.object_kind,m.object_id) IN (SELECT object_kind,object_id FROM mdm_group.member_rows WHERE tenant_id=$1::uuid AND run_id=$3::uuid)) AND r.phase='published' AND r.base_calculation >= coalesce((SELECT floor_revision FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=(SELECT member_set FROM mdm_group.groups WHERE tenant_id=$1::uuid AND id=$2::uuid)),0) ORDER BY m.object_kind,m.object_id,r.base_calculation DESC), current AS (SELECT object_kind,object_id,convert_from(evidence,'UTF8')::jsonb->>'decision' AS decision FROM mdm_group.member_rows WHERE tenant_id=$1::uuid AND run_id=$3::uuid) SELECT CASE WHEN $4 THEN EXISTS(SELECT 1 FROM current n LEFT JOIN latest o USING(object_kind,object_id) WHERE n.decision<>coalesce(o.decision,'no_match')) ELSE EXISTS((SELECT * FROM latest WHERE decision<>'no_match' EXCEPT SELECT * FROM current WHERE decision<>'no_match') UNION ALL (SELECT * FROM current WHERE decision<>'no_match' EXCEPT SELECT * FROM latest WHERE decision<>'no_match')) END")
-                    .bind(tenant).bind(owner).bind(id.to_string()).bind(sparse).fetch_one(c).await
-            })).await?
-        })
     }
 
     /// Publish only a sealed, fully compared set under group CAS. The host declares
@@ -782,7 +710,7 @@ impl GroupStore {
         }
         let tenant = tx.tenant_id().to_string();
         let counts=tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query("SELECT added,removed FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2::uuid")
+            sqlx::query("SELECT added,removed,semantics_changed FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2::uuid")
                 .bind(tenant).bind(id.to_string()).fetch_one(c).await
         })).await?;
         let added = data(usize::try_from(counts.try_get::<i64, _>("added")?))?;
@@ -795,16 +723,14 @@ impl GroupStore {
         );
         if build
             .request
-            .patch
-            .as_ref()
+            .selection
+            .patch()
             .is_some_and(|p| !p.add.is_empty() || !p.remove.is_empty())
         {
             group.revision = input!(group.revision.next());
         }
         group.member_count = build.members;
-        let semantic_changed = self
-            .member_semantics_changed_in(tx, &build, added, removed)
-            .await?;
+        let semantic_changed = added != 0 || removed != 0 || counts.try_get::<bool, _>("semantics_changed")?;
         if semantic_changed {
             group.member_version = group.calculation_revision;
         }
@@ -866,43 +792,6 @@ fn member_count_after_patch(
         .and_then(|n| n.checked_sub(removed))
         .filter(|n| i64::try_from(*n).is_ok())
         .ok_or(Rejection::CapacityExceeded)
-}
-
-struct DifferencePage {
-    devices: Vec<rss_mdm_agent_wire::ObjectRef>,
-    ids: Vec<rss_mdm_agent_wire::ObjectRef>,
-    changes: Vec<bool>,
-    more: bool,
-}
-fn difference_page(
-    old: Vec<rss_mdm_agent_wire::ObjectRef>,
-    new: Vec<rss_mdm_agent_wire::ObjectRef>,
-) -> DifferencePage {
-    let full = old.len() == 1000 || new.len() == 1000;
-    let mut keys = std::collections::BTreeMap::<rss_mdm_agent_wire::ObjectRef, (bool, bool)>::new();
-    for key in old {
-        keys.entry(key).or_default().0 = true;
-    }
-    for key in new {
-        keys.entry(key).or_default().1 = true;
-    }
-    let more = full || keys.len() > 1000;
-    let mut devices = Vec::new();
-    let mut ids = Vec::new();
-    let mut changes = Vec::new();
-    for (key, (old, new)) in keys.into_iter().take(1000) {
-        devices.push(key);
-        if old != new {
-            ids.push(key);
-            changes.push(new);
-        }
-    }
-    DifferencePage {
-        devices,
-        ids,
-        changes,
-        more,
-    }
 }
 
 #[cfg(test)]

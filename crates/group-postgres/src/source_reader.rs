@@ -225,7 +225,7 @@ impl GroupSources {
         if !build.input_sealed {
             return Ok(Err(Rejection::IncompleteSnapshot));
         }
-        let rows = if build.request.patch.is_some() {
+        let rows = if build.request.selection.patch().is_some() {
             let tenant = tx.tenant_id().to_string();
             let group = build.request.group.to_string();
             let base = build.request.base_calculation;
@@ -260,7 +260,7 @@ impl GroupSources {
         if !build.input_sealed {
             return Ok(Err(Rejection::IncompleteSnapshot));
         }
-        if build.request.patch.is_some() {
+        if build.request.selection.patch().is_some() {
             let limit = limit.min(max_bytes / (rss_mdm_group::limits::STRING_BYTES + 1024));
             if limit == 0 {
                 return Ok(Err(Rejection::PageBudgetExceeded));
@@ -284,7 +284,7 @@ impl GroupSources {
             let record: DecisionRecord = data(serde_json::from_slice(&bytes))?;
             if record.object != crate::storage::object(&row)?
                 || (record.decision == DecisionValue::Match) != row.try_get::<bool, _>("matched")?
-                || (record.origin == DecisionOrigin::Manual) != build.request.patch.is_some()
+                || (record.origin == DecisionOrigin::Manual) != build.request.selection.patch().is_some()
             {
                 return Err(stored_shape());
             }

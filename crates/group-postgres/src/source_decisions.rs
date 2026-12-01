@@ -24,7 +24,7 @@ impl GroupSources {
         if build.receipt.is_none() {
             return Ok(Err(Rejection::IncompleteSnapshot));
         }
-        if build.request.patch.is_some() {
+        if build.request.selection.patch().is_some() {
             let bytes = objects.len() * (18 + 1024);
             if bytes > max_bytes {
                 return Ok(Err(Rejection::PageBudgetExceeded));

@@ -69,6 +69,7 @@ CREATE TABLE mdm_group.member_runs (
  input bytea NOT NULL CHECK(octet_length(input)<=16777216),
  phase text NOT NULL CHECK(phase IN ('reading','diff','ready','published','superseded')),
  cursor_kind smallint, cursor uuid, diff_cursor_kind smallint, diff_cursor uuid, CONSTRAINT member_runs_cursor_pair CHECK((cursor_kind IS NULL)=(cursor IS NULL)), CONSTRAINT member_runs_diff_cursor_pair CHECK((diff_cursor_kind IS NULL)=(diff_cursor IS NULL)), CHECK(cursor_kind IN(0,1)), CHECK(diff_cursor_kind IN(0,1)),
+ semantics_changed boolean NOT NULL DEFAULT false,
  processed_count bigint NOT NULL DEFAULT 0 CHECK(processed_count >= 0),
  object_count bigint NOT NULL DEFAULT 0 CHECK(object_count >= 0),
  member_count bigint NOT NULL DEFAULT 0 CHECK(member_count >= 0),
@@ -86,8 +87,9 @@ ALTER TABLE mdm_group.groups ADD FOREIGN KEY(tenant_id,id,member_set)
 CREATE TABLE mdm_group.member_rows (
  tenant_id uuid NOT NULL, run_id uuid NOT NULL,
  object_kind smallint NOT NULL CHECK(object_kind IN(0,1)), object_id uuid NOT NULL CHECK(object_id <> '00000000-0000-0000-0000-000000000000'::uuid),
- matched boolean NOT NULL, evidence bytea NOT NULL CHECK(octet_length(evidence)<=1048576),
- evidence_digest bytea NOT NULL CHECK(octet_length(evidence_digest)=32),
+ matched boolean NOT NULL, evidence bytea CHECK(octet_length(evidence)<=1048576),
+ evidence_digest bytea CHECK(octet_length(evidence_digest)=32),
+ CHECK ((evidence IS NULL)=(evidence_digest IS NULL) AND (evidence IS NOT NULL OR NOT matched)),
  PRIMARY KEY(tenant_id,run_id,object_kind,object_id),
  FOREIGN KEY(tenant_id,run_id) REFERENCES mdm_group.member_runs(tenant_id,id)
 );
@@ -114,7 +116,7 @@ DO $$ DECLARE t text; BEGIN
   EXECUTE format('GRANT SELECT,INSERT ON mdm_group.%I TO mdm_group_runtime',t);
  END LOOP;
 END $$;
-GRANT UPDATE(phase,cursor_kind,cursor,diff_cursor_kind,diff_cursor,object_count,processed_count,member_count,added,removed,receipt,authority_version) ON mdm_group.member_runs TO mdm_group_runtime;
+GRANT UPDATE(semantics_changed,phase,cursor_kind,cursor,diff_cursor_kind,diff_cursor,object_count,processed_count,member_count,added,removed,receipt,authority_version) ON mdm_group.member_runs TO mdm_group_runtime;
 GRANT UPDATE(member_set) ON mdm_group.groups TO mdm_group_runtime;
 
 
