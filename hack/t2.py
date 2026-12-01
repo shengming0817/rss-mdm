@@ -169,12 +169,13 @@ def run_modules(modules, output=None):
 
 def main(argv=None):
     require_lease(ROOT)
-    output = ROOT / 'artifacts/local-t2'
-    require(not output.is_symlink(), 'T2 output directory cannot be a symlink')
-    (output / 'result.json').unlink(missing_ok=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--module', choices=('affected', 'all', *MODULES), default='affected')
+    parser.add_argument('--output', type=Path, default=ROOT / 'artifacts/local-t2')
     args = parser.parse_args(argv)
+    output = args.output
+    require(not output.is_symlink(), 'T2 output directory cannot be a symlink')
+    (output / 'result.json').unlink(missing_ok=True)
     try:
         if args.module == 'affected':
             from ci import select_impact

@@ -1,4 +1,6 @@
+mod browser;
 use crate::business_error::Error;
+use browser::{begin, complete, confirm};
 use rss_mdm_device_access_postgres::platform_sso::{
     self as psso, Context, Runtime, crypto, service,
 };
@@ -73,7 +75,7 @@ post_revoke: rss_mdm_http_contract::module::Route::new("/platform-sso/sources/{i
 pub fn browser_routes()
 -> Router<Arc<HttpState>, impl rss_mdm_http_contract::module::Declaration + use<>> {
     {
- rss_mdm_http_contract::route_module! { struct BrowserRoutesModule1 for [Browser] { get_association, get_jwks, post_nonce, post_token, post_begin, post_complete } }
+ rss_mdm_http_contract::route_module! { struct BrowserRoutesModule1 for [Browser] { get_association, get_jwks, post_nonce, post_token, post_begin, post_complete, post_confirm } }
  BrowserRoutesModule1 { get_association: rss_mdm_http_contract::module::Route::new("/.well-known/apple-app-site-association", get(association, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action])),
 get_jwks: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/jwks", get(jwks, &contracts::PROTOCOL_APPLE_CHANNEL,
@@ -85,6 +87,8 @@ post_token: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-ss
 post_begin: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/begin", post(begin, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action]).settles_transaction().layer(axum::middleware::from_fn(crate::browser_ingress::cookie_route))),
 post_complete: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/complete", post(complete, &contracts::PROTOCOL_APPLE_CHANNEL,
+                &[RouteOperation::Action]).settles_transaction().layer(axum::middleware::from_fn(crate::browser_ingress::cookie_route))),
+post_confirm: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/confirm", post(confirm, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action]).settles_transaction().layer(axum::middleware::from_fn(crate::browser_ingress::cookie_route))) }.assemble()
 }
         .layer(DefaultBodyLimit::max(65536))
@@ -366,109 +370,6 @@ fn origin(app: &HttpState, h: &HeaderMap) -> Result<(), Error> {
         return Err(Error::Unauthorized);
     }
     Ok(())
-}
-async fn begin(
-    Extension(address): Extension<rss_mdm_identity_http::ClientAddress>,
-    Extension(deadline): Extension<rss_request_context::Deadline>,
-    State(app): State<Arc<HttpState>>,
-    Path(_tenant): Path<Uuid>,
-    Extension(execution): Extension<ExecutionBinding>,
-    BeginHeaders(headers): BeginHeaders,
-    body: Result<Json<BrowserBegin>, axum::extract::rejection::JsonRejection>,
-) -> Result<CookieJson<BrowserChallenge>, crate::identity::ChallengeError> {
-    let platform = runtime(&app)?;
-    origin(&app, &headers)?;
-    let input = body.map_err(|_| Error::Malformed)?.0;
-    let browser = crypto::random()?;
-    let challenge = app
-        .authority
-        .begin_platform_login(
-            execution,
-            input.binding_id,
-            rss_identity_postgres::platform::PlatformPurpose::BrowserLogin,
-            browser.clone(),
-            rss_identity_postgres::AttemptSource::parse(&address.0.to_string())
-                .map_err(|_| Error::Malformed)?,
-            deadline,
-        )
-        .await?;
-    let cookie = format!(
-        "{COOKIE}={}.{}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=120",
-        challenge.id, browser
-    );
-    let challenge = BrowserChallenge {
-        id: challenge.id,
-        nonce: challenge.nonce,
-        expires_at: challenge.expires_at,
-        audience: platform.browser_audience.clone(),
-    };
-    Ok(CookieJson {
-        body: challenge,
-        cookie: Some(HeaderValue::from_str(&cookie).map_err(|_| Error::Malformed)?),
-    })
-}
-
-async fn complete(
-    Extension(deadline): Extension<rss_request_context::Deadline>,
-    State(app): State<Arc<HttpState>>,
-    Path(_tenant): Path<Uuid>,
-    Extension(execution): Extension<ExecutionBinding>,
-    CompleteHeaders(headers): CompleteHeaders,
-    body: Result<Json<BrowserComplete>, axum::extract::rejection::JsonRejection>,
-) -> Result<IdentityCompletion, Error> {
-    runtime(&app)?;
-    origin(&app, &headers)?;
-    let input = body.map_err(|_| Error::Malformed)?.0;
-    let mut cookies = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|h| h.split(';'))
-        .filter_map(|p| p.trim().split_once('='))
-        .filter(|(k, _)| *k == COOKIE);
-    let (_, value) = cookies.next().ok_or(Error::Unauthorized)?;
-    if cookies.next().is_some() || input.proof.is_empty() {
-        return Err(Error::Unauthorized);
-    }
-    let (id, secret) = value.split_once('.').ok_or(Error::Unauthorized)?;
-    if id != input.challenge_id.to_string() || crypto::decode(secret)?.len() != 32 {
-        return Err(Error::Unauthorized);
-    }
-    let outcome = app
-        .authority
-        .complete_platform_login(
-            execution,
-            input.challenge_id,
-            input.nonce,
-            secret.into(),
-            input.proof.into_bytes(),
-            deadline,
-        )
-        .await;
-    completion(outcome)
-}
-
-fn completion(
-    outcome: Result<
-        rss_identity_postgres::platform::PlatformLogin,
-        rss_identity_postgres::AuthorityError,
-    >,
-) -> Result<IdentityCompletion, Error> {
-    let session = outcome.map_err(crate::identity::failure)?;
-    if session.assertion.is_some() {
-        return Err(Error::Unauthorized);
-    }
-    let (body, cookie) = rss_mdm_identity_http::issued_session_parts(&session.session)
-        .map_err(|_| Error::Unavailable)?;
-    let mut response = Json(body).into_response();
-    response.headers_mut().insert(header::SET_COOKIE, cookie);
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        HeaderValue::from_static(
-            "__Host-rss-psso=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0",
-        ),
-    );
-    Ok(IdentityCompletion(response))
 }
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -761,7 +662,7 @@ mod tests {
                 "operation_rollback_unconfirmed",
             ),
         ] {
-            let response = completion(Err(error)).into_response();
+            let response = browser::activation(Err(error)).into_response();
             assert_eq!(response.status(), 503);
             assert!(!response.headers().contains_key(header::SET_COOKIE));
             let bytes = axum::body::to_bytes(response.into_body(), 1024)

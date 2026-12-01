@@ -301,7 +301,47 @@ pub(super) async fn browser_session(
         proof,
     };
     let response = complete_challenge(c, &url, &cookie, &input).await?;
-    check_issued_session(c, response, expected_principal).await
+    let pending: Vec<_> = response.headers().get_all("set-cookie").iter().collect();
+    anyhow::ensure!(
+        pending.len() == 1,
+        "native proof must return only the pending cookie"
+    );
+    let value = pending[0].to_str()?;
+    anyhow::ensure!(
+        value.starts_with("__Host-rss-psso=")
+            && value.contains("HttpOnly")
+            && value.contains("SameSite=Strict")
+    );
+    let pending = value.split(';').next().unwrap().to_owned();
+    let proposal: Value = response.json().await?;
+    assert_eq!(proposal["principalId"], expected_principal.to_string());
+    let current = format!("{}/api/v1/identity/tenants/{}/session", c.base, c.tenant);
+    assert_eq!(
+        c.client
+            .get(current)
+            .header("cookie", &pending)
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    let confirm = |coordinates: &Value| {
+        c.client
+            .post(format!("{url}/confirm"))
+            .header("origin", c.origin)
+            .header("cookie", &pending)
+            .json(coordinates)
+    };
+    for key in ["sessionId", "principalId"] {
+        let mut different = proposal.clone();
+        different[key] = json!(Uuid::new_v4());
+        let denied = confirm(&different).send().await?;
+        assert_eq!(denied.status(), 401);
+        assert!(!denied.headers().contains_key("set-cookie"));
+    }
+    let activated = confirm(&proposal).send().await?.error_for_status()?;
+    assert_eq!(confirm(&proposal).send().await?.status(), 401);
+    check_issued_session(c, activated, &proposal).await
 }
 
 async fn complete_challenge(
@@ -341,7 +381,7 @@ async fn complete_challenge(
 async fn check_issued_session(
     c: &Browser<'_>,
     response: reqwest::Response,
-    expected_principal: Uuid,
+    proposal: &Value,
 ) -> Result<SessionSecret> {
     let client = c.client;
     let cookies = response
@@ -364,7 +404,8 @@ async fn check_issued_session(
     }
     let secret = SessionSecret::parse(issued.to_owned())?;
     let body: Value = response.json().await?;
-    assert_eq!(body["csrfToken"], secret.csrf());
+    assert!(body["csrfToken"].as_str() == Some(secret.csrf().as_str()));
+    assert_eq!(body["session"]["id"], proposal["sessionId"]);
     let checked: Value = read_response(
         client
             .get(format!(
@@ -385,10 +426,7 @@ async fn check_issued_session(
             .context("completed session")?,
         checked["session"]["id"]
     );
-    assert_eq!(
-        body["identity"]["principalId"],
-        expected_principal.to_string()
-    );
+    assert_eq!(body["identity"]["principalId"], proposal["principalId"]);
     assert_eq!(
         body["identity"]["principalId"]
             .as_str()
