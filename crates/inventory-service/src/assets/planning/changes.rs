@@ -28,10 +28,7 @@ impl SnapshotReader {
         let from = from.to_json();
         let to = to.to_json();
         Ok(tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar("WITH a AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($1)),
-                b AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2))
-                SELECT a.epoch=ANY(b.ancestors) OR (a.epoch=b.epoch AND pg_snapshot_xmax(a.visibility)<=pg_snapshot_xmax(b.visibility)
-                AND NOT EXISTS(SELECT FROM pg_snapshot_xip(b.visibility) x WHERE pg_visible_in_snapshot(x,a.visibility))) FROM a,b")
+            sqlx::query_scalar(include_str!("covers-cut.sql"))
                 .bind(from).bind(to).fetch_one(c).await
         })).await?)
     }

@@ -598,7 +598,7 @@ impl Workers {
     }
 }
 
-async fn definition(c: &Context) -> Result<rss_mdm_inventory::CollectionDefinition> {
+pub(super) async fn definition(c: &Context) -> Result<rss_mdm_inventory::CollectionDefinition> {
     use rss_mdm_inventory::*;
     let field = FieldDefinition {
         time_series: None,
@@ -1086,7 +1086,7 @@ async fn coalesced_static_edit_and_scope_request_are_not_acknowledged_by_old_tas
     Ok(())
 }
 
-async fn put_rule(
+pub(super) async fn put_rule(
     c: &Context,
     owners: &Owners,
     account: &crate::authority_t2_support::Account,

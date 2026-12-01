@@ -112,7 +112,7 @@ impl Groups {
             let tenant = tx.tenant_id().to_string();
             let group = current.id.to_string();
             tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query_scalar("WITH asset_cut_2 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)),asset_cut_3 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($3)) SELECT EXISTS(SELECT FROM mdm.asset_changes a WHERE a.tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,a.source_epoch,a.writer_xid) FROM asset_cut_2),false) AND coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,a.source_epoch,a.writer_xid) FROM asset_cut_3),false) AND (a.kind IN('device','source','credential') OR EXISTS(SELECT FROM mdm_assets.group_fields f WHERE f.tenant_id=a.tenant_id AND f.group_id=$4::uuid AND f.field=ANY(a.fields))))")
+            sqlx::query_scalar(include_str!("covered-group.sql"))
                 .bind(tenant).bind(before).bind(after).bind(group).fetch_one(c).await
         })).await?
         };
@@ -311,9 +311,7 @@ impl Groups {
         let frozen = checked_input(serde_json::to_value(sources))?;
         let calculation = current.calculation_revision;
         let result=tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query_scalar::<_,Uuid>("SELECT j.id FROM mdm_assets.group_tasks j JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(j.tenant_id,j.id) JOIN mdm_group.groups g ON(g.tenant_id,g.id)=(b.tenant_id,b.group_id) WHERE j.tenant_id=$1::uuid AND b.group_id=$2::uuid AND b.rule_version IS NOT DISTINCT FROM $3 AND b.input_version=$4 AND convert_from(b.input,'UTF8')::jsonb->'sources'=$6::jsonb AND ($7::bigint IS NULL OR b.as_of=$7) AND j.kind='group' AND j.failure IS NULL AND (j.input->>'covered_inputs')::bigint=$9
-                AND j.input->'authority'=$10::jsonb
-                AND (($8 AND ((b.base_calculation=$5 AND b.phase IN ('reading','diff','ready')) OR ($11 AND g.member_set=b.id))) OR (NOT $8 AND NOT j.completed AND b.base_calculation=$5 AND b.phase IN ('reading','diff','ready') AND convert_from(b.input,'UTF8')::jsonb#>>'{selection,full}'='requested')) ORDER BY j.completed DESC,j.id LIMIT 1").bind(tenant).bind(id).bind(rule).bind(version).bind(calculation).bind(frozen).bind(as_of).bind(reuse.automatic).bind(reuse.covered_inputs).bind(reuse.authority).bind(reuse.published).fetch_optional(c).await
+            sqlx::query_scalar::<_,Uuid>(include_str!("reuse-calculation.sql")).bind(tenant).bind(id).bind(rule).bind(version).bind(calculation).bind(frozen).bind(as_of).bind(reuse.automatic).bind(reuse.covered_inputs).bind(reuse.authority).bind(reuse.published).fetch_optional(c).await
         })).await?;
         Ok(result)
     }
@@ -697,7 +695,7 @@ impl Groups {
             !self.object_cut_current_in(tx, snapshot.id).await?
         } else {
             tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query_scalar("WITH asset_cut_2 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)) SELECT EXISTS(SELECT FROM mdm.asset_changes a WHERE a.tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,a.source_epoch,a.writer_xid) FROM asset_cut_2),false) AND (a.kind IN('device','source','credential') OR EXISTS(SELECT FROM mdm_assets.group_fields f WHERE f.tenant_id=a.tenant_id AND f.group_id=$3 AND f.field=ANY(a.fields))))")
+            sqlx::query_scalar(include_str!("publish-dirty.sql"))
                 .bind(tenant).bind(frozen_cut).bind(id).fetch_one(c).await
         })).await?
         };
@@ -742,7 +740,7 @@ impl Groups {
         let tenant = tx.tenant_id().to_string();
         let next_cut = asset_cut.to_json();
         let identity_changed:bool=tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query_scalar("WITH asset_cut_2 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)),asset_cut_3 AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($3)) SELECT EXISTS(SELECT FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND kind IN('device','source','credential') AND coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,source_epoch,writer_xid) FROM asset_cut_3),false) AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,source_epoch,writer_xid) FROM asset_cut_2),false))")
+            sqlx::query_scalar(include_str!("identity-changed.sql"))
                 .bind(tenant).bind(previous_cut).bind(next_cut).fetch_one(c).await
         })).await?;
         let old = group_checked(

@@ -1,0 +1,379 @@
+//! Reproduce the production predicates on a private migrated database under the caller's role.
+//! ref: PostgreSQL REL_17_6 src/backend/commands/explain.c
+use super::*;
+use crate::command_runtime_t2_support::seed_transaction;
+use rss_mdm_inventory::AssetCut;
+use serde_json::Value;
+use sqlx::{
+    Arguments as _, PgConnection, PgPool, Row,
+    postgres::{PgArguments, PgRow},
+};
+
+macro_rules! owner_sql {
+    ($path:literal) => {
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/", $path))
+    };
+}
+macro_rules! args {
+    ($($value:expr),* $(,)?) => {{
+        let mut args = PgArguments::default();
+        $(args.add($value).expect("encodable production argument");)*
+        args
+    }};
+}
+mod reuse;
+
+struct Sample<'a> {
+    name: &'a str,
+    long: bool,
+}
+impl Sample<'_> {
+    async fn query(
+        &self,
+        db: &mut PgConnection,
+        entry: &str,
+        sql: &'static str,
+        args: PgArguments,
+    ) -> Result<Vec<PgRow>> {
+        let clock = crate::clock::monotonic();
+        let start = clock.now();
+        let rows = sqlx::query_with(sql, args.clone())
+            .fetch_all(&mut *db)
+            .await?;
+        let elapsed = clock.now().saturating_duration_since(start).as_micros();
+        if self.long {
+            let plan: Value = sqlx::query_scalar_with(
+                sqlx::AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}")),
+                args,
+            )
+            .fetch_one(db)
+            .await?;
+            eprintln!(
+                "frozen_plan {}",
+                json!({"sample":self.name,"entry":entry,"returned":rows.len(),"query_us":elapsed,"plan":plan})
+            );
+        }
+        Ok(rows)
+    }
+}
+async fn begin(
+    c: &Context,
+    pool: &PgPool,
+    read_only: bool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    if read_only {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+        .bind(c.tenant.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+async fn facts(c: &Context, count: i32, field: &str, device: Uuid) -> Result<()> {
+    let mut tx = seed_transaction(c).await?;
+    let result = sqlx::query("INSERT INTO mdm.asset_changes(tenant_id,revision,source_epoch,writer_xid,kind,identity,fields,expected_epoch)
+        SELECT $1::uuid,nextval('mdm.asset_event_ids'),epoch.id,pg_current_xact_id(),'manual',
+        jsonb_build_object('device',$2::uuid,'fact',$3::text,'operation','updated'),ARRAY[$3::text],1
+        FROM generate_series(1,$4) n, mdm.asset_epochs epoch WHERE epoch.active")
+        .bind(c.tenant.to_string()).bind(device).bind(field).bind(count).execute(&mut *tx).await?;
+    assert_eq!(result.rows_affected(), count as u64);
+    tx.commit().await?;
+    Ok(())
+}
+
+struct Frozen {
+    id: Uuid,
+    rule: Uuid,
+    input: Value,
+}
+async fn create_rules(
+    c: &Context,
+    owners: &Owners,
+    account: &crate::authority_t2_support::Account,
+    count: usize,
+) -> Result<Vec<Frozen>> {
+    let proof = c.authenticate(account).await?;
+    let mut rules = Vec::new();
+    for _ in 0..count {
+        let condition = serde_json::from_value(
+            json!({"selector":{"kind":"device"},"quantifier":"one","criteria":
+            {"kind":"predicate","field":"custom.asset.ready","op":"eq","value":{"kind":"boolean","value":true}}}),
+        )?;
+        let id = owners.create(c, &proof, Some(condition)).await?;
+        let rule = asset_inputs::put_rule(c, owners, account, id).await?;
+        let input: Value = sqlx::query_scalar("SELECT j.input FROM mdm_compliance.rules r JOIN mdm_compliance.runs j ON(j.tenant_id,j.id)=(r.tenant_id,r.desired) WHERE r.tenant_id=$1::uuid AND r.id=$2")
+            .bind(c.tenant.to_string()).bind(rule).fetch_one(&c.operator).await?;
+        assert_eq!(input["groups"][0]["ready"], true);
+        rules.push(Frozen { id, rule, input });
+    }
+    Ok(rules)
+}
+
+struct Window<'a> {
+    c: &'a Context,
+    pool: PgPool,
+    rules: &'a [Frozen],
+    from: AssetCut,
+    device: Uuid,
+}
+impl Window<'_> {
+    async fn check(
+        &self,
+        sample: &Sample<'_>,
+        to: &AssetCut,
+        expected: (usize, usize, bool),
+    ) -> Result<()> {
+        let (events, relevant, live_dirty) = expected;
+        let fixed_dirty = relevant != 0;
+        let c = self.c;
+        let tenant = c.tenant.to_string();
+        let group = self.rules[0].id;
+        let from = self.from.to_json();
+        let to = to.to_json();
+        let mut tx = begin(c, &self.pool, false).await?;
+        let rows = sample
+            .query(
+                &mut tx,
+                "covered_inputs",
+                owner_sql!("group-service/src/covered-inputs.sql"),
+                args![&tenant, group],
+            )
+            .await?;
+        assert_eq!(rows.len(), 1);
+        let rows = sample
+            .query(
+                &mut tx,
+                "covers_cut",
+                owner_sql!("inventory-service/src/assets/planning/covers-cut.sql"),
+                args![&from, &to],
+            )
+            .await?;
+        assert!(rows[0].try_get::<bool, _>(0)?);
+        let rows = sample
+            .query(
+                &mut tx,
+                "group_covers",
+                owner_sql!("group-service/src/covered-group.sql"),
+                args![&tenant, &from, &to, group],
+            )
+            .await?;
+        assert_eq!(rows[0].try_get::<bool, _>(0)?, fixed_dirty);
+        for (entry, sql) in [
+            ("publish", owner_sql!("group-service/src/publish-dirty.sql")),
+            (
+                "capture",
+                owner_sql!("compliance-service/src/capture-dirty.sql"),
+            ),
+        ] {
+            for g in self.rules {
+                let rows = sample
+                    .query(&mut tx, entry, sql, args![&tenant, &from, g.id])
+                    .await?;
+                assert_eq!(rows[0].try_get::<bool, _>(0)?, live_dirty);
+            }
+        }
+        let rows = sample
+            .query(
+                &mut tx,
+                "authority_version",
+                owner_sql!("group-service/src/identity-changed.sql"),
+                args![&tenant, &from, &to],
+            )
+            .await?;
+        assert!(!rows[0].try_get::<bool, _>(0)?);
+        let inputs: Vec<_> = self.rules.iter().map(|g| &g.input).collect();
+        let memberships: Vec<_> = inputs.iter().map(|x| {
+            let g = &x["groups"][0];
+            json!({"id":g["id"],"revision":g["revision"],"member_set":g["memberSet"],"member_version":g["memberVersion"],"assetCut":g["assetCut"]})
+        }).collect();
+        let rows = sample
+            .query(
+                &mut tx,
+                "inputs_current",
+                owner_sql!("compliance-service/src/inputs-current.sql"),
+                args![
+                    &tenant,
+                    serde_json::to_string(&inputs)?,
+                    serde_json::to_string(&memberships)?
+                ],
+            )
+            .await?;
+        let got: std::collections::BTreeSet<String> = rows.iter().map(|r| r.get(0)).collect();
+        let expected = self
+            .rules
+            .iter()
+            .filter(|_| !live_dirty)
+            .map(|r| r.rule.to_string())
+            .collect();
+        assert_eq!(got, expected);
+        self.delta(sample, &mut tx, &to, events, relevant).await?;
+        tx.rollback().await?;
+        let mut read = begin(c, &c.database.archive_pool(), true).await?;
+        for g in self.rules {
+            let rows = sample
+                .query(
+                    &mut read,
+                    "memberships",
+                    owner_sql!("group-service/src/membership-dirty.sql"),
+                    args![&tenant, &from, g.id],
+                )
+                .await?;
+            assert_eq!(rows[0].try_get::<bool, _>(0)?, live_dirty);
+        }
+        read.rollback().await?;
+        Ok(())
+    }
+
+    async fn delta(
+        &self,
+        sample: &Sample<'_>,
+        db: &mut PgConnection,
+        to: &Value,
+        events: usize,
+        relevant: usize,
+    ) -> Result<()> {
+        const SQL: &str = concat!(
+            owner_sql!("inventory-service/src/assets/planning/change-ranges.sql"),
+            owner_sql!("inventory-service/src/assets/planning/changed-devices.sql")
+        );
+        let (mut epoch, mut lower, mut writer, mut revision) =
+            (None::<Uuid>, None::<String>, None::<String>, None::<i64>);
+        let mut total = 0;
+        let mut pages = 0;
+        let mut devices = std::collections::BTreeSet::new();
+        loop {
+            let rows = sample
+                .query(
+                    db,
+                    "delta_page",
+                    SQL,
+                    args![
+                        self.c.tenant.to_string(),
+                        self.from.to_json(),
+                        to,
+                        vec!["custom.asset.ready"],
+                        epoch,
+                        lower.as_deref(),
+                        writer.as_deref(),
+                        revision,
+                        1000i64
+                    ],
+                )
+                .await?;
+            let Some(row) = rows.first() else { break };
+            pages += 1;
+            let count: i64 = row.try_get(4)?;
+            total += count as usize;
+            devices.extend(row.try_get::<Vec<Uuid>, _>(6)?);
+            if count < 1000 && !row.try_get::<bool, _>(5)? {
+                break;
+            }
+            epoch = Some(row.try_get(0)?);
+            lower = Some(row.try_get(1)?);
+            writer = if count == 1000 { row.try_get(2)? } else { None };
+            revision = if count == 1000 { row.try_get(3)? } else { None };
+        }
+        assert_eq!(total, events);
+        assert_eq!(
+            devices,
+            if relevant > 0 {
+                [self.device].into()
+            } else {
+                Default::default()
+            }
+        );
+        eprintln!(
+            "frozen_window {}",
+            json!({"sample":sample.name,"pages":pages,"events":total,"visible":events,"matching":relevant,"devices":devices.len()})
+        );
+        Ok(())
+    }
+}
+#[tokio::test]
+#[ignore = "T2: frozen asset decisions and job reuse with a private PostgreSQL history"]
+async fn frozen_decisions_with_long_history() -> Result<()> {
+    let long = std::env::var("RSS_MDM_FROZEN_INPUT_TRIAL").as_deref() == Ok("1");
+    let hot = Context::open("frozen_inputs", &[]).await?;
+    let cold = Context::open("frozen_inputs", &[]).await?;
+    for (c, history, fanout, prefix) in [
+        (
+            &hot,
+            if long { 40_000 } else { 128 },
+            if long { 8 } else { 2 },
+            "hot",
+        ),
+        (&cold, 64, 1, "cold"),
+    ] {
+        let device = Uuid::from_u128(3411);
+        asset_inputs::definition(c).await?;
+        facts(c, history, "custom.asset.unrelated", device).await?;
+        let owners = Owners::open(c).await?;
+        let account = c
+            .account(&[
+                P::InventoryRead,
+                P::GroupRead,
+                P::GroupWrite,
+                P::GroupRecompute,
+                P::ComplianceRuleRead,
+                P::ComplianceWrite,
+            ])
+            .await?;
+        let rules = create_rules(c, &owners, &account, fanout).await?;
+        sqlx::raw_sql("ANALYZE mdm.asset_changes; ANALYZE mdm_assets.group_fields")
+            .execute(&c.operator)
+            .await?;
+        let window = Window {
+            c,
+            pool: c.inputs.pool(&c.profile, "mdm_inventory_runtime").await?,
+            rules: &rules,
+            from: asset_inputs::cut(c).await?,
+            device,
+        };
+        let mut events = 0;
+        let mut matching = 0;
+        for (case, n, field) in [
+            ("none", 0, "custom.asset.unrelated"),
+            ("unrelated", 127, "custom.asset.unrelated"),
+            ("rare", 1, "custom.asset.ready"),
+            ("concentrated", 1001, "custom.asset.ready"),
+        ] {
+            if n > 0 {
+                facts(c, n, field, device).await?;
+            }
+            events += n as usize;
+            if field == "custom.asset.ready" {
+                matching += n as usize;
+            }
+            let to = asset_inputs::cut(c).await?;
+            let name = format!("{prefix}/{history}/{fanout}/{case}");
+            window
+                .check(
+                    &Sample { name: &name, long },
+                    &to,
+                    (events, matching, matching > 0),
+                )
+                .await?;
+            if case == "rare" {
+                window
+                    .check(
+                        &Sample {
+                            name: "late_to_fixed",
+                            long: false,
+                        },
+                        &window.from,
+                        (0, 0, true),
+                    )
+                    .await?;
+            }
+        }
+        if prefix == "hot" {
+            reuse::exercise(c, &owners, &account, long).await?;
+        }
+    }
+    Ok(())
+}
