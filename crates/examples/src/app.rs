@@ -259,19 +259,7 @@ impl App {
                 self.clock.deadline(),
             )
             .await?;
-        // RSS PgSource v1 event identity is the exact record fingerprint in lowercase hex.
-        let (receipt, fingerprint) = match &lookup {
-            rss_observation::LookupOutcome::Found(record) => (
-                serde_json::json!({"status":"found","batchId":id.as_str(),"receivedAt":record.received_at,"decision":record.decision}),
-                Some(record.fingerprint),
-            ),
-            rss_observation::LookupOutcome::Expired(fp) => {
-                (serde_json::json!({"status":"expired"}), Some(*fp))
-            }
-            rss_observation::LookupOutcome::NotFound => {
-                (serde_json::json!({"status":"not_found"}), None)
-            }
-        };
+        let (receipt, fingerprint) = receipt_view(id, &lookup);
         let projection = self.projection_scope();
         let source = projection.source().clone();
         let tenant = source.tenant();
@@ -357,6 +345,24 @@ impl App {
     }
 }
 
+fn receipt_view(
+    id: &Id,
+    lookup: &rss_observation::LookupOutcome,
+) -> (serde_json::Value, Option<[u8; 32]>) {
+    match lookup {
+        rss_observation::LookupOutcome::Found(record) => (
+            serde_json::json!({"status":"found","batchId":id.as_str(),"receivedAt":record.received_at,"decision":record.decision}),
+            Some(record.fingerprint),
+        ),
+        rss_observation::LookupOutcome::Expired(fp) => {
+            (serde_json::json!({"status":"expired"}), Some(*fp))
+        }
+        rss_observation::LookupOutcome::NotFound => {
+            (serde_json::json!({"status":"not_found"}), None)
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum BatchProjection {
@@ -382,6 +388,9 @@ mod tests {
 
     #[test]
     fn inspect_distinguishes_missing_evidence_from_a_negative_result() {
+        let id = rss_observation::Id::new("retired").unwrap();
+        assert_eq!(super::receipt_view(&id, &Expired([7; 32])).1, Some([7; 32]));
+        assert_eq!(super::receipt_view(&id, &NotFound).1, None);
         for (lookup, settled, expected) in [
             (Expired([0; 32]), false, "unconfirmed"),
             (Expired([0; 32]), true, "projected"),
