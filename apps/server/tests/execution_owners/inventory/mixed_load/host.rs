@@ -80,6 +80,15 @@ impl Host {
         dir: &std::path::Path,
         agent: &AgentClient,
     ) -> Result<Self> {
+        let mut host = Self::launch(c, dir, agent).await?;
+        host.ready().await?;
+        Ok(host)
+    }
+    pub(super) async fn launch(
+        c: &Context,
+        dir: &std::path::Path,
+        agent: &AgentClient,
+    ) -> Result<Self> {
         let port = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = port.local_addr()?;
         let id = Uuid::new_v4();
@@ -100,7 +109,7 @@ impl Host {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         let log = dir.join(format!("{id}.log"));
         drop(port);
-        let mut child = Command::new(std::env::current_exe()?)
+        let child = Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 CASE,
@@ -115,6 +124,16 @@ impl Host {
             .kill_on_drop(true)
             .spawn()?;
         let pid = child.id().context("host PID")?;
+        Ok(Self {
+            child,
+            address: addr,
+            pid,
+            log,
+            budget,
+            application: format!("mixed-{id}"),
+        })
+    }
+    pub(super) async fn ready(&mut self) -> Result<()> {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(2))
@@ -122,12 +141,12 @@ impl Host {
         timeout(Duration::from_secs(60), async {
             loop {
                 ensure!(
-                    child.try_wait()?.is_none(),
+                    self.child.try_wait()?.is_none(),
                     "host exited before readiness: {}",
-                    std::fs::read_to_string(&log)?
+                    std::fs::read_to_string(&self.log)?
                 );
                 if let Ok(response) = client
-                    .get(format!("http://{addr}/readyz"))
+                    .get(format!("http://{}/readyz", self.address))
                     .header("host", "mdm.example.test")
                     .header("x-rss-public-origin", "https://mdm.example.test")
                     .header("x-forwarded-for", "127.0.0.1")
@@ -143,14 +162,7 @@ impl Host {
         })
         .await
         .context("host readiness")??;
-        Ok(Self {
-            child,
-            address: addr,
-            pid,
-            log,
-            budget,
-            application: format!("mixed-{id}"),
-        })
+        Ok(())
     }
     pub(super) fn log_size(&self) -> Result<u64> {
         Ok(std::fs::metadata(&self.log)?.len())

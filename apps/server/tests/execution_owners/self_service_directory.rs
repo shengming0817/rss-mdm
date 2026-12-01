@@ -136,14 +136,8 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
     let router = router.layer(axum::Extension(gateway.request_origin(
         crate::assembly::registration_installation_t2::support::AGENT_ORIGIN.into(),
     )));
-    let (other_device, grant) = material::seed_registration(&h.c).await?;
-    let other = material::authenticated_agent(
-        &h.c,
-        grant,
-        &other_device,
-        vec![w::Capability::TaskExecuteV1],
-    )
-    .await?;
+    let trust:Value=sqlx::query_scalar("SELECT body FROM mdm_task_signing.versions WHERE tenant_id=$1::uuid AND usage='agent_task' AND revision=1").bind(h.c.tenant.to_string()).fetch_one(&h.c.operator).await?;
+    let (other, _, _) = Harness::endpoint(&h.c, &serde_json::from_value(trust)?, &[]).await?;
     h.delivery
         .claim(&other, &announcement, &request(&h.c))
         .await?;

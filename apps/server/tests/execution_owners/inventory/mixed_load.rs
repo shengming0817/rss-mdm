@@ -290,7 +290,7 @@ async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) ->
     .bind(middle)
     .fetch_one(&mut *large_gate)
     .await?;
-    let hot = Host::start(&h.c, dir, agent).await?;
+    let mut hot = Host::launch(&h.c, dir, agent).await?;
     crate::authority_t2_support::wait_for_blocked_attempt(
         &observer,
         first_blocker,
@@ -309,6 +309,7 @@ async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) ->
     ensure!(application(&observer, writer).await? == hot.application);
     let held = rss(&[&hot]).await?;
     large_gate.rollback().await?;
+    hot.ready().await?;
     for report in &reports {
         settled(h, report).await?;
     }
