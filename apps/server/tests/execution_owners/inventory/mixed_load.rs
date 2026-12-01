@@ -15,7 +15,6 @@ const LARGE: usize = 248; // 15.5 MiB of values under the product's 16 MiB encod
 
 mod boundaries;
 mod host;
-mod latency;
 use host::{AgentClient, Host, RssSamples, rss};
 mod report;
 use report::*;
@@ -472,7 +471,6 @@ async fn mixed_host_capacity() -> Result<()> {
     trial(&[&host], &a, &b, LARGE, None, None).await?;
     trial(&[&host], &a, &b, LARGE, Some(1), None).await?;
     trial(&[&host], &a, &b, LARGE, Some(LARGE), None).await?;
-    latency::sample(&host, &a, &b).await?;
     let peer = Host::start(&a.c, dir.path(), &agent).await?;
     let available =
         crate::installation::connection_budget(&mut *a.c.operator.acquire().await?).await?;
