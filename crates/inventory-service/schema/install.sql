@@ -43,6 +43,7 @@ ALTER TABLE ONLY mdm_assets.asset_query_results FORCE ROW LEVEL SECURITY;
 
 
 CREATE TABLE mdm_assets.asset_query_runs (
+ evaluation_page_limit smallint CHECK(evaluation_page_limit BETWEEN 1 AND 128),
     expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
     input jsonb NOT NULL CHECK(octet_length(input::text)<=1048576),
     started boolean NOT NULL DEFAULT false,
@@ -223,7 +224,7 @@ CREATE TABLE mdm_assets.query_evaluations (
 );
 
 CREATE TABLE mdm_assets.query_evaluation_arrays (
- tenant_id uuid NOT NULL,task uuid NOT NULL,version text NOT NULL CHECK(version ~ '^[0-9a-f]{64}$'),
+ tenant_id uuid NOT NULL,task uuid NOT NULL,version text COLLATE pg_catalog."C" NOT NULL CHECK(version ~ '^[0-9a-f]{64}$'),
  state jsonb NOT NULL CHECK(octet_length(state::text)<=1048576),
  PRIMARY KEY(tenant_id,task,version),
  FOREIGN KEY(tenant_id,task) REFERENCES mdm_assets.query_evaluations(tenant_id,task) ON DELETE CASCADE

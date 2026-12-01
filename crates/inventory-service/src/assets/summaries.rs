@@ -8,6 +8,13 @@ pub struct DeviceSummary {
     pub scalars: DeviceView,
     pub arrays: BTreeMap<FieldKey, ResolvedArray>,
 }
+impl DeviceSummary {
+    pub(super) fn observed(&self) -> bool {
+        !self.scalars.quality.is_empty()
+            || self.scalars.fields.values().any(|f| !f.sources.is_empty())
+            || self.arrays.values().any(|f| !f.sources.is_empty())
+    }
+}
 impl planning::SnapshotReader {
     pub(super) async fn scoped_summary_devices_on(
         &self,

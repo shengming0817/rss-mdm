@@ -19,6 +19,7 @@ pub(crate) struct ConditionPage {
     pub evaluation: EvaluationStep,
     pub count: usize,
     pub more: bool,
+    pub inspected: usize,
 }
 
 impl Groups {
@@ -38,71 +39,35 @@ impl Groups {
             selected,
             progress,
         } = request;
-        let reader = self.asset_reader();
-        let (catalog, devices, associated, more) = if let Some(snapshot) = snapshot {
-            let objects = self.objects.clone();
-            let tenant = tx.tenant_id();
-            let snapshot_id = snapshot.id;
-            let inputs = tx
-                .with_connection(move |c| {
-                    Box::pin(async move {
-                        objects
-                            .page(c, tenant, snapshot_id, after, limit, selected)
-                            .await
-                    })
-                })
-                .await?;
-            let ids: Vec<_> = inputs
-                .iter()
-                .flat_map(|o| o.members.iter().map(|m| m.device))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let catalog = assets::catalog_at_in(tx, tenant, cut).await?;
-            let devices = reader.summary_devices_in(tx, cut, &ids, &catalog).await?;
-            let more = inputs.len() == limit;
-            (catalog, devices, Some(inputs), more)
-        } else {
-            let page = reader
-                .asset_page_in(
-                    tx,
-                    cut,
-                    after.map(endpoint).transpose()?,
-                    limit,
-                    &assets::ReadScope {
-                        personnel: rss_mdm_inventory_service::assets::personnel::Access::all(),
-                        collection_scope: rss_mdm_inventory::CollectionScope::Device,
-                        subject: "group".into(),
-                        authority: "internal".into(),
-                        devices: selected
-                            .map(|ids| ids.into_iter().map(endpoint).collect::<Result<_>>())
-                            .transpose()?,
-                    },
-                )
-                .await?;
-            (page.catalog, page.devices, None, page.next.is_some())
+        let mut authorization = assets::ReadScope::all();
+        if snapshot.is_none() {
+            authorization.devices = selected
+                .as_ref()
+                .map(|ids| ids.iter().copied().map(endpoint).collect::<Result<_>>())
+                .transpose()?;
+        }
+        let frozen = self.asset_reader().at_in(tx, cut, &authorization).await?;
+        let selection = condition.selection();
+        let plan = Some((rule, selection));
+        let source = match snapshot {
+            Some(snapshot) => assets::planning::PageSource::Associated {
+                reader: self.objects.as_ref(),
+                snapshot,
+                selected: selected.as_deref(),
+            },
+            None => assets::planning::PageSource::Endpoints,
         };
-        let count = associated.as_ref().map_or(devices.len(), Vec::len);
-        let evaluation = reader
-            .condition_inputs_in(
-                tx,
-                progress,
-                assets::planning::ConditionRequest {
-                    as_of,
-                    cut,
-                    devices: &devices,
-                    catalog: &catalog,
-                    authorization: &assets::ReadScope::all(),
-                    selection: condition.selection(),
-                    rule,
-                    associated: associated.as_deref(),
-                },
-            )
+        let page = frozen.page_in(tx, source, after, limit, plan).await?;
+        let count = page.count();
+        let more = page.more;
+        let evaluation = page
+            .condition_inputs_in(tx, progress, as_of, selection, rule)
             .await?;
         Ok(ConditionPage {
             evaluation,
             count,
             more,
+            inspected: page.inspected,
         })
     }
 }

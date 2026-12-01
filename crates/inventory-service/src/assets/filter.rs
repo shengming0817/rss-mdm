@@ -372,16 +372,42 @@ pub(super) fn page(
         objects,
     })
 }
+pub(super) fn member_rows<'a>(
+    inputs: &[crate::objects::DeviceObject],
+    devices: &'a [DeviceSummary],
+) -> Result<Vec<Vec<&'a DeviceSummary>>> {
+    let index: BTreeMap<_, _> = devices.iter().map(|d| (d.scalars.device, d)).collect();
+    let rows: Vec<Vec<_>> = inputs
+        .iter()
+        .map(|o| {
+            o.members
+                .iter()
+                .map(|m| m.device)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|id| {
+                    index
+                        .get(&id)
+                        .copied()
+                        .ok_or(Error::Unavailable(Failure::AssetsStorage).into())
+                })
+                .collect::<Result<_>>()
+        })
+        .collect::<Result<_>>()?;
+    tracing::trace!(target:"asset_evaluation", indexed_devices=index.len(), member_edges=rows.iter().map(Vec::len).sum::<usize>(), "associated facts");
+    Ok(rows)
+}
+
 pub(super) fn associated_page(
     tenant: TenantId,
     inputs: &[crate::objects::DeviceObject],
-    devices: &[DeviceSummary],
+    members: &[Vec<&DeviceSummary>],
     catalog: &Catalog,
     rule: &g::Rule,
     progress: &evaluation::EvaluationProgress,
 ) -> Result<FactPage> {
     let mut objects = Vec::new();
-    for input in inputs {
+    for (input, devices) in inputs.iter().zip(members) {
         objects.push(object(
             tenant,
             input.object,
@@ -391,24 +417,14 @@ pub(super) fn associated_page(
             |key| {
                 if rss_mdm_inventory::personnel::DeviceUser::for_key(key).is_some() {
                     return server_input(
-                        devices
-                            .iter()
-                            .filter(|d| input.members.iter().any(|m| m.device == d.scalars.device))
-                            .filter_map(|d| d.personnel.get(&key)),
+                        devices.iter().filter_map(|d| d.personnel.get(&key)),
                         input.verified,
-                        input
-                            .members
-                            .iter()
-                            .map(|m| m.device)
-                            .collect::<BTreeSet<_>>()
-                            .len(),
+                        devices.len(),
                     );
                 }
                 let definition = checked_input(catalog.definition(key))?;
                 let allowed = |device: &DeviceSummary, e: &rss_mdm_inventory::Evidence| {
-                    input.members.iter().any(|m| {
-                        m.device == device.scalars.device && e.device_id.as_ref() == Some(&m.device)
-                    })
+                    e.device_id.as_ref() == Some(&device.scalars.device)
                 };
                 if matches!(definition.value_type, ValueType::Array { .. }) {
                     let sources = devices
@@ -425,7 +441,7 @@ pub(super) fn associated_page(
                                 })
                         })
                         .collect();
-                    let f = checked_input(rss_mdm_inventory::resolve_device_array(
+                    let f = raw_snapshot::resolved(rss_mdm_inventory::resolve_device_array(
                         definition, sources,
                     ))?;
                     let state = if input.verified {
@@ -458,7 +474,9 @@ pub(super) fn associated_page(
                                 })
                         })
                         .collect();
-                    let f = checked_input(rss_mdm_inventory::resolve_device(definition, sources))?;
+                    let f = raw_snapshot::resolved(rss_mdm_inventory::resolve_device(
+                        definition, sources,
+                    ))?;
                     let state = if input.verified {
                         f.state.clone()
                     } else {

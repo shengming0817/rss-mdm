@@ -112,20 +112,38 @@ impl AssetService {
             ..
         } = job;
         let at = stored(Timepoint::try_from(*as_of))?;
-        let catalog = catalog_at_in(tx, tx.tenant_id(), cut).await?;
+        let frozen = super::planning::SnapshotReader::bind(
+            rss_mdm_install_support::StorageProfile::Mdm,
+            self.runtime.clone(),
+        )
+        .at_in(tx, cut, scope)
+        .await?;
+        let catalog = frozen.catalog();
         let rule = q
             .criteria
             .as_ref()
-            .map(|c| stored(rule(tx.tenant_id(), task, &c.criteria, &catalog)))
+            .map(|c| rule(tx.tenant_id(), task, &c.criteria, catalog))
             .transpose()?;
-        let mut limit = 128;
+        let condition = rule
+            .as_ref()
+            .zip(q.criteria.as_ref().map(|c| c.selection()));
+        let (cap, progress) = self.evaluation(tx, task).await?;
+        let mut limit = if progress.is_some() {
+            1
+        } else {
+            cap.unwrap_or(128)
+        };
+        let initial = limit;
         let (page, decisions) = loop {
-            let page = match (super::planning::SnapshotReader::bind(
-                rss_mdm_install_support::StorageProfile::Mdm,
-                self.runtime.clone(),
-            ))
-            .asset_page_in(tx, cut, after, limit, scope)
-            .await
+            let page = match frozen
+                .page_in(
+                    tx,
+                    super::planning::PageSource::Endpoints,
+                    after.map(rss_mdm_agent_wire::ObjectRef::Endpoint),
+                    limit,
+                    condition,
+                )
+                .await
             {
                 Err(crate::transaction::Fault::Request(Error::Unavailable(
                     Failure::AssetBytesLimit | Failure::AssetSourceLimit,
@@ -145,42 +163,36 @@ impl AssetService {
                 })
                 .transpose()?;
             let decisions = if let Some(rule) = &rule {
-                let evaluation_progress = self.evaluation(tx, task).await?;
-                let snapshot = super::planning::SnapshotReader::bind(
-                    rss_mdm_install_support::StorageProfile::Mdm,
-                    self.runtime.clone(),
-                )
-                .condition_inputs_in(
-                    tx,
-                    evaluation_progress,
-                    crate::assets::planning::ConditionRequest {
-                        as_of: *as_of,
-                        cut,
-                        devices: &page.devices,
-                        catalog: &page.catalog,
-                        authorization: scope,
-                        selection: q.criteria.as_ref().expect("condition").selection(),
+                let snapshot = page
+                    .condition_inputs_in(
+                        tx,
+                        progress.clone(),
+                        *as_of,
+                        q.criteria.as_ref().expect("condition").selection(),
                         rule,
-                        associated: None,
-                    },
-                )
-                .await;
+                    )
+                    .await;
                 let snapshot = match snapshot {
                     Err(crate::transaction::Fault::Request(Error::Unavailable(
-                        Failure::AssetSourceLimit,
+                        Failure::AssetSourceLimit | Failure::AssetBytesLimit,
                     ))) if limit > 1 => {
-                        limit = 1;
+                        limit = (limit / 2).max(1);
                         continue;
                     }
                     result => result?,
                 };
                 let snapshot = match snapshot {
                     crate::assets::evaluation::EvaluationStep::Pending(progress) => {
+                        if limit < initial {
+                            self.save_page_limit(tx, task, limit).await?;
+                        }
                         self.save_evaluation(tx, task, &progress).await?;
                         return Ok(());
                     }
                     crate::assets::evaluation::EvaluationStep::Ready(facts) => {
-                        self.clear_evaluation(tx, task).await?;
+                        if progress.is_some() {
+                            self.clear_evaluation(tx, task).await?;
+                        }
                         facts
                     }
                 };
@@ -211,17 +223,20 @@ impl AssetService {
                     Err(_) => return Err(Error::Unavailable(Failure::AssetsStorage).into()),
                 }
             } else {
-                vec![g::Decision::Match; page.devices.len()]
+                vec![g::Decision::Match; page.devices().len()]
             };
             break (page, decisions);
         };
-        let total = page.devices.len() as i64;
+        if limit < initial {
+            self.save_page_limit(tx, task, limit).await?;
+        }
+        let total = page.devices().len() as i64;
         let unknown = decisions
             .iter()
             .filter(|d| **d == g::Decision::Unknown)
             .count() as i64;
-        let last = page.devices.last().map(|d| d.scalars.device).or(after);
-        let done = page.next.is_none();
+        let last = page.devices().last().map(|d| d.scalars.device).or(after);
+        let done = !page.more;
         let mut ids = Vec::new();
         let projected = q
             .fields
@@ -237,7 +252,7 @@ impl AssetService {
             return Err(Error::Forbidden.into());
         }
         let page_ids = page
-            .devices
+            .devices()
             .iter()
             .map(|d| d.scalars.device)
             .collect::<Vec<_>>();
@@ -254,11 +269,11 @@ impl AssetService {
         let mut documents = Vec::new();
         let mut digests = Vec::new();
         let mut facets = BTreeMap::<(&str, String), i64>::new();
-        for (summary, decision) in page.devices.into_iter().zip(decisions) {
+        for (summary, decision) in page.into_devices().into_iter().zip(decisions) {
             if decision != g::Decision::Match {
                 continue;
             }
-            let mut device = self.summary_view(summary, &catalog, scope, cut)?;
+            let mut device = self.summary_view(summary, catalog, scope, cut)?;
             let available = facts.remove(&device.device).unwrap_or_default();
             for key in &projected {
                 let fact = available.get(key);

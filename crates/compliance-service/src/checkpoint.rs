@@ -1,49 +1,57 @@
 use super::*;
-use rss_mdm_inventory_service::assets::evaluation::EvaluationProgress;
+use rss_mdm_inventory_service::assets::evaluation::{
+    EarlierRows, EvaluationDelta, EvaluationProgress,
+};
+fn earlier(c: &mut sqlx::PgConnection, t: TenantId, task: Uuid, before: String) -> EarlierRows<'_> {
+    Box::pin(pg::tasks::earlier(c, t, task, before))
+}
 impl Compliance {
     pub(crate) async fn evaluation(
         &self,
         tx: &mut PgTransaction<'_>,
-        id: Uuid,
-    ) -> Result<Option<EvaluationProgress>> {
+        task: Uuid,
+    ) -> Result<(Option<usize>, Option<EvaluationProgress>)> {
         self.runtime.validate_transaction(tx)?;
-
         let t = tx.tenant_id();
-        let row = tx
-            .with_connection(move |c| {
-                Box::pin(async move { pg::tasks::evaluation(c, t, id).await })
-            })
+        let r = tx
+            .with_connection(move |c| Box::pin(pg::tasks::evaluation(c, t, task)))
             .await?;
-        row.map(|(binding, arrays)| {
-            Ok(EvaluationProgress {
-                binding,
-                arrays: arrays
-                    .into_iter()
-                    .map(|(v, s)| Ok((v, stored(serde_json::from_value(s))?)))
-                    .collect::<Result<_>>()?,
-            })
-        })
-        .transpose()
+        Ok((
+            r.limit
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|_| Error::Conflict)?,
+            EvaluationProgress::restore(task, r.binding, r.version, r.state, earlier)?,
+        ))
     }
     pub(crate) async fn save_evaluation(
         &self,
         tx: &mut PgTransaction<'_>,
-        id: Uuid,
-        progress: &EvaluationProgress,
+        task: Uuid,
+        delta: &EvaluationDelta,
     ) -> Result<()> {
         self.runtime.validate_transaction(tx)?;
-
         let t = tx.tenant_id();
-        let binding = progress.binding.clone();
-        let arrays = progress
-            .arrays
-            .iter()
-            .map(|(v, s)| Ok((v.clone(), json(s)?)))
-            .collect::<Result<Vec<_>>>()?;
+        let (binding, version, state) = stored(delta.encode())?;
         tx.with_connection(move |c| {
-            Box::pin(async move { pg::tasks::save_evaluation(c, t, id, &binding, arrays).await })
+            Box::pin(pg::tasks::save_evaluation(
+                c, t, task, binding, version, state,
+            ))
         })
         .await?;
+        Ok(())
+    }
+    pub(crate) async fn save_page_limit(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        task: Uuid,
+        limit: usize,
+    ) -> Result<()> {
+        self.runtime.validate_transaction(tx)?;
+        let t = tx.tenant_id();
+        let limit = stored(i16::try_from(limit))?;
+        tx.with_connection(move |c| Box::pin(pg::tasks::save_page_limit(c, t, task, limit)))
+            .await?;
         Ok(())
     }
     pub(crate) async fn clear_evaluation(

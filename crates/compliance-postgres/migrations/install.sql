@@ -45,6 +45,7 @@ GRANT UPDATE(revision,enabled,desired,current_run,deleted) ON mdm_compliance.rul
 GRANT DELETE ON mdm_compliance.fields,mdm_compliance.groups TO mdm_inventory_runtime;
 
 CREATE TABLE mdm_compliance.runs (
+ evaluation_page_limit smallint CHECK(evaluation_page_limit BETWEEN 1 AND 32),
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
  tenant_id uuid NOT NULL,id uuid NOT NULL,rule_id uuid NOT NULL,rule_revision bigint NOT NULL,
  input jsonb NOT NULL CHECK(octet_length(input::text)<=1048576),
@@ -58,7 +59,7 @@ CREATE TABLE mdm_compliance.evaluations (
  PRIMARY KEY(tenant_id,task),FOREIGN KEY(tenant_id,task) REFERENCES mdm_compliance.runs(tenant_id,id)
 );
 CREATE TABLE mdm_compliance.evaluation_arrays (
- tenant_id uuid NOT NULL,task uuid NOT NULL,version text NOT NULL CHECK(version ~ '^[0-9a-f]{64}$'),
+ tenant_id uuid NOT NULL,task uuid NOT NULL,version text COLLATE pg_catalog."C" NOT NULL CHECK(version ~ '^[0-9a-f]{64}$'),
  state jsonb NOT NULL CHECK(octet_length(state::text)<=1048576),
  PRIMARY KEY(tenant_id,task,version),
  FOREIGN KEY(tenant_id,task) REFERENCES mdm_compliance.evaluations(tenant_id,task) ON DELETE CASCADE
@@ -72,7 +73,7 @@ DO $$ DECLARE t text; BEGIN
   EXECUTE format('GRANT SELECT,INSERT ON mdm_compliance.%I TO mdm_inventory_runtime',t);
  END LOOP;
 END $$;
-GRANT UPDATE(completed,cursor,started,detail,failure) ON mdm_compliance.runs TO mdm_inventory_runtime;
+GRANT UPDATE(evaluation_page_limit,completed,cursor,started,detail,failure) ON mdm_compliance.runs TO mdm_inventory_runtime;
 GRANT UPDATE(binding) ON mdm_compliance.evaluations TO mdm_inventory_runtime;
 GRANT UPDATE(state) ON mdm_compliance.evaluation_arrays TO mdm_inventory_runtime;
 GRANT DELETE ON mdm_compliance.evaluations,mdm_compliance.evaluation_arrays TO mdm_inventory_runtime;

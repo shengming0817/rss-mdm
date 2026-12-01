@@ -154,10 +154,7 @@ fn registered_sensitive_paths_feed_group_sets_without_an_extra_grant() {
         }],
         &catalog,
         &rule,
-        &evaluation::EvaluationProgress {
-            binding: String::new(),
-            arrays: BTreeMap::new(),
-        },
+        &evaluation::EvaluationProgress::new(String::new()),
     )
     .unwrap();
     let decision = rule
@@ -250,10 +247,7 @@ fn installed_id_groups_use_existing_sets_and_preserve_unknown_states() {
             }],
             &catalog,
             &rule,
-            &evaluation::EvaluationProgress {
-                binding: String::new(),
-                arrays: BTreeMap::new(),
-            },
+            &evaluation::EvaluationProgress::new(String::new()),
         )
         .unwrap();
         let result = rule

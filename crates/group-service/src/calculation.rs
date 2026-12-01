@@ -410,9 +410,14 @@ impl Groups {
                 .as_ref()
                 .map(|s| stored(rss_mdm_group::ObjectKey::new(tx.tenant_id(), *s)))
                 .transpose()?;
-            let mut limit = if snapshot.is_some() { 250 } else { 1000 };
+            let (cap, progress) = self.evaluation(tx, task).await?;
+            let mut limit = if progress.is_some() {
+                1
+            } else {
+                cap.unwrap_or(if snapshot.is_some() { 250 } else { 1000 })
+            };
+            let initial = limit;
             loop {
-                let progress = self.evaluation(tx, task).await?;
                 let page = self
                     .condition_page_in(
                         tx,
@@ -425,7 +430,7 @@ impl Groups {
                             after: build.cursor,
                             limit,
                             selected: build.request.changed_objects.clone(),
-                            progress,
+                            progress: progress.clone(),
                         },
                     )
                     .await;
@@ -433,20 +438,20 @@ impl Groups {
                     Err(Fault::Request(Error::Unavailable(
                         Failure::AssetBytesLimit | Failure::AssetSourceLimit,
                     ))) if limit > 1 => {
-                        limit = 1;
+                        limit = (limit / 2).max(1);
                         continue;
                     }
                     result => result?,
                 };
                 let mut data = match page.evaluation {
                     assets::evaluation::EvaluationStep::Pending(progress) => {
+                        if limit < initial {
+                            self.save_page_limit(tx, task, limit).await?;
+                        }
                         self.save_evaluation(tx, task, &progress).await?;
                         return Ok(());
                     }
-                    assets::evaluation::EvaluationStep::Ready(facts) => {
-                        self.clear_evaluation(tx, task).await?;
-                        facts
-                    }
+                    assets::evaluation::EvaluationStep::Ready(facts) => facts,
                 };
                 match self
                     .fill_group_sources_in(tx, &build.request.sources, &mut data.objects)
@@ -487,6 +492,12 @@ impl Groups {
                             group_checked(result)?;
                         }
                     }
+                }
+                if progress.is_some() {
+                    self.clear_evaluation(tx, task).await?;
+                }
+                if limit < initial {
+                    self.save_page_limit(tx, task, limit).await?;
                 }
                 if !page.more {
                     let total = build

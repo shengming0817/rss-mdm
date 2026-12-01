@@ -7,17 +7,88 @@ use serde::{Deserialize, Serialize};
 
 /// One bounded evaluation step. The task owner persists progress or results in its transaction.
 pub enum EvaluationStep {
-    Pending(EvaluationProgress),
+    Pending(EvaluationDelta),
     Ready(super::filter::FactPage),
 }
 
-/// Task-owned, frozen-object evaluation identity and per-version progress.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EvaluationProgress {
-    pub binding: String,
-    pub arrays: BTreeMap<String, ArrayProgress>,
+/// A single changed immutable version in this task's transaction.
+pub struct EvaluationDelta {
+    binding: String,
+    version: String,
+    state: ArrayProgress,
 }
+impl EvaluationDelta {
+    pub fn encode(&self) -> std::result::Result<(String, String, String), serde_json::Error> {
+        let state = serde_json::to_string(&self.state)?;
+        tracing::trace!(target:"asset_evaluation", serialized_versions=1u64, state_parameter_bytes=state.len(), "checkpoint write");
+        Ok((self.binding.clone(), self.version.clone(), state))
+    }
+}
+
+pub type EarlierRows<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = std::result::Result<Vec<(String, String)>, sqlx::Error>>
+            + Send
+            + 'a,
+    >,
+>;
+pub type ReadEarlier =
+    for<'a> fn(&'a mut sqlx::PgConnection, TenantId, Uuid, String) -> EarlierRows<'a>;
+
+/// An in-memory preview owns its whole prefix. A durable task initially decodes only its tail.
+#[derive(Clone)]
+pub struct EvaluationProgress {
+    pub(super) binding: String,
+    arrays: BTreeMap<String, ArrayProgress>,
+    earlier: Option<(Uuid, ReadEarlier)>,
+}
+impl EvaluationProgress {
+    pub(super) fn new(binding: String) -> Self {
+        Self {
+            binding,
+            arrays: BTreeMap::new(),
+            earlier: None,
+        }
+    }
+
+    pub fn restore(
+        task: Uuid,
+        binding: Option<String>,
+        version: Option<String>,
+        state: Option<String>,
+        read: ReadEarlier,
+    ) -> std::result::Result<Option<Self>, sqlx::Error> {
+        match (binding, version, state) {
+            (None, None, None) => Ok(None),
+            (Some(binding), Some(version), Some(state)) => {
+                let state = decode_state(&state)?;
+                tracing::trace!(target:"asset_evaluation", active_versions_decoded=1u64, "checkpoint resume");
+                Ok(Some(Self {
+                    binding,
+                    arrays: [(version, state)].into(),
+                    earlier: Some((task, read)),
+                }))
+            }
+            _ => Err(sqlx::Error::Protocol(
+                "incomplete evaluation checkpoint".into(),
+            )),
+        }
+    }
+
+    pub fn apply(saved: &mut Option<Self>, delta: EvaluationDelta) -> Result<()> {
+        let p = saved.get_or_insert_with(|| Self::new(delta.binding.clone()));
+        if p.binding != delta.binding {
+            return Err(Error::Conflict.into());
+        }
+        p.arrays.insert(delta.version, delta.state);
+        Ok(())
+    }
+}
+fn decode_state(raw: &str) -> std::result::Result<ArrayProgress, sqlx::Error> {
+    serde_json::from_str(raw)
+        .map_err(|_| sqlx::Error::Protocol("invalid evaluation checkpoint".into()))
+}
+
 /// One version's validation state and rule-relevant leaves, not the original items.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +141,7 @@ pub(super) fn versions(
     devices: &[DeviceSummary],
     catalog: &Catalog,
     rule: &g::Rule,
-) -> Result<BTreeMap<String, ArrayValue>> {
+) -> Result<BTreeMap<String, (FieldKey, ArrayValue)>> {
     let mut roots = BTreeSet::new();
     for name in rule.view().fields.keys() {
         let key = checked_input(FieldKey::parse(name))?;
@@ -85,63 +156,93 @@ pub(super) fn versions(
                 continue;
             }
             let mut add = |value: &ArrayValue| {
-                versions.insert(value.version.clone(), value.clone());
+                if let Some(prior) = versions.insert(value.version.clone(), (*key, value.clone()))
+                    && prior != (*key, value.clone())
+                {
+                    return Err(Error::Conflict.into());
+                }
+                Ok::<_, crate::transaction::Fault>(())
             };
             if let ArrayState::Known(value) = &field.state {
-                add(value);
+                add(value)?;
             }
             for source in &field.sources {
                 if let ArrayState::Known(value) = &source.state {
-                    add(value);
+                    add(value)?;
                 }
                 if let Some(old) = &source.last_known {
-                    add(&old.value);
+                    add(&old.value)?;
                 }
             }
         }
     }
     Ok(versions)
 }
-/// Advance at most one payload chunk, preserving all per-field validation across retries.
-pub(super) async fn advance_on(
-    c: &mut sqlx::PgConnection,
+fn validate_entry(
     tenant: TenantId,
-    expected: &BTreeMap<String, ArrayValue>,
+    field: FieldKey,
+    expected: &ArrayValue,
+    entry: &ArrayProgress,
     catalog: &Catalog,
     operands: &Operands,
-    progress: &mut EvaluationProgress,
-) -> Result<bool> {
-    if progress
-        .arrays
-        .keys()
-        .any(|key| !expected.contains_key(key))
+) -> Result<()> {
+    let m = entry.scan.metadata();
+    if !entry.scan.belongs_to(tenant)
+        || m.field != field
+        || m.version != expected.version
+        || m.count != expected.count
+        || m.bytes != expected.bytes
+        || m.digest != expected.digest
     {
         return Err(Error::Conflict.into());
     }
-    for (version, value) in expected {
-        if !progress.arrays.contains_key(version) {
-            let scan = stored(arrays::start_scan(c, tenant, version).await)?;
-            progress.arrays.insert(
-                version.clone(),
-                ArrayProgress {
-                    scan,
-                    hits: BTreeMap::new(),
-                },
-            );
-        }
-        let entry = progress.arrays.get_mut(version).expect("inserted scan");
-        let m = entry.scan.metadata();
-        if m.version != value.version
-            || m.count != value.count
-            || m.bytes != value.bytes
-            || m.digest != value.digest
+    for (key, hits) in &entry.hits {
+        if checked_input(catalog.path(*key))?.root.key != field
+            || !operands
+                .get(key)
+                .is_some_and(|allowed| hits.is_subset(allowed))
         {
             return Err(Error::Conflict.into());
         }
-        if entry.scan.verified() {
-            continue;
+    }
+    Ok(())
+}
+
+/// Advance at most one payload chunk. Earlier verified rows are needed only to publish.
+pub(super) async fn advance_on(
+    c: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    expected: &BTreeMap<String, (FieldKey, ArrayValue)>,
+    catalog: &Catalog,
+    operands: &Operands,
+    progress: &mut EvaluationProgress,
+) -> Result<Option<EvaluationDelta>> {
+    let next = if let Some((v, tail)) = progress.arrays.last_key_value() {
+        let (field, value) = expected.get(v).ok_or(Error::Conflict)?;
+        validate_entry(tenant, *field, value, tail, catalog, operands)?;
+        if tail.scan.verified() {
+            expected
+                .range((
+                    std::ops::Bound::Excluded(v.clone()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+        } else {
+            expected.get_key_value(v)
         }
-        let chunk = stored(arrays::advance_scan(c, tenant, entry.scan.clone()).await)?;
+    } else {
+        expected.first_key_value()
+    };
+    if let Some((version, (root, value))) = next {
+        let mut entry = match progress.arrays.remove(version) {
+            Some(entry) => entry,
+            None => ArrayProgress {
+                scan: stored(arrays::start_scan(c, tenant, version).await)?,
+                hits: BTreeMap::new(),
+            },
+        };
+        validate_entry(tenant, *root, value, &entry, catalog, operands)?;
+        let chunk = stored(arrays::advance_scan(c, tenant, entry.scan).await)?;
         let field = chunk.state.metadata().field;
         let current = stored(catalog.definition(field))?;
         for item in &chunk.items {
@@ -165,11 +266,34 @@ pub(super) async fn advance_on(
             }
         }
         entry.scan = chunk.state;
-        return Ok(expected
-            .keys()
-            .all(|v| progress.arrays.get(v).is_some_and(|p| p.scan.verified())));
+        if !entry.scan.verified() || expected.last_key_value().is_some_and(|(v, _)| v != version) {
+            return Ok(Some(EvaluationDelta {
+                binding: progress.binding.clone(),
+                version: version.clone(),
+                state: entry,
+            }));
+        }
+        progress.arrays.insert(version.clone(), entry);
     }
-    Ok(true)
+    if let Some((task, read)) = progress.earlier {
+        let last = expected.last_key_value().ok_or(Error::Conflict)?.0;
+        let prior = read(c, tenant, task, last.clone()).await?;
+        tracing::trace!(target:"asset_evaluation", earlier_versions_decoded=prior.len(), "checkpoint completion");
+        for (version, state) in prior {
+            progress.arrays.insert(version, decode_state(&state)?);
+        }
+    }
+    if !expected.keys().eq(progress.arrays.keys()) {
+        return Err(Error::Conflict.into());
+    }
+    for (version, (field, value)) in expected {
+        let entry = &progress.arrays[version];
+        validate_entry(tenant, *field, value, entry, catalog, operands)?;
+        if !entry.scan.verified() {
+            return Err(Error::Conflict.into());
+        }
+    }
+    Ok(None)
 }
 pub(super) fn array_state(
     state: &ArrayState,
@@ -377,10 +501,7 @@ mod tests {
             )]
             .into(),
         };
-        let progress = EvaluationProgress {
-            binding: String::new(),
-            arrays: BTreeMap::new(),
-        };
+        let progress = EvaluationProgress::new(String::new());
         let before = filter::page(tenant, &[device.clone()], &catalog, &rule, &progress).unwrap();
         device.arrays.get_mut(&key).unwrap().sources[0]
             .last_known

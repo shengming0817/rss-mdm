@@ -22,6 +22,11 @@ pub struct ArrayScanState {
     verified: bool,
 }
 impl ArrayScanState {
+    /// Check the persisted owner even when the final digest was verified in an earlier transaction.
+    pub fn belongs_to(&self, tenant: TenantId) -> bool {
+        self.format == 1 && self.tenant == tenant.to_string()
+    }
+
     /// True only after all items and the final canonical digest were checked.
     pub fn verified(&self) -> bool {
         if !self.verified

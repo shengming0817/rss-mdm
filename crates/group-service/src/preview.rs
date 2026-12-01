@@ -242,6 +242,11 @@ impl Groups {
         let mut limit = 64;
         let version = snapshot.map_or_else(|| cut.input_version(), ObjectSnapshot::group_input);
         while work_left(budget) && scanned < SCAN_OBJECTS {
+            let attempt = if progress.is_some() {
+                1
+            } else {
+                limit.min(SCAN_OBJECTS - scanned)
+            };
             let page = self
                 .condition_page_in(
                     tx,
@@ -252,24 +257,26 @@ impl Groups {
                         condition: &request.criteria,
                         rule,
                         after,
-                        limit: limit.min(SCAN_OBJECTS - scanned),
+                        limit: attempt,
                         selected: None,
-                        progress: progress.take(),
+                        progress: progress.clone(),
                     },
                 )
                 .await;
             let page = match page {
                 Err(Fault::Request(Error::Unavailable(
                     Failure::AssetBytesLimit | Failure::AssetSourceLimit,
-                ))) if limit > 1 => {
-                    limit = 1;
+                ))) if attempt > 1 => {
+                    scanned += attempt;
+                    limit = (attempt / 2).max(1);
                     continue;
                 }
                 result => result?,
             };
+            scanned += page.inspected;
             let mut facts = match page.evaluation {
                 EvaluationStep::Pending(next) => {
-                    progress = Some(next);
+                    assets::evaluation::EvaluationProgress::apply(&mut progress, next)?;
                     continue;
                 }
                 EvaluationStep::Ready(facts) => facts,
@@ -278,8 +285,10 @@ impl Groups {
                 .fill_group_sources_in(tx, sources, &mut facts.objects)
                 .await
             {
-                Err(Fault::Request(Error::Unavailable(Failure::AssetBytesLimit))) if limit > 1 => {
-                    limit = (limit / 2).max(1);
+                Err(Fault::Request(Error::Unavailable(Failure::AssetBytesLimit)))
+                    if attempt > 1 =>
+                {
+                    limit = (attempt / 2).max(1);
                     continue;
                 }
                 result => result?,
@@ -305,8 +314,8 @@ impl Groups {
                 at,
             );
             let evaluated = match evaluated {
-                Err(rss_mdm_group::Error::LimitExceeded(_)) if limit > 1 => {
-                    limit = 1;
+                Err(rss_mdm_group::Error::LimitExceeded(_)) if attempt > 1 => {
+                    limit = (attempt / 2).max(1);
                     continue;
                 }
                 Err(rss_mdm_group::Error::LimitExceeded(_)) => {
@@ -314,6 +323,7 @@ impl Groups {
                 }
                 result => stored(result)?,
             };
+            progress = None;
             after = evaluated
                 .objects
                 .last()
@@ -332,7 +342,6 @@ impl Groups {
                     }
                 }
             }
-            scanned += page.count;
             if !page.more {
                 return Ok((items, true));
             }
