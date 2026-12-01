@@ -30,7 +30,7 @@ pub(super) async fn reject(
     .await?;
     let context = RequestAudit::new(
         Origin::Background,
-        StorageProfile::Da,
+        rss_mdm_install_support::StorageProfile::Da,
         binding,
         action,
         AuditIntent::Management,

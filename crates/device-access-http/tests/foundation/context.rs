@@ -75,12 +75,16 @@ impl Context {
     pub fn management_base(&self) -> String {
         format!("{}/api/v1/tenants/{}/da", self.browser_origin, self.tenant)
     }
-    pub async fn open(browser_origin: String) -> Result<Self> {
-        let inputs: Inputs =
-            serde_json::from_slice(&std::fs::read(std::env::var("RSS_MDM_T2_ENV")?)?)?;
+    pub async fn open(browser_origin: String, profile: &str) -> Result<Self> {
+        let inputs = Inputs::load(profile)?;
         let operator = inputs.database("postgres").pool().await?;
         let tenant = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
         let management = Uuid::new_v4();
+        let installation = serde_json::json!({"instance":inputs.installation.instance_id,"tenant":tenant.to_string(),
+            "management_tenant":management,"target":inputs.installation.target,"lineage":inputs.installation.lineage,"epoch":1});
+        if profile != "da_foundation" {
+            prepare(&inputs, &operator, &installation).await?;
+        }
         let audit_config = rss_da_app::config::Audit::Plain;
         let host = installation::host(&inputs, tenant, management, false)?;
         let binding = host.binding()?;
@@ -110,13 +114,9 @@ impl Context {
         sqlx::query("DROP SCHEMA rss_projection")
             .execute(&operator)
             .await?;
-        rss_mdm_install_support::install(
-            &inputs.database("da_owner").options()?,
-            &binding,
-            &rss_mdm_device_access_runtime::installation::standalone_units(host.ledger),
-            &host,
-        )
-        .await?;
+        rss_da_app::installation::install(serde_json::from_value(serde_json::json!({
+            "database":inputs.database("da_owner"),"installation":installation,"audit":{"mode":"plain"}
+        }))?).await?;
         let installed: Vec<(String, String, String)> =
             sqlx::query_as(prefix_query).fetch_all(&operator).await?;
         anyhow::ensure!(
@@ -273,4 +273,45 @@ impl Context {
             .await?;
         Ok(tx)
     }
+}
+
+async fn prepare(
+    inputs: &Inputs,
+    operator: &sqlx::PgPool,
+    installation: &serde_json::Value,
+) -> Result<()> {
+    use rss_da_app::installation::prepare_database;
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+    let mut runtime: Value = serde_json::from_str(include_str!(
+        "../../../../deployment/da-config.example.json"
+    ))?;
+    runtime["installation"] = installation.clone();
+    for (field, role) in [
+        ("database", "da_access"),
+        ("identity_database", "da_identity_runtime"),
+        ("inventory_database", "da_report_projection"),
+    ] {
+        runtime[field] = json!(inputs.database(role));
+    }
+    let file = inputs
+        .directory
+        .join(format!("da-bootstrap-{}.json", Uuid::new_v4()));
+    std::fs::write(&file, serde_json::to_vec(&runtime)?)?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    let passwords: serde_json::Map<_, _> = [
+        "da_owner",
+        "da_identity_maintenance",
+        "da_identity_provisioning",
+    ]
+    .into_iter()
+    .map(|role| (role.to_owned(), json!(inputs.database(role).password_file)))
+    .collect();
+    let request = json!({"administrator":inputs.database("postgres"),"runtime_file":file,"passwords":passwords});
+    prepare_database(serde_json::from_value(request.clone())?).await?;
+    prepare_database(serde_json::from_value(request)?).await?;
+    // Independent retention approval is provisioned by the operator for its dedicated proof.
+    sqlx::raw_sql("ALTER ROLE da_observation_maintenance LOGIN PASSWORD 'da_observation_maintenance-fixture'; DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO da_observation_maintenance',current_database()); END $$")
+        .execute(operator).await?;
+    Ok(())
 }

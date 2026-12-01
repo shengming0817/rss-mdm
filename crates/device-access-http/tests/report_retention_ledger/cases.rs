@@ -1,10 +1,7 @@
 use super::*;
 use anyhow::ensure;
 use rss_da_app::{config, reclaim};
-use rss_mdm_install_support::{
-    StorageProfile,
-    maintenance::{archive, journal::Journal},
-};
+use rss_mdm_install_support::maintenance::{archive, journal::Journal};
 use serde_json::{Value, json};
 use sha2::Digest;
 use sqlx::Connection;
@@ -16,7 +13,7 @@ mod wrong_fact;
 
 async fn checkpoint(req: &reclaim::Request, db: &config::Database) -> Result<Value> {
     let heads = rss_mdm_audit_integration::backup::verify_operator(
-        StorageProfile::Da,
+        &req.audit_database.user,
         req.audit.integrity()?,
         Some("da-foundation"),
         &[req.tenant.to_string()],
@@ -38,7 +35,7 @@ fn request(inputs: &Inputs, management: Uuid, tenant: Uuid) -> Value {
 #[tokio::test]
 #[ignore = "T2: PostgreSQL Ledger page settlement and cold archive recovery"]
 async fn audited_pages_survive_cold_restore() -> Result<()> {
-    let inputs: Inputs = serde_json::from_slice(&std::fs::read(std::env::var("RSS_MDM_T2_ENV")?)?)?;
+    let inputs: Inputs = Inputs::load("da_foundation")?;
     let tenant = Uuid::new_v4();
     let management = Uuid::new_v4();
     let host = installation::host(

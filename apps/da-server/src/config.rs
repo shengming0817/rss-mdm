@@ -262,10 +262,7 @@ impl Config {
         self.projection_rows()?;
         if self.projection_page_bytes
             < rss_mdm_device_access_postgres::reports::inventory::MIN_PAGE_BYTES
-            || self.inventory_database.user != "da_report_projection"
             || !self.database.same_database(&self.inventory_database)
-            || self.database.user != "da_access"
-            || self.identity_database.user != "da_identity_runtime"
             || !self.database.same_database(&self.identity_database)
             || self.browser.listen == self.registration.listener.listen
         {

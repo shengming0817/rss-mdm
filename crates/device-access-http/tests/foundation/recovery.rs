@@ -226,9 +226,9 @@ pub async fn verify(
         "writer approvals belong only to the source installation's live transactions"
     );
     let grant: String = sqlx::query_scalar(
-        "SELECT format('GRANT CONNECT ON DATABASE %I TO da_access,da_observation_maintenance',current_database())",
+        "SELECT format('GRANT CONNECT ON DATABASE %I TO %I,da_observation_maintenance',current_database(),$1::text)",
     )
-    .fetch_one(&mut connection)
+    .bind(&runtime.database.user).fetch_one(&mut connection)
     .await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(grant))
         .execute(&mut connection)
@@ -266,7 +266,7 @@ pub async fn verify(
             .is_err()
     );
     let mut operator = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
-    let fenced:bool=sqlx::query_scalar("SELECT NOT has_database_privilege('da_report_projection',current_database(),'CONNECT') AND NOT has_database_privilege('da_access',current_database(),'CONNECT')").fetch_one(&mut operator).await?;
+    let fenced:bool=sqlx::query_scalar("SELECT NOT has_database_privilege($1::text,current_database(),'CONNECT') AND NOT has_database_privilege($2::text,current_database(),'CONNECT')").bind(&runtime.inventory_database.user).bind(&runtime.database.user).fetch_one(&mut operator).await?;
     assert!(
         fenced,
         "restore must reapply CONNECT fencing after Inventory fails admission"
@@ -274,7 +274,41 @@ pub async fn verify(
     sqlx::query("GRANT UPDATE(delivery_pending) ON rss_da.report_history TO da_report_projection")
         .execute(&mut operator)
         .await?;
+    sqlx::query("REVOKE SELECT ON rss_da.inventory_assets FROM da_identity_runtime")
+        .execute(&mut operator)
+        .await?;
     operator.close().await?;
+    anyhow::ensure!(matches!(
+        Box::pin(backup::restore(serde_json::from_value(restore.clone())?)).await,
+        Err(rss_da_app::Error::AdmissionAt(
+            "Identity runtime permissions"
+        ))
+    ));
+    let mut operator = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    let fenced:bool=sqlx::query_scalar("SELECT NOT complete AND NOT has_database_privilege($1::text,current_database(),'CONNECT') FROM public.da_restore_operation")
+        .bind(&runtime.identity_database.user).fetch_one(&mut operator).await?;
+    assert!(fenced);
+    sqlx::query("GRANT SELECT ON rss_da.inventory_assets TO da_identity_runtime")
+        .execute(&mut operator)
+        .await?;
+    operator.close().await?;
+    let held = Journal::open(&material.directory)?;
+    anyhow::ensure!(matches!(
+        Box::pin(backup::restore(serde_json::from_value(restore.clone())?)).await,
+        Err(rss_da_app::Error::Storage)
+    ));
+    let mut operator = sqlx::PgConnection::connect_with(&administrator.options()?).await?;
+    let closed: bool = sqlx::query_scalar("SELECT NOT complete AND NOT EXISTS(
+        SELECT FROM unnest($1::text[]) login WHERE has_database_privilege(login,current_database(),'CONNECT'))
+        FROM public.da_restore_operation")
+        .bind([&runtime.database.user,&runtime.identity_database.user,&runtime.inventory_database.user].map(String::as_str).as_slice())
+        .fetch_one(&mut operator).await?;
+    assert!(
+        closed,
+        "a busy installation journal must keep the restore incomplete and fenced"
+    );
+    operator.close().await?;
+    drop(held);
     Box::pin(backup::restore(serde_json::from_value(restore.clone())?))
         .await
         .context("resume verified restore")?;

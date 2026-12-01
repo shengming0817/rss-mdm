@@ -13,39 +13,17 @@ pub struct InstalledHost {
     pub runtime_file: std::path::PathBuf,
     pub accounts: Vec<rss_da_app::maintenance::OriginalAccount>,
 }
-pub async fn verify(
+pub async fn initialize(
     c: &Context,
     m: &material::Material,
     registration: &registration::agent::da::RegistrationService,
-    browser: tokio::net::TcpListener,
-    protocol: tokio::net::TcpListener,
-) -> Result<(
-    InstalledHost,
-    tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<rss_da_app::Result<()>>,
-)> {
-    // Verify worker and ingress credentials through
-    // pg_catalog OIDs so resolving a qualified function name needs no schema grant.
-    for role in [
-        "da_access",
-        "da_identity_runtime",
-        "da_report_projection",
-        "da_observation_maintenance",
-    ] {
-        let login = c.inputs.database(role).pool().await?;
-        let permitted: bool = sqlx::query_scalar(
-            "SELECT has_function_privilege(current_user,p.oid,'EXECUTE') FROM pg_proc p
-             JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='rss_observation' AND p.proname='reclaim'")
-            .fetch_one(&login).await?;
-        assert!(!permitted);
-        login.close().await;
-    }
+    browser_address: std::net::SocketAddr,
+    protocol_address: std::net::SocketAddr,
+) -> Result<(serde_json::Value, InstalledHost)> {
     let management: Uuid =
         sqlx::query_scalar("SELECT management_tenant_id FROM rss_da.authorization_installation")
             .fetch_one(&c.operator)
             .await?;
-    let browser_address = browser.local_addr()?;
-    let protocol_address = protocol.local_addr()?;
     let origin = format!("https://localhost:{}", browser_address.port());
     assert_eq!(origin, c.browser_origin);
     let trust = registration.trust(c.execution()).await?.trust.public()?;
@@ -123,6 +101,62 @@ pub async fn verify(
         .await
         .context("initialize standalone account and authorization")?;
     }
+    Ok((
+        value,
+        InstalledHost {
+            runtime_file,
+            accounts: tenants
+                .into_iter()
+                .map(|tenant| rss_da_app::maintenance::OriginalAccount {
+                    tenant,
+                    principal,
+                    login: login.clone(),
+                    password_file: password_file.clone(),
+                })
+                .collect(),
+        },
+    ))
+}
+pub async fn verify(
+    c: &Context,
+    m: &material::Material,
+    registration: &registration::agent::da::RegistrationService,
+    browser: tokio::net::TcpListener,
+    protocol: tokio::net::TcpListener,
+) -> Result<(
+    InstalledHost,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<rss_da_app::Result<()>>,
+)> {
+    // Verify worker and ingress credentials through
+    // pg_catalog OIDs so resolving a qualified function name needs no schema grant.
+    for role in [
+        "da_access",
+        "da_identity_runtime",
+        "da_report_projection",
+        "da_observation_maintenance",
+    ] {
+        let login = c.inputs.database(role).pool().await?;
+        let permitted: bool = sqlx::query_scalar(
+            "SELECT has_function_privilege(current_user,p.oid,'EXECUTE') FROM pg_proc p
+             JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='rss_observation' AND p.proname='reclaim'")
+            .fetch_one(&login).await?;
+        assert!(!permitted);
+        login.close().await;
+    }
+    let browser_address = browser.local_addr()?;
+    let origin = c.browser_origin.clone();
+    let (value, installed) =
+        initialize(c, m, registration, browser_address, protocol.local_addr()?).await?;
+    let runtime_file = &installed.runtime_file;
+    let administrator = &installed.accounts[0];
+    let (management, principal, login) = (
+        administrator.tenant,
+        administrator.principal,
+        administrator.login.as_str(),
+    );
+    let secret = std::fs::read_to_string(&administrator.password_file)?;
+    let password = secret.as_str();
     let mut damaged = value.clone();
     damaged["browser"]["private_key_file"] = serde_json::json!(m.directory.join("device1.key"));
     assert!(
@@ -130,7 +164,7 @@ pub async fn verify(
             .await
             .is_err()
     );
-    rss_da_app::maintenance::diagnose(rss_da_app::config::load(&runtime_file)?)
+    rss_da_app::maintenance::diagnose(rss_da_app::config::load(runtime_file)?)
         .await
         .context("diagnose initialized standalone host")?;
     sqlx::query(
@@ -138,7 +172,7 @@ pub async fn verify(
     )
     .execute(&c.operator)
     .await?;
-    let denied = rss_da_app::maintenance::diagnose(rss_da_app::config::load(&runtime_file)?).await;
+    let denied = rss_da_app::maintenance::diagnose(rss_da_app::config::load(runtime_file)?).await;
     sqlx::query("GRANT UPDATE(delivery_pending) ON rss_da.report_history TO da_report_projection")
         .execute(&c.operator)
         .await?;
@@ -146,6 +180,27 @@ pub async fn verify(
         denied.is_err(),
         "Inventory admission accepted a worker unable to acknowledge reports"
     );
+    for (grant, revoke, expected) in [
+        (
+            "GRANT INSERT ON rss_da.report_history TO da_report_projection",
+            "REVOKE INSERT ON rss_da.report_history FROM da_report_projection",
+            "DA Inventory role or row-policy contract",
+        ),
+        (
+            "GRANT UPDATE(facts) ON rss_da.inventory_assets TO da_identity_runtime",
+            "REVOKE UPDATE(facts) ON rss_da.inventory_assets FROM da_identity_runtime",
+            "Identity runtime permissions",
+        ),
+    ] {
+        sqlx::query(grant).execute(&c.operator).await?;
+        let denied =
+            rss_da_app::maintenance::diagnose(rss_da_app::config::load(runtime_file)?).await;
+        sqlx::query(revoke).execute(&c.operator).await?;
+        anyhow::ensure!(
+            matches!(denied,Err(rss_da_app::Error::AdmissionAt(reason)) if reason==expected),
+            "expected {expected}, got {denied:?}"
+        );
+    }
     drop((browser, protocol));
     let oidc = super::device_oidc::Keycloak::start(&c.inputs.directory, &origin).await?;
     super::gateway::verify(
@@ -153,16 +208,16 @@ pub async fn verify(
         m,
         value.clone(),
         browser_address.port(),
-        &login,
+        login,
         management,
     )
     .await?;
     let mut value = value;
     value["oidc"] = identity_http::federation_config(&m.directory, &origin, false)?;
     oidc.configure(&mut value["oidc"], &c.tenant.to_string());
-    private(&runtime_file, &serde_json::to_vec(&value)?)?;
+    private(runtime_file, &serde_json::to_vec(&value)?)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let config = rss_da_app::config::load(&runtime_file)?;
+    let config = rss_da_app::config::load(runtime_file)?;
     let running = tokio::spawn(rss_da_app::host::serve(config, async move {
         stopped.await.map_err(std::io::Error::other)
     }));
@@ -205,7 +260,7 @@ pub async fn verify(
         identity_http::surface(&rss_da_app::http_contract()?, true);
         identity_http::federation_surface(&client, &origin, &c.tenant.to_string(), true).await?;
         identity_http::anonymous_session(&client, &base).await?;
-        identity_http::session_lifecycle(&client, &base, &origin, &login, password).await?;
+        identity_http::session_lifecycle(&client, &base, &origin, login, password).await?;
         assert_eq!(
             client.get(format!("{base}/profile")).send().await?.status(),
             401
@@ -301,22 +356,7 @@ pub async fn verify(
     }
     .await;
     result?;
-    Ok((
-        InstalledHost {
-            runtime_file,
-            accounts: tenants
-                .into_iter()
-                .map(|tenant| rss_da_app::maintenance::OriginalAccount {
-                    tenant,
-                    principal,
-                    login: login.clone(),
-                    password_file: password_file.clone(),
-                })
-                .collect(),
-        },
-        stop,
-        running,
-    ))
+    Ok((installed, stop, running))
 }
 
 async fn vault_user_http(c: &Context, client: &reqwest::Client, origin: &str) -> Result<()> {

@@ -45,7 +45,7 @@
     "host": "postgres.example.com",
     "port": 5432,
     "name": "da",
-    "user": "da_access",
+    "user": "company_da_access",
     "password_file": "/srv/rss-da/runtime/da-access-password",
     "ca_file": "/srv/rss-da/runtime/postgres-ca.pem"
   },
@@ -55,7 +55,7 @@
     "host": "postgres.example.com",
     "port": 5432,
     "name": "da",
-    "user": "da_report_projection",
+    "user": "company_da_reports",
     "password_file": "/srv/rss-da/runtime/inventory-password",
     "ca_file": "/srv/rss-da/runtime/postgres-ca.pem"
   },
@@ -63,7 +63,7 @@
     "host": "postgres.example.com",
     "port": 5432,
     "name": "da",
-    "user": "da_identity_runtime",
+    "user": "company_da_identity",
     "password_file": "/srv/rss-da/runtime/identity-password",
     "ca_file": "/srv/rss-da/runtime/postgres-ca.pem"
   },

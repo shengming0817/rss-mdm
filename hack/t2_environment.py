@@ -131,7 +131,7 @@ def prepared(root, modules, binary, command, resources, junit):
                 path.write_bytes(bytes([value]) * 32)
                 path.chmod(0o600)
 
-        if set(profiles(modules)) & {'shared', 'directory_query', 'agent_foundation', 'da_foundation', 'da_embedded', 'shared_telemetry', 'webhook_relay'}:
+        if set(profiles(modules)) & {'shared', 'directory_query', 'agent_foundation', 'da_foundation', 'da_embedded', 'da_split', 'da_shared', 'shared_telemetry', 'webhook_relay'}:
             from task_trust_materials import prepare
             material = directory / 'task-trust-ca'
             existed = material.exists()
@@ -148,7 +148,7 @@ def prepared(root, modules, binary, command, resources, junit):
         values = {}
         try:
             for profile in profiles(modules):
-                if profile in ('installation', 'installation_shared', 'installation_partial', 'shared_telemetry'):
+                if profile in ('installation', 'installation_shared', 'installation_partial', 'shared_telemetry', 'da_split', 'da_shared'):
                     # The installer owns cluster roles as well as databases; an already
                     # migrated shared foundation cannot prove a fresh installation.
                     fresh = Environment(root, group=profile.replace('_','-')+'-t2')
@@ -161,6 +161,20 @@ def prepared(root, modules, binary, command, resources, junit):
                         private(directory/'telemetry-providers.json', isolated.enter_context(telemetry_providers(root, fresh)))
                     values[profile] = {'postgres': dict(host='localhost', port=fresh.port(), name='postgres', user='postgres',
                         ca_file=str(fresh.root/'ca.crt'), password_file=str(fresh.root/'pg/pg-password'))}
+                    if profile in ('da_split', 'da_shared'):
+                        name = 't2_' + uuid.uuid4().hex
+                        fresh.sql('CREATE DATABASE ' + name + ' TEMPLATE template0')
+                        admin = values[profile]['postgres']
+                        admin['name'] = name
+                        roles = ('da_owner', 'da_identity_maintenance', 'da_identity_provisioning',
+                                 'da_observation_maintenance', 'da_access', 'da_identity_runtime', 'da_report_projection')
+                        for role in roles:
+                            login = role
+                            if role in ('da_access', 'da_identity_runtime', 'da_report_projection'):
+                                login = 'BusinessShared' if profile == 'da_shared' else 'Business_' + role
+                            path = directory / (login + '-password')
+                            private(path, login + '-fixture')
+                            values[profile][role] = dict(admin, user=login, password_file=str(path))
                     resources.append(dict(kind='postgres', identity=fresh.container(), profile=profile, action='created'))
                     continue
                 selected_installation = dict(installation, audit_mode='ledger') if profile == 'audit_ledger' else installation

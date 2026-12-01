@@ -301,6 +301,7 @@ pub async fn assemble(
             .map_err(|_| Error::AdmissionAt("Identity Audit"))?,
     );
 
+    identity_admission(config).await?;
     let platform = da::Runtime::prepare(&config.browser.origin);
 
     let mut clients: BTreeMap<
@@ -703,6 +704,32 @@ pub async fn assemble(
         pki,
     })
 }
+/// Asset reads and optional Platform SSO run in the Identity session transaction.
+pub(crate) async fn identity_admission(config: &Config) -> Result<()> {
+    use sqlx::Connection;
+    let mut identity = sqlx::PgConnection::connect_with(&config.identity_database.options()?)
+        .await
+        .map_err(|_| Error::AdmissionAt("Identity login"))?;
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT has_schema_privilege(current_user,'rss_da','USAGE')
+            AND has_table_privilege(current_user,'identity_authority.sessions','INSERT')
+            AND has_table_privilege(current_user,assets,'SELECT')
+            AND (current_user::text=$1 OR (
+                NOT has_any_column_privilege(current_user,assets,'INSERT,UPDATE,REFERENCES')
+                AND NOT has_table_privilege(current_user,assets,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')))
+         FROM (SELECT 'rss_da.inventory_assets'::regclass AS assets) a")
+        .bind(&config.inventory_database.user)
+        .fetch_one(&mut identity).await.map_err(|_| Error::AdmissionAt("Identity runtime permissions"))?;
+    if !admitted {
+        return Err(Error::AdmissionAt("Identity runtime permissions"));
+    }
+    if config.platform_sso.is_some() {
+        rss_mdm_device_access_postgres::platform_sso::verify_runtime(&mut identity)
+            .await
+            .map_err(|_| Error::AdmissionAt("Platform SSO permissions"))?;
+    }
+    identity.close().await.map_err(|_| Error::Storage)
+}
 pub(crate) async fn inventory_admission(
     config: &Config,
     cutoff: rss_request_context::Deadline,
@@ -725,6 +752,7 @@ pub(crate) async fn inventory_admission(
                 config.installation.instance,
                 binding,
                 config.projection_page_bytes,
+                &config.database.user,
                 cutoff,
                 Arc::new(Timer),
             )

@@ -6,9 +6,9 @@ pub struct Database {
     pub(super) host: String,
     pub(super) port: u16,
     pub(super) name: String,
-    pub(super) user: String,
+    pub user: String,
     pub(super) ca_file: PathBuf,
-    pub(super) password_file: PathBuf,
+    pub password_file: PathBuf,
 }
 impl Database {
     pub fn options(&self) -> Result<PgConnectOptions> {
@@ -34,14 +34,32 @@ pub struct Identity {
     pub target: [u8; 16],
     pub lineage: [u8; 16],
 }
-#[derive(serde::Deserialize)]
 pub struct Inputs {
     pub installation: Identity,
-    pub databases: BTreeMap<String, BTreeMap<String, Database>>,
+    databases: BTreeMap<String, Database>,
     pub directory: PathBuf,
 }
 impl Inputs {
+    pub fn load(profile: &str) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            installation: Identity,
+            databases: BTreeMap<String, BTreeMap<String, Database>>,
+            directory: PathBuf,
+        }
+        let mut manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(std::env::var("RSS_MDM_T2_ENV")?)?)?;
+        let databases = manifest
+            .databases
+            .remove(profile)
+            .ok_or_else(|| anyhow::anyhow!("missing DA profile {profile}"))?;
+        Ok(Self {
+            installation: manifest.installation,
+            databases,
+            directory: manifest.directory,
+        })
+    }
     pub fn database(&self, role: &str) -> &Database {
-        &self.databases["da_foundation"][role]
+        &self.databases[role]
     }
 }
