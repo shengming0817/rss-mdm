@@ -150,6 +150,24 @@ pub(crate) async fn check_uncommitted_command(
     event_key: &str,
     exercise: impl AsyncFn(rss_mdm_audit_integration::WriteOutcome) -> Result<()>,
 ) -> Result<()> {
+    check_uncommitted_with(
+        c,
+        event_key,
+        |fault| {
+            runtime.inject_next_transaction_fault(fault);
+            Ok(())
+        },
+        exercise,
+    )
+    .await
+}
+
+pub(crate) async fn check_uncommitted_with(
+    c: &Context,
+    event_key: &str,
+    inject: impl Fn(rss_transactional_messaging_postgres::PgTransactionFault) -> Result<()>,
+    exercise: impl AsyncFn(rss_mdm_audit_integration::WriteOutcome) -> Result<()>,
+) -> Result<()> {
     use rss_mdm_audit_integration::WriteOutcome;
     use rss_transactional_messaging_postgres::PgTransactionFault;
     use sha2::{Digest, Sha256};
@@ -180,7 +198,7 @@ pub(crate) async fn check_uncommitted_command(
             ),
             (2, PgTransactionFault::CommitPending, WriteOutcome::Unknown),
         ] {
-            runtime.inject_next_transaction_fault(fault);
+            inject(fault)?;
             exercise(outcome).await?;
             let witnessed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM public.{probe}"
@@ -199,4 +217,63 @@ pub(crate) async fn check_uncommitted_command(
         "DROP TRIGGER {probe} ON rss_audit.records; DROP FUNCTION public.{probe}(); DROP SEQUENCE public.{probe}"
     ))).execute(&c.operator).await?;
     checked
+}
+
+pub(crate) async fn check_projection_receipt(
+    c: &Context,
+    id: &str,
+    group: &str,
+    committed: bool,
+) -> Result<()> {
+    let (source, inbox, paired): (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT o.status,i.disposition,coalesce(i.fingerprint=o.fingerprint AND o.projected_group=i.consumer_group,false)
+         FROM rss_transactional_messaging.outbox o LEFT JOIN rss_transactional_messaging.inbox i
+         ON (o.tenant_id,o.message_id)=(i.tenant_id,i.message_id) AND i.consumer_group=$3
+         WHERE o.tenant_id=$1::uuid AND o.message_id=$2")
+        .bind(c.tenant.to_string()).bind(id).bind(group).fetch_one(&c.operator).await?;
+    if committed {
+        anyhow::ensure!(
+            source == "published" && inbox.as_deref() == Some("succeeded") && paired,
+            "{id}: {source} {inbox:?} {paired}"
+        );
+    } else {
+        anyhow::ensure!(
+            source == "publishing" && inbox.is_none() && !paired,
+            "{id}: {source} {inbox:?} {paired}"
+        );
+    }
+    Ok(())
+}
+/// Both hosts must resolve their original attempts and a new batch must leave the audit unchanged.
+pub(crate) async fn check_recovered_projection(
+    c: &Context,
+    id: uuid::Uuid,
+    before: i64,
+    hosts: [Option<rss_mdm_recovery_observation::Phase>; 2],
+    replayed: usize,
+) -> Result<()> {
+    assert_eq!(
+        hosts,
+        [Some(rss_mdm_recovery_observation::Phase::Healthy); 2]
+    );
+    assert_eq!(replayed, 0);
+    assert_eq!(
+        c.audit_count("mdm.business", &id.to_string()).await?,
+        before + 1
+    );
+    Ok(())
+}
+
+pub(crate) async fn expire_projection_leases(c: &Context, id: &str, group: &str) -> Result<()> {
+    let mut tx = seed_transaction(c).await?;
+    let source = sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND message_id=$2 AND status='publishing'")
+        .bind(c.tenant.to_string()).bind(id).execute(&mut *tx).await?;
+    let inbox = sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1::uuid AND message_id=$2 AND consumer_group=$3 AND disposition IS NULL")
+        .bind(c.tenant.to_string()).bind(id).bind(group).execute(&mut *tx).await?;
+    anyhow::ensure!(
+        source.rows_affected() == 1 && inbox.rows_affected() == 1,
+        "missing original claims for {id}"
+    );
+    tx.commit().await?;
+    Ok(())
 }

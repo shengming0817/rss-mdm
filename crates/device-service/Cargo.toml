@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 rss-mdm-work-page.workspace = true
+rss-mdm-command-projection.workspace = true
 rss-mdm-device-access.workspace = true
 rss-mdm-install-support.workspace = true
 rss-mdm-recovery-observation.workspace = true
@@ -53,3 +54,6 @@ rss-device-command-postgres.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+integration = ["rss-mdm-command-projection/integration", "rss-transactional-messaging-postgres/integration"]

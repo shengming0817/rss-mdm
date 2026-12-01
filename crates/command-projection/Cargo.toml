@@ -1,0 +1,26 @@
+[package]
+name = "rss-mdm-command-projection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rss-transactional-messaging = { workspace = true, features = ["consumer", "producer"] }
+rss-transactional-messaging-postgres = { workspace = true, features = ["recovery"] }
+rss-mdm-recovery-observation.workspace = true
+rss-mdm-native-protection.workspace = true
+rss-mdm-audit-integration.workspace = true
+rss-device-command.workspace = true
+rss-device-command-postgres.workspace = true
+futures.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[features]
+integration = ["rss-transactional-messaging-postgres/integration"]
+
+[lints]
+workspace = true

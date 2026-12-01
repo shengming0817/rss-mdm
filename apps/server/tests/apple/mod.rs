@@ -77,57 +77,6 @@ async fn manage(
         .await
         .map_err(|e| anyhow::anyhow!("Apple management: {e:?}"))
 }
-async fn publish_command(c: &Context, a: &Fixture, id: Uuid) -> Result<()> {
-    use rss_device_command::{BatchLimit, CommandId, DeviceId, ExactCommandIds, Scope, Store};
-    let device:Uuid=sqlx::query_scalar("SELECT device_id FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2")
-        .bind(c.tenant.to_string()).bind(id.to_string()).fetch_one(&c.operator).await?;
-    let scope = Scope::new(c.tenant, DeviceId::parse(&device.to_string())?);
-    let id = CommandId::parse(&id.to_string())?;
-    let runtime = a.resources.storage.runtime.clone();
-    let state = runtime
-        .clone()
-        .local_tx(
-            c.execution(),
-            rss_mdm_device_service::control::deadline(),
-            move |tx| {
-                Box::pin(async move {
-                    let (_, store) = crate::assembly::host_storage::bind_command_in(
-                        runtime,
-                        tx,
-                        rss_device_command_postgres::CommandClock::Postgres,
-                        BatchLimit::default(),
-                        rss_mdm_device_service::control::messaging_domain(),
-                    )
-                    .await?;
-                    let batch = [id];
-                    let ids = ExactCommandIds::new(&batch).expect("one command");
-                    Ok::<_, rss_transactional_messaging_postgres::PgError>(
-                        store
-                            .recover_exact(tx, scope, ids)
-                            .await?
-                            .into_iter()
-                            .flatten()
-                            .map(|cmd| cmd.status())
-                            .collect::<Vec<_>>(),
-                    )
-                })
-            },
-        )
-        .await
-        .fold(
-            Ok,
-            |e| Err(anyhow::anyhow!("{e:?}")),
-            |e| Err(anyhow::anyhow!("{e:?}")),
-            |e| Err(anyhow::anyhow!("{e:?}")),
-            |e| Err(anyhow::anyhow!("{e:?}")),
-            |e| Err(anyhow::anyhow!("{e:?}")),
-        )?;
-    anyhow::ensure!(
-        state == [rss_device_command::Status::Published],
-        "command after relay: {state:?}"
-    );
-    Ok(())
-}
 #[tokio::test]
 #[ignore = "T2: verified native certificate, real CommandUUID receipt and wrong-user rollback"]
 async fn command_receipt_matches_device_and_user_without_inventing_os_effect() -> Result<()> {
@@ -218,21 +167,21 @@ async fn command_receipt_matches_device_and_user_without_inventing_os_effect() -
     .fetch_one(&c.operator)
     .await?;
     assert_eq!(premature, 0);
-    let claims = a
-        .service
-        .claim_relay(c.execution(), std::num::NonZeroUsize::MIN)
-        .await
-        .into_result()?;
-    assert_eq!(claims.len(), 1);
-    for (_, publish) in claims {
-        assert!(
-            publish
-                .await
-                .kind(|_| rss_reconcile::ErrorKind::Transient)
-                .is_none()
-        );
-    }
-    publish_command(&c, &a, operation).await?;
+    assert_eq!(
+        a.service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(operation.to_string())
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(status, "published");
     let packet = configuration::next_command(&d, &apple, &p, &c, "RestartDevice").await?;
     let attempt = Uuid::parse_str(
         packet["CommandUUID"]

@@ -115,6 +115,8 @@ GRANT SELECT ON TABLE rss_transactional_messaging.inbox TO rss_tmsg_relay;
 
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE rss_transactional_messaging.inbox TO mdm_command_runtime,mdm_policy_runtime;
 
+GRANT SELECT,INSERT ON TABLE rss_transactional_messaging.consumer_dead_letter TO mdm_command_runtime;
+
 GRANT SELECT,INSERT,UPDATE ON TABLE rss_transactional_messaging.outbox TO rss_tmsg_relay;
 
 GRANT SELECT ON TABLE rss_transactional_messaging.outbox TO mdm_resource_runtime;

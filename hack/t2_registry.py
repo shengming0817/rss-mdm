@@ -9,6 +9,9 @@ IDENTITY_HTTP = ('crates/identity-http/*', 'hack/test-support/identity_http.rs')
 DEVICE_OIDC = (*IDENTITY_HTTP, 'hack/test-support/device_oidc.rs', 'hack/test-support/identity_keycloak.py',
                'hack/test-support/keycloak-totp.json', 'deployment/providers.lock.json')
 
+COMMAND_PROJECTION = ('crates/command-projection/*', 'crates/recovery-observation/src/lib.rs',
+                      'crates/recovery-observation/src/observations.rs', 'crates/recovery-observation/src/relay.rs')
+
 MODULES = {
     'webhook.relay': dict(prefix='assembly::webhook_relay_t2::', profiles=('webhook_relay',),
         inputs=('apps/server/tests/support/provider_http.rs','crates/webhook-service/*','crates/work-page/*','apps/server/src/assembly/webhooks.rs',
@@ -137,7 +140,7 @@ MODULES = {
     "registration.device_access": dict(prefix="assembly::credential_owners_t2::registration::", profiles=("da_embedded",), inputs=(*DEVICE_OIDC, 'apps/server/src/assembly/operation_reads/sources.rs', 'crates/agent-wire/src/identity.rs', "crates/device-access*/*", "crates/recovery-credentials/*", "apps/server/schema/da-*", "apps/server/src/migration/device_access.rs", "apps/server/src/assembly/device_access/*", "apps/server/src/assembly/http.rs", "apps/server/tests/credential_owners/*", "apps/server/src/assembly/access_execution.rs", "apps/server/src/assembly/registration_agent_facts.rs", "apps/server/src/assembly/registration_sources.rs", "crates/agent-channel/src/bindings.rs", "apps/server/tests/support/planning.rs", "apps/server/tests/task_trust/support.rs", "hack/da_foundation_materials.py", "hack/test-support/da_recovery.rs", "hack/test-support/da_provider.rs", "hack/task_trust_materials.py")),
     "recovery.credentials": dict(prefix="assembly::credential_owners_t2::credentials::", profiles=("shared", "recovery_maintenance", "recovery_audit"), inputs=('crates/work-page/*', 'crates/agent-wire/src/identity.rs', "crates/recovery-credentials/*", "apps/server/tests/credential_owners/*", "apps/server/src/assembly/credential*", "crates/device-service/src/control/credential_inputs.rs", "crates/apple-channel/src/recovery_credentials.rs", "crates/apple-channel/src/flow_store.rs", "crates/apple-channel/src/protection.rs", "apps/server/tests/support/native_identity.rs", "apps/server/tests/task_trust/support.rs", "hack/native_protocol_materials.py", "hack/task_trust_materials.py")),
     'software.deployment': dict(prefix='assembly::software_t2::', profiles=('shared', 'native_download', 'external_capacity', 'software_command_settlement'),
-        inputs=('crates/audit-integration/src/command_transaction.rs', 'crates/agent-wire/src/identity.rs', 'crates/software-service/*', 'crates/device-service/src/control/source_changes.rs',
+        inputs=(*COMMAND_PROJECTION, 'crates/audit-integration/src/command_transaction.rs', 'crates/agent-wire/src/identity.rs', 'crates/software-service/*', 'crates/device-service/src/control/source_changes.rs',
                 'apps/server/src/assembly/software*', 'apps/server/src/assembly/host_storage.rs',
                 'apps/server/src/assembly/registration.rs', 'apps/server/src/assembly/task_trust.rs',
                 'apps/server/tests/software/*', 'apps/server/tests/support/command_runtime.rs',
@@ -182,7 +185,7 @@ MODULES = {
                 'apps/server/tests/support/command_runtime.rs', 'apps/server/tests/task_trust/support.rs',
                 'hack/task_trust_materials.py')),
     'device.retirement': dict(prefix='assembly::execution_owners_t2::retirement::', profiles=('shared',),
-        inputs=('crates/agent-wire/src/identity.rs', 'crates/script-service/*', 'crates/inventory-service/src/collection/*',
+        inputs=(*COMMAND_PROJECTION, 'crates/software-service/src/deployment/actions/storage.rs', 'crates/software-service/src/deployment/projection.rs', 'crates/agent-wire/src/identity.rs', 'crates/script-service/*', 'crates/inventory-service/src/collection/*',
                 'crates/inventory-service/schema/*', 'crates/agent-channel/*',
                 'crates/device-service/src/control/*', 'crates/device-service/src/lifecycle.rs',
                 'crates/device-service/src/planning*', 'crates/device-service/schema/*',
@@ -226,7 +229,7 @@ MODULES = {
                 'apps/server/tests/execution_owners/*', 'apps/server/tests/support/planning.rs',
                 'apps/server/tests/support/command_runtime.rs', 'apps/server/tests/task_trust/support.rs',
                 'hack/task_trust_materials.py')),
-    'device.control': dict(prefix='assembly::device_t2::', profiles=('shared', 'query_reads', 'device_control_host', 'device_command_settlement'), inputs=('crates/audit-integration/src/command_transaction.rs', 'crates/agent-wire/src/identity.rs', 'crates/device-service/*','crates/management-http/src/device_control.rs','crates/management-http/src/enrollment/directory.rs','crates/apple-channel/src/native.rs','crates/apple-channel/src/protocol_types.rs','crates/apple-channel/src/flow_store.rs','crates/apple-mdm/src/applicability.rs','crates/windows-channel/src/results.rs','apps/server/tests/device/*','fixtures/mdm-config.example.json','apps/server/tests/support/host.rs','apps/server/tests/support/planning.rs','crates/management-http/src/router.rs','apps/server/src/assembly/*','apps/server/tests/support/command_runtime.rs','apps/server/tests/support/native_identity.rs','hack/native_protocol_materials.py')),
+    'device.control': dict(prefix='assembly::device_t2::', profiles=('shared', 'query_reads', 'device_control_host', 'device_command_settlement'), inputs=(*COMMAND_PROJECTION, 'crates/audit-integration/src/command_transaction.rs', 'crates/agent-wire/src/identity.rs', 'crates/device-service/*','crates/management-http/src/device_control.rs','crates/management-http/src/enrollment/directory.rs','crates/apple-channel/src/native.rs','crates/apple-channel/src/protocol_types.rs','crates/apple-channel/src/flow_store.rs','crates/apple-mdm/src/applicability.rs','crates/windows-channel/src/results.rs','apps/server/tests/device/*','fixtures/mdm-config.example.json','apps/server/tests/support/host.rs','apps/server/tests/support/planning.rs','crates/management-http/src/router.rs','apps/server/src/assembly/*','apps/server/tests/support/command_runtime.rs','apps/server/tests/support/native_identity.rs','hack/native_protocol_materials.py')),
     'scope.publication': dict(prefix='scope_t2::', profiles=('shared',),
         inputs=('crates/agent-wire/src/identity.rs', 'crates/scope-service/*', 'crates/scope-postgres/*', 'crates/group-postgres/*', 'crates/device-service/src/planning*',
                 'apps/server/src/scopes.rs', 'apps/server/tests/scope/*', 'apps/server/tests/support/planning.rs')),
@@ -264,7 +267,7 @@ MODULES = {
                 'apps/server/tests/support/command_runtime.rs', 'hack/native_protocol_materials.py',
                 'hack/task_trust_materials.py')),
     'apple.protocol': dict(prefix='apple_t2::', profiles=('shared',),
-        inputs=('apps/server/tests/support/provider_http.rs', 'crates/work-page/*', 'crates/agent-wire/src/identity.rs', 'crates/recovery-credentials/src/native/storage.rs','crates/recovery-credentials/src/native/policy-access.sql','crates/recovery-credentials/schema/task-relations.sql','crates/policy-service/src/configuration/*','crates/apple-channel/src/configuration-access.sql','crates/apple-channel/*',
+        inputs=(*COMMAND_PROJECTION, 'crates/device-service/src/control/projection.rs', 'apps/server/tests/support/provider_http.rs', 'crates/work-page/*', 'crates/agent-wire/src/identity.rs', 'crates/recovery-credentials/src/native/storage.rs','crates/recovery-credentials/src/native/policy-access.sql','crates/recovery-credentials/schema/task-relations.sql','crates/policy-service/src/configuration/*','crates/apple-channel/src/configuration-access.sql','crates/apple-channel/*',
                 'crates/policy-service/src/configuration/apple.rs', 'crates/policy-service/src/configuration/assets.rs', 'crates/policy-service/src/configuration/protocol.rs', 'crates/policy-service/src/configuration/storage.rs', 'crates/policy-service/src/configuration/authority.rs', 'crates/policy-service/schema/*', 'crates/registration-service/src/command_authority.rs', 'crates/registration-service/schema/command-authorities.sql', 'apps/server/src/assembly/native_ownership.rs', 'apps/server/src/assembly/configuration_channels.rs', 'crates/device-service/schema/control-*', 'crates/device-service/src/control/apple*',
                 'apps/server/src/assembly/apple_*', 'apps/server/src/enrollment_progress.rs', 'apps/server/tests/apple/*',
                 'apps/server/tests/support/native_identity.rs', 'apps/server/src/assembly/command*', 'apps/server/src/assembly/host_storage.rs',

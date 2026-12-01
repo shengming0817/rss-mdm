@@ -24,13 +24,15 @@ async fn queued(
     .await?;
     let fixture = open(c).await?;
     assert!(accepted(&accept(c, &fixture, policy, &target, id).await?));
-    let fingerprint: Vec<u8> = sqlx::query_scalar("SELECT dispatch_fingerprint FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
-    fixture
-        .software
-        .service
-        .accept_action_dispatch(c.execution(), id, fingerprint)
-        .await
-        .into_result()?;
+    assert!(
+        fixture
+            .software
+            .service
+            .project_batch(c.execution(), vec![(); 4])
+            .await?
+            .completed
+            > 0
+    );
     limit_run(c, id, lifetime).await?;
     recover_run(c, &fixture, id, target.device).await?;
     let mut tx = command::seed_transaction(c).await?;
@@ -64,9 +66,15 @@ async fn prepare(
         .1
         .into_owned();
     forbidden(&fixture, id, &token).await?;
-    let mut tx = command::seed_transaction(c).await?;
-    sqlx::query("UPDATE rss_device_command.commands SET status='published',dispatched_at=queued_at,version=version+1 WHERE tenant_id=$1::uuid AND command_id=$2").bind(c.tenant.to_string()).bind(id.to_string()).execute(&mut *tx).await?;
-    tx.commit().await?;
+    assert!(
+        fixture
+            .software
+            .service
+            .project_batch(c.execution(), vec![(); 4])
+            .await?
+            .completed
+            > 0
+    );
     forbidden(&fixture, id, &token).await?;
     dispatch(c, id, operation.device).await?;
     conflicting_scope(c, &fixture, id, &token).await?;

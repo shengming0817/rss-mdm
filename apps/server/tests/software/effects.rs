@@ -128,22 +128,31 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
     let a = open(&c).await?;
     let id = Uuid::new_v4();
     assert!(accepted(&accept(&c, &a, mp, &native, id).await?));
-    let fingerprint:Vec<u8>=sqlx::query_scalar("SELECT dispatch_fingerprint FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2")
-        .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
-    a.software
-        .service
-        .accept_action_dispatch(c.execution(), id, fingerprint)
-        .await
-        .into_result()?;
+    assert!(
+        a.software
+            .service
+            .project_batch(c.execution(), vec![(); 4])
+            .await?
+            .completed
+            > 0
+    );
     recover_run(&c, &a, id, native.device)
         .await
         .context("create Windows software operation")?;
+    assert!(
+        a.software
+            .service
+            .project_batch(c.execution(), vec![(); 4])
+            .await?
+            .completed
+            > 0
+    );
     let mut tx = command::seed_transaction(&c).await?;
     // Start at the Windows channel's authenticated receipt boundary and exercise the real effect reader.
     let received = sqlx::query(
         "UPDATE rss_device_command.commands
-         SET status='received',dispatched_at=queued_at,received_at=queued_at,version=version+2
-         WHERE tenant_id=$1::uuid AND command_id=$2 AND status='queued' AND version=1",
+         SET status='received',received_at=dispatched_at,version=version+1
+         WHERE tenant_id=$1::uuid AND command_id=$2 AND status='published' AND version=2",
     )
     .bind(c.tenant.to_string())
     .bind(id.to_string())

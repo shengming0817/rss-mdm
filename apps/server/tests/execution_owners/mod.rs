@@ -86,6 +86,9 @@ impl Harness {
         Self::open_in("shared").await
     }
     async fn open_in(profile: &str) -> Result<Self> {
+        Self::with_capabilities(profile, &[]).await
+    }
+    async fn with_capabilities(profile: &str, extra: &[w::Capability]) -> Result<Self> {
         let c = Context::open(profile, &[]).await?;
         let protection = material::protection(&c)?;
         let trust = material::seed_trust(
@@ -94,7 +97,7 @@ impl Harness {
             &[rss_mdm_agent_wire::task_trust::KeyState::Active],
         )
         .await?;
-        let (p, object, scope) = Self::endpoint(&c, &trust).await?;
+        let (p, object, scope) = Self::endpoint(&c, &trust, extra).await?;
         let a = Fixture::open(&c).await?;
         let (audit, delivery) = delivery(&c, &a).await?;
         Ok(Self {
@@ -110,19 +113,22 @@ impl Harness {
     async fn endpoint(
         c: &Context,
         trust: &rss_mdm_agent_wire::task_trust::Trust,
+        extra: &[w::Capability],
     ) -> Result<(
         rss_mdm_registration_service::DevicePrincipal,
         rss_mdm_inventory_service::objects::DeviceObject,
         Uuid,
     )> {
         let (device, grant) = material::seed_registration(c).await?;
-        let caps = vec![
+        let mut caps = vec![
             w::Capability::InventoryCollectionV1,
             w::Capability::TaskExecuteV1,
             w::Capability::MdmEnrollmentV1,
             w::Capability::DeviceUnmanageV1,
             w::Capability::InventoryNativeV1,
         ];
+        caps.extend_from_slice(extra);
+        caps.sort_unstable();
         let p = material::authenticated_agent(c, grant, &device, caps.clone()).await?;
         material::seed_ack(c, trust, &device).await?;
         let mut tx = command::seed_transaction(c).await?;

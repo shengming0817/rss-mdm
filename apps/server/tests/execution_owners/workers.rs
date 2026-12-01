@@ -690,7 +690,7 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     let late = Harness::open_in("relay_isolation").await?;
     let trust: serde_json::Value = sqlx::query_scalar("SELECT body FROM mdm_task_signing.versions WHERE tenant_id=$1 AND usage='agent_task' AND revision=1")
         .bind(Uuid::from_bytes(h.c.tenant.octets())).fetch_one(&h.c.operator).await?;
-    let (second, _, scope) = Harness::endpoint(&h.c, &serde_json::from_value(trust)?).await?;
+    let (second, _, scope) = Harness::endpoint(&h.c, &serde_json::from_value(trust)?, &[]).await?;
     for (host, agent) in [(&h, &h.p), (&h, &second), (&late, &late.p)] {
         let announcement = w::TaskClaimRequest::new(
             Uuid::new_v4(),

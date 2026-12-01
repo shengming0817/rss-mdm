@@ -38,6 +38,7 @@ pub const ACCESS_CONTRACT: &str = include_str!("access-contract.json");
 pub mod authorization_decision;
 mod protocol;
 pub use protocol::settle_one as settle_windows_receipt_in;
+mod projection;
 pub mod recovery;
 
 mod service;
@@ -46,7 +47,7 @@ pub mod storage;
 use rss_device_command as dc;
 use rss_device_command::Store;
 use rss_request_context::TenantId;
-use rss_transactional_messaging_postgres::{PgError, PgOutboxStore, PgRuntime, PgTransaction};
+use rss_transactional_messaging_postgres::{PgError, PgRuntime, PgTransaction};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -63,13 +64,11 @@ pub struct Service {
     pub(crate) storage: rss_transactional_messaging::fence::StorageIdentity,
     pub(crate) worker_budget: Arc<rss_mdm_work_page::capacity::Capacity>,
     pub(crate) recovery_batch: rss_device_command::BatchLimit,
-    pub(crate) outbox: Arc<PgOutboxStore<()>>,
+    projection: rss_mdm_command_projection::Projection<transactions::Transactions>,
     pub(crate) reconcile: rss_mdm_work_page::scheduler::Scheduler,
-    pub(crate) readiness: rss_mdm_recovery_observation::Readiness<
-        rss_transactional_messaging_postgres::PgOutboxRecovery,
-    >,
+    pub(crate) readiness: rss_mdm_command_projection::Health,
 
-    pub(crate) transactions: transactions::Transactions,
+    pub(crate) transactions: Arc<transactions::Transactions>,
 }
 pub mod capacity;
 pub struct Dependencies {
@@ -90,7 +89,6 @@ pub struct Dependencies {
     pub policy_reader: rss_mdm_policy_postgres::PolicyReader,
     pub audit_store: Arc<rss_mdm_audit_integration::AuditStore>,
     pub runtime: Arc<PgRuntime>,
-    pub outbox: Arc<PgOutboxStore<()>>,
     pub store: rss_device_command_postgres::PgStore,
     pub reconcile: rss_mdm_work_page::scheduler::Scheduler,
     pub reconcile_messaging: rss_reconcile_postgres::PgMessagingStore,
@@ -105,37 +103,47 @@ impl Service {
         health::ObservedStore(self)
     }
 
-    pub fn new(dependencies: Dependencies) -> Self {
-        Self {
-            read_pool: dependencies.read_pool,
-            storage: dependencies.probe.storage(),
-            transactions: transactions::Transactions {
-                retirement: dependencies.retirement,
-                capacity: dependencies.capacity,
-                lock_pins: dependencies.lock_pins,
+    pub async fn new(dependencies: Dependencies) -> std::result::Result<Self, PgError> {
+        let storage = dependencies.probe.storage();
+        let transactions = Arc::new(transactions::Transactions {
+            retirement: dependencies.retirement,
+            capacity: dependencies.capacity,
+            lock_pins: dependencies.lock_pins,
 
-                source: dependencies.source,
-                protection: dependencies.protection,
-                agent_store: dependencies.agent_store,
-                apple_profiles: dependencies.apple_profiles,
-                task_cleanup: dependencies.task_cleanup,
-                configuration_cleanup: dependencies.configuration_cleanup,
-                windows_results: dependencies.windows_results,
-                apple_results: dependencies.apple_results,
-                policy_reader: dependencies.policy_reader,
-                audit_store: dependencies.audit_store,
-                runtime: dependencies.runtime,
-                store: dependencies.store,
-                reconcile_messaging: dependencies.reconcile_messaging,
-                instance: dependencies.instance,
-            },
+            source: dependencies.source,
+            protection: dependencies.protection,
+            agent_store: dependencies.agent_store,
+            apple_profiles: dependencies.apple_profiles,
+            task_cleanup: dependencies.task_cleanup,
+            configuration_cleanup: dependencies.configuration_cleanup,
+            windows_results: dependencies.windows_results,
+            apple_results: dependencies.apple_results,
+            policy_reader: dependencies.policy_reader,
+            audit_store: dependencies.audit_store,
+            runtime: dependencies.runtime,
+            store: dependencies.store,
+            reconcile_messaging: dependencies.reconcile_messaging,
+            instance: dependencies.instance,
+        });
+        let projection = rss_mdm_command_projection::Projection::new(
+            transactions.runtime.clone(),
+            transactions.protection.clone(),
+            messaging_domain(),
+            projection::GROUP,
+            transactions.clone(),
+            storage,
+        )
+        .await?;
+        Ok(Self {
+            read_pool: dependencies.read_pool,
+            storage,
+            transactions,
+            projection,
             recovery_batch: dependencies.recovery_batch,
             worker_budget: dependencies.worker_budget,
             readiness: rss_mdm_recovery_observation::Readiness::new(DOMAIN, true, true),
-
-            outbox: dependencies.outbox,
             reconcile: dependencies.reconcile,
-        }
+        })
     }
 
     pub fn health(&self) -> rss_mdm_recovery_observation::Health {

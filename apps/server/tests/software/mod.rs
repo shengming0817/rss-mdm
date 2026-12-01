@@ -26,11 +26,57 @@ async fn open(c: &Context) -> Result<Fixture> {
         &[rss_mdm_agent_wire::task_trust::KeyState::Active],
     )
     .await?;
+    reopen(c).await
+}
+
+async fn reopen(c: &Context) -> Result<Fixture> {
     Fixture::open_with(c, |config| {
         config["software_distribution"]["mdm_enabled"] = json!(true)
     })
     .await
 }
+/// A verified catalog installation on the retiring registration is the cleanup owner's input.
+pub(in crate::assembly) async fn seed_retirement_installation(
+    c: &Context,
+    device: rss_mdm_agent_wire::DeviceId,
+    scope: Uuid,
+) -> Result<()> {
+    let a = Fixture::open(c).await?;
+    let resource = software_definition(
+        c,
+        "retirement-fixture",
+        rss_mdm_resource::SoftwareExport::Disabled,
+        "Acme.RetirementFixture",
+        |spec| {
+            spec["behavior"]["uninstall"] =
+                json!({"installer":"package", "invocation":spec["behavior"]["install"]});
+        },
+    )
+    .await?;
+    let (policy, _) = policy(
+        c,
+        &resource,
+        scope,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![stage(scope)],
+    )
+    .await?;
+    let run = Uuid::new_v4();
+    assert!(accepted(
+        &accept(c, &a, policy, &owner::Target { device }, run).await?
+    ));
+    assert_eq!(
+        a.software
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    verified(c, &a, &resource, run).await?;
+    a.close().await
+}
+
 fn accepted(decision: &w::PolicyEventDecision) -> bool {
     matches!(decision,w::PolicyEventDecision::Accepted{operations} if !operations.is_empty())
 }
@@ -280,10 +326,7 @@ async fn unknown_blocks_new_alias_policy_and_task_after_reconstruction() -> Resu
     sqlx::query("UPDATE mdm_software_deployment.action_runs SET state=$3 WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(id).bind(serde_json::to_value(&state)?).execute(&mut *tx).await?;
     tx.commit().await?;
     Fixture::close(a).await?;
-    let a = Fixture::open_with(&c, |v| {
-        v["software_distribution"]["mdm_enabled"] = json!(true)
-    })
-    .await?;
+    let a = reopen(&c).await?;
     for p in [
         ap,
         policy(
@@ -715,6 +758,21 @@ async fn unbatched_self_service_waits_for_main_scope() -> Result<()> {
     assert_eq!(count(&c).await?, 1);
     let invocation: Value = sqlx::query_scalar("SELECT invocation FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(accepted.run_id).fetch_one(&c.operator).await?;
     assert_eq!(invocation["pending_scope"], json!(scope));
+    assert_eq!(
+        a.software
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    command::check_projection_receipt(
+        &c,
+        &format!("action.{}", accepted.run_id),
+        "mdm.software-deployment.dispatch",
+        true,
+    )
+    .await?;
     for ready in [false, true] {
         if ready {
             sqlx::query(
