@@ -1,9 +1,11 @@
-use super::*;
 use crate::authority_t2_support::{Inputs, seed_tenant};
-use anyhow::ensure;
+use anyhow::{Result, ensure};
+use rss_mdm_inventory::{CollectionScope, Evidence, FieldDefinition, Scalar, Source, State};
 use rss_mdm_inventory_postgres::{arrays, assign_in, publish_field_in};
 use rss_request_context::TenantId;
+use serde_json::json;
 use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
 
 const MIB: usize = 1024 * 1024;
 
