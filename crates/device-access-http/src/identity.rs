@@ -38,6 +38,7 @@ pub(crate) fn failure(e: AuthorityError) -> Error {
 /// Challenge creation shares Identity's rate-limit projection and its published Retry-After header.
 pub(crate) enum ChallengeError {
     Product(Error),
+    BrokerWaitQueueFull,
     Limited(rss_mdm_identity_http::HttpError),
 }
 impl From<Error> for ChallengeError {
@@ -63,6 +64,13 @@ impl axum::response::IntoResponse for ChallengeError {
         match self {
             Self::Product(error) => error.into_response(),
             Self::Limited(error) => error.into_response(),
+            Self::BrokerWaitQueueFull => (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(crate::business_error::Body {
+                    code: "broker_wait_queue_full",
+                }),
+            )
+                .into_response(),
         }
     }
 }

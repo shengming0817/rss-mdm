@@ -313,7 +313,9 @@ POST `/broker/complete` 使用 `{operationId,challengeId,nonce,proof:{signature,
 signature 为无填充 base64url 的 64 字节 ES256 签名，Windows 的 accessToken 为 null。
 服务端只在后台交换 Identity assertion；浏览器 Ready 响应只含固定 callback 和 continuation。
 GET `/broker/{operationId}` 与 POST `/broker/{operationId}/cancel` 都要求原浏览器绑定和精确 Origin。
-开始请求返回 429 时，读取 `Retry-After` 指示的秒数。服务端保存 `retryable` 状态，原浏览器在等待期结束后有 120 秒可用同一操作 ID 和原参数重试；服务端重新检查绑定和 RP，并只允许一个请求申请挑战。已签发的挑战可用同一操作取回。待重试的操作保留租户名额。每租户合计最多 1024 个仍有效的活跃和待重试操作，名额用尽时新操作会收到 503。
+每租户可同时容纳 1024 个活跃操作和 1024 个等待重试操作。开始请求返回 `429 rate_limited` 时，服务端已保存 `retryable` 状态。原浏览器按 `Retry-After` 等待后，有 120 秒可用同一操作 ID 和原参数重试。恢复时服务端复核绑定和 RP 并重新申请活跃名额。并发重试只会申请一个挑战，已签发的挑战可用原操作取回。
+
+活跃名额用尽时，新建和到点恢复都返回 `503 service_unavailable`。新建请求尚未占位，可稍后用原 ID 再试。已在等待的操作保留原截止时间，可在窗口内再试。若 Identity 已明确限流且等待名额用尽，开始请求返回 `503 broker_wait_queue_full`，原操作随即释放活跃名额。原浏览器在本次准备截止前查询可见 `failed`，此后可见 `expired`。稍后重新发起须使用新操作 ID。
 Preparing/Completing 中断须查询原 operation；120 秒准备窗口或原始挑战截止后状态过期/未知，
 不得重放可能已完成的 IdP 交换。取消后旧 continuation 和 RP 会话查询均拒绝。
 

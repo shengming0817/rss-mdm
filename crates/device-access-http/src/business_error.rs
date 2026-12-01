@@ -25,8 +25,8 @@ pub enum Error {
     Classified(Failure),
 }
 #[derive(serde::Serialize, schemars::JsonSchema)]
-struct Body {
-    code: &'static str,
+pub(super) struct Body {
+    pub code: &'static str,
 }
 impl Error {
     pub fn failure(&self) -> Option<Failure> {
