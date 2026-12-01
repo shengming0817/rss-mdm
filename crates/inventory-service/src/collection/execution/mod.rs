@@ -29,6 +29,7 @@ pub mod policy_recovery;
 pub mod checkins;
 pub mod scheduled;
 
+mod projection;
 pub mod worker;
 
 pub mod events;

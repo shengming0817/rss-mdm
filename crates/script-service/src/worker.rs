@@ -2,89 +2,41 @@
 use crate::{Error, ScriptService};
 use rss_mdm_audit_integration::RequestAudit;
 use rss_reconcile::{ActualState, DesiredState, ReconcileDiff, ReconcileStep, Reconciler};
-use rss_transactional_messaging::outbox::OutboxRelayStore;
-use rss_transactional_messaging_postgres::{PgOutboxStore, PgTransaction};
+use rss_transactional_messaging::fence::ExecutionBinding;
+use rss_transactional_messaging_postgres::PgTransaction;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
 use uuid::Uuid;
-#[cfg(feature = "integration")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RelayFaultPhase {
-    Claim,
-    Business,
-    Settlement,
-}
-#[cfg(feature = "integration")]
-#[derive(Default)]
-struct RelayProbe {
-    readbacks: std::sync::atomic::AtomicU64,
-    target: Mutex<
-        Option<(
-            rss_transactional_messaging::fence::ExecutionBinding,
-            rss_transactional_messaging::message::MessageId,
-        )>,
-    >,
-    fault: Mutex<
-        Option<(
-            RelayFaultPhase,
-            rss_transactional_messaging_postgres::PgTransactionFault,
-        )>,
-    >,
-    observed: Mutex<
-        Option<(
-            Option<rss_transactional_messaging::outbox::OutboxMessage>,
-            Arc<rss_mdm_work_page::relay::Evidence>,
-        )>,
-    >,
-}
 pub struct Worker {
-    #[cfg(feature = "integration")]
-    relay_probe: RelayProbe,
     read_pool: sqlx::PgPool,
     storage: rss_transactional_messaging::fence::StorageIdentity,
-    readiness: rss_mdm_recovery_observation::Readiness<
-        rss_transactional_messaging_postgres::PgOutboxRecovery,
-    >,
+    readiness: rss_mdm_command_projection::Health,
     service: Arc<ScriptService>,
     store: rss_mdm_work_page::scheduler::Scheduler,
-    outbox: Arc<PgOutboxStore<()>>,
+    projection: rss_mdm_command_projection::Projection<ScriptService>,
     budget: Arc<rss_mdm_work_page::capacity::Capacity>,
 }
 impl Worker {
-    pub fn new(
+    pub async fn new(
         read_pool: sqlx::PgPool,
         storage: rss_transactional_messaging::fence::StorageIdentity,
+        protection: Arc<rss_mdm_native_protection::Protector>,
         service: Arc<ScriptService>,
         store: rss_mdm_work_page::scheduler::Scheduler,
         budget: Arc<rss_mdm_work_page::capacity::Capacity>,
     ) -> std::result::Result<Self, Error> {
-        let delivery = rss_transactional_messaging::policy::DeliveryBudget::new(
-            Duration::from_secs(60),
-            Duration::from_secs(6),
-            Duration::from_secs(6),
-            Duration::from_secs(6),
-        )
-        .map_err(|_| Error::Invariant)?;
-        let outbox = Arc::new(
-            PgOutboxStore::new(
-                service.transactions.runtime.clone(),
-                crate::admission::messaging_domain(),
-                delivery,
-            )
-            .map_err(|_| Error::Unavailable)?,
-        );
-        let readiness = rss_mdm_recovery_observation::Readiness::new("mdm.script.v1", true, false);
+        let domain = crate::admission::messaging_domain();
+        let readiness = rss_mdm_command_projection::Health::new(domain.as_str(), true, false);
+        let projection = rss_mdm_command_projection::Projection::new(service.transactions.runtime.clone(), protection, domain, super::projection::GROUP, service.clone(), storage).await.map_err(|_| Error::Unavailable)?;
         Ok(Self {
-            #[cfg(feature = "integration")]
-            relay_probe: RelayProbe::default(),
             read_pool,
             storage,
             readiness,
             service,
             store,
-            outbox,
+            projection,
             budget,
         })
     }
@@ -163,89 +115,6 @@ impl Worker {
                 .map(|_| ())
                 .map_err(|e| failure(e.clone()).kind()),
         );
-    }
-    pub async fn claim_relay(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        limit: std::num::NonZeroUsize,
-    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
-        Vec<(
-            rss_transactional_messaging::outbox::OutboxMessage,
-            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
-        )>,
-        rss_transactional_messaging::outbox::OutboxFailure,
-    > {
-        #[cfg(feature = "integration")]
-        self.inject_phase(RelayFaultPhase::Claim, binding, None);
-        let claims = self
-            .outbox
-            .claim_partition_heads(binding, limit, crate::transaction::deadline())
-            .await;
-        claims.map(|claims| {
-            claims
-                .into_iter()
-                .map(|claim| {
-                    (
-                        rss_transactional_messaging::outbox::OutboxMessage::new(
-                            binding,
-                            PgOutboxStore::<()>::message(&claim),
-                        ),
-                        self.relay_claim(binding, claim),
-                    )
-                })
-                .collect()
-        })
-    }
-    async fn relay_claim(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        claim: rss_transactional_messaging_postgres::PgOutboxClaim,
-    ) -> rss_mdm_work_page::relay::Attempt<Error> {
-        use rss_transactional_messaging::transaction::LocalTxAttempt;
-        let message = PgOutboxStore::<()>::message(&claim);
-
-        let id = message
-            .message_id()
-            .as_str()
-            .strip_prefix("script.")
-            .and_then(|s| Uuid::parse_str(s).ok());
-        #[cfg(feature = "integration")]
-        self.inject_phase(
-            RelayFaultPhase::Business,
-            binding,
-            Some(message.message_id()),
-        );
-        let business = match id {
-            Some(id) => {
-                self.service
-                    .accept_action_dispatch(binding, id, message.fingerprint().as_bytes().to_vec())
-                    .await
-            }
-            None => LocalTxAttempt::not_started(Error::Invariant),
-        };
-        #[cfg(feature = "integration")]
-        if business.as_ref().fold(
-            |_| true,
-            |_| true,
-            |_| true,
-            |_| false,
-            |_| false,
-            |_| false,
-        ) {
-            self.inject_phase(
-                RelayFaultPhase::Settlement,
-                binding,
-                Some(message.message_id()),
-            );
-        }
-        rss_mdm_work_page::relay::settle(
-            &self.outbox,
-            claim,
-            business,
-            permanent,
-            crate::transaction::deadline(),
-        )
-        .await
     }
 }
 fn permanent(e: &Error) -> bool {
@@ -555,167 +424,26 @@ impl Worker {
         self.record_relay_health(&result);
         result
     }
-    pub fn relay_check(
+    pub async fn project_batch<S: Send>(
         &self,
-    ) -> Option<(
-        rss_mdm_work_page::relay::Check<'_>,
-        &rss_transactional_messaging_postgres::PgRuntime,
-        &rss_transactional_messaging_postgres::PgOutboxStore<()>,
-    )> {
-        Some((
-            self.readiness.relay_check()?,
-            &self.service.transactions.runtime,
-            &self.outbox,
-        ))
-    }
-    pub fn relay_mark(&self) -> u128 {
-        self.readiness.relay_mark()
-    }
-    pub fn observe_claim(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        started: u128,
-        outcome: std::result::Result<
-            (),
-            std::sync::Arc<
-                rss_transactional_messaging::transaction::LocalTxFailure<
-                    rss_transactional_messaging::outbox::OutboxFailure,
-                >,
-            >,
-        >,
-    ) {
-        #[cfg(feature = "integration")]
-        if let Err(error) = &outcome {
-            self.capture_relay(
-                binding,
-                error.error().messages().first().cloned(),
-                Arc::new(rss_mdm_recovery_observation::RelayEvidence::Claim(
-                    error.clone(),
-                )),
-            );
-        }
-        self.readiness.relay_claim(binding, started, outcome);
-    }
-    pub fn observe_relay(
-        &self,
-        message: &rss_transactional_messaging::outbox::OutboxMessage,
-        started: u128,
-        attempt: &rss_mdm_work_page::relay::Attempt<Error>,
-    ) {
-        #[cfg(feature = "integration")]
-        {
-            self.capture_relay(
-                message.binding,
-                Some(message.clone()),
-                Arc::new(rss_mdm_recovery_observation::RelayEvidence::Delivery(
-                    attempt.diagnostic(|e| failure(e.clone()).kind()),
-                )),
-            );
-        }
-        self.readiness.relay_attempt(
-            message,
-            started,
-            attempt.diagnostic(|e| failure(e.clone()).kind()),
-        );
+        binding: ExecutionBinding,
+        slots: Vec<S>,
+    ) -> std::result::Result<
+        rss_mdm_command_projection::BatchProgress,
+        rss_mdm_command_projection::BatchFailure,
+    > {
+        self.projection.batch(&self.readiness, binding, slots).await
     }
     pub async fn verify_relay(&self) {
-        let Some((probe, runtime, store)) = self.relay_check() else {
-            return;
-        };
-
-        let id = probe
-            .message
-            .id
-            .as_str()
-            .strip_prefix("script.")
-            .and_then(|id| Uuid::parse_str(id).ok());
-        rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM mdm_script.runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
-        #[cfg(feature = "integration")]
-        self.relay_probe
-            .readbacks
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(feature = "integration")]
-impl Worker {
-    /// Use only with a fixture-owned runtime and a single admitted relay slot.
-    /// The probe arms the next real transaction immediately at the selected owner seam.
-    pub fn probe_relay_attempt(
-        &self,
-        phase: RelayFaultPhase,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        message: rss_transactional_messaging::message::MessageId,
-        fault: Option<rss_transactional_messaging_postgres::PgTransactionFault>,
-    ) {
-        *self.relay_probe.target.lock().expect("relay probe") = Some((binding, message));
-        *self.relay_probe.fault.lock().expect("relay probe") = fault.map(|fault| (phase, fault));
-    }
-    fn inject_phase(
-        &self,
-        phase: RelayFaultPhase,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        message: Option<&rss_transactional_messaging::message::MessageId>,
-    ) {
-        if !self
-            .relay_probe
-            .target
-            .lock()
-            .expect("relay probe")
-            .as_ref()
-            .is_some_and(|(b, id)| *b == binding && message.is_none_or(|message| message == id))
-        {
-            return;
-        }
-        let mut next = self.relay_probe.fault.lock().expect("relay probe");
-        if next
-            .as_ref()
-            .is_some_and(|(expected, _)| *expected == phase)
-        {
-            let (_, fault) = next.take().expect("matching relay phase");
-            self.service
-                .transactions
-                .runtime
-                .inject_next_transaction_fault(fault);
+        if let Some(probe) = self.readiness.relay_check() {
+            self.projection.verify(probe).await;
         }
     }
-    fn capture_relay(
+    #[cfg(feature = "integration")]
+    pub fn inject_projection_fault(
         &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        message: Option<rss_transactional_messaging::outbox::OutboxMessage>,
-        evidence: Arc<rss_mdm_work_page::relay::Evidence>,
-    ) {
-        if self
-            .relay_probe
-            .target
-            .lock()
-            .expect("relay probe")
-            .as_ref()
-            .is_some_and(|(b, id)| {
-                *b == binding && message.as_ref().is_none_or(|message| &message.id == id)
-            })
-        {
-            let mut observed = self.relay_probe.observed.lock().expect("relay probe");
-            if observed.is_none() {
-                *observed = Some((message, evidence));
-            }
-        }
-    }
-    pub fn relay_readbacks(&self) -> u64 {
-        self.relay_probe
-            .readbacks
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-    pub fn take_relay_observation(
-        &self,
-    ) -> Option<(
-        Option<rss_transactional_messaging::outbox::OutboxMessage>,
-        Arc<rss_mdm_work_page::relay::Evidence>,
-    )> {
-        self.relay_probe
-            .observed
-            .lock()
-            .expect("relay probe")
-            .take()
+        fault: rss_transactional_messaging_postgres::PgTransactionFault,
+    ) -> std::result::Result<(), rss_transactional_messaging_postgres::PgError> {
+        self.projection.inject(fault)
     }
 }

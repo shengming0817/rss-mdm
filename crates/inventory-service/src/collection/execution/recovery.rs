@@ -75,52 +75,6 @@ pub async fn audit_recovery(
     Ok(())
 }
 
-impl CollectionService {
-    pub async fn accept_action_dispatch(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        id: Uuid,
-        fingerprint: Vec<u8>,
-    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<(), Error> {
-        let audit = rss_mdm_audit_integration::RequestAudit::new(
-            rss_mdm_audit_integration::Origin::Background,
-            rss_mdm_audit_integration::StorageProfile::Mdm,
-            binding,
-            "command_dispatch",
-            rss_mdm_audit_integration::AuditIntent::Management,
-        );
-        audit.owned_operation(
-            rss_mdm_audit_integration::operation::OperationOwner::CollectionExecution,
-            id,
-            "command_dispatch",
-            rss_mdm_audit_integration::AuditIntent::Management,
-        );
-        audit.identify_service("collection-dispatch");
-        audit.target(&id.to_string());
-        let result = rss_mdm_audit_integration::command_transaction::Transaction::<crate::transaction::Fault>::run_attempt(&self.transactions.audit_store,&self.transactions.runtime,binding,&audit,crate::transaction::deadline(),(self,id,fingerprint,&audit),|ctx,tx|Box::pin(async move {
-            let (service,id,fingerprint,audit)=ctx;
-            service.transactions.audit_store.prepare_in(tx,audit,&[]).await?;
-            let tenant=tx.tenant_id().to_string();let id=*id;let fingerprint=fingerprint.clone();
-            let old=tx.with_connection(move|c|Box::pin(async move {
-                let old=sqlx::query_scalar::<_,bool>("SELECT gateway_accepted FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2 AND dispatch_fingerprint=$3 FOR UPDATE").bind(&tenant).bind(id).bind(&fingerprint).fetch_optional(&mut *c).await?;
-                if old==Some(false){sqlx::query("UPDATE mdm_inventory.collection_tasks SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2").bind(tenant).bind(id).execute(c).await?;}
-                Ok(old)
-            })).await?.ok_or(Error::Unavailable(crate::Failure::PlanningStorage))?;
-            if old { audit.management_result(rss_mdm_audit_integration::ManagementResult::Replayed); }
-            else { service.transactions.audit_store.append_in(tx,&Fact::business(audit, rss_mdm_audit_integration::operation::OperationOwner::CollectionExecution,&format!("collection:{id}:dispatch"),200,"success",None)?).await?; }
-            super::wake::run_in(&service.transactions.reconcile_messaging,tx,id).await?;
-            Ok(())
-        })).await;
-        audit.finalize(
-            result
-                .as_ref()
-                .into_result()
-                .err()
-                .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
-        );
-        result
-    }
-}
 pub async fn recover_one(
     binding: rss_transactional_messaging::fence::ExecutionBinding,
     service: &CollectionService,
