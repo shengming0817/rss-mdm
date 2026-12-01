@@ -83,40 +83,47 @@ impl EnrollmentPolicy {
         device: &rss_mdm_agent_wire::DeviceId,
         now: i64,
     ) -> Result<Option<i64>> {
-        let profile = service.profile();
-
+        Ok(
+            match self.scope_admission_in(service, tx, device, now).await? {
+                scope::ScopeAdmission::Eligible { entry } => Some(entry),
+                _ => None,
+            },
+        )
+    }
+    pub(super) async fn scope_admission_in(
+        &self,
+        service: &Transactions,
+        tx: &mut PgTransaction<'_>,
+        device: &rss_mdm_agent_wire::DeviceId,
+        now: i64,
+    ) -> Result<scope::ScopeAdmission> {
         if !self.active
             || now < self.frozen.schedule.not_before
             || now >= self.frozen.schedule.ends_at()
         {
-            return Ok(None);
+            return Ok(scope::ScopeAdmission::Excluded);
         }
-        let tenant = tx.tenant_id();
-        let device = device.to_owned();
-        let source = service.source.clone();
-        let scope = self.policy.definition.scope;
-        tx.with_connection(move |c| {
-            Box::pin(async move {
-                Ok(async {
-                    if !crate::lifecycle::work_allowed_in(profile, c, &tenant.to_string(), &device)
-                        .await?
-                    {
-                        return Ok(None);
-                    }
-                    Ok(
-                        match source
-                            .admission_on(c, tenant, scope, Channel::Agent, &device)
-                            .await?
-                        {
-                            scope::ScopeAdmission::Eligible { entry } => Some(entry),
-                            _ => None,
-                        },
-                    )
-                }
-                .await)
+        let tenant = tx.tenant_id().to_string();
+        let profile = service.profile();
+        let device = *device;
+        let allowed = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    Ok(crate::lifecycle::work_allowed_in(profile, c, &tenant, &device).await)
+                })
             })
-        })
-        .await?
+            .await??;
+        if !allowed {
+            return Ok(scope::ScopeAdmission::Excluded);
+        }
+        admission_in(
+            &service.source,
+            tx,
+            self.policy.definition.scope,
+            Channel::Agent,
+            &device,
+        )
+        .await
     }
     pub async fn authorized_in(
         &self,

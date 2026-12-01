@@ -1,7 +1,7 @@
 //! Recovery receives shared host resources; no capability retains another business service.
 use rss_mdm_recovery_credentials::{native, tasks};
-use rss_transactional_messaging_postgres::{PgOutboxStore, PgRuntime};
-use std::{sync::Arc, time::Duration};
+use rss_transactional_messaging_postgres::PgRuntime;
+use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct Assembly {
     pub tasks: Vec<Arc<tasks::Service>>,
@@ -101,26 +101,18 @@ pub(crate) async fn assemble(
     )
     .await
     .map_err(super::owner_errors::credential_native)?;
-    let delivery = rss_transactional_messaging::policy::DeliveryBudget::new(
-        Duration::from_secs(60),
-        Duration::from_secs(6),
-        Duration::from_secs(6),
-        Duration::from_secs(6),
-    )
-    .map_err(|_| crate::Error::Malformed)?;
-    let outbox = Arc::new(
-        PgOutboxStore::new(runtime.clone(), native::messaging_domain(), delivery)
-            .map_err(|_| crate::Error::Unavailable(crate::Failure::CommandStorage))?,
+    let native = Arc::new(
+        native::Service::new(
+            discovery_pool.clone(),
+            probe.storage(),
+            transactions,
+            reconcile,
+            budget.clone(),
+            background.command_recovery_batch,
+        )
+        .await
+        .map_err(|_| crate::Error::Unavailable(crate::Failure::CommandStorage))?,
     );
-    let native = Arc::new(native::Service::new(
-        discovery_pool.clone(),
-        probe.storage(),
-        transactions,
-        outbox,
-        reconcile,
-        budget.clone(),
-        background.command_recovery_batch,
-    ));
     let channel = Arc::new(rss_mdm_apple_channel::flow_store::Store {
         protection: protection.clone(),
     });

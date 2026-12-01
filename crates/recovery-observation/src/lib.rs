@@ -70,6 +70,11 @@ impl<R> Readiness<R> {
             inputs_enabled: inputs,
         }
     }
+    /// Borrow the same observations when a product records timestamped runner or input events.
+    pub fn observations(&self) -> &Mutex<Observations<R>> {
+        &self.rounds
+    }
+
     pub fn health(&self) -> Health {
         let snapshot = self.rounds.lock().ok().map(|r| r.snapshot());
         let recovery = snapshot.map_or(Phase::Failed(ErrorKind::Invariant), |s| s.recovery);

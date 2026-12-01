@@ -1,7 +1,7 @@
 //! Enrollment and bootstrap share Registration ownership, with separate durable work scopes.
 use rss_mdm_registration_service::{enrollment::tasks, installation as native};
-use rss_transactional_messaging_postgres::{PgOutboxStore, PgRuntime};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use rss_transactional_messaging_postgres::PgRuntime;
+use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone)]
 pub(crate) struct Assembly {
     pub enrollment: Arc<tasks::Service>,
@@ -38,7 +38,9 @@ pub(crate) async fn assemble(
         endpoints,
         protection: protection.clone(),
         windows_results: Arc::new(super::registration_windows_facts::WindowsResults(
-            rss_mdm_windows_channel::results::Results { protection },
+            rss_mdm_windows_channel::results::Results {
+                protection: protection.clone(),
+            },
         )),
         apple_profiles: apple.clone(),
         apple_results: apple,
@@ -72,37 +74,30 @@ pub(crate) async fn assemble(
         tasks::worker::Worker::new(
             discovery_pool.clone(),
             probe.storage(),
-            rss_mdm_install_support::StorageProfile::Mdm,
+            protection,
             enrollment.clone(),
             reconcile.clone(),
             budget.clone(),
         )
+        .await
         .map_err(super::owner_errors::enrollment)?,
     );
     let transactions =
         native::Transactions::bind(runtime.clone(), probe, audit, native_materials.clone())
             .await
             .map_err(super::owner_errors::installation)?;
-    let delivery = rss_transactional_messaging::policy::DeliveryBudget::new(
-        Duration::from_secs(60),
-        Duration::from_secs(6),
-        Duration::from_secs(6),
-        Duration::from_secs(6),
-    )
-    .map_err(|_| crate::Error::Malformed)?;
-    let outbox = Arc::new(
-        PgOutboxStore::new(runtime, native::messaging_domain(), delivery)
-            .map_err(|_| crate::Error::Unavailable(crate::Failure::CommandStorage))?,
+    let native = Arc::new(
+        native::Service::new(
+            discovery_pool.clone(),
+            probe.storage(),
+            transactions,
+            reconcile,
+            budget,
+            background.command_recovery_batch,
+        )
+        .await
+        .map_err(|_| crate::Error::Unavailable(crate::Failure::CommandStorage))?,
     );
-    let native = Arc::new(native::Service::new(
-        discovery_pool.clone(),
-        probe.storage(),
-        transactions,
-        outbox,
-        reconcile,
-        budget,
-        background.command_recovery_batch,
-    ));
 
     Ok(Assembly {
         enrollment,

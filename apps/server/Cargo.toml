@@ -131,6 +131,9 @@ rss-reconcile.workspace = true
 rss-reconcile-postgres.workspace = true
 
 [dev-dependencies]
+rss-mdm-registration-service = { workspace = true, features = ["integration"] }
+rss-mdm-policy-service = { workspace = true, features = ["integration"] }
+rss-mdm-recovery-credentials = { workspace = true, features = ["integration"] }
 rss-mdm-device-service = { workspace = true, features = ["integration"] }
 rss-mdm-software-service = { workspace = true, features = ["integration"] }
 rss-transactional-messaging-runtime = { workspace = true, features = ["producer"] }

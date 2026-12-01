@@ -1,11 +1,6 @@
 //! Configuration work shares the Policy runner budget and preserves owner-local command decoding.
 use super::*;
-use rss_mdm_audit_integration::budget::RuntimeTimer;
 use rss_mdm_audit_integration::{Fact, activity::*};
-use rss_request_context::Deadline;
-use rss_transactional_messaging::outbox::OutboxRelayStore;
-use rss_transactional_messaging::policy::OperationDeadline;
-use rss_transactional_messaging_postgres::PgOutboxStore;
 pub(crate) fn owns_entity(entity: &str) -> bool {
     entity == "configuration-inputs"
         || entity
@@ -52,29 +47,11 @@ impl Transactions {
         let device = if entity.starts_with("configuration:") {
             let device = self.device_in(tx, entity).await?;
             if let Some(device) = &device {
-                let tenant = tx.tenant_id().to_string();
-                let selected = *device;
-                let locked = tx
-                    .with_connection(move |c| {
-                        Box::pin(async move {
-                            Ok(
-                                rss_mdm_registration_service::lifecycle::try_lock_devices_in(
-                                    rss_mdm_install_support::StorageProfile::Mdm,
-                                    c,
-                                    &tenant,
-                                    &[selected],
-                                )
-                                .await,
-                            )
-                        })
-                    })
-                    .await??;
-                if !locked {
+                if !try_lock_device(tx, device).await? {
                     return Ok(rss_reconcile::ReconcileStep::Deferred(
                         std::time::Duration::from_millis(50),
                     ));
                 }
-                storage::lock_device(tx, device).await?;
                 let tenant = tx.tenant_id().to_string();
                 let name = *device;
                 tx.with_connection(move|c|Box::pin(async move{sqlx::query("SELECT input_revision FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2 FOR UPDATE").bind(tenant).bind(name.into_uuid()).fetch_one(c).await?;Ok(())})).await?;
@@ -236,143 +213,6 @@ impl Transactions {
         })).await?;
         Ok(())
     }
-    pub async fn claim_relay(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        limit: std::num::NonZeroUsize,
-        budget: std::time::Duration,
-    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
-        Vec<(
-            rss_transactional_messaging::outbox::OutboxMessage,
-            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
-        )>,
-        rss_transactional_messaging::outbox::OutboxFailure,
-    > {
-        let Ok(cutoff) = Deadline::from_timeout(&RuntimeTimer, budget) else {
-            return rss_transactional_messaging::transaction::LocalTxAttempt::not_started(
-                rss_transactional_messaging::outbox::OutboxFailure::new(
-                    rss_transactional_messaging::error::MessagingError::new(
-                        rss_transactional_messaging::error::MessagingErrorKind::Transient,
-                        Error::Unavailable(Failure::PolicyStorage),
-                    ),
-                    Vec::new(),
-                ),
-            );
-        };
-        // Claim and business work share the earlier cutoff. A late Retry or
-        // Published settlement still has one quarter of the original window.
-        let operation = Deadline::at(cutoff.instant() - budget / 4);
-        let claims = self
-            .outbox
-            .claim_partition_heads(
-                binding,
-                limit,
-                OperationDeadline::from_cutoff(operation, &RuntimeTimer),
-            )
-            .await;
-        claims.map(|claims| {
-            claims
-                .into_iter()
-                .map(|claim| {
-                    let id = rss_transactional_messaging::outbox::OutboxMessage::new(
-                        binding,
-                        PgOutboxStore::<()>::message(&claim),
-                    );
-                    (id, self.relay_claim(binding, claim, operation, cutoff))
-                })
-                .collect()
-        })
-    }
-    async fn relay_claim(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        claim: rss_transactional_messaging_postgres::PgOutboxClaim,
-        operation: Deadline,
-        cutoff: Deadline,
-    ) -> rss_mdm_work_page::relay::Attempt<Error> {
-        use rss_transactional_messaging::transaction::LocalTxAttempt;
-        let message = PgOutboxStore::<()>::message(&claim);
-
-        let id = message
-            .message_id()
-            .as_str()
-            .strip_prefix("dispatch.")
-            .and_then(|s| Uuid::parse_str(s).ok());
-        let business = match id {
-            Some(id) => {
-                self.accept_dispatch(
-                    binding,
-                    id,
-                    message.fingerprint().as_bytes().to_vec(),
-                    OperationDeadline::from_cutoff(operation, &RuntimeTimer),
-                )
-                .await
-            }
-            None => LocalTxAttempt::not_started(Error::Unavailable(Failure::CommandInvariant)),
-        };
-        rss_mdm_work_page::relay::settle(
-            &self.outbox,
-            claim,
-            business,
-            |e| {
-                matches!(
-                    e,
-                    Error::Unavailable(Failure::CommandInvariant | Failure::NativeInputIntegrity)
-                )
-            },
-            OperationDeadline::from_cutoff(cutoff, &RuntimeTimer),
-        )
-        .await
-    }
-    async fn accept_dispatch(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        id: Uuid,
-        fingerprint: Vec<u8>,
-        budget: rss_transactional_messaging::policy::OperationDeadline,
-    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<(), Error> {
-        let audit = RequestAudit::new(
-            rss_mdm_audit_integration::Origin::Background,
-            rss_mdm_audit_integration::StorageProfile::Mdm,
-            binding,
-            "command_dispatch",
-            rss_mdm_audit_integration::AuditIntent::Management,
-        );
-        audit.identify_service("configuration-dispatch");
-        audit.owned_operation(
-            rss_mdm_audit_integration::operation::OperationOwner::Configuration,
-            id,
-            "command_dispatch",
-            rss_mdm_audit_integration::AuditIntent::Management,
-        );
-        let result=rss_mdm_audit_integration::command_transaction::Transaction::<crate::transaction::Fault>::run_attempt(&self.audit_store,&self.runtime,binding,&audit,budget,(self,id,fingerprint,&audit),|ctx,tx|Box::pin(async move{
-            let (service,id,fingerprint,audit)=ctx;service.audit_store.prepare_in(tx,audit,&[]).await?;
-            let tenant=tx.tenant_id().to_string();let operation=*id;let fingerprint=fingerprint.clone();
-            let old=tx.with_connection(move|c|Box::pin(async move{
-                let old=sqlx::query_scalar::<_,bool>("SELECT gateway_accepted FROM mdm_planning.configuration_operations WHERE tenant_id=$1::uuid AND id=$2 AND dispatch_fingerprint=$3 FOR UPDATE").bind(&tenant).bind(operation).bind(fingerprint).fetch_optional(&mut *c).await?;
-                if old==Some(false){sqlx::query("UPDATE mdm_planning.configuration_operations SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2").bind(tenant).bind(operation).execute(c).await?;}
-                Ok(old)
-            })).await?.ok_or(Error::Unavailable(Failure::PolicyStorage))?;
-            if !old{
-                let op=storage::load(tx,&service.protection,*id).await?;
-                let mut dispatched = activity(&op,service.required_command(tx,&op).await?.status(),ActivityPhase::Dispatched);
-                dispatched.delivery=Some(ActivityDelivery::Dispatched);
-                let fact=Fact::business(audit, rss_mdm_audit_integration::operation::OperationOwner::Configuration,&format!("command:{}:dispatch",op.id),200,"success",None)?.with_activity(&dispatched)?;
-                service.audit_store.append_in(tx,&fact).await?;
-                // Channel consumers retain their existing durable candidate scans.
-                tx.with_connection(|c|Box::pin(async move{sqlx::query("SELECT pg_notify('mdm_work','apple'),pg_notify('mdm_work','windows_push')").execute(c).await?;Ok(())})).await?;
-            }else{audit.management_result(rss_mdm_audit_integration::ManagementResult::Replayed);}
-            Ok(())
-        })).await;
-        audit.finalize(
-            result
-                .as_ref()
-                .into_result()
-                .err()
-                .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
-        );
-        result
-    }
 }
 
 pub(crate) fn activity(
@@ -486,4 +326,31 @@ async fn command_candidates_in(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(CommandCandidates { operations, after })
+}
+
+pub(super) async fn try_lock_device(
+    tx: &mut PgTransaction<'_>,
+    device: &rss_mdm_agent_wire::DeviceId,
+) -> Result<bool> {
+    let tenant = tx.tenant_id().to_string();
+    let selected = *device;
+    let locked = tx
+        .with_connection(move |c| {
+            Box::pin(async move {
+                Ok(
+                    rss_mdm_registration_service::lifecycle::try_lock_devices_in(
+                        rss_mdm_install_support::StorageProfile::Mdm,
+                        c,
+                        &tenant,
+                        &[selected],
+                    )
+                    .await,
+                )
+            })
+        })
+        .await??;
+    if locked {
+        storage::lock_device(tx, device).await?;
+    }
+    Ok(locked)
 }

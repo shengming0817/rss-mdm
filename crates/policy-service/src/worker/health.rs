@@ -134,6 +134,7 @@ impl Application {
     pub fn automation_health(&self) -> AutomationHealth {
         let snapshot = self
             .automation_observation
+            .observations()
             .lock()
             .expect("automation observation")
             .snapshot();
@@ -145,6 +146,7 @@ impl Application {
         outcome: std::result::Result<(), rss_reconcile::ErrorKind>,
     ) {
         self.automation_observation
+            .observations()
             .lock()
             .expect("automation observation")
             .discovery(domain, outcome, self.clock.unix_seconds().ok());
@@ -155,6 +157,7 @@ impl Application {
         result: std::result::Result<(), &rss_reconcile::Error>,
     ) {
         self.automation_observation
+            .observations()
             .lock()
             .expect("automation observation")
             .scan(
@@ -166,6 +169,7 @@ impl Application {
 
     pub(crate) fn record_runner_failure(&self, event: rss_reconcile::Observation) {
         self.automation_observation
+            .observations()
             .lock()
             .expect("automation observation")
             .observe(&event, self.clock.unix_seconds().ok());
@@ -176,6 +180,7 @@ impl Application {
         completion: rss_reconcile::Completion,
     ) {
         self.automation_observation
+            .observations()
             .lock()
             .expect("automation observation")
             .settled(target, completion);

@@ -10,6 +10,7 @@ pub mod native;
 pub mod policy;
 pub mod policy_recovery;
 pub mod poll;
+mod projection;
 pub mod recovery;
 pub mod runs;
 pub mod self_service;
