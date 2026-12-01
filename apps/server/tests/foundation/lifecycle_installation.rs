@@ -180,11 +180,13 @@ struct Installed {
     address: SocketAddr,
     gateway: maintenance::Gateway,
 }
-const SPLIT: [&str; 4] = [
+const SPLIT: [&str; 6] = [
     "PUBLIC",
     "installation_command",
     "installation_scope",
     "installation_asset",
+    "installation_identity",
+    "installation_access",
 ];
 
 #[path = "deployment_logins.rs"]
@@ -226,7 +228,7 @@ async fn verify_rejected_inputs(root: &Path, installation_input: &Value) -> Resu
 async fn fresh(
     root: &Path,
     administrator: &crate::config::Database,
-    logins: [&str; 4],
+    logins: [&str; 6],
 ) -> Result<Installed> {
     use crate::installation::install::{Input, install};
 
@@ -253,6 +255,7 @@ async fn fresh(
             "certificate_file":pg_root.join("server.crt"),"private_key_file":pg_root.join("server.key"),
             "trust_file":administrator.ca_file,"content_volume":root.join("content")},
         "database":{"name":"mdm_installation_proof","administrator":administrator,
+            "identity":{"user":logins[4]},"access":{"user":logins[5]},
             "inventory":{"user":logins[0]},"command":{"user":logins[1]},
             "scope_group":{"user":logins[2]},"asset_input":{"user":logins[3]}},
         "request_slots":32,"buffered_body_bytes":134217728,
@@ -272,6 +275,9 @@ async fn fresh(
     assert_eq!(input.external_calls.wns.per_credential.get(), 3);
     assert_eq!(input.external_calls.publication.per_source.get(), 8);
     verify_rejected_inputs(root, &installation_input).await?;
+    if logins[4] == logins[0] && logins[5] == logins[0] {
+        deployment_logins::interrupt_export(root, &installation_input, administrator).await?;
+    }
     let first = Box::pin(install(input))
         .await
         .context("initialize fresh installation")?;
@@ -352,7 +358,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         let mut business = Browser::new(address)?;
         business.login(&first.tenant_id.to_string(), "administrator", FIRST_PASSWORD).await?;
         business.defaults(&first.tenant_id.to_string()).await?;
-        deployment_logins::exercise(&mut business, first.tenant_id, &operator, None).await?;
+        deployment_logins::exercise(&mut business, &first, &operator, None).await?;
         deployment_logins::verify_command(serde_json::from_slice(&runtime_before)?, first.tenant_id).await?;
         let (status, before) = business.call(Method::GET, "/readyz", None, None).await?;
         ensure!(matches!(status, 200 | 503) && before["observation"].is_object(), "original process observation unavailable: {status}: {before}");
