@@ -390,6 +390,12 @@ pub(crate) async fn installed_script_projection(
         matches!(outcome, w::PolicyEventDecision::Accepted { .. }),
         "{outcome:?}"
     );
+    let result = check_installed_script(c, id).await;
+    runtime.close().await;
+    result
+}
+
+async fn check_installed_script(c: &Context, id: Uuid) -> Result<()> {
     command::wait_for_run_projection(
         c,
         "mdm_script.runs",
@@ -409,6 +415,5 @@ pub(crate) async fn installed_script_projection(
         count, 1,
         "the installed command login must commit the original dispatch audit"
     );
-    runtime.close().await;
     Ok(())
 }

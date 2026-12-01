@@ -296,19 +296,112 @@ mod policy_events;
 #[tokio::test]
 #[ignore = "T2: a pending self-service script survives temporary loss of its executor and is offered under the original run"]
 async fn pending_script_preserves_original_offer() -> Result<()> {
-    pending_invocation(false).await
+    let h = Harness::open().await?;
+    let (_, resolution, run_id) = pending_invocation(&h).await?;
+    let empty = script_announcement(vec![])?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &empty, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    assert_eq!(
+        h.a.script_work
+            .project_batch(h.c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    command::check_projection_receipt(
+        &h.c,
+        &format!("script.{}", run_id),
+        "mdm.script.dispatch",
+        true,
+    )
+    .await?;
+    assert!(
+        h.delivery
+            .claim(&h.p, &script_announcement(vec![])?, &request(&h.c))
+            .await?
+            .task()
+            .is_none()
+    );
+    let mut tx = command::seed_transaction(&h.c).await?;
+    sqlx::query("UPDATE mdm_scope.scopes SET resolution=$3 WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(h.c.tenant.to_string())
+        .bind(h.scope)
+        .bind(resolution)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    // A poll that skipped a pending run retains its cursor. Finish that scan, then revisit its head.
+    let mut offered = None;
+    for _ in 0..2 {
+        let response = h
+            .delivery
+            .claim(
+                &h.p,
+                &script_announcement(vec![w::ExecutorProfile::PowerShell7])?,
+                &request(&h.c),
+            )
+            .await?;
+        if let Some(task) = response.task() {
+            offered = Some(task.payload.task_id());
+            break;
+        }
+    }
+    assert_eq!(offered, Some(run_id));
+    h.close().await
 }
 
 #[tokio::test]
 #[ignore = "T2: a pending self-service invocation rejected after Policy withdrawal has no dispatch audit or device offer"]
 async fn pending_script_rejects_disabled_policy() -> Result<()> {
-    pending_invocation(true).await
+    let h = Harness::open().await?;
+    let (policy, _, run_id) = pending_invocation(&h).await?;
+    let mut tx = command::seed_transaction(&h.c).await?;
+    let changed = sqlx::query("UPDATE mdm_policy.policies SET state='disabled' WHERE tenant_id=$1::uuid AND id=$2 AND state='enabled'")
+        .bind(h.c.tenant.to_string()).bind(policy).execute(&mut *tx).await?;
+    assert_eq!(changed.rows_affected(), 1);
+    tx.commit().await?;
+    let before = h.c.audit_count("mdm.business", &run_id.to_string()).await?;
+    h.a.script_work
+        .project_batch(h.c.execution(), vec![()])
+        .await?;
+    command::check_owner_projection(
+        &h.c,
+        "mdm_script.runs",
+        run_id,
+        "mdm.script.dispatch",
+        false,
+        before,
+    )
+    .await?;
+    assert!(
+        h.delivery
+            .claim(
+                &h.p,
+                &script_announcement(vec![w::ExecutorProfile::PowerShell7])?,
+                &request(&h.c)
+            )
+            .await?
+            .task()
+            .is_none()
+    );
+    h.close().await
 }
 
-async fn pending_invocation(disable: bool) -> Result<()> {
-    let h = Harness::open().await?;
-    let announce = |profiles| w::TaskClaimRequest::new(Uuid::new_v4(), profiles, context());
-    let initial = announce(vec![w::ExecutorProfile::PowerShell7])?;
+fn script_announcement(profiles: Vec<w::ExecutorProfile>) -> Result<w::TaskClaimRequest> {
+    Ok(w::TaskClaimRequest::new(
+        Uuid::new_v4(),
+        profiles,
+        context(),
+    )?)
+}
+
+async fn pending_invocation(h: &Harness) -> Result<(Uuid, Uuid, Uuid)> {
+    let initial = script_announcement(vec![w::ExecutorProfile::PowerShell7])?;
     assert!(
         h.delivery
             .claim(&h.p, &initial, &request(&h.c))
@@ -358,93 +451,5 @@ async fn pending_invocation(disable: bool) -> Result<()> {
     )
     .await?;
     let accepted: w::SelfServiceAccepted = serde_json::from_value(accepted)?;
-    if disable {
-        let mut tx = command::seed_transaction(&h.c).await?;
-        let changed = sqlx::query("UPDATE mdm_policy.policies SET state='disabled' WHERE tenant_id=$1::uuid AND id=$2 AND state='enabled'")
-            .bind(&tenant).bind(policy).execute(&mut *tx).await?;
-        assert_eq!(changed.rows_affected(), 1);
-        tx.commit().await?;
-        let before =
-            h.c.audit_count("mdm.business", &accepted.run_id.to_string())
-                .await?;
-        h.a.script_work
-            .project_batch(h.c.execution(), vec![()])
-            .await?;
-        command::check_owner_projection(
-            &h.c,
-            "mdm_script.runs",
-            accepted.run_id,
-            "mdm.script.dispatch",
-            false,
-            before,
-        )
-        .await?;
-        assert!(
-            h.delivery
-                .claim(
-                    &h.p,
-                    &announce(vec![w::ExecutorProfile::PowerShell7])?,
-                    &request(&h.c)
-                )
-                .await?
-                .task()
-                .is_none()
-        );
-        return h.close().await;
-    }
-    let empty = announce(vec![])?;
-    assert!(
-        h.delivery
-            .claim(&h.p, &empty, &request(&h.c))
-            .await?
-            .task()
-            .is_none()
-    );
-    assert_eq!(
-        h.a.script_work
-            .project_batch(h.c.execution(), vec![()])
-            .await?
-            .completed,
-        1
-    );
-    command::check_projection_receipt(
-        &h.c,
-        &format!("script.{}", accepted.run_id),
-        "mdm.script.dispatch",
-        true,
-    )
-    .await?;
-    assert!(
-        h.delivery
-            .claim(&h.p, &announce(vec![])?, &request(&h.c))
-            .await?
-            .task()
-            .is_none()
-    );
-    let mut tx = command::seed_transaction(&h.c).await?;
-    sqlx::query("UPDATE mdm_scope.scopes SET resolution=$3 WHERE tenant_id=$1::uuid AND id=$2")
-        .bind(tenant)
-        .bind(h.scope)
-        .bind(resolution)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    // A poll that skipped a pending run retains its cursor. Finish that scan, then revisit its head.
-    let mut offered = None;
-    for _ in 0..2 {
-        let response = h
-            .delivery
-            .claim(
-                &h.p,
-                &announce(vec![w::ExecutorProfile::PowerShell7])?,
-                &request(&h.c),
-            )
-            .await?;
-        if let Some(task) = response.task() {
-            offered = Some(task.payload.task_id());
-            break;
-        }
-    }
-    assert_eq!(offered, Some(accepted.run_id));
-    h.close().await
+    Ok((policy, resolution, accepted.run_id))
 }

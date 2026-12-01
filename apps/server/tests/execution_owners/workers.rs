@@ -1,6 +1,7 @@
 #[path = "scheduler_permits.rs"]
 mod scheduler_permits;
 use super::*;
+use anyhow::Context as _;
 use rss_mdm_inventory_service::collection::execution as collection;
 use rss_reconcile::DurableStore;
 use std::time::Duration;
@@ -852,7 +853,8 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
             }
             Ok::<_, anyhow::Error>(())
         })
-        .await?
+        .await
+        .with_context(|| format!("original relay source {message} did not reach {expected}"))?
     };
     wait(poison.clone(), "dead_letter").await?;
     assert_eq!(status(successor.clone()).await?, "pending");
