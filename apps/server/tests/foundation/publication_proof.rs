@@ -108,18 +108,7 @@ pub(super) async fn upload_and_publish(
         "{publications}/{}",
         record["id"].as_str().context("publication id")?
     );
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let current = read(browser, &record_path).await?;
-            if current["outcome"] == "published" {
-                return Ok::<_, anyhow::Error>(());
-            }
-            ensure!(current["outcome"] == "pending", "{current}");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .context("publication did not complete")??;
+    wait_for_publication(browser, &record_path).await?;
     // Read the URL that the external package manager receives.
     let native = format!("{root}/software/native/sources/{TARGET}");
     let mut client = Browser::new(browser.address)?;
@@ -166,6 +155,22 @@ pub(super) async fn upload_and_publish(
         &bytes[..] == BYTES,
         "published content changed after cleanup"
     );
+    Ok(())
+}
+
+async fn wait_for_publication(browser: &mut Browser, record_path: &str) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let current = read(browser, record_path).await?;
+            if current["outcome"] == "published" {
+                return Ok::<_, anyhow::Error>(());
+            }
+            ensure!(current["outcome"] == "pending", "{current}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .context("publication did not complete")??;
     Ok(())
 }
 

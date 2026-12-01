@@ -284,6 +284,10 @@ async fn fresh(
         "platform_password_file":root.join("platform-password"),"administrator_password_file":root.join("administrator-password"),
         "origin":"https://mdm.example.test","listen":address,"trusted_gateway":"127.0.0.1"
     });
+    if publication == content {
+        // Reserve enough of this test cluster for the hosted source pool.
+        installation_input["planning_concurrency"] = json!(4);
+    }
     if logins[2] == "deployment_receiver" {
         deployment_logins::supply_shared_password(root, &mut installation_input).await?;
     }
