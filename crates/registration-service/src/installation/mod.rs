@@ -24,7 +24,7 @@ pub mod worker_wake;
 use crate::device;
 pub use diagnostic::{ConfigIssue, Failure};
 pub use error::Error;
-pub use model::{AttemptPhase, Create, DispatchFailure, DispatchV1, NativeTarget, Task};
+pub use model::{AttemptPhase, Create, DispatchFailure, NativeTarget, Task};
 use rss_device_command as dc;
 use rss_device_command::Store as _;
 use rss_mdm_audit_integration::RequestAudit;

@@ -4,7 +4,15 @@ use super::*;
 use connections::PRIMARY;
 
 pub(super) async fn cold_command(cancelled: bool) -> Result<()> {
-    let c = Context::open("shared", &[]).await?;
+    let c = Context::open(
+        if cancelled {
+            "shared"
+        } else {
+            "installation_projection"
+        },
+        &[],
+    )
+    .await?;
     let n = identity::seed(&c, "windows").await?;
     let materials = support::materials(&c, &n, Uuid::new_v4(), Uuid::new_v4()).await?;
     let pki = support::pki(&c, &n, &materials, PRIMARY, &[]).await?;
@@ -40,15 +48,23 @@ pub(super) async fn cold_command(cancelled: bool) -> Result<()> {
         .await?;
     if cancelled {
         command::cancel_queued(&c, bootstrap).await?;
+        assert_eq!(
+            fixture
+                .installation
+                .project_batch(c.execution(), vec![()])
+                .await?
+                .completed,
+            1
+        );
+    } else {
+        crate::assembly::execution_owners_t2::settle_registered(
+            &c,
+            bootstrap,
+            "mdm.registration.installation.dispatch",
+            Some(fixture.installation.clone()),
+        )
+        .await?;
     }
-    assert_eq!(
-        fixture
-            .installation
-            .project_batch(c.execution(), vec![()])
-            .await?
-            .completed,
-        1
-    );
     command::check_owner_projection(
         &c,
         "mdm_registration_tasks.operations",

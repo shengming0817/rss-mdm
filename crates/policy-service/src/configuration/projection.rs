@@ -59,11 +59,21 @@ impl Owner for Transactions {
         dispatch: Dispatch,
         message: &Envelope,
     ) -> std::result::Result<Decision, PgError> {
-        let op = storage::load(tx, &self.protection, dispatch.id())
-            .await
-            .map_err(storage_error)?;
-        if !model::DispatchV1::matches(message, op.device, op.id, op.coordinate)
-            || op.request.operation_id != op.id
+        let op = match storage::load(tx, &self.protection, dispatch.id()).await {
+            Ok(op) => op,
+            Err(Fault::Request(Error::Unavailable(Failure::NativeInputIntegrity))) => {
+                return Ok(Decision::Reject(
+                    rss_transactional_messaging::transaction::RejectKind::Invariant,
+                ));
+            }
+            Err(error) => return Err(storage_error(error)),
+        };
+        if !rss_mdm_command_projection::dispatch::DispatchV1::matches(
+            message,
+            op.device,
+            op.id,
+            op.coordinate,
+        ) || op.request.operation_id != op.id
         {
             return Ok(Decision::Reject(
                 rss_transactional_messaging::transaction::RejectKind::Invariant,

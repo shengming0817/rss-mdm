@@ -19,6 +19,7 @@ use rss_mdm_script_service as script;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
+pub(crate) use workers::settle_registered;
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }

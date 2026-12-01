@@ -227,21 +227,24 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
     let peer_owner = credentials(&peer).await?;
     let mut cases = Vec::new();
     let mut successor = None;
-    for (host, credentials, accepted) in [(&h, &owner, false), (&peer, &peer_owner, true)] {
+    for (host, credentials, enrollment_accepted) in
+        [(&h, &owner, false), (&peer, &peer_owner, true)]
+    {
         observed_unenrolled(host).await?;
         let enrollment = queue_enrollment(host).await?;
         let native = queue_credential(&host.c, credentials).await?;
-        if !accepted {
+        if !enrollment_accepted {
             let second = queue_enrollment(host).await?;
             order_runs(host, [enrollment, second]).await?;
             successor = Some(second);
-            command::cancel_queued(&host.c, native).await?;
             let mut tx = command::seed_transaction(&host.c).await?;
             sqlx::query("UPDATE mdm_registration_tasks.runs SET state=jsonb_set(state,'{cancellation}',to_jsonb('confirmed'::text)) WHERE tenant_id=$1::uuid AND id=$2")
                 .bind(host.c.tenant.to_string()).bind(enrollment).execute(&mut *tx).await?;
             tx.commit().await?;
+        } else {
+            command::cancel_queued(&host.c, native).await?;
         }
-        if accepted {
+        if !enrollment_accepted {
             use rss_mdm_audit_integration::WriteOutcome;
             use rss_transactional_messaging_postgres::PgTransactionFault;
             let source = format!("dispatch.{native}");
@@ -296,16 +299,18 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
             )
             .await?;
         }
-        for (id, table, group) in [
+        for (id, table, group, accepted) in [
             (
                 enrollment,
                 "mdm_registration_tasks.runs",
                 "mdm.registration.enrollment.dispatch",
+                enrollment_accepted,
             ),
             (
                 native,
                 "mdm_recovery_tasks.operations",
                 "mdm.recovery.native.dispatch",
+                !enrollment_accepted,
             ),
         ] {
             cases.push((
@@ -318,8 +323,12 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
             ));
         }
     }
+    drop(owner);
+    drop(peer_owner);
+    let cold = Harness::open_in("native_projection").await?;
+    let receiver = credentials(&cold).await?;
     let hint = Arc::new(tokio::sync::Notify::new());
-    let stack = relay_with_credentials(&h, hint.clone(), 4, Some(owner.clone())).await?;
+    let stack = relay_with_credentials(&cold, hint.clone(), 4, Some(receiver.clone())).await?;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let settled: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.inbox WHERE tenant_id=ANY($1) AND consumer_group=ANY($2) AND disposition IS NOT NULL")
@@ -335,7 +344,7 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
     for (c, id, table, group, accepted, before) in cases {
         command::check_owner_projection(c, table, id, group, accepted, before).await?;
         assert_eq!(
-            peer_owner
+            receiver
                 .project_batch(c.execution(), vec![()])
                 .await?
                 .completed,
@@ -356,7 +365,7 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
         .bind(h.c.tenant.to_string()).bind(successor).fetch_one(&h.c.operator).await?;
     assert_eq!(blocked, (false, "pending".into(), false));
     // Restart the host, begin a new operation, then stop while its business row is locked.
-    let native = queue_credential(&peer.c, &peer_owner).await?;
+    let native = queue_credential(&peer.c, &receiver).await?;
     let before = peer
         .c
         .audit_count("mdm.business", &native.to_string())
@@ -364,8 +373,7 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
     let mut held = command::seed_transaction(&peer.c).await?;
     let pid = sqlx::query_scalar("SELECT pg_backend_pid() FROM mdm_recovery_tasks.operations WHERE tenant_id=$1::uuid AND id=$2 FOR UPDATE")
         .bind(peer.c.tenant.to_string()).bind(native).fetch_one(&mut *held).await?;
-    let restart =
-        relay_with_credentials(&peer, Arc::default(), 4, Some(peer_owner.clone())).await?;
+    let restart = relay_with_credentials(&peer, Arc::default(), 4, Some(receiver.clone())).await?;
     crate::authority_t2_support::wait_for_blocked_attempt(
         &peer.c.operator,
         pid,
@@ -384,16 +392,69 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
         before,
     )
     .await?;
-    let fenced = queue_credential(&peer.c, &peer_owner).await?;
+    let fenced = queue_credential(&peer.c, &receiver).await?;
     let original = peer.c.execution();
     assert_eq!(sqlx::query("UPDATE rss_transactional_messaging.tenant_epoch SET epoch=epoch+1 WHERE tenant_id=$1::uuid AND epoch=$2")
         .bind(peer.c.tenant.to_string()).bind(original.epoch().get()).execute(&peer.c.operator).await?.rows_affected(),1);
-    assert!(peer_owner.project_batch(original, vec![()]).await.is_err());
-    let stale:(bool,String) = sqlx::query_as("SELECT r.gateway_accepted,o.status FROM mdm_recovery_tasks.operations r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id='dispatch.'||r.id::text WHERE r.tenant_id=$1::uuid AND r.id=$2")
-        .bind(peer.c.tenant.to_string()).bind(fenced).fetch_one(&peer.c.operator).await?;
-    assert_eq!(stale, (false, "pending".into()));
-    drop(peer_owner);
-    drop(owner);
+    let stale_binding = (
+        Uuid::from_bytes(peer.c.tenant.octets()),
+        original.epoch().get(),
+    );
+    assert!(receiver.relay_page(None).await?.contains(&stale_binding));
+    let corrupt = queue_credential(&h.c, &receiver).await?;
+    let corrupt_before =
+        h.c.audit_count("mdm.business", &corrupt.to_string())
+            .await?;
+    let mut tx = command::seed_transaction(&h.c).await?;
+    sqlx::query("UPDATE mdm_recovery_tasks.operations SET input_context='{}' WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(corrupt).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let healthy = queue_credential(&h.c, &receiver).await?;
+    let before =
+        h.c.audit_count("mdm.business", &healthy.to_string())
+            .await?;
+    let fenced_audit = peer
+        .c
+        .audit_count("mdm.business", &fenced.to_string())
+        .await?;
+    let stack = relay_with_credentials(&cold, Arc::default(), 4, Some(receiver.clone())).await?;
+    command::await_projection(&h.c, corrupt, "mdm.recovery.native.dispatch").await?;
+    command::await_projection(&h.c, healthy, "mdm.recovery.native.dispatch").await?;
+    assert!(stack.shutdown().join().await?.is_clean());
+    command::check_owner_projection(
+        &h.c,
+        "mdm_recovery_tasks.operations",
+        healthy,
+        "mdm.recovery.native.dispatch",
+        true,
+        before,
+    )
+    .await?;
+    let rejected:bool = sqlx::query_scalar("SELECT NOT r.gateway_accepted AND r.dispatch_fingerprint=i.fingerprint AND i.fingerprint=o.fingerprint
+        AND o.status='dead_letter' AND i.disposition='rejected_invariant' AND d.reason=i.disposition AND d.fingerprint=i.fingerprint AND d.capsule IS NOT NULL
+        FROM mdm_recovery_tasks.operations r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id='dispatch.'||r.id::text
+        JOIN rss_transactional_messaging.inbox i ON (i.tenant_id,i.message_id)=(o.tenant_id,o.message_id) JOIN rss_transactional_messaging.consumer_dead_letter d ON (d.tenant_id,d.message_id,d.consumer_group)=(i.tenant_id,i.message_id,i.consumer_group)
+        WHERE r.tenant_id=$1::uuid AND r.id=$2 AND i.consumer_group='mdm.recovery.native.dispatch'")
+        .bind(h.c.tenant.to_string()).bind(corrupt).fetch_one(&h.c.operator).await?;
+    assert!(rejected);
+    assert_eq!(
+        h.c.audit_count("mdm.business", &corrupt.to_string())
+            .await?,
+        corrupt_before
+    );
+    let stale:(bool,String,bool,bool) = sqlx::query_as("SELECT r.gateway_accepted,o.status,r.expected_epoch=$3 AND o.fingerprint=r.dispatch_fingerprint,
+        NOT EXISTS(SELECT FROM rss_transactional_messaging.inbox i WHERE i.tenant_id=o.tenant_id AND i.message_id=o.message_id)
+        FROM mdm_recovery_tasks.operations r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id='dispatch.'||r.id::text WHERE r.tenant_id=$1::uuid AND r.id=$2")
+        .bind(peer.c.tenant.to_string()).bind(fenced).bind(original.epoch().get()).fetch_one(&peer.c.operator).await?;
+    assert_eq!(stale, (false, "pending".into(), true, true));
+    assert_eq!(
+        peer.c
+            .audit_count("mdm.business", &fenced.to_string())
+            .await?,
+        fenced_audit
+    );
+    assert!(receiver.project_batch(original, vec![()]).await.is_err());
+    drop(receiver);
+    cold.close().await?;
     peer.close().await?;
     h.close().await
 }

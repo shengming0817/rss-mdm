@@ -136,7 +136,6 @@ impl Create {
         Ok(())
     }
 }
-pub use rss_mdm_command_projection::dispatch::DispatchV1;
 #[derive(schemars::JsonSchema, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Change {

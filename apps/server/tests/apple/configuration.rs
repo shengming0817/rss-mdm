@@ -615,6 +615,22 @@ async fn configuration_channels_validate_tenant_storage_on_both_connections() ->
             &mut connection,
         )
         .await?;
+        if role == "mdm_policy_runtime" {
+            // Verify the default deployment grants on the installed Policy role.
+            for forbidden in [
+                "SELECT response FROM mdm_apple.attempts LIMIT 0",
+                "DELETE FROM mdm_apple.declarations WHERE false",
+            ] {
+                let error = sqlx::query(forbidden)
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.as_database_error().and_then(|e| e.code()).as_deref(),
+                    Some("42501")
+                );
+            }
+        }
         drop(connection);
         pool.close().await;
     }

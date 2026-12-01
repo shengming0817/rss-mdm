@@ -132,7 +132,15 @@ async fn cancelled_configuration_is_rejected_on_the_policy_connection() -> Resul
 }
 async fn configuration_projection(cancelled: bool) -> Result<()> {
     use crate::command_runtime_t2_support as receipts;
-    let c = Context::open("shared", &[]).await?;
+    let c = Context::open(
+        if cancelled {
+            "policy_projection"
+        } else {
+            "shared"
+        },
+        &[],
+    )
+    .await?;
     let object = planning::endpoint(&c).await?;
     let sentinel = planning::endpoint(&c).await?;
     let published = planning::published(&c, &object).await?;
@@ -206,7 +214,7 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
     let scheduler = crate::scheduler::SchedulerStorage::open(
         "mdm-scheduler-postgres",
         c.inputs
-            .database("shared", "mdm_scheduler_runtime")
+            .database(&c.profile, "mdm_scheduler_runtime")
             .options()?,
         |resource| scheduler_resource = Some(resource),
     )
@@ -234,18 +242,25 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
     let before = c.audit_count("mdm.business", &id.to_string()).await?;
     if cancelled {
         receipts::cancel_queued(&c, id).await?;
+        crate::assembly::execution_owners_t2::settle_registered(
+            &c,
+            id,
+            "mdm.policy.configuration.dispatch",
+            None,
+        )
+        .await?;
     } else {
         worker.inject_projection_fault(
             rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
         )?;
+        assert_eq!(
+            worker
+                .project_batch(c.execution(), vec![(), ()])
+                .await?
+                .completed,
+            0
+        );
     }
-    assert_eq!(
-        worker
-            .project_batch(c.execution(), vec![(), ()])
-            .await?
-            .completed,
-        usize::from(cancelled)
-    );
     receipts::check_owner_projection(
         &c,
         "mdm_planning.configuration_operations",
@@ -255,7 +270,21 @@ async fn configuration_projection(cancelled: bool) -> Result<()> {
         before,
     )
     .await?;
+    if !cancelled {
+        assert_eq!(
+            app.automation_health().relay,
+            Some(rss_mdm_recovery_observation::Phase::Failed(
+                rss_reconcile::ErrorKind::CommitUnknown
+            ))
+        );
+    }
     worker.verify_relay().await;
+    if !cancelled {
+        assert_eq!(
+            app.automation_health().relay,
+            Some(rss_mdm_recovery_observation::Phase::Healthy)
+        );
+    }
     assert_eq!(
         worker
             .project_batch(c.execution(), vec![()])

@@ -22,12 +22,64 @@ pub type Envelope = MessageEnvelope<Vec<u8>>;
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DispatchV1 {
-    pub device: rss_mdm_agent_wire::DeviceId,
-    pub operation_id: Uuid,
-    pub generation: i64,
-    pub epoch: i64,
+    device: rss_mdm_agent_wire::DeviceId,
+    operation_id: Uuid,
+    generation: i64,
+    epoch: i64,
 }
 impl DispatchV1 {
+    fn new(
+        device: rss_mdm_agent_wire::DeviceId,
+        operation_id: Uuid,
+        coordinate: dc::Coordinate,
+    ) -> Self {
+        Self {
+            device,
+            operation_id,
+            generation: coordinate.generation(),
+            epoch: coordinate.epoch(),
+        }
+    }
+
+    pub fn message(
+        domain: rss_transactional_messaging::message::MessagingDomain,
+        tenant: rss_request_context::TenantId,
+        device: rss_mdm_agent_wire::DeviceId,
+        operation_id: Uuid,
+        coordinate: dc::Coordinate,
+        created_at: rss_contract::Timepoint,
+    ) -> rss_transactional_messaging::outbox::PendingMessage<Vec<u8>> {
+        use rss_contract::{ContractId, ContractVersion, SchemaDigest};
+        use rss_transactional_messaging::{message::*, outbox::PendingMessage};
+        use sha2::{Digest, Sha256};
+        static CONTRACT: std::sync::LazyLock<ContractIdentity> = std::sync::LazyLock::new(|| {
+            ContractIdentity::new(
+                ContractId::parse("mdm.command-dispatch").expect("fixed contract"),
+                ContractVersion::from_major(1).expect("fixed version"),
+                SchemaDigest::parse(&format!(
+                    "sha256:{:x}",
+                    Sha256::digest(include_bytes!("dispatch-v1.json"))
+                ))
+                .expect("SHA-256 digest"),
+            )
+        });
+        PendingMessage::new(MessageEnvelope::new(
+            MessageId::parse(&format!("dispatch.{operation_id}")).expect("canonical dispatch UUID"),
+            MessageMetadata::new(
+                AuthoredMessageMetadata::new(
+                    tenant,
+                    created_at,
+                    domain,
+                    MessageRoute::parse("device.command").expect("fixed route"),
+                    CONTRACT.clone(),
+                ),
+                MessageMetadataExtensions::default(),
+            ),
+            serde_json::to_vec(&Self::new(device, operation_id, coordinate))
+                .expect("dispatch contains only UUIDs and integers"),
+        ))
+    }
+
     pub fn matches(
         message: &Envelope,
         device: rss_mdm_agent_wire::DeviceId,
@@ -35,12 +87,7 @@ impl DispatchV1 {
         coordinate: dc::Coordinate,
     ) -> bool {
         serde_json::from_slice(message.payload()).ok()
-            == Some(Self {
-                device,
-                operation_id,
-                generation: coordinate.generation(),
-                epoch: coordinate.epoch(),
-            })
+            == Some(Self::new(device, operation_id, coordinate))
     }
 }
 

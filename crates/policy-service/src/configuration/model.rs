@@ -183,7 +183,6 @@ impl Create {
         Ok(())
     }
 }
-pub use rss_mdm_command_projection::dispatch::DispatchV1;
 
 /// Native exchange phases; database values are decoded fail-closed.
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

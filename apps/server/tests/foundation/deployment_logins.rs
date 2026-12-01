@@ -225,14 +225,12 @@ pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) 
     .bind(tenant.to_string())
     .execute(&mut *tx)
     .await?;
-    let rejected = sqlx::query("INSERT INTO mdm_access.certificate_grants(tenant_id,id,operation_id,source,device,platform,spki,secret_digest,request_digest,state,expires_at)
+    let inserted = sqlx::query("INSERT INTO mdm_access.certificate_grants(tenant_id,id,operation_id,source,device,platform,spki,secret_digest,request_digest,state,expires_at)
         VALUES ($1,$2,$3,'browser',$4,'windows',repeat('a',64),repeat('b',64),repeat('c',64),'pending',now()+interval '1 day')")
-        .bind(tenant).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(&mut *tx).await.unwrap_err();
-    let reason = rejected.as_database_error().context("database rejection")?;
+        .bind(tenant).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(&mut *tx).await?;
     ensure!(
-        reason.code().as_deref() == Some("42501")
-            && reason.message().contains("row-level security"),
-        "{reason}"
+        inserted.rows_affected() == 1,
+        "tenant-bound browser grant on the deployment command login"
     );
     tx.rollback().await?;
     Ok(())

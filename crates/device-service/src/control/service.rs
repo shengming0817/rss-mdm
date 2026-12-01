@@ -2,9 +2,9 @@ use super::*;
 use crate::control::{
     authority::Authority, authorization::Permission, authorization::context::AuthorizedPrincipal,
 };
-use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
+use rss_contract::Timepoint;
 use rss_mdm_audit_integration::Fact;
-use rss_transactional_messaging::{message::*, outbox::PendingMessage};
+use rss_mdm_command_projection::dispatch::DispatchV1;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -242,44 +242,6 @@ async fn receipt<T: serde::Serialize + ?Sized>(
     .await?;
     Ok(())
 }
-fn dispatch(
-    tenant: TenantId,
-    device: &rss_mdm_agent_wire::DeviceId,
-    input: &Create,
-    coordinate: dc::Coordinate,
-    now: i64,
-) -> Result<PendingMessage<Vec<u8>>> {
-    let payload = checked_input(serde_json::to_vec(&DispatchV1 {
-        device: *device,
-        operation_id: input.operation_id,
-        generation: coordinate.generation(),
-        epoch: coordinate.epoch(),
-    }))?;
-    Ok(PendingMessage::new(MessageEnvelope::new(
-        checked_input(MessageId::parse(&format!(
-            "dispatch.{}",
-            input.operation_id
-        )))?,
-        MessageMetadata::new(
-            AuthoredMessageMetadata::new(
-                tenant,
-                checked_input(Timepoint::try_from(now))?,
-                messaging_domain(),
-                checked_input(MessageRoute::parse("device.command"))?,
-                ContractIdentity::new(
-                    checked_input(ContractId::parse("mdm.command-dispatch"))?,
-                    checked_input(ContractVersion::from_major(1))?,
-                    checked_input(SchemaDigest::parse(&format!(
-                        "sha256:{:x}",
-                        Sha256::digest(include_bytes!("dispatch-v1.json"))
-                    )))?,
-                ),
-            ),
-            MessageMetadataExtensions::default(),
-        ),
-        payload,
-    )))
-}
 pub fn status(status: dc::Status) -> &'static str {
     status.as_str()
 }
@@ -464,7 +426,14 @@ impl crate::control::transactions::Transactions {
             input.digest(&self.protection, tx.tenant_id(), device)?,
             input.deadline * 1_000_000,
         );
-        let message = dispatch(tx.tenant_id(), device, input, coordinate, now)?;
+        let message = DispatchV1::message(
+            messaging_domain(),
+            tx.tenant_id(),
+            *device,
+            input.operation_id,
+            coordinate,
+            checked_input(Timepoint::try_from(now))?,
+        );
         let dispatch_fingerprint = message.fingerprint().as_bytes().to_vec();
         self.store
             .queue(tx, spec, dc::Delivery::Outbox(message))

@@ -52,14 +52,20 @@ fn restart_replay_and_all_native_coordinates_are_authenticated() {
             "apple.request",
         ),
     ] {
-        assert!(restarted.open_bytes(&sealed, &changed).is_err());
+        assert!(matches!(
+            restarted.open_bytes(&sealed, &changed),
+            Err(rss_mdm_native_protection::OpenError::Invalid)
+        ));
         assert_ne!(
             first.mac(plain, &aad).unwrap(),
             first.mac(plain, &changed).unwrap()
         );
     }
     let wrong = Protector::new(&[28; 32]).unwrap();
-    assert!(wrong.open_bytes(&sealed, &aad).is_err());
+    assert!(matches!(
+        wrong.open_bytes(&sealed, &aad),
+        Err(rss_mdm_native_protection::OpenError::MissingKey)
+    ));
     assert_ne!(
         wrong.mac(plain, &aad).unwrap(),
         first.mac(plain, &aad).unwrap()

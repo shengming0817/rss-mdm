@@ -408,10 +408,9 @@ pub async fn occurrence_available_in(
 pub fn messaging_domain(
     profile: rss_mdm_install_support::StorageProfile,
 ) -> rss_transactional_messaging::message::MessagingDomain {
-    rss_transactional_messaging::message::MessagingDomain::parse(match profile {
-        rss_mdm_install_support::StorageProfile::Mdm => "mdm.registration.enrollment.v1",
-        rss_mdm_install_support::StorageProfile::Da => "da.registration.enrollment.v1",
-    })
+    rss_transactional_messaging::message::MessagingDomain::parse(
+        crate::storage_profile::sql(profile).enrollment_domain,
+    )
     .expect("fixed Enrollment domain")
 }
 fn dispatch(
