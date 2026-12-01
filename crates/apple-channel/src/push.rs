@@ -3,8 +3,9 @@
 use crate::{ConfigIssue, Error, Failure};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
 use uuid::Uuid;
-use x509_cert::{Certificate, der::DecodePem};
+use x509_cert::{Certificate, der::Decode};
 
 pub struct Push {
     clock: std::sync::Arc<dyn rss_mdm_inventory_service::clock::Clock>,
@@ -60,7 +61,11 @@ impl Push {
             .ok_or(Error::Unavailable(Failure::Clock))?;
         let mut pem = zeroize::Zeroizing::new(certificate.to_vec());
         let configured_topic = topic;
-        let leaf = Certificate::from_pem(&pem)
+        let leaf = CertificateDer::pem_slice_iter(certificate)
+            .next()
+            .ok_or(Error::Configuration(ConfigIssue::AppleApns))?
+            .map_err(|_| Error::Configuration(ConfigIssue::AppleApns))?;
+        let leaf = Certificate::from_der(&leaf)
             .map_err(|_| Error::Configuration(ConfigIssue::AppleApns))?;
         let topic = leaf
             .tbs_certificate
