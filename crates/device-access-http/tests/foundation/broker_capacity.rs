@@ -232,8 +232,6 @@ pub(super) async fn verify(
         "operation_conflict",
     )
     .await?;
-    clock(c, rejected, true).await?;
-    assert_eq!(a.status(rejected).await?["phase"], "expired");
     // The independent source still starts a challenge while A's tenant waiting pool is full.
     b.begin(Uuid::new_v4(), binding, app)
         .await?
@@ -281,6 +279,7 @@ pub(super) async fn verify(
     clock(c, seeds[0], true).await?;
     expire_source(c, "s:127.0.0.1").await?;
     expire_source(c, "s:::1").await?;
+    assert_eq!(a.status(rejected).await?["phase"], "failed");
     let (resume, new) = tokio::try_join!(
         a.begin(original, binding, app),
         b.begin(fresh, binding, app)
@@ -296,6 +295,9 @@ pub(super) async fn verify(
     error(loser, 503, "service_unavailable").await?;
     clock(c, seeds[1], true).await?;
     assert_eq!(browser.begin(losing_id, binding, app).await?.status(), 200);
+    assert_eq!(a.status(rejected).await?["phase"], "failed");
+    clock(c, rejected, true).await?;
+    assert_eq!(a.status(rejected).await?["phase"], "expired");
     Ok(())
 }
 
