@@ -3,6 +3,7 @@
 use super::*;
 use sqlx::Row;
 
+mod changes;
 mod page;
 pub use page::{AssetPage, FrozenPages, FrozenSnapshot, PageSource};
 #[derive(Clone)]

@@ -168,7 +168,7 @@ pub struct Lifecycle {
     /// Live sources disagree, or a live source cannot establish its platform.
     pub platform_conflict: bool,
 }
-/// Read at most one page; selected identities include deleted endpoints for delta removal.
+/// Read at most one page; selected identities use the same target universe as full enumeration.
 pub async fn lifecycle_page_at(
     profile: rss_mdm_install_support::StorageProfile,
     c: &mut sqlx::PgConnection,
@@ -184,28 +184,7 @@ pub async fn lifecycle_page_at(
     {
         return Err(Error::Malformed);
     }
-    let ids = if let Some(mut selected) = selected {
-        selected.sort_unstable();
-        selected.dedup();
-        selected
-            .into_iter()
-            .filter(|id| after.is_none_or(|after| *id > after))
-            .take(limit)
-            .collect::<Vec<_>>()
-    } else {
-        super::read::page_at(
-            profile,
-            c,
-            tenant.into(),
-            cut,
-            after,
-            true,
-            vec![],
-            limit as i64,
-        )
-        .await
-        .map_err(db)?
-    };
+    let ids = super::read::page_at(profile, c, tenant.into(), cut, after, selected.is_none(), selected.unwrap_or_default(), limit as i64).await.map_err(db)?;
     let rows =
         sqlx::query(crate::storage_profile::sql(profile).device_endpoints_lifecycle_page_at_1)
             .bind(tenant)
