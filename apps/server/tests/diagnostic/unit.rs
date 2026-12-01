@@ -127,8 +127,8 @@ fn actual_owner_diagnostics_retain_closed_failure_categories() {
 
 #[test]
 fn production_sink_admits_closed_relay_events_with_distinct_message_coordinates() {
-    use rss_mdm_recovery_observation::{Observations, RelayAttempt};
-    use rss_reconcile::{ErrorKind, Scope};
+    use rss_mdm_recovery_observation::{Observations, ProjectionAttempt, Readiness};
+    use rss_reconcile::Scope;
     use rss_transactional_messaging::{
         fence::*, message::*, outbox::*, transaction::LocalTxAttempt as A,
     };
@@ -167,6 +167,7 @@ fn production_sink_admits_closed_relay_events_with_distinct_message_coordinates(
         );
         let scope = Scope::new(tenant, "diagnostic-owner").unwrap();
         let mut state = Observations::<()>::default();
+        let health = Readiness::new("diagnostic-owner", true, false);
         for byte in [7, 9] {
             let message = OutboxMessage {
                 binding,
@@ -179,17 +180,14 @@ fn production_sink_admits_closed_relay_events_with_distinct_message_coordinates(
                     PartitionKey::parse("private-partition-value").unwrap(),
                 )),
             };
-            let mark = state.relay_mark();
-            state.relay_attempt(
-                &scope,
-                &message,
-                mark,
-                RelayAttempt {
-                    business: A::commit_unknown(ErrorKind::Transient),
-                    settlement: None,
-                    recovery: None,
+            health.projection(
+                message,
+                health.relay_mark(),
+                ProjectionAttempt {
+                    business: A::commit_unknown(None),
+                    cleanup: None,
+                    recovery: (),
                 },
-                None,
             );
         }
         rss_mdm_recovery_observation::discovery_failed("webhook", true);
@@ -215,7 +213,7 @@ fn production_sink_admits_closed_relay_events_with_distinct_message_coordinates(
     assert_eq!(events.len(), 4);
     for (event, byte) in events[..2].iter().zip(["07", "09"]) {
         assert_eq!(event["fields"]["status"], "commit_unknown");
-        assert_eq!(event["fields"]["cause"], "Transient");
+        assert_eq!(event["fields"]["cause"], "CommitUnknown");
         assert_eq!(event["fields"]["fingerprint"], byte.repeat(32));
     }
     assert_eq!(events[2]["fields"]["cause"], "permission_denied");

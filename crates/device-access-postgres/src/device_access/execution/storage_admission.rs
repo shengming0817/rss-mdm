@@ -1,4 +1,4 @@
-//! Verify the exact owner bodies and ACL of the privileged retirement participants.
+//! Verify the installed function definitions and tenant-safe definer of the privileged retirement participants.
 pub async fn verify_storage(c: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     let install = include_str!("../../../schema/device-access-tasks.sql");
     let body_1 = install

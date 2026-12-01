@@ -84,11 +84,12 @@ pub(crate) async fn assemble(
             tasks::worker::Worker::new(
                 discovery_pool.clone(),
                 probe.storage(),
-                profile,
+                protection.clone(),
                 service.clone(),
                 reconcile.clone(),
                 budget.clone(),
             )
+            .await
             .map_err(super::owner_errors::credential)?,
         ));
         tasks.push(service);

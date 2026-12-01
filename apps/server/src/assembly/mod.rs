@@ -581,6 +581,8 @@ mod registration_installation_t2;
 #[cfg(test)]
 #[path = "../../tests/software/mod.rs"]
 mod software_t2;
+#[cfg(test)]
+pub(crate) use software_t2::support::msi_spec;
 
 pub(crate) mod access_execution;
 mod credential_apple_facts;

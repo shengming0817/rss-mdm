@@ -1,6 +1,6 @@
 //! Exact identities survive unrelated successes. No execution or retry policy lives here.
 //! ref: kube-rs kube-runtime/src/controller/mod.rs@f2774b13d66910a8a0fe456cc8e6e52414eb1d0e
-use crate::{Phase, RelayAttempt, RelayEvidence};
+use crate::{Phase, RelayEvidence};
 use rss_reconcile::{Completion, ErrorKind, Observation, Scope, Stage, Target};
 use rss_transactional_messaging::{
     fence::ExecutionBinding,
@@ -176,9 +176,7 @@ impl<R> Observations<R> {
             f.terminal = matches!(
                 evidence.as_deref(),
                 Some(RelayEvidence::Projection(attempt)) if attempt.rejected()
-            ) || matches!(evidence.as_deref(), Some(RelayEvidence::Delivery(attempt))
-                if crate::attempt_kind(attempt.business.as_ref(), |kind| *kind) == Some(ErrorKind::Permanent)
-                    && attempt.settlement.as_ref().is_some_and(|a| a.as_ref().as_ref().into_result().is_ok()));
+            );
             f.relay = evidence;
         }
     }
@@ -203,32 +201,6 @@ impl<R> Observations<R> {
         );
     }
 
-    pub fn relay_attempt(
-        &mut self,
-        scope: &Scope,
-        message: &OutboxMessage,
-        started: u128,
-        attempt: RelayAttempt<ErrorKind, R>,
-        at: Option<i64>,
-    ) {
-        if scope.tenant() != message.binding.tenant() {
-            return;
-        }
-        let outcome = attempt.kind(|kind| *kind).map_or(Ok(()), Err);
-        crate::relay::log_delivery(scope.reconciler(), message, &attempt);
-        let key = Key::Relay(
-            scope.clone(),
-            message.binding.epoch().get(),
-            Some(message.clone()),
-        );
-        self.relay_record(
-            key,
-            started,
-            outcome,
-            Some(Arc::new(RelayEvidence::Delivery(attempt))),
-            at,
-        );
-    }
     pub fn relay_claim(
         &mut self,
         scope: &Scope,
@@ -694,21 +666,22 @@ mod tests {
         let record = |state: &mut Observations, message: &OutboxMessage, kind| {
             use rss_transactional_messaging::transaction::LocalTxAttempt as A;
             let business = if kind == ErrorKind::CommitUnknown {
-                A::commit_unknown(ErrorKind::Transient)
+                A::commit_unknown(None)
             } else {
-                A::rolled_back(kind)
+                A::not_started(Some(
+                    rss_transactional_messaging::transaction::FailureClass::Transient,
+                ))
             };
             let mark = state.relay_mark();
-            state.relay_attempt(
-                &scope,
-                message,
+            state.projection(
+                scope.clone(),
+                message.clone(),
                 mark,
-                RelayAttempt {
+                crate::ProjectionAttempt {
                     business,
-                    settlement: None,
-                    recovery: None,
+                    cleanup: None,
+                    recovery: (),
                 },
-                None,
             );
         };
         let message = |id| OutboxMessage {

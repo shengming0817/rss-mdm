@@ -187,7 +187,7 @@ async fn independent_source_commits_before_slow_content_returns() -> Result<()> 
         slow_versions.push(version);
     }
     upload(&c, &store, &brew, b"dmg", "app-dmg").await?;
-    let owner = planning::owner(&c, "mdm_software_driver").await?;
+    let owner = planning::owner(&c, "mdm_publication_login").await?;
     let account = c
         .account(&[
             Permission::ReleasePublish,

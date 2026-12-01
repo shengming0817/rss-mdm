@@ -174,24 +174,19 @@ fn binding(scope: &Scope, epoch: i64) -> rss_transactional_messaging::fence::Exe
         Epoch::new(epoch).unwrap(),
     )
 }
-fn attempt(kind: Option<ErrorKind>) -> rss_mdm_recovery_observation::RelayAttempt<ErrorKind> {
-    use rss_transactional_messaging::transaction::LocalTxAttempt as A;
-    let business = match kind {
-        None => A::committed(()),
-        Some(ErrorKind::CommitUnknown) => A::commit_unknown(ErrorKind::Transient),
-        Some(kind) => A::rolled_back(kind),
-    };
-    rss_mdm_recovery_observation::RelayAttempt {
-        business,
-        settlement: None,
-        recovery: None,
-    }
-}
 #[test]
 fn original_failure_survives_empty_discovery_stale_success_and_changed_fingerprint() {
-    use rss_mdm_recovery_observation::RelayCheck;
-    let state = std::sync::Mutex::new(Observations::<()>::default());
+    use rss_mdm_recovery_observation::{ProjectionAttempt, Readiness};
+    use rss_transactional_messaging::transaction::{
+        FailureClass, LocalTxAttempt as A, TerminalDisposition,
+    };
+    let state = Readiness::new("jobs", true, false);
     let a = scope(1, "jobs");
+    let attempt = |business| ProjectionAttempt {
+        business,
+        recovery: (),
+        cleanup: None,
+    };
     let message = rss_transactional_messaging::outbox::OutboxMessage {
         binding: binding(&a, 1),
         partition: None,
@@ -199,79 +194,39 @@ fn original_failure_survives_empty_discovery_stale_success_and_changed_fingerpri
         domain: rss_transactional_messaging::message::MessagingDomain::parse("jobs").unwrap(),
         fingerprint: rss_transactional_messaging::message::MessageFingerprint::from_bytes([1; 32]),
     };
-    let started = state.lock().unwrap().relay_mark();
-    state.lock().unwrap().relay_attempt(
-        &a,
-        &message,
+    let started = state.relay_mark();
+    state.projection(
+        message.clone(),
         started,
-        attempt(Some(ErrorKind::Transient)),
-        None,
+        attempt(A::not_started(Some(FailureClass::Transient))),
     );
-    let stale = RelayCheck::begin(&state, "jobs").unwrap();
-    let newer = state.lock().unwrap().relay_mark();
-    state.lock().unwrap().relay_attempt(
-        &a,
-        &message,
-        newer,
-        attempt(Some(ErrorKind::CommitUnknown)),
-        None,
-    );
+    let stale = state.relay_check().unwrap();
+    let newer = state.relay_mark();
+    state.projection(message.clone(), newer, attempt(A::commit_unknown(None)));
     stale.published();
     let mut changed = message.clone();
     changed.fingerprint =
         rss_transactional_messaging::message::MessageFingerprint::from_bytes([2; 32]);
-    state
-        .lock()
-        .unwrap()
-        .relay_attempt(&a, &changed, started, attempt(None), None);
-    state
-        .lock()
-        .unwrap()
-        .relay_attempt(&a, &message, started, attempt(None), None);
-    state.lock().unwrap().discovery("jobs", Ok(()), None);
-    state.lock().unwrap().relay_round("jobs", Ok(()), None);
-    assert_eq!(
-        state.lock().unwrap().snapshot().relay.unwrap().failure,
-        Some(ErrorKind::CommitUnknown)
+    state.projection(
+        changed,
+        started,
+        attempt(A::committed(TerminalDisposition::Succeeded)),
     );
-    let exact = RelayCheck::begin(&state, "jobs").unwrap();
+    state.projection(
+        message.clone(),
+        started,
+        attempt(A::committed(TerminalDisposition::Succeeded)),
+    );
+    state.discovery(Ok(()));
+    state.relay_round(Ok(()));
+    assert_eq!(
+        state.health().relay,
+        Some(Phase::Failed(ErrorKind::CommitUnknown))
+    );
+    let exact = state.relay_check().unwrap();
     assert_eq!(exact.message, message);
     exact.published();
-    assert_eq!(
-        state.lock().unwrap().snapshot().relay.unwrap().failure,
-        None
-    );
-}
-
-#[test]
-fn uncertain_cleanup_keeps_the_original_permanent_business_rejection() {
-    use rss_transactional_messaging::{
-        error::{MessagingError, MessagingErrorKind},
-        outbox::OutboxFailure,
-        transaction::LocalTxAttempt as A,
-    };
-    let result: rss_mdm_recovery_observation::RelayAttempt<ErrorKind> =
-        rss_mdm_recovery_observation::RelayAttempt {
-            business: A::<(), _>::rolled_back(ErrorKind::Permanent),
-            settlement: Some(std::sync::Arc::new(A::commit_unknown(OutboxFailure::new(
-                MessagingError::new(
-                    MessagingErrorKind::Transient,
-                    std::io::Error::other("unknown"),
-                ),
-                vec![],
-            )))),
-            recovery: None,
-        };
-    let result = result.diagnostic(|kind| *kind);
-    assert_eq!(result.kind(|kind| *kind), Some(ErrorKind::CommitUnknown));
-    assert!(result.business.fold(
-        |_| false,
-        |_| false,
-        |cause| cause == ErrorKind::Permanent,
-        |_| false,
-        |_| false,
-        |_| false
-    ));
+    assert_eq!(state.health().relay, Some(Phase::Healthy));
 }
 
 #[test]
@@ -319,11 +274,14 @@ fn stale_and_later_unrelated_claim_failures_cannot_replace_an_unconfirmed_claim(
 
 #[test]
 fn later_known_failures_preserve_original_uncertainty_until_exact_publication() {
-    use rss_mdm_recovery_observation::{RelayAttempt, RelayCheck, RelayEvidence, status};
+    use rss_mdm_recovery_observation::{ProjectionAttempt, Readiness, RelayEvidence, status};
     use rss_transactional_messaging::{
-        fence::*, message::*, outbox::OutboxMessage, transaction::LocalTxAttempt as A,
+        fence::*,
+        message::*,
+        outbox::OutboxMessage,
+        transaction::{FailureClass, LocalTxAttempt as A},
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     let scope = scope(1, "jobs");
     let binding = ExecutionBinding::new(
         StorageIdentity::new([1; 16], [2; 16]).unwrap(),
@@ -338,54 +296,39 @@ fn later_known_failures_preserve_original_uncertainty_until_exact_publication() 
         partition: None,
     };
     for (business, expected) in [
-        (A::commit_unknown(ErrorKind::Transient), "commit_unknown"),
-        (A::rollback_failed(ErrorKind::Transient), "rollback_failed"),
+        (A::commit_unknown(None), "commit_unknown"),
+        (A::rollback_failed(None), "rollback_failed"),
     ] {
-        let state = Mutex::new(Observations::<u32>::default());
-        let receipt = Arc::new(17);
-        {
-            let mut state = state.lock().unwrap();
-            let mark = state.relay_mark();
-            state.relay_attempt(
-                &scope,
-                &message,
-                mark,
-                RelayAttempt {
-                    business,
-                    settlement: None,
-                    recovery: Some(receipt.clone()),
+        let state = Readiness::new("jobs", true, false);
+        let receipt = Arc::new(17u32);
+        state.projection(
+            message.clone(),
+            state.relay_mark(),
+            ProjectionAttempt {
+                business,
+                recovery: receipt.clone(),
+                cleanup: None,
+            },
+        );
+        for class in [FailureClass::Permanent, FailureClass::PermissionDenied] {
+            state.projection(
+                message.clone(),
+                state.relay_mark(),
+                ProjectionAttempt {
+                    business: A::not_started(Some(class)),
+                    recovery: Arc::new(19),
+                    cleanup: None,
                 },
-                None,
             );
-            for known in [
-                A::not_started(ErrorKind::Permanent),
-                A::rolled_back(ErrorKind::Transient),
-            ] {
-                let mark = state.relay_mark();
-                state.relay_attempt(
-                    &scope,
-                    &message,
-                    mark,
-                    RelayAttempt {
-                        business: known,
-                        settlement: None,
-                        recovery: None,
-                    },
-                    None,
-                );
-            }
         }
-        let check = RelayCheck::begin(&state, "jobs").unwrap();
-        let Some(RelayEvidence::Delivery(attempt)) = check.evidence.as_deref() else {
-            panic!("original delivery lost")
+        let check = state.relay_check().unwrap();
+        let Some(RelayEvidence::Projection(attempt)) = check.evidence.as_deref() else {
+            panic!("original projection lost")
         };
         assert_eq!(status(attempt.business.as_ref()), expected);
-        assert!(Arc::ptr_eq(attempt.recovery.as_ref().unwrap(), &receipt));
+        assert!(Arc::ptr_eq(&receipt, &attempt.recovery));
         check.published();
-        assert_eq!(
-            state.lock().unwrap().snapshot().relay.unwrap().failure,
-            None
-        );
+        assert_eq!(state.health().relay, Some(Phase::Healthy));
     }
 }
 

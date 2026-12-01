@@ -80,6 +80,8 @@ CREATE TABLE mdm_group.member_runs (
  CHECK((phase='published')=(receipt IS NOT NULL)),
  CHECK((phase='published')=(authority_version IS NOT NULL))
 );
+CREATE INDEX member_runs_active ON mdm_group.member_runs(tenant_id,group_id,base_calculation,id)
+ WHERE phase IN ('reading','diff','ready');
 CREATE INDEX member_runs_history ON mdm_group.member_runs(tenant_id,group_id,base_calculation) WHERE phase='published';
 ALTER TABLE mdm_group.groups ADD FOREIGN KEY(tenant_id,id,member_set)
  REFERENCES mdm_group.member_runs(tenant_id,group_id,id) DEFERRABLE INITIALLY DEFERRED;

@@ -47,23 +47,37 @@ impl AgentClient {
         host: &Host,
         input: &w::TaskClaimRequest,
     ) -> Result<w::TaskClaimResponse> {
-        let response = self
-            .client
-            .post(format!(
-                "http://{}/api/v1/agent/runtime/tasks/claim",
-                host.address
-            ))
-            .json(input)
-            .send()
-            .await?;
-        let status = response.status();
-        let bytes = response.bytes().await?;
-        ensure!(
-            status.is_success(),
-            "host Agent claim {status}: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-        Ok(serde_json::from_slice(&bytes)?)
+        loop {
+            let response = self
+                .client
+                .post(format!(
+                    "http://{}/api/v1/agent/runtime/tasks/claim",
+                    host.address
+                ))
+                .json(input)
+                .send()
+                .await?;
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .context("limited Agent claim must supply Retry-After")?
+                    .to_str()?
+                    .parse::<u64>()?;
+                ensure!(retry > 0, "Retry-After must be positive");
+                // command_latency measures this wait inside the original 40s offer deadline.
+                tokio::time::sleep(Duration::from_secs(retry)).await;
+                continue;
+            }
+            let bytes = response.bytes().await?;
+            ensure!(
+                status.is_success(),
+                "host Agent claim {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
     }
 }
 pub(super) struct Host {

@@ -17,6 +17,34 @@ pub(crate) async fn connection_budget(connection: &mut sqlx::PgConnection) -> Re
     u32::try_from(available).map_err(|_| Error::Input)
 }
 
+/// Verify the effective memberships of the configured logins, including on install re-entry.
+pub(super) async fn verify_logins(
+    c: &mut sqlx::PgConnection,
+    input: &super::install::DatabaseInput,
+) -> Result<()> {
+    let (groups, logins): (Vec<_>, Vec<_>) = input
+        .grants()
+        .into_iter()
+        .map(|(group, login)| (group, login.user.as_str()))
+        .unzip();
+    let missing: Option<String> = sqlx::query_scalar(
+        "SELECT g.capability FROM unnest($1::text[],$2::text[]) g(capability,login)
+         LEFT JOIN pg_roles l ON l.rolname=g.login LEFT JOIN pg_roles r ON r.rolname=g.capability
+         WHERE l.rolcanlogin IS NOT TRUE OR pg_has_role(l.oid,r.oid,'USAGE') IS NOT TRUE
+            OR has_database_privilege(l.oid,current_database(),'CONNECT') IS NOT TRUE LIMIT 1",
+    )
+    .bind(groups)
+    .bind(logins)
+    .fetch_optional(c)
+    .await
+    .map_err(|_| Error::Storage)?;
+    if let Some(capability) = missing {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", %capability, "installed login is missing an assigned capability");
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 const ROLE_BOOTSTRAP: &[&str] = &[
     "CREATE ROLE mdm_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; CREATE ROLE mdm_api NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; CREATE ROLE mdm_access NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;",
     include_str!("../../schema/business-roles.sql"),
