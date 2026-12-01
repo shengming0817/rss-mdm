@@ -310,7 +310,7 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
     let long = std::env::var("RSS_MDM_FROZEN_INPUT_TRIAL").as_deref() == Ok("1");
     let hot = Context::open("frozen_inputs", &[]).await?;
     let cold = Context::open("frozen_inputs", &[]).await?;
-    for (c, history, fanout, prefix) in [
+    let tenants = [
         (
             &hot,
             if long { 40_000 } else { 128 },
@@ -318,11 +318,14 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
             "hot",
         ),
         (&cold, 64, 1, "cold"),
-    ] {
-        let device = Uuid::from_u128(3411);
+    ];
+    let device = Uuid::from_u128(3411);
+    for (c, history, _, _) in tenants {
         asset_inputs::definition(c).await?;
         facts(c, history / 2, "custom.asset.unrelated", device).await?;
         facts(c, history - history / 2, "custom.asset.ready", device).await?;
+    }
+    for (c, history, fanout, prefix) in tenants {
         let owners = Owners::open(c).await?;
         let account = c
             .account(&[

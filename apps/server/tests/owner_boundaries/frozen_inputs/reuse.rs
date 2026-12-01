@@ -129,12 +129,21 @@ pub(super) async fn exercise(
     long: bool,
 ) -> Result<()> {
     let proof = c.authenticate(account).await?;
-    let mut members = Vec::new();
-    for _ in 0..if long { 96 } else { 2 } {
-        let id = owners.create(c, &proof, None).await?;
-        publish_initial(c, owners, id).await?;
-        members.push(json!({"kind":"group","groupId":id,"op":"member_of"}));
-    }
+    // Empty static sources are valid production coordinates. Only the dependent
+    // rule, its frozen build and the competing admissions need the service path.
+    let mut tx = seed_transaction(c).await?;
+    let ids:Vec<Uuid> = sqlx::query_scalar("WITH sources AS (
+        INSERT INTO mdm_group.groups(tenant_id,id,kind,presentation,revision,member_version,member_count,asset_context)
+        SELECT $1::uuid,md5('frozen-source:'||i)::uuid,'static',jsonb_build_object('name','source '||i,'description',''),1,0,0,'endpoint'
+        FROM generate_series(1,$2::int) i RETURNING tenant_id,id)
+        INSERT INTO mdm_group.source_state(tenant_id,group_id,definition_version,authority_version)
+        SELECT tenant_id,id,1,0 FROM sources RETURNING group_id")
+        .bind(c.tenant.to_string()).bind(if long {128} else {2}).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    let members: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"kind":"group","groupId":id,"op":"member_of"}))
+        .collect();
     let criteria = serde_json::from_value(
         json!({"selector":{"kind":"device"},"quantifier":"one","criteria":{"kind":"or","children":members}}),
     )?;
