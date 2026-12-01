@@ -113,6 +113,40 @@ impl Owners {
         }
         Ok(id)
     }
+    async fn claim_group<T: rss_reconcile::Timer>(
+        &self,
+        c: &Context,
+        target: &rss_reconcile::Target,
+        control: &rss_reconcile::Control<'_, T>,
+    ) -> Result<(
+        sqlx::PgPool,
+        group::runtime::GroupWork,
+        rss_reconcile_postgres::PgClaim,
+    )> {
+        use rss_reconcile::DurableStore;
+        let pool = c.inputs.pool(&c.profile, "mdm_scheduler_runtime").await?;
+        let schedule = rss_mdm_work_page::scheduler::Scheduler::new(pool.clone(), control).await?;
+        let worker = group::runtime::GroupWork::new(self.groups.clone(), schedule.clone());
+        let mut batch = schedule
+            .claim_due(
+                target.scope(),
+                64,
+                64,
+                std::time::Duration::from_secs(30),
+                control,
+            )
+            .await?;
+        let index = batch
+            .claims
+            .iter()
+            .position(|claim| claim.target() == target)
+            .expect("accepted task has a durable target");
+        let claim = batch.claims.swap_remove(index);
+        for other in batch.claims {
+            schedule.release(&other, control).await?;
+        }
+        Ok((pool, worker, claim))
+    }
     pub(super) async fn settle(&self, c: &Context, task: Uuid) -> Result<()> {
         self.drive(c, task, false).await
     }
@@ -123,31 +157,11 @@ impl Owners {
         let budget =
             rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(120), &cancel);
         let control = budget.child(std::time::Duration::from_secs(15));
-        let pool = c.inputs.pool(&c.profile, "mdm_scheduler_runtime").await?;
-        let schedule = rss_mdm_work_page::scheduler::Scheduler::new(pool.clone(), &control).await?;
-        let worker = group::runtime::GroupWork::new(self.groups.clone(), schedule.clone());
         let target = group::tasks::target(c.tenant, task);
-        let mut batch = schedule
-            .claim_due(
-                target.scope(),
-                64,
-                64,
-                std::time::Duration::from_secs(30),
-                &control,
-            )
-            .await?;
-        let index = batch
-            .claims
-            .iter()
-            .position(|claim| claim.target() == &target)
-            .expect("accepted task has a durable target");
-        let claim = batch.claims.swap_remove(index);
-        for other in batch.claims {
-            schedule.release(&other, &control).await?;
-        }
+        let (pool, worker, claim) = self.claim_group(c, &target, &control).await?;
         loop {
             let control = budget.child(std::time::Duration::from_secs(20));
-            schedule
+            worker
                 .renew(&claim, std::time::Duration::from_secs(30), &control)
                 .await?;
             let ReconcileStep::Ready(diff) = worker.observe(&claim, &control).await? else {
@@ -164,7 +178,7 @@ impl Owners {
                 });
             }
             if pause_after_page {
-                schedule.release(&claim, &control).await?;
+                worker.release(&claim, &control).await?;
                 pool.close().await;
                 return Ok(());
             }

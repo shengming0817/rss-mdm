@@ -21,6 +21,7 @@ CREATE TABLE mdm_assets.group_tasks (
  completed boolean NOT NULL DEFAULT false,
  cursor uuid,definition_progress jsonb,replacement_task uuid,
  event_cursor jsonb, events_complete boolean NOT NULL DEFAULT false,
+ cleanup_pending boolean NOT NULL DEFAULT false CHECK(NOT cleanup_pending OR completed),
  failure text CHECK(failure IN('superseded','capacity_exceeded','source_unavailable','invalid_input','storage_invariant','automation_suspended','capability_unknown','owner_conflict','permission_denied')),
  PRIMARY KEY(tenant_id,id),
  CHECK(failure IS NULL OR completed),
@@ -28,6 +29,7 @@ CREATE TABLE mdm_assets.group_tasks (
  FOREIGN KEY(tenant_id,replacement_task) REFERENCES mdm_assets.group_tasks(tenant_id,id)
 );
 CREATE INDEX group_tasks_pending ON mdm_assets.group_tasks(tenant_id,target,id) WHERE NOT completed;
+CREATE INDEX group_tasks_cleanup ON mdm_assets.group_tasks(tenant_id,id) WHERE cleanup_pending;
 CREATE TABLE mdm_assets.group_changed_devices (
  tenant_id uuid NOT NULL,task uuid NOT NULL,device uuid NOT NULL,
  PRIMARY KEY(tenant_id,task,device),
@@ -53,7 +55,7 @@ DO $$ DECLARE t text; BEGIN
  END LOOP;
 END $$;
 GRANT DELETE ON mdm_assets.group_changed_devices TO mdm_inventory_runtime;
-GRANT UPDATE(event_cursor,events_complete,evaluation_page_limit,completed,cursor,definition_progress,replacement_task,failure) ON mdm_assets.group_tasks TO mdm_inventory_runtime;
+GRANT UPDATE(event_cursor,events_complete,cleanup_pending,evaluation_page_limit,completed,cursor,definition_progress,replacement_task,failure) ON mdm_assets.group_tasks TO mdm_inventory_runtime;
 GRANT UPDATE(state) ON mdm_assets.group_evaluation_arrays TO mdm_inventory_runtime;
 GRANT DELETE ON mdm_assets.group_evaluations,mdm_assets.group_evaluation_arrays TO mdm_inventory_runtime;
 CREATE TABLE mdm_assets.group_dispatch (

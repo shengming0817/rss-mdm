@@ -203,6 +203,9 @@ impl Groups {
 impl Groups {
     pub(crate) async fn inputs_pending_in(&self, tx: &mut PgTransaction<'_>) -> Result<bool> {
         self.check_task_transaction(tx)?;
+        if self.pending_key_cleanup_in(tx).await?.is_some() {
+            return Ok(true);
+        }
         let objects = self.objects.clone();
         let tenant = tx.tenant_id();
         let relation = tx
@@ -227,6 +230,10 @@ impl Groups {
         tx: &mut PgTransaction<'_>,
         cut: &rss_mdm_inventory::AssetCut,
     ) -> Result<()> {
+        if let Some(task) = self.pending_key_cleanup_in(tx).await? {
+            self.discard_terminal_keys_in(tx, task).await?;
+            return Ok(());
+        }
         self.advance_relations_in(tx, cut).await?;
         self.dispatch_inputs_in(tx, cut).await?;
         Ok(())

@@ -3,7 +3,7 @@ WITH expected(name,updates,deletable,keys) AS (VALUES
  ('group_operations',ARRAY[]::text[],false,ARRAY['tenant_id','actor','id']),
  ('group_selections',ARRAY[]::text[],false,ARRAY['tenant_id','group_id','rule_version']),
  ('group_changed_devices',ARRAY[]::text[],true,ARRAY['tenant_id','task','device']),
- ('group_tasks',ARRAY['event_cursor','events_complete','evaluation_page_limit','completed','cursor','definition_progress','replacement_task','failure'],false,ARRAY['tenant_id','id']),
+ ('group_tasks',ARRAY['event_cursor','events_complete','cleanup_pending','evaluation_page_limit','completed','cursor','definition_progress','replacement_task','failure'],false,ARRAY['tenant_id','id']),
  ('group_evaluations',ARRAY[]::text[],true,ARRAY['tenant_id','task']),
  ('group_evaluation_arrays',ARRAY['state'],true,ARRAY['tenant_id','task','version']),
  ('group_dispatch',ARRAY['input_failed','from_cut','to_cut','event_after','page_through','cursor','relation_revision','relation_cursor','relation_pending_revision'],false,ARRAY['tenant_id'])

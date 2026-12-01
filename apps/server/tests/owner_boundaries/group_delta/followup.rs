@@ -453,3 +453,104 @@ async fn repeated_events_resume_without_reevaluating_the_device() -> Result<()> 
     assert_eq!(finished, (true, 0, 1));
     Ok(())
 }
+
+async fn staged(
+    c: &Context,
+    task: Uuid,
+) -> Result<(i64, bool, bool, Option<String>, Option<Uuid>)> {
+    Ok(sqlx::query_as("SELECT (SELECT count(*) FROM mdm_assets.group_changed_devices k WHERE(k.tenant_id,k.task)=(j.tenant_id,j.id)),
+        j.cleanup_pending,j.completed,j.failure,j.replacement_task FROM mdm_assets.group_tasks j WHERE j.tenant_id=$1::uuid AND j.id=$2")
+        .bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?)
+}
+async fn stage_three_pages(c: &Context, owners: &Owners, task: Uuid) -> Result<()> {
+    for _ in 0..16 {
+        owners.drive(c, task, true).await?;
+        if staged(c, task).await?.0 == 3000 {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("three pages should be staged before evaluation");
+}
+async fn suspend_or_clean(c: &Context, target: rss_reconcile::Target, suspend: bool) -> Result<()> {
+    use rss_reconcile::{DurableStore, ReconcileStep, Reconciler};
+    let owner = Owners::open(c).await?;
+    let timer = rss_mdm_device_service::control::recovery::Timer::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let control = rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(20), &cancel);
+    let (pool, worker, claim) = owner.claim_group(c, &target, &control).await?;
+    if suspend {
+        worker
+            .finish(
+                &claim,
+                rss_reconcile::Completion::Suspended { failures: 3 },
+                &control,
+            )
+            .await?;
+    } else {
+        let ReconcileStep::Ready(diff) = worker.observe(&claim, &control).await? else {
+            anyhow::bail!("cleanup observation deferred");
+        };
+        assert_ne!(diff.drift(), rss_reconcile::DriftKind::Converged);
+        worker.apply(&claim, diff, &control).await?;
+        worker.release(&claim, &control).await?;
+    }
+    pool.close().await;
+    Ok(())
+}
+#[tokio::test]
+#[ignore = "T2: terminal Group receipts survive bounded cleanup after supersession and RSS suspension"]
+async fn terminal_windows_release_staging_across_restarts() -> Result<()> {
+    let c = Context::open("planning_workers", &[]).await?;
+    let account = c
+        .account(&[
+            P::GroupRead,
+            P::GroupWrite,
+            P::GroupRecompute,
+            P::InventoryRead,
+        ])
+        .await?;
+    let owners = Owners::open(&c).await?;
+    let device = planning::endpoint(&c).await?.members[0].device;
+    super::super::preview::os_fact(&c, device).await?;
+    let groups = initial_groups(&c, &owners, &account, AssetContext::Endpoint).await?;
+    let devices: Vec<_> = (1..=3500).map(Uuid::from_u128).collect();
+    asset_rows(&c, &devices, false).await?;
+    let cut = super::super::asset_inputs::cut(&c).await?;
+    for (group, reason) in groups
+        .into_iter()
+        .zip(["superseded", "automation_suspended"])
+    {
+        let proof = c.authenticate(&account).await?;
+        let task = start(&owners, &c, &proof, group, &cut, true, 1000).await?;
+        stage_three_pages(&c, &owners, task).await?;
+        if reason == "superseded" {
+            let proof = c.authenticate(&account).await?;
+            let replacement = start(&owners, &c, &proof, group, &cut, false, 1000).await?;
+            owners.settle(&c, replacement).await?;
+            owners.drive(&c, task, true).await?;
+        } else {
+            suspend_or_clean(&c, group::tasks::target(c.tenant, task), true).await?;
+        }
+        let input = rss_reconcile::Target::new(
+            rss_reconcile::Scope::new(c.tenant, "mdm.groups")?,
+            "inputs",
+        )?;
+        let (_, _, _, _, link) = staged(&c, task).await?;
+        for remaining in [2000, 1000, 0] {
+            assert_eq!(
+                staged(&c, task).await?,
+                (
+                    remaining,
+                    remaining > 0,
+                    true,
+                    Some(reason.to_owned()),
+                    link
+                )
+            );
+            if remaining > 0 {
+                suspend_or_clean(&c, input.clone(), false).await?;
+            }
+        }
+    }
+    Ok(())
+}

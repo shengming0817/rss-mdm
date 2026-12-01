@@ -186,6 +186,9 @@ impl Groups {
         self.clear_evaluation(tx, id).await?;
         group_checked(self.groups.clear_definition_walk_in(tx, id).await?)?;
         if let Some(target) = changed {
+            if failure.is_some() && self.discard_terminal_keys_in(tx, id).await? {
+                crate::input_wake::wake_in(&self.reconcile_messaging, tx).await?;
+            }
             let action = match failure {
                 None => "automation_completed",
                 Some("superseded") => "automation_superseded",
