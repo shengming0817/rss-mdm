@@ -192,6 +192,7 @@ async fn embedded_status(
         };
         Ok(format!("__Host-identity-session={}", secret.expose()))
     };
+    let employee_principal = Uuid::parse_str(&allowed.user.principal_id)?;
     let allowed = cookie(&allowed)?;
     let denied = cookie(&denied)?;
     let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
@@ -236,6 +237,7 @@ async fn embedded_status(
             Permission::AccountWrite,
         ])
         .await?;
+    let platform = platform_browser::Fixture::configure(&mut config, &provider.directory)?;
     let keycloak = &oidc;
     let result = crate::host_t2_support::run(config, |client, base| async move {
         let url = format!(
@@ -258,8 +260,29 @@ async fn embedded_status(
         assert_eq!(status["device"], serde_json::json!(da.device));
         assert_eq!(status["login"], "unknown");
         assert_eq!(status["deployment"], "unobserved");
-        let employee_device =
-            register_employee_device(c, &client, &base, &origin, &provider, &admin).await?;
+        let protocol = format!("{origin}/api/v1/da");
+        let (peer, mac) =
+            register_employee_device(c, &client, &base, &protocol, &provider, &admin, 4).await?;
+        Box::pin(platform.verify(
+            c,
+            platform_browser::Browser {
+                client: &client,
+                base: &base,
+                origin: platform_browser::ORIGIN,
+                tenant: mac.tenant,
+            },
+            &protocol,
+            &peer,
+            &mac,
+            employee_principal,
+        ))
+        .await
+        .context("installed Platform SSO browser login")?;
+        let (_, employee) =
+            register_employee_device(c, &client, &base, &protocol, &provider, &admin, 3).await?;
+        let employee_device = rss_mdm_registration_service::device::endpoints::DaRegistration {
+            device: employee.device,
+        };
         Box::pin(embedded_step_up(
             c,
             &client,
@@ -283,10 +306,11 @@ async fn register_employee_device(
     c: &Context,
     client: &reqwest::Client,
     base: &str,
-    origin: &str,
+    protocol: &str,
     fixture: &provider::Provider,
     admin: &crate::authority_t2_support::Account,
-) -> Result<rss_mdm_registration_service::device::endpoints::DaRegistration> {
+    index: u8,
+) -> Result<(reqwest::Client, rss_mdm_agent_wire::da::Registration)> {
     let session = admin.cookie_session()?;
     let grant = client
         .post(format!("{base}/api/v1/tenants/{}/da/grants", c.tenant))
@@ -297,13 +321,7 @@ async fn register_employee_device(
             "cookie",
             format!("__Host-identity-session={}", session.expose()),
         );
-    let (_, registered) =
-        activate_from_grant(fixture, &format!("{origin}/api/v1/da"), grant, 3).await?;
-    Ok(
-        rss_mdm_registration_service::device::endpoints::DaRegistration {
-            device: registered.device,
-        },
-    )
+    activate_from_grant(fixture, protocol, grant, index).await
 }
 
 async fn employee_device(
@@ -768,3 +786,6 @@ async fn ordered(
     verified?;
     Ok(response)
 }
+
+#[path = "platform_browser.rs"]
+mod platform_browser;

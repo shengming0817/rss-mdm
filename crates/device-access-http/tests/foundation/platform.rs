@@ -1,20 +1,17 @@
 //! The independent DA certificate and signed native facts reach the real PSSO/Identity owners.
 use super::*;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use openssl::{
-    ec::{EcGroup, EcKey},
-    nid::Nid,
-    pkey::{PKey, Private},
-};
+use material::success as read_response;
+#[path = "../../../../hack/test-support/da_platform_browser.rs"]
+mod browser;
+pub(super) use browser::configuration;
+use browser::{Browser, Key, browser_session, native_login, register};
 use rss_identity_core::session::{BearerSecret, SessionSecret};
 use rss_mdm_agent_wire::{da, platform_sso as wire, runtime as access};
-use rss_mdm_device_access::deployment::{Deployment, Observation};
 use rss_mdm_device_access_postgres::{
     self as pg,
     platform_sso::{self as psso, crypto},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 pub fn deadline() -> rss_request_context::Deadline {
     rss_request_context::Deadline::from_timeout(
@@ -22,42 +19,6 @@ pub fn deadline() -> rss_request_context::Deadline {
         Duration::from_secs(10),
     )
     .expect("bounded fixture deadline")
-}
-struct Key {
-    private: PKey<Private>,
-    public: wire::PublicKey,
-    signer: crypto::Signer,
-}
-impl Key {
-    fn new() -> Result<Self> {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
-        let private = PKey::from_ec_key(EcKey::generate(&group)?)?;
-        let public = crypto::coordinates(&private)?;
-        let signer = crypto::Signer::from_pem(&private.private_key_to_pem_pkcs8()?)?;
-        Ok(Self {
-            private,
-            public,
-            signer,
-        })
-    }
-}
-pub fn configuration(
-    dir: &std::path::Path,
-) -> Result<rss_mdm_device_access_runtime::platform::PlatformSso> {
-    let key = dir.join("platform-signer.pem");
-    host::private(&key, &Key::new()?.private.private_key_to_pem_pkcs8()?)?;
-    Ok(rss_mdm_device_access_runtime::platform::PlatformSso {
-        configuration: wire::Configuration {
-            team_id: "ABCDEFGHIJ".into(),
-            extension_id: "com.example.da.extension".into(),
-            application_id: "com.example.da".into(),
-            application_version: "1.0".into(),
-            client_id: Uuid::new_v4(),
-        },
-        active_key: "active".into(),
-        signing_keys: [("active".into(), key)].into(),
-        password_providers: vec![],
-    })
 }
 pub fn runtime(dir: &std::path::Path, origin: &str) -> Result<Arc<psso::Runtime>> {
     let config: rss_da_app::config::Config =
@@ -67,287 +28,6 @@ pub fn runtime(dir: &std::path::Path, origin: &str) -> Result<Arc<psso::Runtime>
         .unwrap()
         .load(origin, business::authorities()?.as_ref())?)
 }
-async fn post(
-    c: &Context,
-    client: &reqwest::Client,
-    path: &str,
-    content_type: &str,
-    body: String,
-) -> Result<(axum::http::StatusCode, String)> {
-    let response = client
-        .post(format!("{}{path}", c.browser_origin))
-        .header("content-type", content_type)
-        .body(body)
-        .send()
-        .await?;
-    Ok((response.status(), response.text().await?))
-}
-async fn register(
-    peer: &reqwest::Client,
-    base: &str,
-    device: &rss_mdm_agent_wire::DeviceId,
-    kind: wire::Kind,
-    binding: Option<&pg::device_access::Binding>,
-    key: &Key,
-) -> Result<wire::RegistrationReceipt> {
-    let challenge: wire::BootstrapResponse = material::success(
-        peer.post(format!("{base}/platform-sso/bootstrap"))
-            .json(&wire::Bootstrap {
-                operation_id: Uuid::new_v4(),
-                kind,
-                binding_id: binding.map(|b| b.id),
-                binding_generation: binding.map(|b| b.generation),
-            })
-            .send()
-            .await?,
-    )
-    .await?;
-    let proof = key.signer.sign(
-        wire::REGISTRATION_TYPE,
-        &serde_json::to_value(wire::RegistrationClaims {
-            iss: device.to_owned(),
-            aud: format!("{}/register", challenge.endpoints.base),
-            challenge_id: challenge.id,
-            source_id: challenge.source_id,
-            source_version: challenge.source_version,
-            nonce: challenge.nonce,
-            encryption_key_id: key.public.key_id()?,
-            iat: now(),
-            exp: now() + 120,
-        })?,
-    )?;
-    let receipt: wire::RegistrationReceipt = material::success(
-        peer.post(format!("{base}/platform-sso/register"))
-            .json(&wire::Registration {
-                operation_id: Uuid::new_v4(),
-                challenge_id: challenge.id,
-                signing_key: Some(key.public.clone()),
-                encryption_key: key.public.clone(),
-                proof,
-            })
-            .send()
-            .await?,
-    )
-    .await?;
-    assert!(receipt.registered);
-    assert_eq!(
-        receipt.registration_trust,
-        wire::RegistrationTrust::DaDevicePop
-    );
-    assert!(!receipt.hardware_attested);
-    Ok(receipt)
-}
-fn part(output: &mut Vec<u8>, value: &[u8]) -> Result<()> {
-    output.extend(u32::try_from(value.len())?.to_be_bytes());
-    output.extend(value);
-    Ok(())
-}
-fn apv(key: &Key, nonce: &str) -> Result<String> {
-    let mut point = vec![4];
-    point.extend(URL_SAFE_NO_PAD.decode(&key.public.x)?);
-    point.extend(URL_SAFE_NO_PAD.decode(&key.public.y)?);
-    let mut value = Vec::new();
-    part(&mut value, b"Apple")?;
-    part(&mut value, &point)?;
-    part(&mut value, nonce.as_bytes())?;
-    Ok(URL_SAFE_NO_PAD.encode(value))
-}
-fn decrypt(key: &Key, token: &str) -> Result<Value> {
-    let parts: Vec<_> = token.split('.').collect();
-    anyhow::ensure!(
-        parts.len() == 5 && parts[1].is_empty(),
-        "native compact JWE"
-    );
-    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0])?)?;
-    assert_eq!(header["alg"], "ECDH-ES");
-    assert_eq!(header["enc"], "A256GCM");
-    let public = crypto::public(&serde_json::from_value(header["epk"].clone())?)?;
-    let mut deriver = openssl::derive::Deriver::new(&key.private)?;
-    deriver.set_peer(&public)?;
-    let mut kdf = 1u32.to_be_bytes().to_vec();
-    kdf.extend(deriver.derive_to_vec()?);
-    part(&mut kdf, b"A256GCM")?;
-    part(
-        &mut kdf,
-        &URL_SAFE_NO_PAD.decode(header["apu"].as_str().unwrap())?,
-    )?;
-    part(
-        &mut kdf,
-        &URL_SAFE_NO_PAD.decode(header["apv"].as_str().unwrap())?,
-    )?;
-    kdf.extend(256u32.to_be_bytes());
-    let plaintext = openssl::symm::decrypt_aead(
-        openssl::symm::Cipher::aes_256_gcm(),
-        &Sha256::digest(kdf),
-        Some(&URL_SAFE_NO_PAD.decode(parts[2])?),
-        parts[0].as_bytes(),
-        &URL_SAFE_NO_PAD.decode(parts[3])?,
-        &URL_SAFE_NO_PAD.decode(parts[4])?,
-    )?;
-    Ok(serde_json::from_slice(&plaintext)?)
-}
-async fn native_login(
-    c: &Context,
-    client: &reqwest::Client,
-    b: &rss_mdm_device_access_http::Business,
-    source: &wire::RegistrationReceipt,
-    device: &Key,
-    user: &Key,
-) -> Result<String> {
-    let rt = b.platform.context.runtime()?;
-    let path = format!("/api/v1/apple/platform-sso/{}", c.tenant);
-    let (status, response) = post(
-        c,
-        client,
-        &format!("{path}/nonce"),
-        "application/json",
-        String::new(),
-    )
-    .await?;
-    anyhow::ensure!(status.is_success(), "native nonce: {status} {response}");
-    let nonce: Value = serde_json::from_str(&response)?;
-    let client_nonce = "foundation-native-client-nonce";
-    let inner = user.signer.sign(
-        wire::ASSERTION_TYPE,
-        &json!({
-            "iss":source.source_id,"sub":source.source_id,"aud":rt.endpoints(Uuid::parse_str(&c.tenant.to_string())?)?.issuer,
-            "iat":now(),"exp":now()+120,"scope":wire::SCOPE,
-            "nonce":client_nonce,"request_nonce":nonce["nonce"],
-        }),
-    )?;
-    let assertion = device.signer.sign(
-        wire::LOGIN_TYPE,
-        &json!({
-            "iss":rt.configuration.client_id,"client_id":rt.configuration.client_id,
-            "aud":rt.endpoints(Uuid::parse_str(&c.tenant.to_string())?)?.token,"sub":source.source_id,"username":source.source_id,
-            "grant_type":wire::GRANT,"iat":now(),"exp":now()+120,"scope":wire::SCOPE,
-            "nonce":client_nonce,"request_nonce":nonce["nonce"],"assertion":inner,
-            "jwe_crypto":{"alg":"ECDH-ES","enc":"A256GCM","apv":apv(user,client_nonce)?},
-        }),
-    )?;
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("platform_sso_version", "1.0")
-        .append_pair("grant_type", wire::GRANT)
-        .append_pair("assertion", &assertion)
-        .finish();
-    let (status, response) = post(
-        c,
-        client,
-        &format!("{path}/token"),
-        "application/x-www-form-urlencoded",
-        body,
-    )
-    .await?;
-    anyhow::ensure!(status.is_success(), "native login: {status} {response}");
-    let tokens = decrypt(user, &response)?;
-    Ok(tokens["access_token"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("native access token"))?
-        .into())
-}
-async fn browser_session(
-    c: &Context,
-    client: &reqwest::Client,
-    binding: Uuid,
-    source: &wire::RegistrationReceipt,
-    user: &Key,
-    token: String,
-) -> Result<SessionSecret> {
-    let url = format!(
-        "{}/api/v1/apple/platform-sso/{}/browser",
-        c.browser_origin, c.tenant
-    );
-    let response = client
-        .post(format!("{url}/begin"))
-        .header("origin", &c.browser_origin)
-        .json(&wire::BrowserBegin {
-            binding_id: binding,
-        })
-        .send()
-        .await?
-        .error_for_status()?;
-    let cookie = response
-        .headers()
-        .get("set-cookie")
-        .context("browser challenge cookie")?
-        .to_str()?
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let challenge: wire::BrowserChallenge = response.json().await?;
-    assert_eq!(
-        challenge.audience,
-        psso::browser_audience(&c.browser_origin)
-    );
-    let proof = user.signer.sign(
-        wire::BRIDGE_TYPE,
-        &serde_json::to_value(wire::BrowserClaims {
-            iss: source.source_id,
-            aud: psso::browser_audience(&c.browser_origin),
-            nonce: challenge.nonce.clone(),
-            source_version: source.source_version,
-            access_token: token,
-            iat: now(),
-            exp: now() + 120,
-        })?,
-    )?;
-    let input = wire::BrowserComplete {
-        challenge_id: challenge.id,
-        nonce: challenge.nonce,
-        proof,
-    };
-    let complete = || {
-        client
-            .post(format!("{url}/complete"))
-            .header("origin", &c.browser_origin)
-            .json(&input)
-    };
-    assert_eq!(complete().send().await?.status(), 401);
-    let response = complete()
-        .header("cookie", &cookie)
-        .send()
-        .await?
-        .error_for_status()?;
-    let cookies = response
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .map(|v| v.to_str())
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(cookies.len(), 2);
-    assert!(
-        cookies.contains(&"__Host-rss-psso=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0")
-    );
-    let session = cookies
-        .iter()
-        .find_map(|v| v.strip_prefix("__Host-identity-session="))
-        .context("Identity session cookie")?;
-    let (issued, flags) = session.split_once(';').context("session flags")?;
-    for flag in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
-        assert!(flags.split(';').any(|part| part.trim() == flag));
-    }
-    let secret = SessionSecret::parse(issued.to_owned())?;
-    let body: Value = response.json().await?;
-    assert_eq!(body["csrfToken"], secret.csrf());
-    assert_eq!(
-        complete().header("cookie", &cookie).send().await?.status(),
-        401
-    );
-    let checked = Box::pin(c.authority.inspect_session(
-        c.execution(),
-        SessionSecret::parse(secret.expose().into())?,
-        deadline(),
-    ))
-    .await?;
-    assert_eq!(body["session"]["id"], checked.view().id.to_string());
-    assert_eq!(
-        body["identity"]["principalId"],
-        checked.identity().principal_id.as_uuid().to_string()
-    );
-    Ok(secret)
-}
-
 pub async fn verify(
     c: &Context,
     m: &material::Material,
@@ -479,48 +159,23 @@ pub async fn verify(
     let account = access::AccessAccount::Macos {
         generated_uid: Uuid::new_v4(),
     };
-    let configuration = rt.qualification_configuration()?;
-    let mut observation = Observation {
-        tenant: Uuid::parse_str(&c.tenant.to_string())?,
-        installation: registration.service_id,
-        device: registration.device,
-
-        authority: business::authority_id(),
-        sequence: 10,
-        issued_at: now() - 1,
-        expires_at: now() + 600,
-        revoked: false,
-        policy: publication.id,
-        policy_version: publication.version,
-        configuration: Some(rss_mdm_device_access::deployment::ConfigurationDeployment {
-            applied: None,
-            artifact: managed.decode()?.operation_id,
-            digest: managed.digest.clone(),
-            native_digest: managed.decode()?.native.digest,
-            delivery: da::DeliveryPermission::ManagedMandatory,
-            state: da::SourceState::Present,
-        }),
-        deployment: Deployment::Macos {
-            configuration: configuration.configuration,
-            application_id: configuration.application_id,
-            application_version: configuration.application_version,
-            application_installed: true,
-            profile_identifier: configuration.profile_identifier,
-            profile_uuid: rt
-                .profile(Uuid::parse_str(&c.tenant.to_string())?, &login)?
-                .uuid,
-            profile_matched: true,
-            architecture: "aarch64".into(),
-            os_version: [26, 4, 0, 0],
-            user_helper: true,
-            system_broker: true,
-        },
-        local_session: Some(access::AccessLocalSession {
-            account: account.clone(),
-            session_id: Uuid::new_v4(),
-        }),
-        applications: Vec::new(),
-    };
+    let mut observation = browser::observation(
+        rt,
+        registration,
+        publication.id,
+        publication.version,
+        &login,
+        account.clone(),
+        business::authority_id(),
+    )?;
+    observation.configuration = Some(rss_mdm_device_access::deployment::ConfigurationDeployment {
+        applied: None,
+        artifact: managed.decode()?.operation_id,
+        digest: managed.digest.clone(),
+        native_digest: managed.decode()?.native.digest,
+        delivery: da::DeliveryPermission::ManagedMandatory,
+        state: da::SourceState::Present,
+    });
     let evidence = format!("{base}/deployment-evidence");
     material::empty(
         client
@@ -631,29 +286,14 @@ pub async fn verify(
         .context("device-visible Mac target")?;
     assert_eq!(desired.operation_id, operation);
     assert_eq!(desired.revision, binding.revision + 1);
-    observation.applications.push(access::AccessResult {
-        binding_id: desired.id,
-        binding_generation: desired.binding_generation,
-        revision: desired.revision,
-        definition_digest: desired.definition_digest,
-        effect: access::AccessEffect::Applied {
-            account,
-            role: access::AccessRole::Standard,
-            windows: None,
-            mac: Some(access::AccessMacFacts {
-                secure_token: access::AccessObservation::Present,
-                volume_owner: access::AccessObservation::Present,
-                filevault_unlock: access::AccessObservation::Present,
-                platform_sso: Some(access::AccessMacPlatformSsoFacts {
-                    configuration: access::AccessObservation::Present,
-                    device_registered: access::AccessObservation::Present,
-                    user_registered: access::AccessObservation::Present,
-                    user_source_id: source.source_id,
-                    user_source_version: source.source_version,
-                }),
-            }),
-        },
-    });
+    observation.applications.push(browser::applied(
+        desired.id,
+        desired.binding_generation,
+        desired.revision,
+        desired.definition_digest,
+        account,
+        &source,
+    ));
     let mut incomplete = observation.clone();
     if let access::AccessEffect::Applied { mac: Some(mac), .. } =
         &mut incomplete.applications[0].effect
@@ -784,8 +424,22 @@ pub async fn verify(
         json!(business::authority_id())
     );
     assert!(view.get("userSource").is_none());
-    let native_token = Box::pin(native_login(c, client, &b, &source, &device, &user)).await?;
-    let session = Box::pin(browser_session(c, client, id, &source, &user, native_token)).await?;
+    let browser = Browser {
+        client,
+        base: &c.browser_origin,
+        origin: &c.browser_origin,
+        tenant: binding.tenant,
+    };
+    let native_token = Box::pin(native_login(&browser, rt, &source, &device, &user)).await?;
+    let session = Box::pin(browser_session(
+        &browser,
+        id,
+        employee,
+        &source,
+        &user,
+        native_token,
+    ))
+    .await?;
     let mut revoked = observation.clone();
     revoked.sequence += 1;
     revoked.revoked = true;
@@ -805,7 +459,7 @@ pub async fn verify(
         super::configuration::diagnostic(client, &management, &token, &registration.device).await?;
     assert_eq!(diagnostic["resolution"]["blocked"], "withdrawn");
     assert!(
-        Box::pin(native_login(c, client, &b, &source, &device, &user))
+        Box::pin(native_login(&browser, rt, &source, &device, &user))
             .await
             .is_err(),
         "revoked evidence rejects a fresh native login"
@@ -839,8 +493,16 @@ pub async fn verify(
             .await?,
     )
     .await?;
-    let native_token = Box::pin(native_login(c, client, &b, &source, &device, &user)).await?;
-    let session = Box::pin(browser_session(c, client, id, &source, &user, native_token)).await?;
+    let native_token = Box::pin(native_login(&browser, rt, &source, &device, &user)).await?;
+    let session = Box::pin(browser_session(
+        &browser,
+        id,
+        employee,
+        &source,
+        &user,
+        native_token,
+    ))
+    .await?;
     Box::pin(super::configuration::verify_override(
         c,
         m,

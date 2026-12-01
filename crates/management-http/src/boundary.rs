@@ -29,8 +29,8 @@ pub fn wrap<M: rss_mdm_http_contract::module::Declaration>(
     wrap_with(router, envelope, Admission::Bound)
 }
 
-// The software ingress uses this for reads whose authorization is resolved by the handler.
-pub(crate) fn wrap_unresolved<M: rss_mdm_http_contract::module::Declaration>(
+/// Public protocol and download owners resolve their own audit scope.
+pub fn wrap_unresolved<M: rss_mdm_http_contract::module::Declaration>(
     router: Router<(), M>,
     envelope: Envelope,
     action: &'static str,

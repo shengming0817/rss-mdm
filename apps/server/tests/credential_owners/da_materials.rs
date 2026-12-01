@@ -94,12 +94,36 @@ pub(super) async fn seed_windows_binding(
         enabled: true,
         role: None,
     };
+    seed_binding(
+        tx,
+        tenant,
+        da.device,
+        rss_mdm_device_access::Person {
+            instance: installation,
+            principal: person,
+        },
+        account,
+        configuration,
+        Some(target),
+    )
+    .await
+}
+
+pub(super) async fn seed_binding(
+    tx: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    device: rss_mdm_agent_wire::DeviceId,
+    person: rss_mdm_device_access::Person,
+    account: w::AccessAccount,
+    configuration: w::AccessConfiguration,
+    target: Option<access::account_delivery::Target>,
+) -> Result<access::Binding> {
     let publication = rss_mdm_agent_wire::da::Publication {
         managed_fields: vec![],
         id: Uuid::new_v4(),
         revision: 1,
         version: Uuid::new_v4(),
-        target: rss_mdm_agent_wire::da::Target::Device { device: da.device },
+        target: rss_mdm_agent_wire::da::Target::Device { device },
         enabled: true,
         configuration: configuration.clone(),
     };
@@ -108,12 +132,9 @@ pub(super) async fn seed_windows_binding(
         account_disposition: w::AccessAccountDisposition::Keep,
         id: Uuid::new_v4(),
         tenant,
-        device: da.device,
+        device,
 
-        person: rss_mdm_device_access::Person {
-            instance: installation,
-            principal: person,
-        },
+        person,
         origin: access::Origin::SelfEnrollment,
         generation: 3,
         factor_generation: 4,
@@ -128,7 +149,7 @@ pub(super) async fn seed_windows_binding(
         configuration,
         received_revision: None,
         applied_revision: None,
-        account_delivery: Some(target),
+        account_delivery: target,
         deployment_application: None,
         effect: None,
         applied_windows: None,

@@ -2,6 +2,8 @@ use crate::business_error::Error;
 use rss_mdm_device_access_postgres::platform_sso::{
     self as psso, Context, Runtime, crypto, service,
 };
+use rss_mdm_identity_http::CookieJson;
+use rss_transactional_messaging::fence::ExecutionBinding;
 use std::sync::Arc;
 pub struct HttpState {
     pub context: Arc<Context>,
@@ -119,18 +121,6 @@ pub fn management_routes(
         .bind_with(runtime.as_ref(), Clone::clone)
     }
 }
-fn tenant(
-    app: &HttpState,
-    t: Uuid,
-) -> Result<rss_transactional_messaging::fence::ExecutionBinding, Error> {
-    if t.is_nil() {
-        return Err(Error::Unauthorized);
-    }
-    runtime(app)?;
-    let tenant =
-        rss_request_context::TenantId::parse(&t.to_string()).map_err(|_| Error::Malformed)?;
-    Ok(app.context.execution(tenant))
-}
 async fn principal(
     origin: Option<&rss_mdm_certificate::GatewayOrigin>,
     s: &AgentState,
@@ -225,17 +215,17 @@ async fn revoke(
 }
 async fn jwks(
     State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
+    Path(_tenant): Path<Uuid>,
+    Extension(_execution): Extension<ExecutionBinding>,
 ) -> Result<Json<psso::Jwks>, Error> {
-    tenant(&app, t)?;
     Ok(Json(runtime(&app)?.jwks()))
 }
 async fn nonce(
     State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
+    Path(_tenant): Path<Uuid>,
+    Extension(execution): Extension<ExecutionBinding>,
     Extension(audit): Extension<RequestAudit>,
 ) -> Result<Json<service::Nonce>, Error> {
-    let execution = tenant(&app, t)?;
     service::mutate(execution, app.context.as_ref(), None, &audit, Action::Nonce)
         .await
         .and_then(service::Outcome::nonce)
@@ -257,11 +247,12 @@ impl Drop for Token {
 }
 async fn token(
     State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
+    Path(_tenant): Path<Uuid>,
+    Extension(execution): Extension<ExecutionBinding>,
     Extension(audit): Extension<RequestAudit>,
     body: Result<Form<Token>, axum::extract::rejection::FormRejection>,
 ) -> Result<JoseResponse, NativeError> {
-    let execution = tenant(&app, t)?;
+    runtime(&app)?;
     let mut input = body.map_err(|_| Error::Malformed)?.0;
     if input.platform_sso_version != "1.0" || input.grant_type != GRANT {
         return Err(Error::Malformed.into());
@@ -365,23 +356,16 @@ fn origin(app: &HttpState, h: &HeaderMap) -> Result<(), Error> {
     }
     Ok(())
 }
-fn identity_error(e: rss_identity_postgres::AuthorityError) -> Error {
-    match e {
-        rss_identity_postgres::AuthorityError::CommitUnknown(_) => Error::CommitUnknown,
-        rss_identity_postgres::AuthorityError::RollbackFailed(_) => Error::RollbackFailed,
-        rss_identity_postgres::AuthorityError::Rejected => Error::Unauthorized,
-        _ => Error::Unavailable,
-    }
-}
 async fn begin(
     Extension(address): Extension<rss_mdm_identity_http::ClientAddress>,
     Extension(deadline): Extension<rss_request_context::Deadline>,
     State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
+    Path(_tenant): Path<Uuid>,
+    Extension(execution): Extension<ExecutionBinding>,
     BeginHeaders(headers): BeginHeaders,
     body: Result<Json<BrowserBegin>, axum::extract::rejection::JsonRejection>,
-) -> Result<BrowserBeginResponse, crate::identity::ChallengeError> {
-    let execution = tenant(&app, t)?;
+) -> Result<CookieJson<BrowserChallenge>, crate::identity::ChallengeError> {
+    let platform = runtime(&app)?;
     origin(&app, &headers)?;
     let input = body.map_err(|_| Error::Malformed)?.0;
     let browser = crypto::random()?;
@@ -405,22 +389,23 @@ async fn begin(
         id: challenge.id,
         nonce: challenge.nonce,
         expires_at: challenge.expires_at,
-        audience: app.context.as_ref().runtime()?.browser_audience.clone(),
+        audience: platform.browser_audience.clone(),
     };
-    Ok(BrowserBeginResponse {
-        challenge,
-        cookie: HeaderValue::from_str(&cookie).map_err(|_| Error::Malformed)?,
+    Ok(CookieJson {
+        body: challenge,
+        cookie: Some(HeaderValue::from_str(&cookie).map_err(|_| Error::Malformed)?),
     })
 }
 
 async fn complete(
     Extension(deadline): Extension<rss_request_context::Deadline>,
     State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
+    Path(_tenant): Path<Uuid>,
+    Extension(execution): Extension<ExecutionBinding>,
     CompleteHeaders(headers): CompleteHeaders,
     body: Result<Json<BrowserComplete>, axum::extract::rejection::JsonRejection>,
 ) -> Result<IdentityCompletion, Error> {
-    let execution = tenant(&app, t)?;
+    runtime(&app)?;
     origin(&app, &headers)?;
     let input = body.map_err(|_| Error::Malformed)?.0;
     let mut cookies = headers
@@ -431,7 +416,7 @@ async fn complete(
         .filter_map(|p| p.trim().split_once('='))
         .filter(|(k, _)| *k == COOKIE);
     let (_, value) = cookies.next().ok_or(Error::Unauthorized)?;
-    if cookies.next().is_some() {
+    if cookies.next().is_some() || input.proof.is_empty() {
         return Err(Error::Unauthorized);
     }
     let (id, secret) = value.split_once('.').ok_or(Error::Unauthorized)?;
@@ -449,7 +434,7 @@ async fn complete(
             deadline,
         )
         .await
-        .map_err(identity_error)?;
+        .map_err(crate::identity::failure)?;
     if session.assertion.is_some() {
         return Err(Error::Unauthorized);
     }
@@ -644,30 +629,6 @@ impl rss_mdm_http_contract::signature::Output for JoseResponse {
             content_type: Self::MEDIA,
             schema: Schema::response::<String>(),
         });
-        vec![response]
-    }
-}
-struct BrowserBeginResponse {
-    challenge: BrowserChallenge,
-    cookie: HeaderValue,
-}
-impl IntoResponse for BrowserBeginResponse {
-    fn into_response(self) -> Response {
-        let mut response = Json(self.challenge).into_response();
-        response
-            .headers_mut()
-            .append(header::SET_COOKIE, self.cookie);
-        response
-    }
-}
-impl rss_mdm_http_contract::signature::Output for BrowserBeginResponse {
-    fn responses() -> Vec<rss_mdm_http_contract::signature::Response> {
-        let mut response =
-            rss_mdm_http_contract::signature::Response::json::<BrowserChallenge>(200);
-        response.headers.insert(
-            "set-cookie".into(),
-            rss_mdm_http_contract::signature::Schema::response::<String>(),
-        );
         vec![response]
     }
 }

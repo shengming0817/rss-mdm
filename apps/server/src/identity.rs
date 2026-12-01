@@ -49,9 +49,10 @@ struct HttpExecution {
     management_timeout: Duration,
     federation: Option<rss_identity_postgres::Federation>,
 }
-const TENANT_PREFIXES: [&str; 3] = [
+const TENANT_PREFIXES: [&str; 4] = [
     "/api/v1/identity/tenants/",
     "/api/v1/identity-host/tenants/",
+    "/api/v1/apple/platform-sso/",
     "/api/v1/tenants/",
 ];
 #[derive(Clone, Copy)]
