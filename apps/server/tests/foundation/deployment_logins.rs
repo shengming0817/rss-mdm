@@ -89,9 +89,7 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         )
         .await
         .context(profile)?;
-        if partial {
-            personnel(&mut business, &mut reader, &installed.first, &operator).await?;
-        }
+        personnel(&mut business, &mut reader, &installed.first, &operator).await?;
         verify_command(serde_json::from_value(runtime)?, tenant).await?;
         running.close().await?;
         operator.close().await;
@@ -493,7 +491,7 @@ pub(super) async fn interrupt_export(
     Ok(())
 }
 
-pub(super) async fn personnel(
+async fn personnel(
     administrator: &mut Browser,
     reader: &mut Browser,
     receipt: &crate::installation::install::Receipt,

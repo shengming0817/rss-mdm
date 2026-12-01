@@ -369,8 +369,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         let mut business = Browser::new(address)?;
         business.login(&first.tenant_id.to_string(), "administrator", FIRST_PASSWORD).await?;
         business.defaults(&first.tenant_id.to_string()).await?;
-        let mut reader = deployment_logins::exercise(&mut business, first.tenant_id, &operator, None).await?;
-        deployment_logins::personnel(&mut business,&mut reader,&first,&operator).await?;
+        deployment_logins::exercise(&mut business, first.tenant_id, &operator, None).await?;
         deployment_logins::verify_command(serde_json::from_slice(&runtime_before)?, first.tenant_id).await?;
         let (status, before) = business.call(Method::GET, "/readyz", None, None).await?;
         ensure!(matches!(status, 200 | 503) && before["observation"].is_object(), "original process observation unavailable: {status}: {before}");
