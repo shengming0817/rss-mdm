@@ -23,7 +23,7 @@ impl Services {
                 Box::pin(async move {
                     tx.with_connection(move |c| {
                         Box::pin(async move {
-                            rss_identity_postgres::verify_personnel_fact_read(c)
+                            rss_identity_postgres::verify_personnel_connection(c)
                                 .await
                                 .map_err(|_| sqlx::Error::Protocol("personnel read role".into()))?;
                             rss_mdm_inventory_service::admit_storage_in(

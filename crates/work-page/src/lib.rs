@@ -4,6 +4,7 @@ pub use admission::Work;
 pub mod capacity;
 pub mod external;
 pub mod reconcile;
+pub mod relay;
 pub mod scheduler;
 
 use std::{
@@ -99,7 +100,7 @@ pub async fn run<K, P, F>(
 /// stays live until its batch drains. A peer position can refill released
 /// item capacity while that batch still owns a slow head. The database
 /// cursor remains the owner's key; positions exist only inside this process.
-pub async fn run_partitioned<K, G, P, F>(
+pub async fn run_partitioned<K, G, P, F, E>(
     (capacity, positions): (NonZeroUsize, NonZeroUsize),
     idle: Duration,
     stop: &CancellationToken,
@@ -107,13 +108,15 @@ pub async fn run_partitioned<K, G, P, F>(
     (tenant, page): (impl Fn(K) -> G, impl Fn(Option<K>) -> P),
     batch: impl Fn(K) -> F,
     observed: impl Fn(bool),
-) where
+) -> Result<(), E>
+where
     K: Copy + Ord + Send + 'static,
     G: Copy + Ord,
-    P: Future<Output = Result<Vec<K>, ()>>,
-    F: Future<Output = Result<Duration, ()>> + Send + 'static,
+    P: Future<Output = Result<Vec<K>, Failure<E>>>,
+    F: Future<Output = Result<Duration, Failure<E>>> + Send + 'static,
+    E: Send + 'static,
 {
-    run_grouped(
+    run_fallible(
         capacity,
         idle,
         stop,
@@ -131,10 +134,10 @@ pub async fn run_partitioned<K, G, P, F>(
                 }
             },
         ),
-        |(key, _)| batch(key),
+        |(key, _), _admission| batch(key),
         observed,
     )
-    .await;
+    .await
 }
 
 /// A group occupies at most one slot, so multiple keys sharing a tenant resource

@@ -13,15 +13,7 @@ pub fn install_diagnostics() -> Result<(), ProcessError> {
     // RSS emits closed lifecycle categories. Do not enable provider/HTTP payload logs,
     // environment overrides, or inherited span fields in this product sink.
     tracing_subscriber::registry()
-        .with(tracing_subscriber::filter::filter_fn(|meta| {
-            meta.is_event()
-                && matches!(
-                    meta.target(),
-                    "rss_axum::server"
-                        | "rss_mdm_app::http_scope"
-                        | "rss_mdm_app::storage_diagnostic"
-                )
-        }))
+        .with(tracing_subscriber::filter::filter_fn(product_event))
         .with(
             tracing_subscriber::fmt::layer()
                 .json()
@@ -35,6 +27,13 @@ pub fn install_diagnostics() -> Result<(), ProcessError> {
             stage: "startup.diagnostics",
             kind: "subscriber installation failed",
         })
+}
+fn product_event(meta: &tracing::Metadata<'_>) -> bool {
+    meta.is_event()
+        && matches!(
+            meta.target(),
+            "rss_axum::server" | "rss_mdm_app::http_scope" | "rss_mdm_app::storage_diagnostic"
+        )
 }
 /// The composition root supplies the monotonic source explicitly.
 pub struct Monotonic(pub fn() -> std::time::Instant);

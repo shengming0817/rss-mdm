@@ -107,7 +107,7 @@ fn fail(readiness: &Readiness, target: &Target) {
 #[tokio::test]
 async fn only_same_scope_scan_and_confirmed_target_finish_recover_health() {
     let scope = scope("software");
-    let health = Readiness::new(scope.reconciler(), true, false);
+    let health = Readiness::<()>::new(scope.reconciler(), true, false);
     let provider = Provider::default();
     let store = ObservedStore::new(&provider, &health);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -155,14 +155,40 @@ async fn only_same_scope_scan_and_confirmed_target_finish_recover_health() {
             .is_empty()
     );
     assert_eq!(health.health().recovery, Phase::Healthy);
-    health.relay_scope(&scope, 1, None, Err(ErrorKind::Transient));
-    health.relay_scope(&other_tenant, 1, None, Ok(()));
-    health.relay_scope(&scope, 2, None, Ok(()));
+    let binding = |scope: &Scope, epoch| {
+        use rss_transactional_messaging::fence::*;
+        ExecutionBinding::new(
+            StorageIdentity::new([1; 16], [2; 16]).unwrap(),
+            scope.tenant(),
+            Epoch::new(epoch).unwrap(),
+        )
+    };
+    use rss_transactional_messaging::{
+        error::{MessagingError, MessagingErrorKind},
+        outbox::OutboxFailure,
+        transaction::LocalTxAttempt,
+    };
+    let failed = LocalTxAttempt::<(), _>::not_started(OutboxFailure::new(
+        MessagingError::new(
+            MessagingErrorKind::Transient,
+            std::io::Error::other("unavailable"),
+        ),
+        vec![],
+    ))
+    .into_result()
+    .unwrap_err();
+    health.relay_claim(
+        binding(&scope, 1),
+        health.relay_mark(),
+        Err(std::sync::Arc::new(failed)),
+    );
+    health.relay_claim(binding(&other_tenant, 1), health.relay_mark(), Ok(()));
+    health.relay_claim(binding(&scope, 2), health.relay_mark(), Ok(()));
     assert_eq!(
         health.health().recovery,
         Phase::Failed(ErrorKind::Transient)
     );
-    health.relay_scope(&scope, 1, None, Ok(()));
+    health.relay_claim(binding(&scope, 1), health.relay_mark(), Ok(()));
     assert_eq!(health.health().recovery, Phase::Healthy);
 
     let target = Token(Target::new(scope.clone(), "a").unwrap());
@@ -207,8 +233,8 @@ async fn only_same_scope_scan_and_confirmed_target_finish_recover_health() {
 #[tokio::test]
 async fn failures_are_owner_scoped_and_overflow_requires_a_new_process_window() {
     let scope = scope("script");
-    let health = Readiness::new(scope.reconciler(), false, false);
-    let other = Readiness::new("enrollment", false, false);
+    let health = Readiness::<()>::new(scope.reconciler(), false, false);
+    let other = Readiness::<()>::new("enrollment", false, false);
     let provider = Provider::default();
     let store = ObservedStore::new(&provider, &health);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -237,14 +263,14 @@ async fn failures_are_owner_scoped_and_overflow_requires_a_new_process_window() 
         health.health().recovery,
         Phase::Failed(ErrorKind::Invariant)
     );
-    let restarted = Readiness::new(scope.reconciler(), false, false);
+    let restarted = Readiness::<()>::new(scope.reconciler(), false, false);
     assert_eq!(restarted.health().recovery, Phase::Unobserved);
 }
 
 #[test]
 fn durable_input_recovery_clears_only_its_own_attempt_failure() {
     let scope = scope("execution");
-    let health = Readiness::new(scope.reconciler(), false, true);
+    let health = Readiness::<()>::new(scope.reconciler(), false, true);
     let inputs = Target::new(scope.clone(), "inputs").unwrap();
     let operation = Target::new(scope, "operation").unwrap();
     fail(&health, &inputs);
@@ -263,7 +289,7 @@ fn durable_input_recovery_clears_only_its_own_attempt_failure() {
 #[tokio::test]
 async fn scan_budget_reaches_the_provider_without_losing_empty_scan_observation() {
     let scope = scope("capacity");
-    let health = Readiness::new(scope.reconciler(), false, false);
+    let health = Readiness::<()>::new(scope.reconciler(), false, false);
     let provider = Provider::default();
     let store = ObservedStore::new(&provider, &health);
     let cancel = tokio_util::sync::CancellationToken::new();

@@ -59,9 +59,11 @@ impl Service {
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         id: Uuid,
         fingerprint: Vec<u8>,
-    ) -> std::result::Result<(), Error> {
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<(), Error> {
         if !self.accepts_new_work() {
-            return Err(Error::Forbidden);
+            return rss_transactional_messaging::transaction::LocalTxAttempt::not_started(
+                Error::Forbidden,
+            );
         }
         let profile = self.profile();
 
@@ -80,11 +82,14 @@ impl Service {
         );
         audit.target(&id.to_string());
         audit.identify_service("command-dispatch");
-        let result = transaction::run(
+        let result = rss_mdm_audit_integration::command_transaction::Transaction::<
+            crate::tasks::transaction::Fault,
+        >::run_attempt(
             &self.transactions.audit_store,
             &self.transactions.runtime,
             binding,
             &audit,
+            crate::tasks::transaction::deadline(),
             (self, id, fingerprint, &audit),
             |ctx, tx| {
                 Box::pin(async move {
@@ -138,7 +143,7 @@ impl Service {
                             })
                         })
                         .await?
-                        .ok_or(Error::Invariant)?;
+                        .ok_or(Error::Unavailable)?;
                     if old {
                         audit.management_result(
                             rss_mdm_audit_integration::ManagementResult::Replayed,
@@ -157,6 +162,7 @@ impl Service {
         audit.finalize(
             result
                 .as_ref()
+                .into_result()
                 .err()
                 .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
         );

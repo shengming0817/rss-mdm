@@ -225,7 +225,8 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
     let limit = std::num::NonZeroUsize::new(2).unwrap();
     let claims = configuration
         .claim_relay(c.execution(), limit, Duration::from_secs(10))
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(claims.len(), 1);
     let (original, delayed) = claims.into_iter().next().unwrap();
     // Model a claim that arrives near drain: the operation cutoff has passed
@@ -233,7 +234,7 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(8)).await;
     tokio::time::resume();
-    assert!(delayed.await.is_err());
+    assert!(delayed.await.business.into_result().is_err());
     let retry: bool = sqlx::query_scalar("SELECT status='pending' AND retry_count=1 AND lease_token IS NULL FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2")
         .bind(c.tenant.to_string()).bind(original.id.as_str()).fetch_one(&c.operator).await?;
     assert!(retry);
@@ -241,10 +242,16 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
         loop {
             let claims = configuration
                 .claim_relay(c.execution(), limit, Duration::from_secs(10))
-                .await?;
+                .await
+                .into_result()?;
             if let Some((retried, claim)) = claims.into_iter().next() {
                 assert_eq!(retried.id, original.id);
-                claim.await?;
+                assert!(
+                    claim
+                        .await
+                        .kind(|_| rss_reconcile::ErrorKind::Transient)
+                        .is_none()
+                );
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -254,7 +261,8 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
     assert!(
         configuration
             .claim_relay(c.execution(), limit, Duration::from_secs(10))
-            .await?
+            .await
+            .into_result()?
             .is_empty()
     );
     let committed = counts(&c, device).await?;

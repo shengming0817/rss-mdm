@@ -252,7 +252,7 @@ pub async fn assemble(
         .await
         .map_err(|_| Error::AdmissionAt("owner contracts"))?;
 
-    rss_identity_postgres::verify_platform_subject_admission(&mut c, instance)
+    rss_identity_postgres::verify_storage_on(&mut c, instance)
         .await
         .map_err(|_| Error::AdmissionAt("Identity subject admission"))?;
 

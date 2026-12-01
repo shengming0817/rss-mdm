@@ -3,7 +3,7 @@ use super::CollectionService;
 use crate::Error;
 use rss_mdm_audit_integration::RequestAudit;
 use rss_reconcile::{ActualState, DesiredState, ReconcileDiff, ReconcileStep, Reconciler};
-use rss_transactional_messaging::outbox::{OutboxRelayStore, OutboxSettlement};
+use rss_transactional_messaging::outbox::OutboxRelayStore;
 use rss_transactional_messaging_postgres::{PgOutboxStore, PgTransaction};
 use std::{
     sync::{Arc, Mutex},
@@ -13,7 +13,9 @@ use uuid::Uuid;
 pub struct Worker {
     read_pool: sqlx::PgPool,
     storage: rss_transactional_messaging::fence::StorageIdentity,
-    readiness: rss_mdm_recovery_observation::Readiness,
+    readiness: rss_mdm_recovery_observation::Readiness<
+        rss_transactional_messaging_postgres::PgOutboxRecovery,
+    >,
     service: Arc<CollectionService>,
     store: rss_mdm_work_page::scheduler::Scheduler,
     outbox: Arc<PgOutboxStore<()>>,
@@ -136,69 +138,65 @@ impl Worker {
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         limit: std::num::NonZeroUsize,
-    ) -> std::result::Result<
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
         Vec<(
-            rss_mdm_recovery_observation::RelayMessage,
-            impl Future<Output = std::result::Result<(), Error>> + Send + '_,
+            rss_transactional_messaging::outbox::OutboxMessage,
+            impl Future<Output = rss_mdm_work_page::relay::Attempt<Error>> + Send + '_,
         )>,
-        Error,
+        rss_transactional_messaging::outbox::OutboxFailure,
     > {
         let claims = self
             .outbox
             .claim_partition_heads(binding, limit, crate::transaction::deadline())
-            .await
-            .map_err(|_| Error::Unavailable(crate::Failure::CollectionQuery))?;
-        Ok(claims
-            .into_iter()
-            .map(|claim| {
-                (
-                    rss_mdm_recovery_observation::RelayMessage::from(PgOutboxStore::<()>::message(
-                        &claim,
-                    )),
-                    self.relay_claim(binding, claim),
-                )
-            })
-            .collect())
+            .await;
+        claims.map(|claims| {
+            claims
+                .into_iter()
+                .map(|claim| {
+                    (
+                        rss_transactional_messaging::outbox::OutboxMessage::new(
+                            binding,
+                            PgOutboxStore::<()>::message(&claim),
+                        ),
+                        self.relay_claim(binding, claim),
+                    )
+                })
+                .collect()
+        })
     }
     async fn relay_claim(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         claim: rss_transactional_messaging_postgres::PgOutboxClaim,
-    ) -> std::result::Result<(), Error> {
+    ) -> rss_mdm_work_page::relay::Attempt<Error> {
+        use rss_transactional_messaging::transaction::LocalTxAttempt;
         let message = PgOutboxStore::<()>::message(&claim);
+
         let id = message
             .message_id()
             .as_str()
             .strip_prefix("collection.")
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or(Error::Unavailable(crate::Failure::PlanningStorage))?;
-        let result = self
-            .service
-            .accept_action_dispatch(binding, id, message.fingerprint().as_bytes().to_vec())
-            .await;
-        if result.as_ref().err().is_some_and(permanent) {
-            return result;
-        }
-        let settlement = if result.is_ok() {
-            OutboxSettlement::Published(())
-        } else {
-            OutboxSettlement::Retry
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let business = match id {
+            Some(id) => {
+                self.service
+                    .accept_action_dispatch(binding, id, message.fingerprint().as_bytes().to_vec())
+                    .await
+            }
+            None => LocalTxAttempt::not_started(Error::Malformed),
         };
-        self.outbox
-            .settle(claim, settlement, crate::transaction::deadline())
-            .await
-            .map_err(|_| Error::Unavailable(crate::Failure::CollectionQuery))?;
-        result
+        rss_mdm_work_page::relay::settle(
+            &self.outbox,
+            claim,
+            business,
+            permanent,
+            crate::transaction::deadline(),
+        )
+        .await
     }
 }
 fn permanent(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Malformed
-            | Error::Forbidden
-            | Error::Unauthorized
-            | Error::Unavailable(crate::Failure::PlanningStorage)
-    )
+    matches!(e, Error::Malformed | Error::Forbidden | Error::Unauthorized)
 }
 fn failure(e: Error) -> rss_reconcile::Error {
     let kind = match e {
@@ -558,40 +556,65 @@ impl Worker {
         &self,
         after: Option<(Uuid, i64)>,
     ) -> std::result::Result<Vec<(Uuid, i64)>, Error> {
-        let page = self.readiness.relay_page(after);
         let result = sqlx::query_as("SELECT tenant_id,expected_epoch FROM mdm_inventory.collection_work_relay_scopes($1,$2)")
             .bind(after.map(|x|x.0)).bind(after.map(|x|x.1)).fetch_all(&self.read_pool).await.map_err(|_| Error::Unavailable(crate::Failure::PlanningStorage));
-        if let Ok(rows) = &result {
-            page.confirm(rows);
-        }
         self.record_relay_health(&result);
         result
     }
     pub fn relay_check(
         &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
     ) -> Option<(
-        rss_mdm_recovery_observation::RelayCheck<'_>,
+        rss_mdm_work_page::relay::Check<'_>,
         &rss_transactional_messaging_postgres::PgRuntime,
         &rss_transactional_messaging_postgres::PgOutboxStore<()>,
     )> {
         Some((
-            self.readiness.relay_check(binding)?,
+            self.readiness.relay_check()?,
             &self.service.transactions.runtime,
             &self.outbox,
         ))
     }
-    pub fn observe_relay(
+    pub fn relay_mark(&self) -> u128 {
+        self.readiness.relay_mark()
+    }
+    pub fn observe_claim(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
-        message: Option<&rss_mdm_recovery_observation::RelayMessage>,
-        result: std::result::Result<(), &Error>,
+        started: u128,
+        outcome: std::result::Result<
+            (),
+            std::sync::Arc<
+                rss_transactional_messaging::transaction::LocalTxFailure<
+                    rss_transactional_messaging::outbox::OutboxFailure,
+                >,
+            >,
+        >,
     ) {
-        self.readiness.relay_scope(
-            &super::wake::scope(binding.tenant()),
-            binding.epoch().get(),
+        self.readiness.relay_claim(binding, started, outcome);
+    }
+    pub fn observe_relay(
+        &self,
+        message: &rss_transactional_messaging::outbox::OutboxMessage,
+        started: u128,
+        attempt: &rss_mdm_work_page::relay::Attempt<Error>,
+    ) {
+        self.readiness.relay_attempt(
             message,
-            result.map_err(|e| failure(e.clone()).kind()),
+            started,
+            attempt.diagnostic(|e| failure(e.clone()).kind()),
         );
+    }
+    pub async fn verify_relay(&self) {
+        let Some((probe, runtime, store)) = self.relay_check() else {
+            return;
+        };
+
+        let id = probe
+            .message
+            .id
+            .as_str()
+            .strip_prefix("collection.")
+            .and_then(|id| Uuid::parse_str(id).ok());
+        rss_mdm_work_page::relay::verify(probe, runtime, store, "SELECT gateway_accepted FROM mdm_inventory.collection_tasks WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3", id).await;
     }
 }

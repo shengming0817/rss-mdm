@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rss-mdm-recovery-observation.workspace = true
+rss-reconcile.workspace = true
+rss-runtime.workspace = true
 rss-mdm-work-page.workspace = true
 rss-mdm-native-protection.workspace = true
 zeroize.workspace = true

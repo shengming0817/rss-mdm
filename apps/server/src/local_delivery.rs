@@ -1,7 +1,9 @@
 //! Bounded lifecycle for the two fixed product local projection lanes.
+mod observations;
 use crate::delivery_capacity::{Capacity, PROJECTION_SLOTS, Slot};
 use crate::{Error, Failure};
 use futures::{Stream, StreamExt};
+use observations::Evidence;
 use rss_transactional_messaging::transaction::IngressValidator;
 use rss_transactional_messaging::{
     fence::ExecutionBinding,
@@ -24,6 +26,7 @@ pub(crate) struct Health {
     task: std::sync::OnceLock<rss_runtime::TaskStatus>,
     observed: std::sync::atomic::AtomicBool,
     failed: std::sync::atomic::AtomicBool,
+    observations: std::sync::Mutex<observations::Observations>,
 }
 impl Health {
     pub(crate) fn state(&self) -> Option<rss_runtime::TaskState> {
@@ -34,6 +37,11 @@ impl Health {
     }
     pub(crate) fn failed(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .observations
+                .lock()
+                .expect("projection observations")
+                .failed()
     }
 }
 pub(crate) struct Lane<'a> {
@@ -83,6 +91,8 @@ pub(crate) struct Delivery<H, V> {
     scopes: &'static str,
     projection: PgLocalProjection<H, rss_mdm_native_protection::Protector>,
     validator: V,
+    #[cfg(test)]
+    claim_fault: std::sync::Mutex<Option<rss_transactional_messaging_postgres::PgTransactionFault>>,
 }
 fn deadline() -> OperationDeadline {
     OperationDeadline::from_remaining(Duration::from_secs(6))
@@ -189,6 +199,8 @@ where
                 .map_err(|e| startup_error("projection", e))?;
                 Ok(Arc::new(Self {
                     name: lane.name,
+                    #[cfg(test)]
+                    claim_fault: std::sync::Mutex::new(None),
                     health,
                     runtime: runtime.clone(),
                     storage: binding.storage(),
@@ -206,6 +218,33 @@ where
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_claim_fault(
+        &self,
+        fault: rss_transactional_messaging_postgres::PgTransactionFault,
+    ) {
+        *self.claim_fault.lock().expect("claim fault") = Some(fault);
+    }
+    #[cfg(test)]
+    pub(crate) fn recovery_failed(&self) -> bool {
+        self.health.failed()
+    }
+    #[cfg(test)]
+    pub(crate) fn inject_projection_fault(
+        &self,
+        fault: rss_transactional_messaging_postgres::PgTransactionFault,
+        before: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(), PgError> {
+        self.projection.inject_next_projection_fault(fault, before)
+    }
+    #[cfg(test)]
+    pub(crate) fn unresolved_transactions(&self) -> Vec<&'static str> {
+        self.health
+            .observations
+            .lock()
+            .expect("projection observations")
+            .statuses()
+    }
     async fn poll(
         &self,
         binding: ExecutionBinding,
@@ -226,6 +265,10 @@ where
         if cancel.is_cancelled() {
             return Ok(0);
         }
+        #[cfg(test)]
+        if let Some(fault) = self.claim_fault.lock().expect("claim fault").take() {
+            self.runtime.inject_next_transaction_fault(fault);
+        }
         let batch = self
             .projection
             .project_batch(
@@ -236,7 +279,7 @@ where
                 Duration::from_secs(6),
             )
             .await
-            .map_err(|e| PollFailure::storage("claim", e))?;
+            .map_err(|e| self.source_failure(binding, "claim", e))?;
         // RSS may claim fewer heads than requested. Its stream bounds tell us
         // how many reservations can be returned before a slow effect completes.
         if let Some(upper) = batch.size_hint().1 {
@@ -247,7 +290,7 @@ where
                 let slot = slots.pop().expect("claimed head has an execution slot");
                 async move {
                     let _slot = slot;
-                    self.outcome(item, cancel).await
+                    self.outcome(binding, item, cancel).await
                 }
             })
             .buffer_unordered(PROJECTION_SLOTS);
@@ -265,38 +308,169 @@ where
 
     async fn outcome(
         &self,
+        binding: ExecutionBinding,
         item: rss_transactional_messaging_postgres::PgProjectionItem,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<bool, PollFailure> {
+        let message = item.message_id().clone();
         match item.into_outcome() {
             Ok(PgProjectionOutcome::Attempt(attempt)) => {
-                let (outcome, recovery) = attempt.into_parts();
+                let (outcome, recovery, cleanup) = attempt.into_parts();
                 use rss_transactional_messaging::observability::TransactionalMessagingTransactionStatus as Status;
-                match outcome.status() {
-                    Status::Committed => Ok(true),
-                    Status::CommitUnknown | Status::RollbackFailed => match read_while_running(
-                        cancel,
-                        self.projection.resolve(&recovery, deadline()),
-                    )
-                    .await
-                    {
-                        None => Ok(false),
-                        Some(result) => result
-                            .map_err(|e| PollFailure::storage("resolve", e))?
-                            .map(|_| true)
-                            .ok_or(PollFailure::Unavailable("resolve")),
-                    },
-                    Status::PermissionDenied => Err(PollFailure::PermissionDenied("effect")),
-                    _ => Err(PollFailure::Unavailable("effect")),
+                use rss_transactional_messaging::transaction::LocalTxAttempt as A;
+                let status = outcome.status();
+                if status == Status::Committed && cleanup.is_none() {
+                    return Ok(true);
                 }
+                let business = outcome.fold(
+                    |_| A::committed(()),
+                    |e| A::not_started(Some(e)),
+                    |e| A::rolled_back(Some(e)),
+                    || A::rollback_failed(None),
+                    || A::commit_unknown(None),
+                    || A::fenced(None),
+                );
+                self.health
+                    .observations
+                    .lock()
+                    .expect("projection observations")
+                    .record(
+                        Evidence::Consumer {
+                            binding,
+                            message,
+                            business,
+                            recovery: Box::new(recovery),
+                            cleanup,
+                        },
+                        self.name,
+                    );
+                // Cancellation ends advisory reads, never changes an already observed transaction.
+                self.verify_one(cancel).await;
+                Err(match status {
+                    Status::CommitUnknown | Status::RollbackFailed => {
+                        PollFailure::RecoveryRequired("effect")
+                    }
+                    Status::PermissionDenied => PollFailure::PermissionDenied("effect"),
+                    _ => PollFailure::Unavailable("effect"),
+                })
             }
             Ok(PgProjectionOutcome::InProgress) => Ok(false),
             Ok(
                 PgProjectionOutcome::SourceCorrupt
                 | PgProjectionOutcome::DeliveryExpired
                 | PgProjectionOutcome::Rejected(_),
-            ) => Err(PollFailure::RecoveryRequired("ingress")),
-            Err(e) => Err(PollFailure::storage("delivery", e)),
+            ) => {
+                tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_projection_failure", worker=self.name, tenant=%binding.tenant(), epoch=binding.epoch().get(), message_id=message.as_str(), status="dead_lettered", "projection ingress isolated");
+                Err(PollFailure::RecoveryRequired("ingress"))
+            }
+            Err(e) => Err(self.source_failure(binding, "delivery", e)),
+        }
+    }
+    fn source_failure(
+        &self,
+        binding: ExecutionBinding,
+        stage: &'static str,
+        error: PgError,
+    ) -> PollFailure {
+        if let PgError::Outbox(failure) = error {
+            self.health
+                .observations
+                .lock()
+                .expect("projection observations")
+                .record(
+                    Evidence::Source {
+                        binding,
+                        stage,
+                        failure,
+                    },
+                    self.name,
+                );
+            PollFailure::RecoveryRequired(stage)
+        } else {
+            PollFailure::storage(stage, error)
+        }
+    }
+    pub(crate) async fn verify_one(&self, cancel: &tokio_util::sync::CancellationToken) {
+        let next = self
+            .health
+            .observations
+            .lock()
+            .expect("projection observations")
+            .next();
+        let Some(original) = next else {
+            return;
+        };
+        let confirmed = match original.evidence.as_ref() {
+            Evidence::Consumer { recovery, .. } => {
+                matches!(
+                    read_while_running(
+                        cancel,
+                        self.projection.resolve(
+                            recovery,
+                            OperationDeadline::from_remaining(Duration::from_secs(1))
+                        )
+                    )
+                    .await,
+                    Some(Ok(Some(_)))
+                )
+            }
+            Evidence::Source { failure, .. } => {
+                self.verify_source(failure, &original.source, cancel).await
+            }
+        };
+        if confirmed {
+            self.health
+                .observations
+                .lock()
+                .expect("projection observations")
+                .confirmed(&original);
+            tracing::info!(
+                target: "rss_mdm_app::storage_diagnostic",
+                event = "mdm_projection_recovered",
+                worker = self.name,
+                "original projection durable receipt confirmed"
+            );
+        }
+    }
+
+    async fn verify_source(
+        &self,
+        failure: &rss_transactional_messaging_postgres::PgOutboxFailure,
+        source: &Option<rss_transactional_messaging::outbox::OutboxMessage>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let settled = match failure.recovery() {
+            Some(recovery) => matches!(
+                read_while_running(
+                    cancel,
+                    self.projection.resolve_outbox_settlement(
+                        recovery,
+                        OperationDeadline::from_remaining(Duration::from_secs(1)),
+                    )
+                )
+                .await
+                .map(|a| a.into_result()),
+                Some(Ok(Some(_)))
+            ),
+            None => false,
+        };
+        if settled {
+            true
+        } else if let Some(message) = source {
+            // Only this projection's exact durable Inbox and source goal can clear uncertainty.
+            matches!(
+                read_while_running(
+                    cancel,
+                    self.projection.resolve_message(
+                        message,
+                        OperationDeadline::from_remaining(Duration::from_secs(1))
+                    ),
+                )
+                .await,
+                Some(Ok(Some(_)))
+            )
+        } else {
+            false
         }
     }
 
@@ -350,7 +524,7 @@ where
         let _ = self.health.task.set(status);
         task.into_registration(move |stop| async move {
             let budget = Capacity::projection();
-            rss_mdm_work_page::run_partitioned(
+            let result: Result<(), std::convert::Infallible> = rss_mdm_work_page::run_partitioned(
                 (budget.total(), budget.batches_per_binding()),
                 Duration::from_secs(60),
                 &stop,
@@ -359,7 +533,9 @@ where
                     |key: (uuid::Uuid, i64)| key.0,
                     |after: Option<(uuid::Uuid, i64)>| {
                         let lane = &self;
+                        let cancel = &stop;
                         async move {
+                            lane.verify_one(cancel).await;
                             sqlx::query_as(lane.scopes)
                                 .bind(after.map(|key| key.0))
                                 .bind(after.map(|key| key.1))
@@ -374,6 +550,7 @@ where
                                         sqlstate = code.as_deref(),
                                         "projection discovery failed"
                                     );
+                                    rss_mdm_work_page::Failure::Retry
                                 })
                         }
                     },
@@ -389,20 +566,21 @@ where
                                 stage=error.stage(), reason=error.reason(),
                                 recoveryRequired=matches!(error, PollFailure::RecoveryRequired(_)),
                                 "local projection failed");
+                            rss_mdm_work_page::Failure::Retry
                         })
                     }
                 },
                 |failed| {
                     self.health
                         .failed
-                        .store(failed, std::sync::atomic::Ordering::Release);
+                        .store(failed || self.health.observations.lock().expect("projection observations").failed(), std::sync::atomic::Ordering::Release);
                     self.health
                         .observed
                         .store(true, std::sync::atomic::Ordering::Release);
                 },
             )
             .await;
-            Ok(())
+            match result { Ok(()) => Ok(()), Err(never) => match never {} }
         })
     }
 }

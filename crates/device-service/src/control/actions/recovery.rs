@@ -114,7 +114,7 @@ impl Service {
         execution: rss_transactional_messaging::fence::ExecutionBinding,
         id: Uuid,
         fingerprint: Vec<u8>,
-    ) -> std::result::Result<(), crate::control::Error> {
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<(), crate::control::Error> {
         let audit = rss_mdm_audit_integration::RequestAudit::new(
             rss_mdm_audit_integration::Origin::Background,
             rss_mdm_audit_integration::StorageProfile::Mdm,
@@ -130,7 +130,7 @@ impl Service {
         );
         audit.target(&id.to_string());
         audit.identify_service("command-dispatch");
-        let result=crate::control::Transaction::run(&self.transactions.audit_store,&self.transactions.runtime,execution,&audit,(self,id,fingerprint,&audit),|ctx,tx|Box::pin(async move{
+        let result=rss_mdm_audit_integration::command_transaction::Transaction::<crate::control::transaction::Fault>::run_attempt(&self.transactions.audit_store,&self.transactions.runtime,execution,&audit,crate::control::transaction::deadline(),(self,id,fingerprint,&audit),|ctx,tx|Box::pin(async move{
             let (service,id,fingerprint,audit)=ctx;
             service.transactions.audit_store.prepare_in(tx,audit,&[]).await?;
             let run=super::storage::read_run(tx,*id).await?;
@@ -141,13 +141,14 @@ impl Service {
                 let old=sqlx::query_scalar::<_,bool>("SELECT gateway_accepted FROM mdm_devices.unmanage_runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND dispatch_fingerprint=$3 FOR UPDATE").bind(&tenant).bind(&id).bind(&fingerprint).fetch_optional(&mut *c).await?;
                 if old==Some(false){sqlx::query("UPDATE mdm_devices.unmanage_runs SET gateway_accepted=true WHERE tenant_id=$1::uuid AND id=$2::uuid").bind(tenant).bind(id).execute(c).await?;}
                 Ok(old)
-            })).await?.ok_or(crate::control::Error::Unavailable(crate::control::Failure::CommandInvariant))?;
+            })).await?.ok_or(crate::control::Error::Unavailable(crate::control::Failure::CommandStorage))?;
             if old{audit.management_result(rss_mdm_audit_integration::ManagementResult::Replayed);}
             (if old { Ok(()) } else { service.transactions.audit_store.append_in(tx, &fact).await })?;Ok(())
         })).await;
         audit.finalize(
             result
                 .as_ref()
+                .into_result()
                 .err()
                 .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
         );

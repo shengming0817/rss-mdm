@@ -252,12 +252,18 @@ async fn reconcile(
                     std::num::NonZeroUsize::new(2).unwrap(),
                     Duration::from_secs(10),
                 )
-                .await?;
+                .await
+                .into_result()?;
             if batch.is_empty() {
                 break;
             }
             for (_, claim) in batch {
-                claim.await?;
+                assert!(
+                    claim
+                        .await
+                        .kind(|_| rss_reconcile::ErrorKind::Transient)
+                        .is_none()
+                );
             }
         }
     }

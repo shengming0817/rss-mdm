@@ -29,7 +29,8 @@ async fn queued(
         .software
         .service
         .accept_action_dispatch(c.execution(), id, fingerprint)
-        .await?;
+        .await
+        .into_result()?;
     limit_run(c, id, lifetime).await?;
     recover_run(c, &fixture, id, target.device).await?;
     let mut tx = command::seed_transaction(c).await?;

@@ -48,5 +48,8 @@ sqlx.workspace = true
 [dev-dependencies]
 jsonschema.workspace = true
 
+[features]
+integration = ["rss-transactional-messaging-postgres/integration"]
+
 [lints]
 workspace = true

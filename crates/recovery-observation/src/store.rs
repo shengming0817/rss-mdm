@@ -5,16 +5,16 @@ use rss_reconcile::{
 };
 use std::time::Duration;
 
-pub struct ObservedStore<'a, S> {
+pub struct ObservedStore<'a, S, R = ()> {
     store: &'a S,
-    readiness: &'a Readiness,
+    readiness: &'a Readiness<R>,
 }
-impl<'a, S> ObservedStore<'a, S> {
-    pub fn new(store: &'a S, readiness: &'a Readiness) -> Self {
+impl<'a, S, R> ObservedStore<'a, S, R> {
+    pub fn new(store: &'a S, readiness: &'a Readiness<R>) -> Self {
         Self { store, readiness }
     }
 }
-impl<S: DurableStore> DurableStore for ObservedStore<'_, S> {
+impl<S: DurableStore, R: Send + Sync> DurableStore for ObservedStore<'_, S, R> {
     type Claim = S::Claim;
     async fn wake<T: Timer>(
         &self,

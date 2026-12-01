@@ -91,8 +91,9 @@ async fn emit(c: &Context, id: Uuid) -> Result<()> {
 #[tokio::test]
 #[ignore = "T2: stalled HTTPS receipt permits both live fanout and another tenant's confirmed delivery"]
 async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()> {
-    let first = Context::open("shared", &[]).await?;
-    let second = Context::open("shared", &[]).await?;
+    let first = Context::open("webhook_relay", &[]).await?;
+    let second = Context::open("webhook_relay", &[]).await?;
+    let blocked = Context::open("webhook_relay", &[]).await?;
     let resources = Prepared::open(&first, |_| {}).await?;
     // Generate only the test TLS material. Registration is unrelated to Webhook delivery.
     let name = Uuid::new_v4().to_string();
@@ -112,7 +113,9 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     let addr = listener.address()?;
     let ca = std::path::PathBuf::from(files["root"].as_str().context("TLS root")?);
     let mut config = resources.config.webhooks.clone();
-    config.recovery_database = first.inputs.database("shared", "mdm_webhook_operator");
+    config.recovery_database = first
+        .inputs
+        .database("webhook_relay", "mdm_webhook_operator");
     config.networks = [&first, &second]
         .map(|c| {
             Ok::<_, anyhow::Error>(crate::config::webhooks::Network {
@@ -171,6 +174,19 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
         )
         .into_future(),
     );
+    let fenced = Uuid::new_v4();
+    emit(&blocked, fenced).await?;
+    sqlx::query(
+        "UPDATE rss_transactional_messaging.tenant_epoch SET epoch=2 WHERE tenant_id=$1::uuid",
+    )
+    .bind(blocked.tenant.to_string())
+    .execute(&blocked.operator)
+    .await?;
+    let stale: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_webhook.work_scopes('mdm-webhook-source',NULL,NULL) WHERE tenant_id=$1::uuid AND expected_epoch=1)").bind(blocked.tenant.to_string()).fetch_one(&blocked.operator).await?;
+    assert!(
+        stale,
+        "the real source lane must encounter the stale tenant alongside healthy work"
+    );
     emit(&first, a).await?;
     let token = tokio_util::sync::CancellationToken::new();
     let runner = tokio::spawn(service.clone().run(token.clone()));
@@ -199,9 +215,12 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     runner.await??;
     server.abort();
     let _stopped = server.await;
+    let isolated: bool = sqlx::query_scalar("SELECT status='pending' FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2 AND domain='mdm-webhook-source'").bind(blocked.tenant.to_string()).bind(fenced.to_string()).fetch_one(&blocked.operator).await?;
+    assert!(isolated);
     service.close_recovery().await;
     resources.close().await?;
     first.close().await;
     second.close().await;
+    blocked.close().await;
     result?
 }

@@ -28,13 +28,15 @@ pub(super) async fn check_dispatch(c: &Context, a: &Fixture, id: Uuid) -> Result
             .service
             .accept_action_dispatch(c.execution(), id, fingerprint.clone())
             .await;
-        anyhow::ensure!(matches!(
-            (rejected, expected),
-            (
-                Err(owner::Error::RollbackFailed),
-                WriteOutcome::RollbackFailed
-            ) | (Err(owner::Error::CommitUnknown), WriteOutcome::Unknown)
-        ));
+        let actual = rejected.fold(
+            |_| WriteOutcome::Committed,
+            |_| WriteOutcome::CommitNotStarted,
+            |_| WriteOutcome::RolledBack,
+            |_| WriteOutcome::RollbackFailed,
+            |_| WriteOutcome::Unknown,
+            |_| WriteOutcome::CommitNotStarted,
+        );
+        anyhow::ensure!(actual == expected);
         anyhow::ensure!(
             dispatch_state(c, id).await? == initial,
             "software dispatch or audit survived rollback"
@@ -48,12 +50,20 @@ pub(super) async fn check_dispatch(c: &Context, a: &Fixture, id: Uuid) -> Result
     let lost = service
         .accept_action_dispatch(c.execution(), id, fingerprint.clone())
         .await;
-    assert!(matches!(lost, Err(owner::Error::CommitUnknown)));
+    assert!(lost.fold(
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| true,
+        |_| false
+    ));
     let committed = (fingerprint.clone(), true, before + 1);
     assert_eq!(dispatch_state(c, id).await?, committed);
     service
         .accept_action_dispatch(c.execution(), id, fingerprint)
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(dispatch_state(c, id).await?, committed);
     Ok(())
 }

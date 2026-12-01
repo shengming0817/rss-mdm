@@ -731,7 +731,28 @@ async fn verify_access_recovery(
         c, agent, binding, protection, &runtime, &audit, &original, at,
     )
     .await?;
-    let disabled_credential = disabled_credential.settlement_only();
+    pending_credential_dispatch(c, disabled_id).await?;
+    let disabled_credential = Arc::new(disabled_credential.settlement_only());
+    let prepared = crate::command_runtime_t2_support::Prepared::open(c, |_| {}).await?;
+    let paused_credentials = recovery::tasks::worker::Worker::new(
+        prepared.storage.discovery_pool.clone(),
+        c.execution().storage(),
+        StorageProfile::Da,
+        disabled_credential.clone(),
+        prepared.storage.reconcile.clone(),
+        prepared.storage.worker_budget.clone(),
+    )?;
+    assert!(paused_credentials.relay_page(None).await?.is_empty());
+    assert_eq!(paused_credentials.health().relay, None);
+    // This original pending run still exists, and its old coordinates settle below.
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND message_id=$2 AND status='pending'",
+    )
+    .bind(binding.tenant)
+    .bind(format!("credential.{disabled_id}"))
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(pending, 1);
     assert_eq!(
         recover_credential(c, &runtime, &audit, &disabled_credential, disabled_id)
             .await?
@@ -768,7 +789,16 @@ async fn verify_access_recovery(
     .await?;
     setup.commit().await?;
     let context: w::SoftwareExecutionContext = serde_json::from_value(context)?;
-    let service = service.settlement_only();
+    let service = Arc::new(service.settlement_only());
+    let paused_access = execution::worker::Worker::new(
+        prepared.storage.discovery_pool.clone(),
+        c.execution().storage(),
+        service.clone(),
+        prepared.storage.reconcile.clone(),
+        prepared.storage.worker_budget.clone(),
+    )?;
+    assert!(paused_access.relay_page(None).await?.is_empty());
+    assert_eq!(paused_access.health().relay, None);
     let disabled = recover(c, &runtime, &audit, &service, task.task_id).await?;
     assert_eq!(disabled.execution, Execution::Running);
     assert_eq!(disabled.cancellation, Cancellation::Requested);
@@ -854,6 +884,9 @@ async fn verify_access_recovery(
     ))
     .await
     .context("retire the RSS credential run using its frozen DA authority")?;
+    drop(paused_access);
+    drop(paused_credentials);
+    prepared.close().await?;
     drop(disabled_credential);
     drop(service);
     drop(credential);
@@ -1205,4 +1238,48 @@ async fn retire_credential(
         },
     )
     .await
+}
+
+/// Add the real dispatch identity to the existing minimal pending-run baseline.
+async fn pending_credential_dispatch(c: &Context, id: Uuid) -> Result<()> {
+    use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
+    use rss_transactional_messaging::message::*;
+    use sha2::{Digest, Sha256};
+    let mut tx = seed(c).await?;
+    let (version, device): (Uuid, Uuid) = sqlx::query_as("SELECT policy_version,device FROM rss_da.credential_runs WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(id).fetch_one(&mut *tx).await?;
+    let message = MessageEnvelope::new(
+        MessageId::parse(&format!("credential.{id}"))?,
+        MessageMetadata::new(
+            AuthoredMessageMetadata::new(
+                c.tenant,
+                Timepoint::try_from(now())?,
+                recovery::tasks::actions::production::messaging_domain(StorageProfile::Da),
+                MessageRoute::parse("agent.task")?,
+                ContractIdentity::new(
+                    ContractId::parse("mdm.credential-dispatch")?,
+                    ContractVersion::from_static_major(1),
+                    SchemaDigest::parse(&format!(
+                        "sha256:{:x}",
+                        Sha256::digest(b"mdm.credential-dispatch/v1:policyVersion,taskId,device")
+                    ))?,
+                ),
+            ),
+            MessageMetadataExtensions::default(),
+        ),
+        serde_json::to_vec(
+            &serde_json::json!({"version":1,"policyVersion":version,"taskId":id,"device":device}),
+        )?,
+    );
+    let result: String =
+        sqlx::query_scalar("SELECT rss_transactional_messaging.append_outbox($1,$2)")
+            .bind(message.canonical_bytes())
+            .bind(serde_json::json!({"trace":null,"tenant_authority":null}))
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(result, "inserted");
+    sqlx::query("UPDATE rss_da.credential_runs SET dispatch_fingerprint=$3 WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(id).bind(MessageFingerprint::of(&message).as_bytes().as_slice()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }

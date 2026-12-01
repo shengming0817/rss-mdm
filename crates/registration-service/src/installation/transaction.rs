@@ -289,3 +289,27 @@ impl From<rss_mdm_pki_service::Error> for Fault {
         Error::Unavailable(Failure::CommandStorage).into()
     }
 }
+
+// Relay consumes the canonical transaction attempt; request entry points keep their wire mapping.
+use rss_mdm_audit_integration::command_transaction as shared;
+impl shared::CommandFault for Fault {
+    type Error = Error;
+    fn into_rejection(self) -> shared::Rejection<Error> {
+        match self {
+            Self::Request(error) => shared::Rejection::Request(error),
+            Self::Storage(error) => shared::Rejection::Storage(error),
+            Self::Sql(error) => shared::Rejection::Sql(error),
+        }
+    }
+}
+impl From<shared::Failure> for Error {
+    fn from(error: shared::Failure) -> Self {
+        match error {
+            shared::Failure::Storage => Self::Unavailable(Failure::CommandStorage),
+            shared::Failure::Invariant => Self::Unavailable(Failure::CommandInvariant),
+            shared::Failure::Conflict => Self::Conflict,
+            shared::Failure::CommitUnknown => Self::CommitUnknown,
+            shared::Failure::RollbackFailed => Self::RollbackFailed,
+        }
+    }
+}

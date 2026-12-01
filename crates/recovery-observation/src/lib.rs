@@ -9,8 +9,11 @@ use std::sync::{
 
 mod observations;
 mod relay;
-pub use observations::{Attempt, Observations, RelayPage, Scan, Snapshot};
-pub use relay::{RelayCheck, RelayMessage};
+pub use observations::{Attempt, Observations, Scan, Snapshot};
+pub use relay::{
+    RelayAttempt, RelayCheck, RelayEvidence, attempt_kind, discovery_failed, fingerprint,
+    outbox_kind, status,
+};
 mod store;
 pub use store::ObservedStore;
 
@@ -48,15 +51,15 @@ impl Health {
 }
 /// A new process starts an observation window. Overflow remains failed until restart;
 /// successful work never erases failures for another target or scope.
-pub struct Readiness {
+pub struct Readiness<R = ()> {
     domain: String,
     task: OnceLock<TaskStatus>,
     stopping: AtomicBool,
-    rounds: Mutex<Observations>,
+    rounds: Mutex<Observations<R>>,
     relay_enabled: bool,
     inputs_enabled: bool,
 }
-impl Readiness {
+impl<R> Readiness<R> {
     pub fn new(domain: &str, relay: bool, inputs: bool) -> Self {
         Self {
             domain: domain.into(),
@@ -151,29 +154,44 @@ impl Readiness {
             r.scan(scope, outcome, None);
         }
     }
-    pub fn relay_page(&self, after: Option<(uuid::Uuid, i64)>) -> RelayPage<'_> {
-        RelayPage::begin(&self.rounds, &self.domain, after)
+    pub fn relay_mark(&self) -> u128 {
+        self.rounds.lock().expect("relay observations").relay_mark()
     }
-    pub fn relay_check(
+    pub fn relay_check(&self) -> Option<RelayCheck<'_, R>> {
+        RelayCheck::begin(&self.rounds, &self.domain)
+    }
+    pub fn relay_attempt(
+        &self,
+        message: &rss_transactional_messaging::outbox::OutboxMessage,
+        started: u128,
+        attempt: RelayAttempt<ErrorKind, R>,
+    ) {
+        let scope = Scope::new(message.binding.tenant(), &self.domain).expect("owner domain");
+        self.rounds
+            .lock()
+            .expect("relay observations")
+            .relay_attempt(&scope, message, started, attempt, None);
+    }
+    pub fn relay_claim(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
-    ) -> Option<RelayCheck<'_>> {
-        RelayCheck::begin(&self.rounds, &self.domain, binding)
-    }
-    pub fn relay_scope(
-        &self,
-        scope: &Scope,
-        epoch: i64,
-        message: Option<&RelayMessage>,
-        outcome: Result<(), ErrorKind>,
+        started: u128,
+        outcome: Result<
+            (),
+            std::sync::Arc<
+                rss_transactional_messaging::transaction::LocalTxFailure<
+                    rss_transactional_messaging::outbox::OutboxFailure,
+                >,
+            >,
+        >,
     ) {
-        if self.relay_enabled
-            && self.check(scope).is_ok()
-            && let Ok(mut r) = self.rounds.lock()
-        {
-            r.relay(scope, epoch, message, outcome, None);
-        }
+        let scope = Scope::new(binding.tenant(), &self.domain).expect("owner domain");
+        self.rounds
+            .lock()
+            .expect("relay observations")
+            .relay_claim(&scope, binding, started, outcome, None);
     }
+
     fn settled(&self, target: &Target, completion: Completion) {
         if let Ok(mut r) = self.rounds.lock() {
             r.settled(target, completion);

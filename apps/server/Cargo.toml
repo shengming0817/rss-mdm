@@ -131,6 +131,8 @@ rss-reconcile.workspace = true
 rss-reconcile-postgres.workspace = true
 
 [dev-dependencies]
+rss-transactional-messaging-runtime = { workspace = true, features = ["producer"] }
+rss-mdm-script-service = { workspace = true, features = ["integration"] }
 rss-timeseries-postgres = { workspace = true, features = ["integration"] }
 axum = { workspace = true, features = ["http2"] }
 rss-mdm-apple-channel = { workspace = true, features = ["integration"] }

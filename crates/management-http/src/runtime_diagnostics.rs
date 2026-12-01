@@ -150,6 +150,8 @@ pub enum Reason {
     DependencyUnavailable,
     Deadline,
     SettlementUnknown,
+    CommitUnknown,
+    RollbackFailed,
     AutomationSuspended,
     PushUnavailable,
     CertificateExpired,

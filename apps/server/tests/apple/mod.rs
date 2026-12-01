@@ -221,10 +221,16 @@ async fn command_receipt_matches_device_and_user_without_inventing_os_effect() -
     let claims = a
         .service
         .claim_relay(c.execution(), std::num::NonZeroUsize::MIN)
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(claims.len(), 1);
     for (_, publish) in claims {
-        publish.await?;
+        assert!(
+            publish
+                .await
+                .kind(|_| rss_reconcile::ErrorKind::Transient)
+                .is_none()
+        );
     }
     publish_command(&c, &a, operation).await?;
     let packet = configuration::next_command(&d, &apple, &p, &c, "RestartDevice").await?;

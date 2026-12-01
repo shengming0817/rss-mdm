@@ -6,7 +6,7 @@ async fn accepted(c: &Context) -> Result<bool> {
         rss_mdm_device_access_runtime::installation::standalone_access_contracts(c.audit.ledger());
     let result =
         rss_mdm_install_support::access_admission::verify(&mut tx, "da_access", &contracts).await?;
-    rss_identity_postgres::verify_platform_subject_admission(
+    rss_identity_postgres::verify_storage_on(
         &mut tx,
         rss_identity_core::InstanceId::parse(&c.inputs.installation.instance_id)?,
     )

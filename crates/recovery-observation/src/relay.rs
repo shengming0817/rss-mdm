@@ -3,61 +3,245 @@ use crate::Observations;
 use rss_reconcile::Scope;
 use rss_transactional_messaging::{
     fence::ExecutionBinding,
-    message::{MessageFingerprint, MessageId, MessagingDomain},
-    outbox::PendingMessage,
+    outbox::{OutboxFailure, OutboxMessage},
+    transaction::LocalTxFailure,
 };
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct RelayMessage {
-    pub domain: MessagingDomain,
-    pub id: MessageId,
-    pub fingerprint: MessageFingerprint,
+/// Evidence is read-only and must never be used to authorize claims or retries.
+pub enum RelayEvidence<R = ()> {
+    Runtime(Arc<rss_transactional_messaging_runtime::relay::RelayFailure<R>>),
+    Claim(Arc<LocalTxFailure<OutboxFailure>>),
+    Delivery(RelayAttempt<rss_reconcile::ErrorKind, R>),
 }
-impl<P> From<&PendingMessage<P>> for RelayMessage {
-    fn from(message: &PendingMessage<P>) -> Self {
-        Self {
-            domain: message.envelope().metadata().domain().clone(),
-            id: message.message_id().clone(),
-            fingerprint: message.fingerprint(),
+impl<R> RelayEvidence<R> {
+    pub fn recovery(&self) -> Option<&R> {
+        match self {
+            Self::Runtime(failure) => failure.recovery(),
+            Self::Delivery(attempt) => attempt.recovery.as_deref(),
+            Self::Claim(_) => None,
         }
     }
 }
 
 /// Captures the failed observation before the caller begins a durable read.
-pub struct RelayCheck<'a> {
-    state: &'a Mutex<Observations>,
+pub struct RelayCheck<'a, R = ()> {
+    state: &'a Mutex<Observations<R>>,
     scope: Scope,
     epoch: i64,
     sequence: u128,
-    pub message: RelayMessage,
+    pub message: OutboxMessage,
+    pub evidence: Option<Arc<RelayEvidence<R>>>,
+    pub followup: Option<Arc<RelayEvidence<R>>>,
 }
-impl<'a> RelayCheck<'a> {
-    pub fn begin(
-        state: &'a Mutex<Observations>,
-        domain: &str,
-        binding: ExecutionBinding,
-    ) -> Option<Self> {
-        let scope = Scope::new(binding.tenant(), domain).expect("registered owner domain");
-        let epoch = binding.epoch().get();
-        let (message, sequence) = state
+impl<'a, R> RelayCheck<'a, R> {
+    pub fn begin(state: &'a Mutex<Observations<R>>, domain: &str) -> Option<Self> {
+        let crate::observations::RelayCandidate {
+            scope,
+            epoch,
+            message,
+            sequence,
+            evidence,
+            followup,
+        } = state
             .lock()
             .expect("relay observations")
-            .next_relay_check(&scope, epoch)?;
+            .next_relay_check(domain)?;
         Some(Self {
             state,
             scope,
             epoch,
             sequence,
             message,
+            evidence,
+            followup,
         })
     }
+    pub fn binding(&self) -> ExecutionBinding {
+        self.message.binding
+    }
 
-    /// Call only after reading a published receipt for this exact message.
+    /// Confirm the original source DeadLetter receipt, preserving its permanent business rejection.
+    pub fn dead_lettered(self) {
+        self.state
+            .lock()
+            .expect("relay observations")
+            .confirm_dead_letter(self.scope, self.epoch, self.message, self.sequence);
+    }
+
+    /// Call only after reading a business acceptance and publication evidence for this exact message.
     pub fn published(self) {
         self.state
             .lock()
             .expect("relay observations")
             .confirm_publication(self.scope, self.epoch, self.message, self.sequence);
     }
+}
+
+/// The original business attempt and its independent source settlement.
+/// Keeping both facts prevents cleanup failures from replacing business certainty.
+#[must_use = "inspect both the business attempt and its independent source settlement"]
+pub struct RelayAttempt<E, R = ()> {
+    pub business: rss_transactional_messaging::transaction::LocalTxAttempt<(), E>,
+    pub settlement: Option<
+        std::sync::Arc<
+            rss_transactional_messaging::transaction::LocalTxAttempt<
+                (),
+                rss_transactional_messaging::outbox::OutboxFailure,
+            >,
+        >,
+    >,
+    pub recovery: Option<std::sync::Arc<R>>,
+}
+impl<E, R> RelayAttempt<E, R> {
+    pub fn diagnostic(
+        &self,
+        classify: impl FnOnce(&E) -> rss_reconcile::ErrorKind,
+    ) -> RelayAttempt<rss_reconcile::ErrorKind, R> {
+        RelayAttempt {
+            business: self.business.as_ref().map(|()| ()).map_err(classify),
+            settlement: self.settlement.clone(),
+            recovery: self.recovery.clone(),
+        }
+    }
+    pub fn kind(
+        &self,
+        classify: impl FnOnce(&E) -> rss_reconcile::ErrorKind,
+    ) -> Option<rss_reconcile::ErrorKind> {
+        let business = attempt_kind(self.business.as_ref(), classify);
+        let settlement = self
+            .settlement
+            .as_ref()
+            .and_then(|attempt| attempt_kind(attempt.as_ref().as_ref(), |e| outbox_kind(e.kind())));
+        // Every unknown remains visible, including a failed cleanup after a business rejection.
+        [settlement, business]
+            .into_iter()
+            .flatten()
+            .find(|kind| {
+                matches!(
+                    kind,
+                    rss_reconcile::ErrorKind::CommitUnknown
+                        | rss_reconcile::ErrorKind::RollbackFailed
+                )
+            })
+            .or(settlement)
+            .or(business)
+    }
+}
+pub fn outbox_kind(
+    kind: rss_transactional_messaging::error::MessagingErrorKind,
+) -> rss_reconcile::ErrorKind {
+    use rss_reconcile::ErrorKind as R;
+    use rss_transactional_messaging::error::MessagingErrorKind as M;
+    match kind {
+        M::Permanent | M::Invariant => R::Permanent,
+        M::OwnershipLost | M::Conflict => R::Fenced,
+        _ => R::Transient,
+    }
+}
+pub fn attempt_kind<T, E>(
+    attempt: rss_transactional_messaging::transaction::LocalTxAttempt<T, &E>,
+    classify: impl FnOnce(&E) -> rss_reconcile::ErrorKind,
+) -> Option<rss_reconcile::ErrorKind> {
+    use rss_reconcile::ErrorKind as K;
+    // A single map preserves the independent cause until the diagnostic projection.
+    attempt.map_err(classify).fold(
+        |_| None,
+        Some,
+        Some,
+        |_| Some(K::RollbackFailed),
+        |_| Some(K::CommitUnknown),
+        |_| Some(K::Fenced),
+    )
+}
+
+/// Canonical status is independent of a provider or business failure cause.
+pub fn status<T, E>(
+    attempt: rss_transactional_messaging::transaction::LocalTxAttempt<T, E>,
+) -> &'static str {
+    attempt.fold(
+        |_| "committed",
+        |_| "not_started",
+        |_| "rolled_back",
+        |_| "rollback_failed",
+        |_| "commit_unknown",
+        |_| "fenced",
+    )
+}
+pub(crate) fn log_claim(
+    owner: &str,
+    binding: ExecutionBinding,
+    failure: &LocalTxFailure<OutboxFailure>,
+) {
+    let status = status(failure.as_attempt());
+    let cause = failure.error().kind();
+    if failure.error().messages().is_empty() {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="claim", owner, tenant=%binding.tenant(), epoch=binding.epoch().get(), status, ?cause, "relay claim failed before verified message identity");
+    }
+    for message in failure.error().messages() {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="claim", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status, ?cause, "relay claim failed");
+    }
+}
+pub(crate) fn log_delivery<R>(
+    owner: &str,
+    message: &OutboxMessage,
+    attempt: &RelayAttempt<rss_reconcile::ErrorKind, R>,
+) {
+    if let Err(failure) = attempt.business.as_ref().into_result() {
+        let cause = failure.error();
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="accept", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status=status(attempt.business.as_ref()), ?cause, "relay business attempt failed");
+    }
+    if let Some(source) = &attempt.settlement
+        && let Err(failure) = source.as_ref().as_ref().into_result()
+    {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_command_relay_failure", phase="settle", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), status=status(failure.as_attempt()), cause=?failure.error().kind(), "relay source settlement failed");
+    }
+}
+
+/// Stable correlation values; partition keys and payloads never enter the product sink.
+pub fn fingerprint(message: &OutboxMessage) -> String {
+    use std::fmt::Write;
+    message
+        .fingerprint
+        .as_bytes()
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            write!(&mut s, "{b:02x}").expect("string write");
+            s
+        })
+}
+fn partition(message: &OutboxMessage) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    message
+        .partition
+        .as_ref()
+        .map(|p| format!("{:x}", Sha256::digest(p.key().as_str().as_bytes())))
+}
+pub(crate) fn log_runtime<R>(
+    owner: &str,
+    binding: ExecutionBinding,
+    failure: &rss_transactional_messaging_runtime::relay::RelayFailure<R>,
+) {
+    use rss_transactional_messaging_runtime::relay::RelayFailureKind as F;
+    let status = match failure.outcome() {
+        F::Preparation(_) => "not_started",
+        F::RejectedCommitted(_) => "committed_rejected",
+        F::Unobserved(_) => "unobserved",
+        F::Transaction(e) => status(e.as_attempt()),
+    };
+    if failure.evidence().messages().is_empty() {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_relay_failure", owner, tenant=%binding.tenant(), epoch=binding.epoch().get(), operation=?failure.operation(), status, cause=?failure.kind(), "relay operation failed before verified message identity");
+    }
+    for message in failure.evidence().messages() {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_relay_failure", owner, tenant=%message.binding.tenant(), epoch=message.binding.epoch().get(), domain=message.domain.as_str(), message_id=message.id.as_str(), fingerprint=%fingerprint(message), partition=?partition(message), operation=?failure.operation(), status, cause=?failure.kind(), "relay original message failed");
+    }
+}
+/// Call at the provider boundary, before an owner projects the discovery error.
+pub fn discovery_failed(owner: &str, permission_denied: bool) {
+    let cause = if permission_denied {
+        "permission_denied"
+    } else {
+        "storage_unavailable"
+    };
+    tracing::error!(target: "rss_mdm_app::storage_diagnostic", event="mdm_relay_discovery_failed", owner, cause, "relay discovery failed");
 }

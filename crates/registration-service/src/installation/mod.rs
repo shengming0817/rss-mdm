@@ -112,7 +112,9 @@ pub struct Service {
     pub(crate) reconcile: rss_mdm_work_page::scheduler::Scheduler,
     pub(crate) worker_budget: Arc<rss_mdm_work_page::capacity::Capacity>,
     pub(crate) recovery_batch: rss_device_command::BatchLimit,
-    pub(crate) readiness: rss_mdm_recovery_observation::Readiness,
+    pub(crate) readiness: rss_mdm_recovery_observation::Readiness<
+        rss_transactional_messaging_postgres::PgOutboxRecovery,
+    >,
 }
 impl Service {
     pub fn new(

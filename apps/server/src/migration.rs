@@ -256,27 +256,21 @@ async fn install_identity_in(
             .bind(management)
             .execute(&mut **tx)
             .await?;
-    verify_profiles(tx, instance).await?;
+    verify_identity_storage(tx, instance).await?;
     Ok(())
 }
-async fn verify_profiles(
+async fn verify_identity_storage(
     conn: &mut PgConnection,
     instance: rss_identity_core::InstanceId,
 ) -> std::result::Result<(), sqlx::Error> {
-    for (statement, profile) in [
-        (
-            "SET LOCAL ROLE mdm_identity_runtime",
-            rss_identity_postgres::AuthorityProfile::Runtime,
-        ),
-        (
-            "SET LOCAL ROLE mdm_identity_maintenance",
-            rss_identity_postgres::AuthorityProfile::Maintenance,
-        ),
+    for statement in [
+        "SET LOCAL ROLE mdm_identity_runtime",
+        "SET LOCAL ROLE mdm_identity_maintenance",
     ] {
         sqlx::raw_sql(statement).execute(&mut *conn).await?;
-        rss_identity_postgres::verify_profile(conn, profile, instance)
+        rss_identity_postgres::verify_storage_on(conn, instance)
             .await
-            .map_err(|_| sqlx::Error::Protocol("identity profile rejected".into()))?;
+            .map_err(|_| sqlx::Error::Protocol("identity storage rejected".into()))?;
         sqlx::raw_sql("SET LOCAL ROLE NONE")
             .execute(&mut *conn)
             .await?;
@@ -328,7 +322,7 @@ async fn verify_installation(
             tracing::error!(%error, "Audit installation structure rejected");
             MigrationError::at("audit-v1", "storage structure rejected")
         })?;
-    verify_profiles(&mut tx, instance)
+    verify_identity_storage(&mut tx, instance)
         .await
         .map_err(installation_error)?;
     tx.rollback().await.map_err(installation_error)
