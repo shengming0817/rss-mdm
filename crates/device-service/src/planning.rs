@@ -130,19 +130,36 @@ impl ObjectReader for PlanningObjects {
             sqlx::query_scalar("SELECT coalesce((SELECT s.through FROM mdm_devices.checkpoints p JOIN mdm_devices.object_cuts s ON(s.tenant_id,s.id)=(p.tenant_id,p.current_cut) WHERE p.tenant_id=$1::uuid),0)").bind(tenant.to_string()).fetch_one(c).await
         })
     }
-    fn changed<'a>(
+    fn changed_page<'a>(
         &'a self,
         c: &'a mut PgConnection,
         tenant: TenantId,
         from: Uuid,
         to: Uuid,
+        after: Option<ObjectRef>,
+        limit: usize,
     ) -> Pending<'a, Vec<ObjectRef>> {
         Box::pin(async move {
-            let rows:Vec<(i16,Uuid)>=sqlx::query_as("SELECT DISTINCT x.object_kind,x.object_id FROM mdm_devices.object_changes x JOIN mdm_devices.object_cuts a ON a.tenant_id=x.tenant_id AND a.id=$2 JOIN mdm_devices.object_cuts b ON b.tenant_id=x.tenant_id AND b.id=$3 WHERE x.tenant_id=$1::uuid AND x.revision>a.through AND x.revision<=b.through ORDER BY x.object_kind,x.object_id LIMIT 1001")
-                .bind(tenant.to_string()).bind(from).bind(to).fetch_all(c).await?;
-            if rows.len() > 1000 {
-                return Err(storage("object delta window exceeded"));
+            if !(1..=1024).contains(&limit) {
+                return Err(storage("object change page"));
             }
+            // A missing, foreign or reversed cut is not an empty change set.
+            let (lower, upper): (i64, i64) = sqlx::query_as(
+                "SELECT a.through,b.through
+                FROM mdm_devices.object_cuts a JOIN mdm_devices.object_cuts b USING(tenant_id)
+                WHERE a.tenant_id=$1::uuid AND a.id=$2 AND b.id=$3 AND a.through<=b.through",
+            )
+            .bind(tenant.to_string())
+            .bind(from)
+            .bind(to)
+            .fetch_one(&mut *c)
+            .await?;
+            let rows:Vec<(i16,Uuid)>=sqlx::query_as("SELECT DISTINCT object_kind,object_id
+                FROM mdm_devices.object_changes WHERE tenant_id=$1::uuid AND revision>$2 AND revision<=$3
+                AND (object_kind,object_id)>(coalesce($4::smallint,-1),coalesce($5::uuid,'00000000-0000-0000-0000-000000000000'))
+                ORDER BY object_kind,object_id LIMIT $6")
+                .bind(tenant.to_string()).bind(lower).bind(upper).bind(after.map(ObjectRef::kind))
+                .bind(after.map(ObjectRef::uuid)).bind(limit as i64).fetch_all(c).await?;
             rows.into_iter()
                 .map(|(kind, id)| ObjectRef::from_parts(kind, id).map_err(storage))
                 .collect()

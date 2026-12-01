@@ -111,7 +111,7 @@ impl Groups {
         groups.sort_unstable();
         groups.dedup();
         for group in groups.iter().take(32) {
-            self.dispatch_group_in(tx, *group, cut).await?;
+            self.dispatch_group_in(tx, *group, cut, true).await?;
         }
         if groups.len() > 32 {
             self.dispatch_cursor_in(
@@ -130,6 +130,7 @@ impl Groups {
         tx: &mut PgTransaction<'_>,
         group: rss_mdm_group::GroupId,
         cut: &rss_mdm_inventory::AssetCut,
+        asset_dispatch: bool,
     ) -> Result<()> {
         let current = match self.groups.lock_reference_target_in(tx, group).await? {
             Ok(current) => current,
@@ -151,7 +152,10 @@ impl Groups {
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_assets.group_tasks j JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(j.tenant_id,j.id) WHERE j.tenant_id=$1::uuid AND j.kind='group' AND b.group_id=$2::uuid AND NOT j.completed AND b.base_calculation=$3 AND b.rule_version IS NOT DISTINCT FROM $4)").bind(tenant).bind(id.to_string()).bind(calculation).bind(rule).fetch_one(c).await
         })).await?;
         if pending {
-            self.request_followup_in(tx, id).await?;
+            let endpoint_input =
+                asset_dispatch && current.asset_context == rss_mdm_group::AssetContext::Endpoint;
+            self.request_followup_in(tx, id, endpoint_input.then_some(cut))
+                .await?;
             return Ok(());
         }
         self.start_group_job_in(
@@ -199,6 +203,9 @@ impl Groups {
 impl Groups {
     pub(crate) async fn inputs_pending_in(&self, tx: &mut PgTransaction<'_>) -> Result<bool> {
         self.check_task_transaction(tx)?;
+        if self.pending_key_cleanup_in(tx).await?.is_some() {
+            return Ok(true);
+        }
         let objects = self.objects.clone();
         let tenant = tx.tenant_id();
         let relation = tx
@@ -223,6 +230,10 @@ impl Groups {
         tx: &mut PgTransaction<'_>,
         cut: &rss_mdm_inventory::AssetCut,
     ) -> Result<()> {
+        if let Some(task) = self.pending_key_cleanup_in(tx).await? {
+            self.discard_terminal_keys_in(tx, task).await?;
+            return Ok(());
+        }
         self.advance_relations_in(tx, cut).await?;
         self.dispatch_inputs_in(tx, cut).await?;
         Ok(())

@@ -30,7 +30,10 @@ impl Groups {
                 snapshot,
                 selected,
             },
-            None => assets::planning::PageSource::Endpoints,
+            None => selected.map_or(
+                assets::planning::PageSource::Endpoints,
+                assets::planning::PageSource::SelectedEndpoints,
+            ),
         };
         let selection = condition.selection();
         Ok(ConditionPages {
@@ -69,31 +72,64 @@ impl Groups {
         &self,
         tx: &mut PgTransaction<'_>,
         group: Uuid,
+        asset_cut: Option<&rss_mdm_inventory::AssetCut>,
     ) -> Result<()> {
         self.check_task_transaction(tx)?;
         let tenant = tx.tenant_id().to_string();
+        let cut = asset_cut.map(rss_mdm_inventory::AssetCut::to_json);
         tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query("UPDATE mdm_group.groups SET input_revision=input_revision+1,input_epoch=(SELECT id FROM mdm.asset_epochs WHERE active),input_xid=pg_current_xact_id() WHERE tenant_id=$1::uuid AND id=$2 AND NOT deleted")
-                .bind(tenant).bind(group).execute(c).await?;
+            sqlx::query("UPDATE mdm_group.groups SET input_revision=input_revision+1,input_cut=coalesce($3,input_cut) WHERE tenant_id=$1::uuid AND id=$2 AND NOT deleted")
+                .bind(tenant).bind(group).bind(cut).execute(c).await?;
             Ok(())
         })).await?;
         Ok(())
     }
-    /// Cover only demands visible in the very same snapshot as the frozen AssetCut.
-    /// A newer request conservatively leaves coverage at zero; no numeric event frontier is inferred.
+    pub(crate) async fn object_cut_current_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: Uuid,
+    ) -> Result<bool> {
+        let reader = self.objects.clone();
+        let tenant = tx.tenant_id();
+        Ok(tx
+            .with_connection(move |c| {
+                Box::pin(async move { Ok(reader.capture(c, tenant, Some(id)).await?.id == id) })
+            })
+            .await?)
+    }
+
+    /// Source groups and Device coordinates are captured under their owner locks.
+    /// An Endpoint also has to cover the cut supplied by the Inventory dispatcher.
     pub(crate) async fn covered_inputs_in(
         &self,
         tx: &mut PgTransaction<'_>,
         group: Uuid,
         cut: &rss_mdm_inventory::AssetCut,
+        object_cut: Option<Uuid>,
     ) -> Result<i64> {
         self.check_task_transaction(tx)?;
         let tenant = tx.tenant_id().to_string();
-        let cut = cut.to_json();
-        Ok(tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar("SELECT CASE WHEN input_revision=0 OR mdm.asset_cut_contains($3,input_epoch,input_xid) THEN input_revision ELSE 0 END FROM mdm_group.groups WHERE tenant_id=$1::uuid AND id=$2")
-                .bind(tenant).bind(group).bind(cut).fetch_one(c).await
-        })).await?)
+        let (revision, required): (i64, Option<Value>) = tx.with_connection(move |c| Box::pin(async move {
+            sqlx::query_as("SELECT input_revision,input_cut FROM mdm_group.groups WHERE tenant_id=$1::uuid AND id=$2")
+                .bind(tenant).bind(group).fetch_one(c).await
+        })).await?;
+        if revision != 0
+            && let Some(id) = object_cut
+            && !self.object_cut_current_in(tx, id).await?
+        {
+            return Ok(0);
+        }
+        if let Some(required) = required {
+            let required = stored(rss_mdm_inventory::AssetCut::from_json(required))?;
+            if !self
+                .asset_reader()
+                .covers_cut_in(tx, &required, cut)
+                .await?
+            {
+                return Ok(0);
+            }
+        }
+        Ok(revision)
     }
     pub(crate) async fn inputs_uncovered_in(
         &self,

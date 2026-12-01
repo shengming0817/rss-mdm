@@ -50,12 +50,15 @@ pub trait ObjectReader: Send + Sync {
     ) -> Pending<'a, Vec<ObjectChange>>;
     fn change_head<'a>(&'a self, c: &'a mut PgConnection, tenant: TenantId) -> Pending<'a, i64>;
 
-    fn changed<'a>(
+    /// Distinct changed identities, including disappearances, in a sealed Device window.
+    fn changed_page<'a>(
         &'a self,
         c: &'a mut PgConnection,
         tenant: TenantId,
         from: Uuid,
         to: Uuid,
+        after: Option<ObjectRef>,
+        limit: usize,
     ) -> Pending<'a, Vec<ObjectRef>>;
     /// Conservative side-effect boundary, independent of targeting or read authorization.
     /// Unreleased links remain barriers while their identity is awaiting verification.

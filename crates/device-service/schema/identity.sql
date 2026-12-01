@@ -36,6 +36,7 @@ CREATE TABLE mdm_devices.object_changes (
  PRIMARY KEY(tenant_id,revision),
  FOREIGN KEY(tenant_id,object_kind,object_id,revision) REFERENCES mdm_devices.object_versions(tenant_id,object_kind,object_id,revision)
 );
+CREATE INDEX object_changes_by_key ON mdm_devices.object_changes(tenant_id,object_kind,object_id,revision);
 -- Desired/completed input versions and fan-out cursor are business progress only.
 -- RSS owns the task target, claims, attempts and retry schedule.
 CREATE TABLE mdm_devices.association_work (

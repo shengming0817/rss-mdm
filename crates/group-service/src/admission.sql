@@ -2,7 +2,8 @@ WITH expected(name,updates,deletable,keys) AS (VALUES
  ('group_fields',ARRAY[]::text[],true,ARRAY['tenant_id','group_id','field']),
  ('group_operations',ARRAY[]::text[],false,ARRAY['tenant_id','actor','id']),
  ('group_selections',ARRAY[]::text[],false,ARRAY['tenant_id','group_id','rule_version']),
- ('group_tasks',ARRAY['evaluation_page_limit','completed','cursor','definition_progress','replacement_task','failure'],false,ARRAY['tenant_id','id']),
+ ('group_changed_devices',ARRAY[]::text[],true,ARRAY['tenant_id','task','device']),
+ ('group_tasks',ARRAY['event_cursor','events_complete','cleanup_pending','evaluation_page_limit','completed','cursor','definition_progress','replacement_task','failure'],false,ARRAY['tenant_id','id']),
  ('group_evaluations',ARRAY[]::text[],true,ARRAY['tenant_id','task']),
  ('group_evaluation_arrays',ARRAY['state'],true,ARRAY['tenant_id','task','version']),
  ('group_dispatch',ARRAY['input_failed','from_cut','to_cut','event_after','page_through','cursor','relation_revision','relation_cursor','relation_pending_revision'],false,ARRAY['tenant_id'])
@@ -12,7 +13,7 @@ WITH expected(name,updates,deletable,keys) AS (VALUES
  SELECT e.*,c.oid,c.relowner,c.relacl,c.relrowsecurity,c.relforcerowsecurity
  FROM expected e JOIN pg_class c ON c.oid=to_regclass('mdm_assets.'||e.name) AND c.relkind='r'
 )
-SELECT (SELECT count(*)=7 FROM owned)
+SELECT (SELECT count(*)=8 FROM owned)
  AND NOT EXISTS(SELECT FROM pg_roles WHERE oid IN(SELECT oid FROM reachable) AND (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))
  AND NOT EXISTS(SELECT FROM owned o WHERE NOT o.relrowsecurity OR NOT o.relforcerowsecurity OR o.relowner IN(SELECT oid FROM reachable)
   OR NOT has_table_privilege(current_user,o.oid,'SELECT') OR NOT has_table_privilege(current_user,o.oid,'INSERT')

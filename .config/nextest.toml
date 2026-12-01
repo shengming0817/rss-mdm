@@ -37,6 +37,15 @@ slow-timeout = { period = "420s", terminate-after = 1 }
 filter = 'test(=assembly::software_assets_t2::checkpoint_cost::single_and_four_object_replay_cost) | test(=assembly::software_assets_t2::sparse_array_pages_follow_the_frozen_order) | test(=assembly::software_assets_t2::result_recovery_release_and_capacity)'
 junit.store-success-output = true
 
+# Retain the exact number of evaluated objects for each frozen window and full oracle.
+[[profile.t2.overrides]]
+# Other owner proofs run installation-wide reconciliation workers on this database.
+# Each matrix runs two baselines and five pairs of real worker publications over 20,000 objects.
+filter = 'test(assembly::owner_boundaries_t2::group_delta::)'
+slow-timeout = { period = "420s", terminate-after = 1 }
+threads-required = "num-test-threads"
+junit.store-success-output = true
+
 [[profile.t2.overrides]]
 filter = 'test(=assembly::execution_owners_t2::inventory::mixed_load::mixed_host_capacity)'
 threads-required = "num-test-threads"

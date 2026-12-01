@@ -35,6 +35,7 @@ impl Groups {
                 tx,
                 checked_input(rss_mdm_group::GroupId::parse(&group.to_string()))?,
                 candidate,
+                false,
             )
             .await?;
         }

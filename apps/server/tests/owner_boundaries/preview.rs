@@ -248,7 +248,7 @@ pub(super) async fn publish(
     Ok(published)
 }
 
-async fn os_fact(c: &Context, registration: rss_mdm_agent_wire::DeviceId) -> Result<()> {
+pub(super) async fn os_fact(c: &Context, registration: rss_mdm_agent_wire::DeviceId) -> Result<()> {
     use rss_mdm_inventory::*;
     let mut tx = crate::command_runtime_t2_support::seed_transaction(c).await?;
     let field = builtin::fields()

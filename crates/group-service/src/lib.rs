@@ -133,6 +133,7 @@ mod evaluation;
 pub mod tasks;
 
 mod calculation;
+mod change_window;
 impl Groups {
     fn asset_reader(&self) -> assets::planning::SnapshotReader {
         assets::planning::SnapshotReader::bind(

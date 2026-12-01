@@ -90,6 +90,7 @@ CREATE TABLE mdm.asset_changes (
  fields text[] NOT NULL,
  PRIMARY KEY(tenant_id,revision)
 );
+CREATE INDEX asset_changes_writer ON mdm.asset_changes(tenant_id,source_epoch,writer_xid,revision);
 CREATE TABLE mdm.inventory_history (
  tenant_id uuid NOT NULL, scope_digest bytea NOT NULL CHECK(octet_length(scope_digest)=32),
  field text NOT NULL, revision bigint NOT NULL,
@@ -99,6 +100,7 @@ CREATE TABLE mdm.inventory_history (
  FOREIGN KEY(tenant_id,revision) REFERENCES mdm.asset_changes(tenant_id,revision),
  CHECK(document IS NULL OR octet_length(document::text)<=33554432)
 );
+CREATE INDEX inventory_history_event ON mdm.inventory_history(tenant_id,revision) INCLUDE(field);
 CREATE TABLE mdm.manual_history (
  tenant_id uuid NOT NULL, device uuid NOT NULL, field text NOT NULL, revision bigint NOT NULL,
  document jsonb, PRIMARY KEY(tenant_id,device,field,revision),

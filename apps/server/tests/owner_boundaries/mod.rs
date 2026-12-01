@@ -1,5 +1,6 @@
 //! Real independent Group and Compliance consumers of Inventory's bounded facts.
 mod asset_inputs;
+mod group_delta;
 mod personnel_fields;
 mod preview;
 mod retirement_reruns;
@@ -74,6 +75,16 @@ impl Owners {
         proof: &AuthorizedPrincipal,
         criteria: Option<group::criteria::Condition>,
     ) -> Result<Uuid> {
+        self.create_in_context(c, proof, criteria, rss_mdm_group::AssetContext::Endpoint)
+            .await
+    }
+    async fn create_in_context(
+        &self,
+        c: &Context,
+        proof: &AuthorizedPrincipal,
+        criteria: Option<group::criteria::Condition>,
+        asset_context: rss_mdm_group::AssetContext,
+    ) -> Result<Uuid> {
         let id = Uuid::new_v4();
         let result = self
             .groups
@@ -88,7 +99,7 @@ impl Owners {
                                 json!({"name":format!("boundary-{id}"),"description":""}),
                             )?,
                             criteria,
-                            asset_context: rss_mdm_group::AssetContext::Endpoint,
+                            asset_context,
                         },
                     }),
                 },
@@ -102,43 +113,77 @@ impl Owners {
         }
         Ok(id)
     }
-    pub(super) async fn settle(&self, c: &Context, task: Uuid) -> Result<()> {
-        use rss_reconcile::{DurableStore, ReconcileStep, Reconciler};
-        let timer = rss_mdm_device_service::control::recovery::Timer::new();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let control =
-            rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(15), &cancel);
+    async fn claim_group<T: rss_reconcile::Timer>(
+        &self,
+        c: &Context,
+        target: &rss_reconcile::Target,
+        control: &rss_reconcile::Control<'_, T>,
+    ) -> Result<(
+        sqlx::PgPool,
+        group::runtime::GroupWork,
+        rss_reconcile_postgres::PgClaim,
+    )> {
+        use rss_reconcile::DurableStore;
         let pool = c.inputs.pool(&c.profile, "mdm_scheduler_runtime").await?;
-        let schedule = rss_mdm_work_page::scheduler::Scheduler::new(pool.clone(), &control).await?;
+        let schedule = rss_mdm_work_page::scheduler::Scheduler::new(pool.clone(), control).await?;
         let worker = group::runtime::GroupWork::new(self.groups.clone(), schedule.clone());
-        let target = group::tasks::target(c.tenant, task);
         let mut batch = schedule
             .claim_due(
                 target.scope(),
                 64,
                 64,
                 std::time::Duration::from_secs(30),
-                &control,
+                control,
             )
             .await?;
         let index = batch
             .claims
             .iter()
-            .position(|claim| claim.target() == &target)
+            .position(|claim| claim.target() == target)
             .expect("accepted task has a durable target");
         let claim = batch.claims.swap_remove(index);
         for other in batch.claims {
-            schedule.release(&other, &control).await?;
+            schedule.release(&other, control).await?;
         }
-        for _ in 0..8 {
+        Ok((pool, worker, claim))
+    }
+    pub(super) async fn settle(&self, c: &Context, task: Uuid) -> Result<()> {
+        self.drive(c, task, false).await
+    }
+    async fn drive(&self, c: &Context, task: Uuid, pause_after_page: bool) -> Result<()> {
+        use rss_reconcile::{DurableStore, ReconcileStep, Reconciler};
+        let timer = rss_mdm_device_service::control::recovery::Timer::new();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let budget =
+            rss_reconcile::Control::new(&timer, std::time::Duration::from_secs(120), &cancel);
+        let control = budget.child(std::time::Duration::from_secs(15));
+        let target = group::tasks::target(c.tenant, task);
+        let (pool, worker, claim) = self.claim_group(c, &target, &control).await?;
+        loop {
+            let control = budget.child(std::time::Duration::from_secs(20));
+            worker
+                .renew(&claim, std::time::Duration::from_secs(30), &control)
+                .await?;
             let ReconcileStep::Ready(diff) = worker.observe(&claim, &control).await? else {
                 anyhow::bail!("Group observation deferred")
             };
             if diff.drift() == rss_reconcile::DriftKind::Converged {
                 break;
             }
-            worker.apply(&claim, diff, &control).await?;
+            if let Err(error) = worker.apply(&claim, diff, &control).await {
+                let state:Option<(String,i64,i64)>=sqlx::query_as("SELECT phase,processed_count,object_count FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2")
+                    .bind(c.tenant.to_string()).bind(task).fetch_optional(&c.operator).await?;
+                return Err(error).with_context(|| {
+                    format!("apply Group task {task}, committed progress {state:?}")
+                });
+            }
+            if pause_after_page {
+                worker.release(&claim, &control).await?;
+                pool.close().await;
+                return Ok(());
+            }
         }
+        let control = budget.child(std::time::Duration::from_secs(15));
         let (completed,failure):(bool,Option<String>)=sqlx::query_as("SELECT completed,failure FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
         worker
             .finish(&claim, rss_reconcile::Completion::Converged, &control)
