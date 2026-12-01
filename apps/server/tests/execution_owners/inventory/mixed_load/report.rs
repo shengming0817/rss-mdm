@@ -169,10 +169,10 @@ pub(super) async fn writer_times(
 ) -> Result<Value> {
     let (age, hold, first): (i64, i64, String) = sqlx::query_as(
         "WITH locks AS (
-            SELECT xmin AS writer, min(locked_at) AS acquired,
+            SELECT xmin::text AS writer, min(locked_at) AS acquired,
                    (array_agg(batch ORDER BY locked_at))[1] AS first_batch
             FROM public.trial_fields WHERE batch=ANY($3::text[])
-            GROUP BY xmin, row_key HAVING count(DISTINCT batch)=cardinality($3)
+            GROUP BY xmin::text, row_key HAVING count(DISTINCT batch)=cardinality($3)
          ), commits AS (
             SELECT xid, split_part(description,';',1)::timestamptz AS at
             FROM pg_get_wal_records_info($2::text::pg_lsn,pg_current_wal_flush_lsn())
@@ -180,7 +180,7 @@ pub(super) async fn writer_times(
          )
          SELECT (extract(epoch FROM at)*1000000-$1::text::numeric*1000000)::bigint,
                 (extract(epoch FROM at-acquired)*1000000)::bigint, first_batch
-         FROM locks JOIN commits ON xid=writer",
+         FROM locks JOIN commits ON xid::text=writer",
     )
     .bind(start)
     .bind(lsn)
