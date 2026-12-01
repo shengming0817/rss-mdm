@@ -293,8 +293,13 @@ async fn report_page_settlement_and_cost() -> Result<()> {
         }
     }
     settlement::exercise(&h, &page, &store).await?;
-    let live = inspect_report_identity(&h.c, &page).await?;
+    let live = inspect_report_identity(&h.c, &page, &page.reports[0]).await?;
     assert!(matches!(live.receipt, rt::ReceiptStatus::Found { .. }));
+    let stale = inspect_report_identity(&h.c, &page, &page.reports[1]).await?;
+    assert!(
+        matches!(stale.receipt, rt::ReceiptStatus::Found { decision, .. } if *decision.outcome()==rss_observation::SyncOutcome::Stale)
+    );
+    assert_eq!(stale.projection, rt::ProjectionStatus::NotApplicable);
     timeout_reduces_page(&h, &page).await?;
     let baseline = history::exercise(&h, &page, &store).await?;
     let tenant = h.c.tenant;
@@ -335,9 +340,12 @@ async fn timeout_reduces_page(h: &Harness, page: &Page) -> Result<()> {
     Ok(())
 }
 
-async fn inspect_report_identity(c: &Context, page: &Page) -> Result<rt::DeliveryStatus> {
+async fn inspect_report_identity(
+    c: &Context,
+    page: &Page,
+    original: &rss_observation::Batch,
+) -> Result<rt::DeliveryStatus> {
     let (inventory, resource) = history::open_worker(c, &page.clock, &page.observation).await?;
-    let original = &page.reports[0];
     let id = Uuid::parse_str(original.id().as_str())?;
     let digest = format!(
         "{:x}",

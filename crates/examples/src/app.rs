@@ -260,20 +260,13 @@ impl App {
             )
             .await?;
         // RSS PgSource v1 event identity is the exact record fingerprint in lowercase hex.
-        let (receipt, event_id) = match &lookup {
-            rss_observation::LookupOutcome::Found(record) => {
-                let event = record
-                    .fingerprint
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
-                (
-                    serde_json::json!({"status":"found","batchId":id.as_str(),"receivedAt":record.received_at,"decision":record.decision}),
-                    Some(event),
-                )
-            }
-            rss_observation::LookupOutcome::Expired(_) => {
-                (serde_json::json!({"status":"expired"}), None)
+        let (receipt, fingerprint) = match &lookup {
+            rss_observation::LookupOutcome::Found(record) => (
+                serde_json::json!({"status":"found","batchId":id.as_str(),"receivedAt":record.received_at,"decision":record.decision}),
+                Some(record.fingerprint),
+            ),
+            rss_observation::LookupOutcome::Expired(fp) => {
+                (serde_json::json!({"status":"expired"}), Some(*fp))
             }
             rss_observation::LookupOutcome::NotFound => {
                 (serde_json::json!({"status":"not_found"}), None)
@@ -284,14 +277,14 @@ impl App {
         let tenant = source.tenant();
         let cancel = CancellationToken::new();
         let control = Control::new(&self.clock, self.clock.cutoff(BUDGET), &cancel);
-        let status = match event_id {
-            Some(event_id) => Some(
+        let status = match fingerprint {
+            Some(fp) => Some(
                 self.projection
                     .receipt_status(
                         &rss_projection::ReceiptQuery::new(
                             projection.clone(),
                             definition(),
-                            event_id,
+                            format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(fp)),
                         )?,
                         &control,
                     )
