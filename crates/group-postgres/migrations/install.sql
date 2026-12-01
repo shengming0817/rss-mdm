@@ -14,8 +14,7 @@ CREATE TABLE mdm_group.groups (
  revision bigint NOT NULL CHECK(revision>0),
  calculation_revision bigint NOT NULL DEFAULT 0 CHECK(calculation_revision>=0),
  input_revision bigint NOT NULL DEFAULT 0 CHECK(input_revision>=0),
- input_epoch uuid,input_xid xid8,
- CHECK((input_revision=0)=(input_epoch IS NULL AND input_xid IS NULL)),
+ input_cut jsonb,
  member_version bigint NOT NULL CHECK(member_version>=0 AND member_version<=calculation_revision),
  member_count bigint NOT NULL CHECK(member_count >= 0),
  member_set uuid,
@@ -47,7 +46,7 @@ DO $$ DECLARE t text; BEGIN
 END $$;
 GRANT USAGE ON SCHEMA mdm_group TO mdm_group_runtime;
 GRANT SELECT,INSERT ON mdm_group.groups,mdm_group.rules TO mdm_group_runtime;
-GRANT UPDATE(presentation,revision,member_version,member_count,rule_version,deleted,calculation_revision,input_revision,input_epoch,input_xid) ON mdm_group.groups TO mdm_group_runtime;
+GRANT UPDATE(presentation,revision,member_version,member_count,rule_version,deleted,calculation_revision,input_revision,input_cut) ON mdm_group.groups TO mdm_group_runtime;
 
 CREATE TABLE mdm_group.operations (
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
@@ -69,13 +68,14 @@ CREATE TABLE mdm_group.member_runs (
  input bytea NOT NULL CHECK(octet_length(input)<=16777216),
  phase text NOT NULL CHECK(phase IN ('reading','diff','ready','published','superseded')),
  cursor_kind smallint, cursor uuid, diff_cursor_kind smallint, diff_cursor uuid, CONSTRAINT member_runs_cursor_pair CHECK((cursor_kind IS NULL)=(cursor IS NULL)), CONSTRAINT member_runs_diff_cursor_pair CHECK((diff_cursor_kind IS NULL)=(diff_cursor IS NULL)), CHECK(cursor_kind IN(0,1)), CHECK(diff_cursor_kind IN(0,1)),
+ semantics_changed boolean NOT NULL DEFAULT false,
  processed_count bigint NOT NULL DEFAULT 0 CHECK(processed_count >= 0),
  object_count bigint NOT NULL DEFAULT 0 CHECK(object_count >= 0),
  member_count bigint NOT NULL DEFAULT 0 CHECK(member_count >= 0),
  added bigint NOT NULL DEFAULT 0 CHECK(added>=0), removed bigint NOT NULL DEFAULT 0 CHECK(removed>=0),
  as_of bigint NOT NULL CHECK(as_of>=0), receipt bytea,
  authority_version bigint CHECK(authority_version>=0),
- PRIMARY KEY(tenant_id,id), UNIQUE(tenant_id,group_id,id),
+ PRIMARY KEY(tenant_id,id), UNIQUE(tenant_id,group_id,id), UNIQUE(tenant_id,id,group_id,base_calculation),
  FOREIGN KEY(tenant_id,group_id) REFERENCES mdm_group.groups(tenant_id,id),
  CHECK((phase='published')=(receipt IS NOT NULL)),
  CHECK((phase='published')=(authority_version IS NOT NULL))
@@ -84,14 +84,15 @@ CREATE INDEX member_runs_history ON mdm_group.member_runs(tenant_id,group_id,bas
 ALTER TABLE mdm_group.groups ADD FOREIGN KEY(tenant_id,id,member_set)
  REFERENCES mdm_group.member_runs(tenant_id,group_id,id) DEFERRABLE INITIALLY DEFERRED;
 CREATE TABLE mdm_group.member_rows (
- tenant_id uuid NOT NULL, run_id uuid NOT NULL,
+ tenant_id uuid NOT NULL, run_id uuid NOT NULL, group_id uuid NOT NULL, base_calculation bigint NOT NULL,
  object_kind smallint NOT NULL CHECK(object_kind IN(0,1)), object_id uuid NOT NULL CHECK(object_id <> '00000000-0000-0000-0000-000000000000'::uuid),
- matched boolean NOT NULL, evidence bytea NOT NULL CHECK(octet_length(evidence)<=1048576),
- evidence_digest bytea NOT NULL CHECK(octet_length(evidence_digest)=32),
+ decision text CHECK(decision IN ('match','no_match','missing','conflict')), evidence bytea CHECK(octet_length(evidence)<=1048576),
+ evidence_digest bytea CHECK(octet_length(evidence_digest)=32),
+ CHECK ((evidence IS NULL)=(evidence_digest IS NULL) AND (evidence IS NULL)=(decision IS NULL)),
  PRIMARY KEY(tenant_id,run_id,object_kind,object_id),
- FOREIGN KEY(tenant_id,run_id) REFERENCES mdm_group.member_runs(tenant_id,id)
+ FOREIGN KEY(tenant_id,run_id,group_id,base_calculation) REFERENCES mdm_group.member_runs(tenant_id,id,group_id,base_calculation)
 );
-CREATE INDEX member_rows_matched ON mdm_group.member_rows(tenant_id,run_id,object_kind,object_id) WHERE matched;
+CREATE INDEX member_rows_history ON mdm_group.member_rows(tenant_id,group_id,object_kind,object_id,base_calculation DESC);
 CREATE TABLE mdm_group.member_pages (
  tenant_id uuid NOT NULL, run_id uuid NOT NULL, first_kind smallint NOT NULL CHECK(first_kind IN(0,1)), first_id uuid NOT NULL,
  last_kind smallint NOT NULL CHECK(last_kind IN(0,1)), last_id uuid NOT NULL, fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32),
@@ -114,12 +115,28 @@ DO $$ DECLARE t text; BEGIN
   EXECUTE format('GRANT SELECT,INSERT ON mdm_group.%I TO mdm_group_runtime',t);
  END LOOP;
 END $$;
-GRANT UPDATE(phase,cursor_kind,cursor,diff_cursor_kind,diff_cursor,object_count,processed_count,member_count,added,removed,receipt,authority_version) ON mdm_group.member_runs TO mdm_group_runtime;
+GRANT UPDATE(semantics_changed,phase,cursor_kind,cursor,diff_cursor_kind,diff_cursor,object_count,processed_count,member_count,added,removed,receipt,authority_version) ON mdm_group.member_runs TO mdm_group_runtime;
 GRANT UPDATE(member_set) ON mdm_group.groups TO mdm_group_runtime;
 
 
 CREATE INDEX member_changes_object ON mdm_group.member_changes(tenant_id,object_kind,object_id,group_id,revision DESC);
 CREATE INDEX groups_dynamic ON mdm_group.groups(tenant_id,id) WHERE kind IN ('dynamic','system') AND NOT deleted;
+
+-- The requested run and earlier published decisions back to the most recent full
+-- baseline are the only visible versions. The caller selects the latest version
+-- per key before interpreting a missing decision. SQL inlining preserves key seeks.
+CREATE FUNCTION mdm_group.decision_history(t uuid, wanted uuid)
+RETURNS TABLE(object_kind smallint,object_id uuid,run_id uuid,base_calculation bigint,decision text,bytes integer)
+LANGUAGE sql STABLE SECURITY INVOKER AS $$
+ SELECT r.object_kind,r.object_id,r.run_id,r.base_calculation,r.decision,octet_length(r.evidence)
+ FROM mdm_group.member_runs w
+ JOIN mdm_group.member_rows r ON (r.tenant_id,r.group_id)=(w.tenant_id,w.group_id)
+ JOIN mdm_group.member_runs b ON (b.tenant_id,b.id)=(r.tenant_id,r.run_id)
+ WHERE w.tenant_id=t AND w.id=wanted AND r.base_calculation BETWEEN w.floor_revision AND w.base_calculation
+ AND (r.run_id=wanted OR (r.base_calculation<w.base_calculation AND b.phase='published'))
+$$;
+REVOKE ALL ON FUNCTION mdm_group.decision_history(uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) TO mdm_group_runtime,mdm_scope_runtime,mdm_policy_runtime;
 
 CREATE FUNCTION mdm_group.group_current(p_group uuid) RETURNS boolean
     LANGUAGE sql SECURITY DEFINER
@@ -144,7 +161,6 @@ BEGIN
  END IF;
  RETURN QUERY
  SELECT g.id FROM mdm_group.groups g
- LEFT JOIN mdm_group.member_runs w ON(w.tenant_id,w.id)=(g.tenant_id,g.member_set)
  WHERE g.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid
  AND g.id=ANY(p_groups) AND NOT g.deleted AND g.asset_context='endpoint'
  AND (NOT mdm_group.group_current(g.id) OR EXISTS(
@@ -154,11 +170,8 @@ BEGIN
     WHERE m.tenant_id=g.tenant_id AND m.group_id=g.id AND m.object_kind=0 AND m.object_id=device
      AND b.phase='published' AND m.revision<=g.calculation_revision
     ORDER BY m.revision DESC LIMIT 1),false)
-  ELSE (SELECT convert_from(r.evidence,'UTF8')::jsonb->>'decision'
-    FROM mdm_group.member_rows r JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(r.tenant_id,r.run_id)
-    WHERE r.tenant_id=g.tenant_id AND r.object_kind=0 AND r.object_id=device AND b.group_id=g.id
-     AND (b.id=w.id OR (b.phase='published' AND b.base_calculation>=w.floor_revision AND b.base_calculation<w.base_calculation))
-    ORDER BY b.base_calculation DESC LIMIT 1) IS DISTINCT FROM 'no_match' END));
+  ELSE (SELECT r.decision FROM mdm_group.decision_history(g.tenant_id,g.member_set) r
+    WHERE r.object_kind=0 AND r.object_id=device ORDER BY r.base_calculation DESC LIMIT 1) IS DISTINCT FROM 'no_match' END));
 END $$;
 REVOKE ALL ON FUNCTION mdm_group.input_candidate_groups(uuid[],uuid[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_group.input_candidate_groups(uuid[],uuid[]) TO mdm_group_runtime;

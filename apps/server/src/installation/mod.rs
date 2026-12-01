@@ -17,6 +17,8 @@ pub mod install;
 use rss_mdm_install_support::maintenance::journal as local;
 #[cfg(unix)]
 mod postgres;
+#[cfg(all(test, unix))]
+pub(crate) use postgres::connection_budget;
 #[cfg(unix)]
 pub mod protection;
 #[cfg(unix)]

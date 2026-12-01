@@ -204,7 +204,6 @@ impl Groups {
                         let tenant = tx.tenant_id();
                         let snapshot = snapshot.id;
                         let key = reference;
-                        let no_match = d.decision == pg::DecisionValue::NoMatch;
                         let input = tx
                             .with_connection(move |c| {
                                 Box::pin(async move {
@@ -222,9 +221,6 @@ impl Groups {
                                         Ok(None) => {
                                             Err(sqlx::Error::Protocol("object byte budget".into()))
                                         }
-                                        // Sparse deletions have a tombstone in this cut;
-                                        // historical results retain their original cut.
-                                        Err(sqlx::Error::RowNotFound) if no_match => Ok(None),
                                         Err(error) => Err(error),
                                     }
                                 })

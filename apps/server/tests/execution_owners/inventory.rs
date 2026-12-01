@@ -1,3 +1,4 @@
+mod mixed_load;
 mod projection;
 use super::*;
 use rss_mdm_inventory::*;
@@ -505,7 +506,8 @@ async fn report_and_projection_progress_while_a_peer_is_blocked() -> anyhow::Res
             let pending:bool=sqlx::query_scalar("SELECT delivery_pending FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=$2").bind(a.c.tenant.to_string()).bind(slow).fetch_one(&a.c.operator).await?;
             anyhow::ensure!(pending==initial,"blocked before the expected report or projection effect");
             let (peer,_,receipt)=tenant_report(&b,initial).await?;
-            notify.notify_one();
+            // This worker's private Notify is disconnected from PostgreSQL. The
+            // committed peer arrives after discovery and must resume on the timer.
             report_committed(&b,peer,&receipt).await?;
             anyhow::ensure!(blocked_attempt(&a.c.operator,pid,"").await?==Some(attempt));
             Ok::<_,anyhow::Error>(())

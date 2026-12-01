@@ -41,8 +41,6 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
     let denied = c
         .account(&[P::InventoryRead, P::GroupRead, P::Enrollment])
         .await?;
-    let proof = c.authenticate(&account).await?;
-    let denied = c.authenticate(&denied).await?;
     let owners = Owners::open(&c).await?;
     let endpoint = planning::endpoint(&c).await?;
     let group = Uuid::new_v4();
@@ -63,6 +61,8 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
         max_age: 3600u32.try_into()?,
     };
     while refresh.advance(c.execution()).await? {}
+    let proof = c.authenticate(&account).await?;
+    let denied = c.authenticate(&denied).await?;
     let principal = condition(
         "registration_user",
         "principal_id",
@@ -155,6 +155,7 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
         .bind(c.tenant.to_string()).bind(&issuer.digest).bind(serde_json::to_vec(issuer)?).bind(meta.not_after).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO mdm_pki.certificates(tenant_id,purpose,fingerprint,issuer,serial,device,not_after,certificate,verification_version,verification_trust,verification_start,verification_end) SELECT tenant_id,purpose,sha256($2::bytea),encode($3,'hex'),$4,$5,$6,$2,1,sha256(body),$7,$6 FROM mdm_pki.trust WHERE tenant_id=$1::uuid AND purpose='agent'")
         .bind(c.tenant.to_string()).bind(&certificate).bind(meta.issuer.as_slice()).bind(rss_mdm_device_trust::serial(&meta.serial)).bind(agent.into_uuid()).bind(meta.not_after).bind(meta.not_before).execute(&mut *tx).await?;
+    let proof = c.authenticate(&account).await?;
     sqlx::query("INSERT INTO mdm_access.current_users(tenant_id,device,revision,session_reference,confirmed_at) VALUES($1::uuid,$2,1,$3,extract(epoch FROM statement_timestamp())::bigint)")
         .bind(c.tenant.to_string()).bind(agent.into_uuid()).bind(serde_json::to_value(proof.session()?.reference()?)?).execute(&mut *tx).await?;
     sqlx::query("UPDATE mdm_access.user_groups SET document=jsonb_set(document,'{members}','[]'),revision=revision+1 WHERE tenant_id=$1::uuid AND id=$2")
@@ -163,6 +164,7 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
         .bind(c.tenant.to_string()).execute(&mut *tx).await?;
     tx.commit().await?;
     while refresh.advance(c.execution()).await? {}
+    let proof = c.authenticate(&account).await?;
     assert!(
         owners
             .groups
@@ -187,6 +189,45 @@ async fn registration_and_current_fields_share_preview_and_revoke_local_membersh
     .await?;
     super::asset_inputs::wait_sql(&c,"SELECT s.resolution IS NOT NULL AND NOT EXISTS(SELECT FROM mdm_scope.scope_channel_results r WHERE(r.tenant_id,r.run)=(s.tenant_id,s.resolution) AND r.matched) AND EXISTS(SELECT FROM mdm_policy.work w WHERE (w.tenant_id,w.id)=(s.tenant_id,s.resolution) AND w.completed AND w.failure IS NULL) FROM mdm_scope.scopes s WHERE s.tenant_id=$1::uuid AND s.id=$2",scope).await?;
     workers.close().await?;
+    // The owner's latest current-user evidence has its own deadline. Reuse and
+    // sparse admission must honor that deadline even with the exact same cut.
+    let expiry:i64 = sqlx::query_scalar("SELECT valid_until FROM mdm_assets.personnel_history WHERE tenant_id=$1::uuid AND device=$2 AND field='device.current_user.principal_id' ORDER BY revision DESC LIMIT 1")
+        .bind(c.tenant.to_string()).bind(agent.into_uuid()).fetch_one(&c.operator).await?;
+    let proof = c
+        .authenticate(&account)
+        .await
+        .context("refresh test principal before timed calculation")?;
+    let timed = owners
+        .create(&c, &proof, Some(current.criteria))
+        .await
+        .context("create timed current-user group")?;
+    let first=sqlx::query_scalar("SELECT id FROM mdm_assets.group_tasks WHERE tenant_id=$1::uuid AND target=$2 AND NOT completed")
+        .bind(c.tenant.to_string()).bind(timed).fetch_one(&c.operator).await?;
+    owners
+        .settle(&c, first)
+        .await
+        .context("publish current-user group baseline")?;
+    let frozen = super::asset_inputs::cut(&c).await?;
+    for (at, count, reason) in [(expiry - 1, 1, false), (expiry, 0, true)] {
+        let task = super::group_delta::start(&owners, &c, &proof, timed, &frozen, true, at).await?;
+        owners
+            .settle(&c, task)
+            .await
+            .with_context(|| format!("publish current-user group at {at}"))?;
+        let (members,selection):(i64,serde_json::Value)=sqlx::query_as("SELECT member_count,convert_from(input,'UTF8')::jsonb->'selection' FROM mdm_group.member_runs WHERE id=$1 AND phase='published'")
+            .bind(task).fetch_one(&c.operator).await?;
+        assert_eq!(members, count);
+        assert!(if reason {
+            selection == json!({"full":"evaluation_time"})
+        } else {
+            selection.get("delta").is_some()
+        });
+        assert_eq!(
+            super::group_delta::start(&owners, &c, &proof, timed, &frozen, true, at).await?,
+            task
+        );
+    }
+
     fixture.close().await?;
     drop(owners);
     c.close().await;

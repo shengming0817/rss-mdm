@@ -19,8 +19,6 @@ const FIXED_LOGINS: &[&str] = &[
     "da_access",
     "mdm_owner",
     "mdm_identity_maintenance",
-    "mdm_identity_runtime",
-    "mdm_access",
     "mdm_runtime",
     "mdm_scope_runtime",
     "mdm_policy_runtime",
@@ -47,6 +45,8 @@ pub struct DatabaseInput {
     /// Cluster bootstrap login is confined to the deployment operator.
     pub administrator: crate::config::Database,
     pub name: String,
+    pub identity: Login,
+    pub access: Login,
     pub inventory: Login,
     pub command: Login,
     pub scope_group: Login,
@@ -54,8 +54,10 @@ pub struct DatabaseInput {
 }
 impl DatabaseInput {
     // Installation grants only. Messaging domains and consumer groups are bound by the product.
-    pub(super) fn grants(&self) -> [(&str, &Login); 4] {
+    pub(super) fn grants(&self) -> [(&str, &Login); 6] {
         [
+            ("mdm_identity_runtime", &self.identity),
+            ("mdm_access", &self.access),
             ("mdm_inventory_runtime", &self.inventory),
             ("mdm_command_runtime", &self.command),
             ("mdm_scope_group_consumer", &self.scope_group),
@@ -69,6 +71,11 @@ impl DatabaseInput {
         let mut inputs = std::collections::BTreeMap::from_iter(
             FIXED_LOGINS.iter().map(|&role| (role, None::<&Path>)),
         );
+        // Command writes Agent tasks; Identity management writes a different row set.
+        // The Access reader also excludes request payload columns used by Command.
+        if self.command.user == self.identity.user || self.command.user == self.access.user {
+            return Err(Error::Input);
+        }
         for (_, login) in self.grants() {
             let user = login.user.as_str();
             if user.trim().is_empty()
@@ -712,9 +719,9 @@ async fn initialize_account(
     crate::authorization_bootstrap::initialize(crate::authorization_bootstrap::Initialize {
         runtime: crate::identity::policy::RuntimePolicy::installation(),
         profile: rss_mdm_install_support::StorageProfile::Mdm,
-        database: input.database("mdm_access")?,
+        database: input.database(&input.database.access.user)?,
         audit: input.audit(journal)?,
-        identity_database: input.database("mdm_identity_runtime")?,
+        identity_database: input.database(&input.database.identity.user)?,
         installation: coordinates(input, saved),
         expected_epoch: 1,
         login: login.into(),
@@ -752,8 +759,8 @@ fn runtime(
         "device_access":{"database":input.database("da_access")?,"deployment_authorities":[],"platform_sso":null,"registration":null},
         "agent_pki":{"mode":"disabled"},"device_pki":[],"native_protocols":{},"native_protection":{"active_file":journal.path("native.key")?,"historical_files":[],"fingerprint_file":journal.path("native-fingerprint.key")?},
         "audit":audit,"audit_query":{"max_rows":1024,"max_bytes":8388608,"recovery_rows":64,"recovery_bytes":4194304,"recovery_seconds":10},"listen":input.listen,"product_origin":input.origin,"trusted_gateway":input.trusted_gateway,
-        "identity":{"runtime":crate::identity::policy::RuntimePolicy::installation(),"instance_id":saved.receipt.instance_id,"management_tenant":management.to_string(),"database":input.database("mdm_identity_runtime")?,"oidc":null},
-        "access_database":input.database("mdm_access")?,"runtime_database":input.database("mdm_runtime")?,"command_database":input.database(&input.database.command.user)?,
+        "identity":{"runtime":crate::identity::policy::RuntimePolicy::installation(),"instance_id":saved.receipt.instance_id,"management_tenant":management.to_string(),"database":input.database(&input.database.identity.user)?,"oidc":null},
+        "access_database":input.database(&input.database.access.user)?,"runtime_database":input.database("mdm_runtime")?,"command_database":input.database(&input.database.command.user)?,
         "storage_binding":{"target":saved.target,"lineage":saved.lineage,"epoch":1},
         "telemetry":[],
         "business_databases":{"inventory":input.database(&input.database.inventory.user)?,"scope":input.database("mdm_scope_runtime")?,"policy":input.database("mdm_policy_runtime")?,"resource":input.database("mdm_resource_runtime")?,"software":input.database("mdm_software_runtime")?,"content":input.database("mdm_content_runtime")?,"telemetry":input.database("mdm_telemetry_runtime")?,"scheduler":input.database("mdm_scheduler_runtime")?,"wns":input.database("mdm_wns_runtime")?},

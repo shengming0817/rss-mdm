@@ -47,9 +47,9 @@ done
 for name in database-password platform-password administrator-password; do openssl rand -hex 24 > "$name"; done
 ```
 
-首次安装时，`database.inventory`、`database.command`、`database.scope_group` 和 `database.asset_input` 分别配置 Inventory/Group 写入、命令、Scope 接收 Group 事件以及资产输入接收连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。四个连接使用同一产品数据库，Identity、Access 和其他独立服务沿用各自的凭据。
+首次安装时，`database.identity`、`database.access`、`database.inventory`、`database.command`、`database.scope_group` 和 `database.asset_input` 分别配置 Identity 运行、Access、Inventory/Group 写入、命令、Scope 接收 Group 事件以及资产输入接收连接。每项填写 `{"user":"登录名"}`，可指定 `password_file`。安装器为每个不同的登录名创建一个 PostgreSQL LOGIN，生成或读取一次密码，并授予该登录承担的全部权限组。同名配置若分别指定密码文件，文件内容须一致。这些连接使用同一产品数据库。共用登录的服务持有其承担的所有权限组，各服务分别持有自己的连接池。
 
-Compose 部署通过 `MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置这四个名称。默认使用四个独立账号。需要共用时，把对应变量设为相同名称。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
+Compose 部署通过 `MDM_IDENTITY_LOGIN`、`MDM_ACCESS_LOGIN`、`MDM_INVENTORY_LOGIN`、`MDM_COMMAND_LOGIN`、`MDM_SCOPE_GROUP_LOGIN`、`MDM_ASSET_INPUT_LOGIN` 设置登录名，默认各自独立。Identity、Access、Inventory 支持全分离、任意两者共用和三者共用。Inventory 与 Command、Scope Group、Asset Input 的既有组合也可按需共用。将需要共用的变量设为同一名称。Command 的 Agent 任务写入范围和请求载荷权限要求它与 Identity、Access 使用不同登录。将首次安装生成的凭据与原安装材料一同保存，以便重启和恢复。
 
 候选归档通过 `docker load -i server.oci.tar`、`docker load -i installer.oci.tar` 和 `docker load -i identity-ui.image.tar` 导入。按 candidate.json 的固定镜像选择设置环境；Compose 使用当前 Docker context，无宿主 socket 路径准备：
 
@@ -246,24 +246,26 @@ Identity callback 固定 `/api/v1/identity/oidc/callback`，其它 API 保留后
 | 连接用途 | 固定角色 |
 |---|---|
 | 迁移及 Device Access | `mdm_owner`、`da_owner`、`da_access` |
-| 身份及租户 | `mdm_identity_maintenance`、`mdm_identity_runtime`、`mdm_identity_provisioning`、`mdm_tenant_registry` |
-| 主服务及业务 | `mdm_access`、`mdm_runtime`、`mdm_scope_runtime`、`mdm_policy_runtime`、`mdm_resource_runtime`、`mdm_software_runtime` |
+| 身份及租户 | `mdm_identity_maintenance`、`mdm_identity_provisioning`、`mdm_tenant_registry` |
+| 主服务及业务 | `mdm_runtime`、`mdm_scope_runtime`、`mdm_policy_runtime`、`mdm_resource_runtime`、`mdm_software_runtime` |
 | 内容、遥测、调度与投递 | `mdm_content_runtime`、`mdm_telemetry_runtime`、`mdm_scheduler_runtime`、`mdm_wns_runtime`、`mdm_software_driver`、`mdm_webhook_operator` |
 
-下面四个 NOLOGIN 权限组按实际部署登录授权。对每个不同的新登录执行一次 `CREATE ROLE <实际登录> LOGIN INHERIT`，通过 `\password <实际登录>` 设置其私有密码文件中的密码。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
+下面六个 NOLOGIN 权限组按实际部署登录授权。对每个不同的新登录执行一次 `CREATE ROLE <实际登录> LOGIN INHERIT`，通过 `\password <实际登录>` 设置其私有密码文件中的密码。密码文件须提供客户端实际使用的密码，MD5 验证器和以 `SCRAM-SHA-256$` 开头的验证器格式会被拒绝。按下表授予脚本创建的 NOLOGIN 权限组。
 
 | 首装配置 | 授予实际登录的权限组 |
 |---|---|
+| `database.identity` | `mdm_identity_runtime` |
+| `database.access` | `mdm_access` |
 | `database.inventory` | `mdm_inventory_runtime` |
 | `database.command` | `mdm_command_runtime` |
 | `database.scope_group` | `mdm_scope_group_consumer` |
 | `database.asset_input` | `mdm_asset_ingress_consumer` |
 
-对每一行执行 `GRANT <权限组> TO <实际登录> WITH INHERIT TRUE`。同一登录承接多行时逐项授权。为每个登录执行 `GRANT CONNECT ON DATABASE <目标库> TO <实际登录>` 和 `ALTER ROLE <实际登录> SET default_transaction_isolation TO 'read committed'`。将占位符替换为正确引用的 PostgreSQL 标识符。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
+对每一行执行 `GRANT <权限组> TO <实际登录> WITH INHERIT TRUE`。同一登录承接多行时逐项授权，遵循上述入口组合约束。为每个登录执行 `GRANT CONNECT ON DATABASE <目标库> TO <实际登录>` 和 `ALTER ROLE <实际登录> SET default_transaction_isolation TO 'read committed'`。将占位符替换为正确引用的 PostgreSQL 标识符。Identity runtime/maintenance/provisioning 不继承 owner；owner 的准入检查所需切换关系由随附 SQL 设置。
 
 Audit 与 Ledger 的组件 SQL 分别由 `mdm_audit_owner`、`mdm_ledger_owner` 安装，两个 owner 均为 NOLOGIN、NOSUPERUSER、NOBYPASSRLS。管理员须对目标数据库执行 `audit-roles.sql` 中的 CREATE 授权。实际业务运行角色只取得组件表 SELECT 和固定追加函数 EXECUTE；业务状态、操作回执与最终审计共同提交。Plain 默认安装不创建 Ledger schema，显式 Ledger 才安装和授予其能力。
 
-`migrate` 分别使用 `mdm_owner` 和 `da_owner` 安装各自数据；`initialize` / `recover-password` 使用 mdm_identity_maintenance；`initialize-authorization` 配置显式指定 `profile:"mdm"`，使用 mdm_access 初始化宿主唯一授权来源；`serve` 只使用对应运行角色。安装会检查产品业务接缝的权限，以及 Identity 的存储身份、结构和部署角色安全属性。Identity 业务授权由 PostgreSQL 在实际操作时核验；存储核验成功不证明主体共享、建账或维护操作已获授权。部署方须为实际登录授予对应操作所需的权限。
+`migrate` 分别使用 `mdm_owner` 和 `da_owner` 安装各自数据；`initialize` / `recover-password` 使用 mdm_identity_maintenance；`initialize-authorization` 配置显式指定 `profile:"mdm"`，使用 Access 配置的实际登录初始化宿主唯一授权来源；`serve` 只使用对应运行角色。安装会检查产品业务接缝的权限，以及 Identity 的存储身份、结构和部署角色安全属性。Identity 业务授权由 PostgreSQL 在实际操作时核验；存储核验成功不证明主体共享、建账或维护操作已获授权。部署方须为实际登录授予对应操作所需的权限。
 
 新安装输入含 `database`（`mdm_owner`）、`device_access_database`（`da_owner`）和 `installation`；installation 只固定 instance_id、target、lineage 和 audit_mode（plain 或 ledger，与运行配置 audit.mode 一致）。安装创建唯一保留管理租户及 epoch=1，不创建账户、密码或权限；重放只核稳定安装身份、保留管理租户绑定、完整当前 schema、产品运行权限及 Identity 存储准入条件，不比较租户全集，不改租户 epoch。安装按 audit mode 授予实际业务与 Identity 写角色权限，模式不能随重放改变。
 
@@ -289,7 +291,7 @@ create/update/delete 的 operation_id 共用一个全局命名空间。同一操
 
 账户初始化、授权初始化和 serve 在后续工作前，通过受限数据库能力核验安装身份、当前期望 epoch 和租户状态，并提交永久 used 标记。标记不改变元数据版本，后续初始化或启动失败也不会恢复可删除性。删除与首次使用共用安装锁；先删除则使用被拒绝，先声明使用则删除返回 InUse。运行角色仅有该固定函数 EXECUTE，不能直接更新租户表。
 
-账户初始化输入另含 tenant_id、expected_epoch、principal_id、login、password_file；授权初始化沿用 user.tenantId，并显式提供 `expectedEpoch` 和 `profile:"mdm"`，使用 `mdm_access` 初始化宿主唯一授权来源，DA 同样读取此来源。账户与授权初始化分别使用各自受限角色，从数据库核验登记及当前 epoch。日常账户与 IdP 管理使用受保护 HTTP 接口。
+账户初始化输入另含 tenant_id、expected_epoch、principal_id、login、password_file；授权初始化沿用 user.tenantId，并显式提供 `expectedEpoch` 和 `profile:"mdm"`，使用 Access 配置的实际登录初始化宿主唯一授权来源，DA 同样读取此来源。账户与授权初始化分别使用各自受限角色，从数据库核验登记及当前 epoch。日常账户与 IdP 管理使用受保护 HTTP 接口。
 
 通过 `tenant-list` 找到 `management=true` 的唯一管理租户。部署方沿用现有 `initialize` 配置，把 tenant_id 填为该 ID、expected_epoch 填 1，显式创建初始账户；随后用同一账户执行 `initialize-authorization`，其 user.tenantId 也填该 ID。初始规则授予租户 CRUD、创建租户管理员、账户管理与授权读写，不授予设备业务权限。
 
@@ -624,9 +626,9 @@ journal 必须保留：新布局使用新建实例，不能修改旧安装账本
 
 ### 独立 Device Access 宿主
 
-`rss-da`（Cargo package `rss-da-app`）拥有独立进程和两条 TLS listener：浏览器/Identity 与 DA 设备协议。独立 DA 在本库安装 Observation 和 Projection，设备状态及配置应用报告由独立登录 `da_report_projection` 连接执行有序批投影。安装配置须指定同库的 `inventory_database`、每页最大报告条数 `projection_batch`（1–1024）和 `projection_page_bytes`（规范 Observation 正文字节，至少 4 MiB）。`GET /api/v1/tenants/{tenant}/da/admin/devices/{device}/inventory` 以设备级 OperationRead 读取当前注册代际已提交的自报资产。资产响应的 `assets` 保存已提交事实，`projection.state` 报告 running、history_expired 或 fenced。停止的租户保留新收报告的待交付状态。即时报告与配置诊断沿用各自的接收时间。积压达到每设备每种报告的 historyCount 时，精确重试仍能取得原接收回执，新报告待容量恢复后重试。独立维护角色为 `da_observation_maintenance`，主服务对应 `mdm_observation_maintenance`，按已授权的退休历史范围单独使用。MDM 配置的 `device_access` 为 `null` 时不装配 DA 路由、listener 或 Identity 平台 verifier；旧 DA 执行仅允许按原坐标结算，停止新 offer、Start、策略推进和 relay，其他 MDM 工作照常。
+`rss-da`（Cargo package `rss-da-app`）拥有独立进程和两条 TLS listener：浏览器/Identity 与 DA 设备协议。独立 DA 在本库安装 Observation 和 Projection，设备状态及配置应用报告由 `inventory_database` 的实际登录执行有序批投影。安装配置须指定同库的 `inventory_database`、每页最大报告条数 `projection_batch`（1–1024）和 `projection_page_bytes`（规范 Observation 正文字节，至少 4 MiB）。`GET /api/v1/tenants/{tenant}/da/admin/devices/{device}/inventory` 以设备级 OperationRead 读取当前注册代际已提交的自报资产。资产响应的 `assets` 保存已提交事实，`projection.state` 报告 running、history_expired 或 fenced。停止的租户保留新收报告的待交付状态。即时报告与配置诊断沿用各自的接收时间。积压达到每设备每种报告的 historyCount 时，精确重试仍能取得原接收回执，新报告待容量恢复后重试。独立维护角色为 `da_observation_maintenance`，主服务对应 `mdm_observation_maintenance`，按已授权的退休历史范围单独使用。MDM 配置的 `device_access` 为 `null` 时不装配 DA 路由、listener 或 Identity 平台 verifier；旧 DA 执行仅允许按原坐标结算，停止新 offer、Start、策略推进和 relay，其他 MDM 工作照常。
 
-当前安装采用全新 V1 基线，不提供历史结构升级或数据迁移。`--describe` 输出该二进制的精确安装单元；独立和嵌入模式共用 DA owner 清单。`prepare-database --config <绝对路径>` 在已由部署方建立的空 PostgreSQL 17 数据库中创建固定角色；输入为 `administrator` 数据库连接、`installation` 绑定和六个 LOGIN 角色到独立密码文件的 `passwords` 映射（`da_owner`、`da_access`、`da_report_projection`、`da_identity_runtime`、`da_identity_maintenance`、`da_identity_provisioning`）。已有不同 installation 的角色会被拒绝。`install --config` 输入为 `da_owner` 的 `database`、同一 `installation` 和 `audit`。
+当前安装采用全新 V1 基线，不提供历史结构升级或数据迁移。`--describe` 输出该二进制的精确安装单元；独立和嵌入模式共用 DA owner 清单。`prepare-database --config <绝对路径>` 在已由部署方建立的空 PostgreSQL 17 数据库中创建固定角色；输入为 `administrator` 数据库连接、指向正式运行配置的绝对路径 `runtime_file` 和三个安装专用账号（`da_owner`、`da_identity_maintenance`、`da_identity_provisioning`）的 `passwords` 文件映射。运行配置中的 `database`、`identity_database`、`inventory_database` 分别提供 Access、Identity 和报告投影的用户名及密码文件。使用自定义普通登录名，可任意共享；共享者持有合并的数据库权限，且密码文件内容必须一致。首装为每个不同的登录创建账号并授予对应权限组。启动和冷恢复按实际连接核验本组件使用的对象；部署方负责审计另行授予这些账号的其他业务权限。集群中的同名账号会导致首次准备失败。同一安装重入保留原密码。`install --config` 输入为 `da_owner` 的 `database`、同一 `installation` 和 `audit`。
 
 运行配置参见 `deployment/da-config.example.json`；示例中的身份、provider、证书、保护钥和 trust 必须替换为实际部署材料。秘密文件使用绝对路径和仅所属用户可读权限，不能将演示值投入部署。安装、维护与运行分别使用 owner、maintenance、runtime 数据库角色。`initialize-account --config` 的输入为 `runtime_file`、`maintenance_database`、`tenant`、`principal`、`login`、`password_file`、`operation_id`；分别初始化业务和管理租户的原管理员。账户创建与授权初始化分阶段持久化；若创建已成功而后续中断，使用同一主体、原密码和 operation 执行 `initialize-authorization`，不重新建账户。`recover-account` 只恢复指定原账户的本地密码。`diagnose` 装配并检查实际 owner、身份、密钥与权限后关闭资源，不绑定 listener。`public-configuration` 只输出公开坐标。
 
@@ -647,15 +649,15 @@ include da-browser-upstream.conf;
 
 网关必须直接观察客户端 TCP 地址，且 `$remote_addr` 必须来自该连接。网关逐请求覆盖来源，处于同一 NAT 出口的客户端共享租户内来源额度。在网关模式下，Cookie 登录与近期认证要求网关客户端证书和单值 IP；程序化客户端直连 DA，按真实 TCP 对端执行原有来源与凭据规则。直连也须使用 `browser.origin` 的 Host（含非默认端口）。例如使用分流 DNS 让程序化客户端以公开域名直达 DA，并让 DA 证书覆盖该名称；网关仍可使用证书覆盖的内部 DNS 名校验上游。沿用 DA 的 Cookie Origin、CSRF 及设备注册证书配置。
 
-独立冷备入口为 `backup-installation --config`，包含操作 ID、独立归档目录、安装目录、runtime 文件、管理员数据库连接和完整在线/离线 CA 材料。先停止应用、CA 和所有写入进程。备份保留原数据库、Identity、签名回执、Audit/可选 Ledger、保护钥、配置和 CA 身份；失败后保持数据库 CONNECT fencing，使用同一操作查询/重入。`restore-installation` 必须提供独立保存的 manifest SHA-256、原数据库坐标、操作 ID，以及每个原租户管理员的 `tenant/principal/login/password_file`；仅接受空目标或同一恢复操作的中断状态。恢复核验原 owner、原 Audit 链和原账户，不能用于迁移历史结构或覆盖已推进的数据。
+独立冷备入口为 `backup-installation --config`，包含操作 ID、独立归档目录、安装目录、runtime 文件、管理员数据库连接和完整在线/离线 CA 材料。先停止应用、CA 和所有写入进程，并在恢复完成前隔离目标库的业务流量。原账户和投影核验期间，只有配置的业务登录临时获准连接；服务按恢复标记拒绝启动。若恢复进程被强制终止，保持隔离并以同一操作重入，入口会先重新收紧 CONNECT。备份保留原数据库、Identity、签名回执、Audit/可选 Ledger、保护钥、配置和 CA 身份；失败后保持数据库 CONNECT fencing，使用同一操作查询/重入。`restore-installation` 必须提供独立保存的 manifest SHA-256、原数据库坐标、操作 ID，以及每个原租户管理员的 `tenant/principal/login/password_file`；仅接受空目标或同一恢复操作的中断状态。同一集群重建空库可复用原角色，现有冷恢复验收覆盖此路径。替换 PostgreSQL 集群时，先在原坐标准备空目标库，使用原安装的 `database.json`、运行配置和原密码文件执行 `prepare-database`，以恢复原 owner、权限组、LOGIN 和成员关系。按原部署另行准备独立维护登录与归档所需的集群级角色，并核对确为原安装的凭据，再运行恢复。单库归档不含集群角色和密码。恢复核验原 owner、原 Audit 链和原账户。
 
 独立 DA 撤销登记时关闭旧流的上报入口。重新注册通过新 grant 建立独立设备 UUID、登记代际和报告流。已接受的状态和应用报告仍按序交付，最后一次确认后由后台持久退休对应流；设备可以一直离线。仅轮换同一登记的证书时沿用原流。每条流在关闭时固定当时的 `reports.historySeconds`（默认 30 天），从关闭和最后交付确认的较晚时间计算。Observation 另行检查重试和安全窗口。
 
-维护员用独立保管的 `da_observation_maintenance` 登录执行 `rss-da reclaim-report-history --config <文件>`。`database` 使用此维护登录，`audit_database` 使用同库的业务写入登录 `da_access`。维护登录按实际写事务逐页批准坐标和审计摘要。其余输入含 `installation`、与安装一致的 `audit`、`tenant`、`device`、`registration_epoch`、`kind`（`status` 或 `application`）、稳定的 `operation_id`、已封存冷备的 `backup_id` 和独立保存的 `backup_manifest_sha256`。冷备成功输出的 `operation` 和 `digest` 分别对应这两个字段。数据库管理员可从 `rss_da.report_retirements` 按租户、设备和种类查出已退役的 `registration_epoch`。使用 Compose 时，通过 installer 服务执行 `docker compose run --rm installer reclaim-report-history --config <容器内文件>`。从 `page: 1` 开始，`page_size` 取 1 至 1024。回执包含扫描数、释放数、字节数、最后序号和 `complete`。相同输入和页码可在断线后重试；收到回执再推进下一页。整次操作固定截止时间。窗口尚未结束时待到期重试，覆盖不足时重新封存合格冷备，结果未知时重试原页。完成后如有在该截止时间后才满足保留条件的原文，用新操作编号重新扫描。每页与审计事实及可选 Ledger 共同提交。冷备保留回收作业、页码和回执。恢复完成后用原操作编号续页，维护登录为新事务重新授权。
+维护员用独立保管的 `da_observation_maintenance` 登录执行 `rss-da reclaim-report-history --config <文件>`。`database` 使用此维护登录，`audit_database` 使用同库已配置的 Access 业务写入登录。维护登录按实际写事务逐页批准坐标和审计摘要。其余输入含 `installation`、与安装一致的 `audit`、`tenant`、`device`、`registration_epoch`、`kind`（`status` 或 `application`）、稳定的 `operation_id`、已封存冷备的 `backup_id` 和独立保存的 `backup_manifest_sha256`。冷备成功输出的 `operation` 和 `digest` 分别对应这两个字段。数据库管理员可从 `rss_da.report_retirements` 按租户、设备和种类查出已退役的 `registration_epoch`。使用 Compose 时，通过 installer 服务执行 `docker compose run --rm installer reclaim-report-history --config <容器内文件>`。从 `page: 1` 开始，`page_size` 取 1 至 1024。回执包含扫描数、释放数、字节数、最后序号和 `complete`。相同输入和页码可在断线后重试；收到回执再推进下一页。整次操作固定截止时间。窗口尚未结束时待到期重试，覆盖不足时重新封存合格冷备，结果未知时重试原页。完成后如有在该截止时间后才满足保留条件的原文，用新操作编号重新扫描。每页与审计事实及可选 Ledger 共同提交。冷备保留回收作业、页码和回执。恢复完成后用原操作编号续页，维护登录为新事务重新授权。
 
 冷备在停写后按租户核对完整日志前缀的投影回执、各流最新资产与 checkpoint，把坐标及摘要纳入清单，封存验证成功后才发布维护依据。旧备份未覆盖某条流最后位置时，先取得覆盖该位置的新备份。释放后保留已投影的资产、完整去重回执和维护审计，原始 Observation 查询返回 `Expired`。恢复以所选冷备的停写时点为界；两次备份之间新增的原始报告可能永久丢失。归档与清单摘要由备份操作方独立保管。
 
-独立 DA 报告出现 `HistoryExpired` 或启动拒绝 `DA Inventory checkpoint requires a verified recovery baseline` 时，停止该实例的进程和写流量，保留原库。在隔离恢复环境选择受信冷备，核对安装实例、target、lineage、租户、投影代际和报告覆盖范围。该备份须同时覆盖缺失前缀的资产、完整投影回执、对应 checkpoint，以及继续投影所需的报告后缀和待交付记录。用独立保存的 manifest SHA-256 按上面的 `restore-installation` 恢复到空库；该入口在开放运行前用实际 Inventory 凭据检查角色、执行围栏、数据源边界与 checkpoint。随后运行 `diagnose`，启动隔离实例，对照备份的资产、回执和重放后的 checkpoint，再恢复对外流量。覆盖不全时保持原库封存和入口关闭。维护时由数据库管理员为指定的 Observation 维护角色单独启用 LOGIN、分发仅限维护作业的凭据，操作结束后撤销登录资格。
+独立 DA 报告出现 `HistoryExpired` 或启动拒绝 `DA Inventory checkpoint requires a verified recovery baseline` 时，停止该实例的进程和写流量，保留原库。在隔离恢复环境选择受信冷备，核对安装实例、target、lineage、租户、投影代际和报告覆盖范围。该备份须同时覆盖缺失前缀的资产、完整投影回执、对应 checkpoint，以及继续投影所需的报告后缀和待交付记录。用独立保存的 manifest SHA-256 按上面的 `restore-installation` 恢复到空库；该入口在开放运行前用实际 Inventory 凭据检查角色、执行围栏、数据源边界与 checkpoint。随后运行 `diagnose`，启动隔离实例，对照备份的资产、回执和重放后的 checkpoint，再恢复对外流量。覆盖不全时保持原库封存和入口关闭。维护时由数据库管理员为指定的 Observation 维护角色单独启用 LOGIN，授予目标库 CONNECT 并分发仅限维护作业的凭据；作业结束后撤销 CONNECT 和登录资格。
 
 DA 管理 API `GET /api/v1/tenants/{tenant}/da/configuration-operations/{operation}/templates` 从原签名回执派生原生材料。macOS 需提供 `macosVersion`；可选 `profileUrl` 必须是部署方实际 MDM 内容传输地址，否则 DDM Legacy 明确返回 `mdm_profile_transport_required`。Classic Profile 和 DDM 使用同一 Profile 身份、载荷顺序和内层包。仅允许部署方调整 `PayloadDisplayName`、`PayloadDescription`、`PayloadOrganization` 后重签外层 CMS；内层 payload、绑定身份和原生业务字段必须保留。Windows 材料使用应用自有 ADMX/ADML 和单个 `SignedConfiguration` Registry 字符串；删除 delivery 不等于解除 managed lock。`status-mapping` 输出 RSS/Jamf/Intune 字段声明；未提供 vendor connector 时仍标记 unavailable，reported/ready/applied 均不推导为 verified 或 compliant。
 

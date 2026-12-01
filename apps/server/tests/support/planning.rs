@@ -37,18 +37,27 @@ pub async fn owner(c: &Context, role: &str) -> Result<crate::owner_storage::Owne
     Ok(crate::owner_storage::OwnerRuntime { runtime, audit })
 }
 pub async fn endpoint(c: &Context) -> Result<DeviceObject> {
+    let mut tx = seed_transaction(c).await?;
+    let object = endpoint_in(&mut tx, c.tenant, &c.inputs.installation.instance_id).await?;
+    tx.commit().await?;
+    Ok(object)
+}
+
+pub(crate) async fn endpoint_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: rss_request_context::TenantId,
+    instance: &str,
+) -> Result<DeviceObject> {
     let request = Uuid::new_v4();
     let grant = Uuid::new_v4();
     let credential = Uuid::new_v4();
     let epoch = Uuid::new_v4();
     let device = rss_mdm_agent_wire::DeviceId::new_v4();
-    let mut tx = seed_transaction(c).await?;
-    sqlx::query("INSERT INTO mdm_access.grants(tenant_id,id,actor,instance,device,purpose,state,expires_at) VALUES($1::uuid,$2,'planning-fixture',$3,$4,'enrollment','consumed',clock_timestamp()+interval '4 minutes')").bind(c.tenant.to_string()).bind(grant).bind(&c.inputs.installation.instance_id).bind(device.into_uuid()).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO mdm_access.requests(tenant_id,id,source,state,grant_id,device,expires_at,issuance_operation,password_digest,password_version,credential_ref,windows_profile) VALUES($1::uuid,$2,'mdm.windows','bound',$3,$6,clock_timestamp()+interval '4 minutes',$4,repeat('a',64),1,$5,'Device')").bind(c.tenant.to_string()).bind(request).bind(grant).bind(Uuid::new_v4()).bind(credential).bind(device.into_uuid()).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO mdm_access.devices (tenant_id, id, channel, request_id, state, purpose, epoch) VALUES (CAST($1 AS uuid), $2, 'mdm', $3, 'active', 'primary', $4)").bind(c.tenant.to_string()).bind(device.into_uuid()).bind(request).bind(epoch).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO mdm_access.credentials (tenant_id, id, device, channel, locator, state, purpose) VALUES (CAST($1 AS uuid), $2, $3, 'mdm', $4, 'active', 'primary')").bind(c.tenant.to_string()).bind(credential).bind(device.into_uuid()).bind(format!("{:x}",Sha256::digest(credential.as_bytes()))).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO mdm_access.report_sources (tenant_id, device, source, epoch, next_sequence, enabled) VALUES (CAST($1 AS uuid), $2, 'mdm.windows', $3, 0, TRUE)").bind(c.tenant.to_string()).bind(device.into_uuid()).bind(epoch).execute(&mut *tx).await?;
-    tx.commit().await?;
+    sqlx::query("INSERT INTO mdm_access.grants(tenant_id,id,actor,instance,device,purpose,state,expires_at) VALUES($1::uuid,$2,'planning-fixture',$3,$4,'enrollment','consumed',clock_timestamp()+interval '4 minutes')").bind(tenant.to_string()).bind(grant).bind(instance).bind(device.into_uuid()).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO mdm_access.requests(tenant_id,id,source,state,grant_id,device,expires_at,issuance_operation,password_digest,password_version,credential_ref,windows_profile) VALUES($1::uuid,$2,'mdm.windows','bound',$3,$6,clock_timestamp()+interval '4 minutes',$4,repeat('a',64),1,$5,'Device')").bind(tenant.to_string()).bind(request).bind(grant).bind(Uuid::new_v4()).bind(credential).bind(device.into_uuid()).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO mdm_access.devices (tenant_id, id, channel, request_id, state, purpose, epoch) VALUES (CAST($1 AS uuid), $2, 'mdm', $3, 'active', 'primary', $4)").bind(tenant.to_string()).bind(device.into_uuid()).bind(request).bind(epoch).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO mdm_access.credentials (tenant_id, id, device, channel, locator, state, purpose) VALUES (CAST($1 AS uuid), $2, $3, 'mdm', $4, 'active', 'primary')").bind(tenant.to_string()).bind(credential).bind(device.into_uuid()).bind(format!("{:x}",Sha256::digest(credential.as_bytes()))).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO mdm_access.report_sources (tenant_id, device, source, epoch, next_sequence, enabled) VALUES (CAST($1 AS uuid), $2, 'mdm.windows', $3, 0, TRUE)").bind(tenant.to_string()).bind(device.into_uuid()).bind(epoch).execute(&mut **tx).await?;
     Ok(DeviceObject {
         object: ObjectRef::Endpoint(device),
         association_version: None,

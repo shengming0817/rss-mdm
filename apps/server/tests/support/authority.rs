@@ -547,3 +547,24 @@ pub(crate) async fn wait_for_blocked_attempt(
     .await
     .with_context(|| format!("owner did not wait on {statement}"))?
 }
+
+/// Drain the bounded production event pages for assertions across in-flight writers and recovery epochs.
+pub(crate) async fn window_devices(
+    reader: &rss_mdm_inventory_service::assets::planning::SnapshotReader,
+    tx: &mut rss_transactional_messaging_postgres::PgTransaction<'_>,
+    from: &rss_mdm_inventory::AssetCut,
+    to: &rss_mdm_inventory::AssetCut,
+) -> rss_mdm_group_service::transaction::Result<Vec<rss_mdm_agent_wire::DeviceId>> {
+    let mut cursor = None;
+    let mut keys = std::collections::BTreeSet::new();
+    loop {
+        let page = reader
+            .changed_devices_in(tx, from, to, &[], cursor, 1000)
+            .await?;
+        keys.extend(page.devices);
+        cursor = page.next;
+        if cursor.is_none() {
+            return Ok(keys.into_iter().collect());
+        }
+    }
+}

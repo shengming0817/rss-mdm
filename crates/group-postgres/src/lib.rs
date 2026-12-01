@@ -16,7 +16,9 @@ pub use decisions::{
 };
 pub use presentation::Presentation;
 mod model;
-pub use generations::{BuildRequest, DifferenceStep, MemberBuild, MemberPatch};
+pub use generations::{
+    BuildRequest, BuildSelection, DifferenceStep, FullReason, MemberBuild, MemberPatch,
+};
 pub mod directory;
 mod storage;
 mod store;

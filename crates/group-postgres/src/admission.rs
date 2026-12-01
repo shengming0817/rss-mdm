@@ -20,39 +20,38 @@ pub(crate) async fn verify(tx: &mut PgTransaction<'_>) -> Result<(), PgError> {
 }
 
 async fn verify_functions(tx: &mut PgTransaction<'_>) -> Result<Option<String>, PgError> {
-    let body = crate::MIGRATION_SQL
-        .split_once("CREATE FUNCTION mdm_group.group_current(")
-        .expect("owner function")
-        .1
-        .split("$$")
-        .nth(1)
-        .expect("owner body");
-    let lock_body = crate::MIGRATION_SQL
-        .split_once("CREATE FUNCTION mdm_group.lock_reference_target(")
-        .expect("owner lock function")
-        .1
-        .split("$$")
-        .nth(1)
-        .expect("owner lock body");
-    let candidates = crate::MIGRATION_SQL
-        .split_once("CREATE FUNCTION mdm_group.input_candidate_groups(")
-        .expect("owner candidates")
-        .1
-        .split("$$")
-        .nth(1)
-        .expect("owner body");
     let rejected = tx
         .with_connection(move |c| {
             Box::pin(async move {
                 sqlx::query_scalar::<_, String>(include_str!("authority-admission.sql"))
-                    .bind(body)
-                    .bind(lock_body)
-                    .bind(scope_body("CREATE FUNCTION mdm_group.scope_dependencies("))
-                    .bind(scope_body(
+                    .bind(owner_body(
+                        crate::MIGRATION_SQL,
+                        "CREATE FUNCTION mdm_group.group_current(",
+                    ))
+                    .bind(owner_body(
+                        crate::MIGRATION_SQL,
+                        "CREATE FUNCTION mdm_group.lock_reference_target(",
+                    ))
+                    .bind(owner_body(
+                        crate::SCOPE_FACTS_SQL,
+                        "CREATE FUNCTION mdm_group.scope_dependencies(",
+                    ))
+                    .bind(owner_body(
+                        crate::SCOPE_FACTS_SQL,
                         "CREATE FUNCTION mdm_group.lock_scope_dependencies(",
                     ))
-                    .bind(scope_body("CREATE FUNCTION mdm_group.scope_source("))
-                    .bind(candidates)
+                    .bind(owner_body(
+                        crate::SCOPE_FACTS_SQL,
+                        "CREATE FUNCTION mdm_group.scope_source(",
+                    ))
+                    .bind(owner_body(
+                        crate::MIGRATION_SQL,
+                        "CREATE FUNCTION mdm_group.input_candidate_groups(",
+                    ))
+                    .bind(owner_body(
+                        crate::MIGRATION_SQL,
+                        "CREATE FUNCTION mdm_group.decision_history(",
+                    ))
                     .fetch_optional(c)
                     .await
             })
@@ -61,9 +60,8 @@ async fn verify_functions(tx: &mut PgTransaction<'_>) -> Result<Option<String>, 
     Ok(rejected)
 }
 
-fn scope_body(declaration: &str) -> &'static str {
-    crate::SCOPE_FACTS_SQL
-        .split_once(declaration)
+fn owner_body(sql: &'static str, declaration: &str) -> &'static str {
+    sql.split_once(declaration)
         .expect("owner function")
         .1
         .split("$$")

@@ -100,7 +100,6 @@ fn rejected(e: TransactionError<Error>) -> Error {
 }
 pub async fn page(request: Request) -> Result<Value> {
     if request.database.user != "da_observation_maintenance"
-        || request.audit_database.user != "da_access"
         || !request.database.same_database(&request.audit_database)
         || request.operation_id.is_nil()
         || request.backup_id.is_nil()

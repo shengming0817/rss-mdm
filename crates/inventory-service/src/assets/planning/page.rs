@@ -56,6 +56,8 @@ impl AssetPage<'_> {
 /// Ordered candidates from the registration cut or the Group owner's frozen object cut.
 pub enum PageSource<'a> {
     Endpoints,
+    /// Limit enumeration to these change keys; read authority remains bound to the snapshot.
+    SelectedEndpoints(&'a [ObjectRef]),
     Associated {
         reader: &'a dyn ObjectReader,
         snapshot: &'a ObjectSnapshot,
@@ -101,16 +103,37 @@ impl PageSource<'_> {
     ) -> Result<(Vec<Candidate>, bool)> {
         frozen.reader.check_in(tx, &frozen.cut)?;
         match self {
-            Self::Endpoints => {
+            Self::Endpoints | Self::SelectedEndpoints(_) => {
                 let after = after
                     .map(|o| match o {
                         ObjectRef::Endpoint(id) => Ok(id),
                         _ => Err(Error::Malformed),
                     })
                     .transpose()?;
+                let selected_scope;
+                let scope = if let Self::SelectedEndpoints(keys) = self {
+                    if keys.len() > 1024 {
+                        return Err(Error::Malformed.into());
+                    }
+                    let ids = keys
+                        .iter()
+                        .map(|k| match k {
+                            ObjectRef::Endpoint(id) => Ok(*id),
+                            _ => Err(Error::Malformed),
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    frozen.authorize(&ids)?;
+                    selected_scope = ReadScope {
+                        devices: Some(ids.into_iter().collect()),
+                        ..frozen.authorization.clone()
+                    };
+                    &selected_scope
+                } else {
+                    &frozen.authorization
+                };
                 let (ids, more) = frozen
                     .reader
-                    .device_ids_in(tx, &frozen.cut, after, limit, &frozen.authorization)
+                    .device_ids_in(tx, &frozen.cut, after, limit, scope)
                     .await?;
                 Ok((ids.into_iter().map(Candidate::Endpoint).collect(), more))
             }

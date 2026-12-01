@@ -365,7 +365,7 @@ async fn pause_projection(
         .await?;
     tokio::time::timeout(Duration::from_secs(4),async{
         loop{
-            let waiting:bool=sqlx::query_scalar("SELECT count(*)>=2 FROM pg_stat_activity WHERE usename='da_report_projection' AND $1=ANY(pg_blocking_pids(pid))").bind(pid).fetch_one(&c.operator).await?;
+            let waiting:bool=sqlx::query_scalar("SELECT count(*)>=2 FROM pg_stat_activity WHERE usename=$2 AND $1=ANY(pg_blocking_pids(pid))").bind(pid).bind(&c.inputs.database("da_report_projection").user).fetch_one(&c.operator).await?;
             if waiting{return Ok::<_,anyhow::Error>(());}
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -537,6 +537,7 @@ pub(super) async fn fenced_backpressure(
         device.service_id,
         c.execution(),
         MIN_PAGE_BYTES,
+        &c.inputs.database("da_access").user,
         cutoff,
         Arc::new(context::Timer),
     )

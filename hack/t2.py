@@ -83,7 +83,7 @@ def run_group(modules, output=None):
                           if value.get('reason') == 'compiler-artifact' and value.get('executable')
                           and value['target']['name'] == installer)
         evidence['reason'] = 'preparation'
-        with prepared(ROOT, modules, binary, command, evidence['resources']) as inputs:
+        with prepared(ROOT, modules, binary, command, evidence['resources'], output / 'junit.xml') as inputs:
             expression = ' | '.join('test(=' + name + ')' for name in expected)
             config = tomllib.loads((ROOT / '.config/nextest.toml').read_text())
             store = ROOT / config.get('store', {}).get('dir', 'target/nextest')

@@ -136,7 +136,7 @@ impl Groups {
         self.check_task_transaction(tx)?;
         let tenant = tx.tenant_id().to_string();
         tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query("UPDATE mdm_assets.group_tasks SET replacement_task=$3 WHERE tenant_id=$1::uuid AND id=$2")
+            sqlx::query("UPDATE mdm_assets.group_tasks SET replacement_task=$3 WHERE tenant_id=$1::uuid AND id=$2 AND replacement_task IS NULL")
                 .bind(tenant).bind(old).bind(new).execute(c).await?;
             Ok(())
         })).await?;
@@ -186,6 +186,9 @@ impl Groups {
         self.clear_evaluation(tx, id).await?;
         group_checked(self.groups.clear_definition_walk_in(tx, id).await?)?;
         if let Some(target) = changed {
+            if failure.is_some() && self.discard_terminal_keys_in(tx, id).await? {
+                crate::input_wake::wake_in(&self.reconcile_messaging, tx).await?;
+            }
             let action = match failure {
                 None => "automation_completed",
                 Some("superseded") => "automation_superseded",

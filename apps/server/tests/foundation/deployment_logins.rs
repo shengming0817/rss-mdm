@@ -18,7 +18,17 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         .try_init()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     for (profile, logins) in [
-        ("installation_shared", ["deployment_writer"; 4]),
+        (
+            "installation_shared",
+            [
+                "deployment_writer",
+                "deployment_writer",
+                "deployment_writer",
+                "deployment_writer",
+                "deployment_identity",
+                "deployment_access",
+            ],
+        ),
         (
             "installation_partial",
             [
@@ -26,6 +36,8 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
                 "deployment_command",
                 "deployment_receiver",
                 "deployment_receiver",
+                "deployment_writer",
+                "deployment_writer",
             ],
         ),
     ] {
@@ -69,7 +81,7 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         business
             .login(&tenant.to_string(), "administrator", FIRST_PASSWORD)
             .await?;
-        exercise(
+        let mut reader = exercise(
             &mut business,
             tenant,
             &operator,
@@ -77,6 +89,7 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         )
         .await
         .context(profile)?;
+        personnel(&mut business, &mut reader, &installed.first, &operator).await?;
         let config = serde_json::from_value(runtime)?;
         verify_command(&config, tenant).await?;
         if !partial {
@@ -127,7 +140,7 @@ pub(super) async fn supply_shared_password(
     Ok(())
 }
 
-pub(super) async fn verify_credentials(runtime: &Value, logins: [&str; 4]) -> Result<()> {
+pub(super) async fn verify_credentials(runtime: &Value, logins: [&str; 6]) -> Result<()> {
     use sqlx::Connection;
     let config: crate::config::Config = serde_json::from_value(runtime.clone())?;
     let resources = [
@@ -135,12 +148,16 @@ pub(super) async fn verify_credentials(runtime: &Value, logins: [&str; 4]) -> Re
         &config.command_database,
         &config.scope_group_database,
         &config.asset_input_database,
+        &config.identity.database,
+        &config.access_database,
     ];
     let grants = [
         "mdm_inventory_runtime",
         "mdm_command_runtime",
         "mdm_scope_group_consumer",
         "mdm_asset_ingress_consumer",
+        "mdm_identity_runtime",
+        "mdm_access",
     ];
     for (slot, db) in resources.iter().enumerate() {
         ensure!(
@@ -296,7 +313,7 @@ pub(super) async fn exercise(
     tenant: Uuid,
     operator: &sqlx::PgPool,
     denied_log: Option<&Path>,
-) -> Result<()> {
+) -> Result<Browser> {
     use rss_mdm_inventory::{FieldDefinition, FieldKey, Platform, Sensitivity, Source, ValueType};
     let group = Uuid::new_v4();
     let operation = Uuid::new_v4();
@@ -398,7 +415,7 @@ pub(super) async fn exercise(
     account_directory(business, tenant).await
 }
 
-async fn account_directory(business: &mut Browser, tenant: Uuid) -> Result<()> {
+async fn account_directory(business: &mut Browser, tenant: Uuid) -> Result<Browser> {
     let accounts = format!("/api/v1/identity/tenants/{tenant}/accounts");
     let (status, created) = business
         .call(
@@ -469,5 +486,147 @@ async fn account_directory(business: &mut Browser, tenant: Uuid) -> Result<()> {
         .call(Method::GET, &format!("{accounts}?limit=1"), None, None)
         .await?;
     ensure!(status == 403, "directory authorization: {status} {denied}");
+    Ok(restricted)
+}
+
+/// The installer has already persisted the account, login and deployment coordinates when export fails.
+pub(super) async fn interrupt_export(
+    root: &Path,
+    source: &Value,
+    admin: &crate::config::Database,
+) -> Result<()> {
+    use crate::installation::install::install;
+    use sqlx::Connection;
+    let mut c = sqlx::PgConnection::connect_with(&admin.options()?).await?;
+    sqlx::query("CREATE ROLE installation_external NOLOGIN")
+        .execute(&mut c)
+        .await?;
+    let mut conflict = source.clone();
+    conflict["database"]["access"]["user"] = json!("installation_external");
+    ensure!(matches!(
+        Box::pin(install(serde_json::from_value(conflict)?)).await,
+        Err(crate::installation::Error::Conflict)
+    ));
+    ensure!(sqlx::query_scalar::<_,bool>("SELECT NOT rolcanlogin AND rolpassword IS NULL FROM pg_authid WHERE rolname='installation_external'").fetch_one(&mut c).await?);
+    let output = root.join("runtime");
+    private(&output, b"occupied")?;
+    ensure!(
+        Box::pin(install(serde_json::from_value(source.clone())?))
+            .await
+            .is_err()
+    );
+    let journal = root.join("installation/installation.json");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&journal)?)?;
+    ensure!(saved["receipt"]["stage"] == "business");
+    let runtime_path = root.join("installation/runtime.json");
+    let runtime: Value = serde_json::from_slice(&std::fs::read(&runtime_path)?)?;
+    let db: crate::config::Database = serde_json::from_value(runtime["access_database"].clone())?;
+    let original = crate::config::secret(&db.password_file)?;
+    let oid = sqlx::query_scalar::<_, i64>("SELECT oid::bigint FROM pg_roles WHERE rolname=$1")
+        .bind(&db.user)
+        .fetch_one(&mut c)
+        .await?;
+    std::fs::remove_file(output)?;
+    let resumed = Box::pin(install(serde_json::from_value(source.clone())?)).await?;
+    ensure!(json!(resumed.instance_id) == saved["receipt"]["instanceId"]);
+    ensure!(json!(resumed.operation_id) == saved["receipt"]["operationId"]);
+    let after: Value = serde_json::from_slice(&std::fs::read(runtime_path)?)?;
+    ensure!(after["storage_binding"] == runtime["storage_binding"]);
+    ensure!(crate::config::secret(&db.password_file)?.as_str() == original.as_str());
+    ensure!(
+        sqlx::query_scalar::<_, i64>("SELECT oid::bigint FROM pg_roles WHERE rolname=$1")
+            .bind(&db.user)
+            .fetch_one(&mut c)
+            .await?
+            == oid
+    );
+    c.close().await?;
+    Ok(())
+}
+
+async fn personnel(
+    administrator: &mut Browser,
+    reader: &mut Browser,
+    receipt: &crate::installation::install::Receipt,
+    operator: &sqlx::PgPool,
+) -> Result<()> {
+    use rss_mdm_authorization_service::{Permission, User};
+    let tenant = receipt.tenant_id;
+    let session = format!("/api/v1/identity/tenants/{tenant}/session");
+    let (status, authenticated) = reader.call(Method::GET, &session, None, None).await?;
+    ensure!(status == 200);
+    let principal = authenticated["identity"]["principalId"]
+        .as_str()
+        .context("session principal")?;
+    let base = format!("/api/v1/tenants/{tenant}");
+    let (status, profile) = reader
+        .call(Method::GET, &format!("{base}/user-profiles/me"), None, None)
+        .await?;
+    ensure!(
+        status == 200 && profile["principalId"] == principal,
+        "own profile {status}"
+    );
+    let user = User {
+        tenant_id: tenant.to_string(),
+        instance_id: receipt.instance_id.to_string(),
+        principal_id: principal.to_owned(),
+    };
+    crate::authority_t2_support::seed_rule(
+        operator,
+        &user,
+        Uuid::new_v4(),
+        &[Permission::InventoryRead, Permission::GroupRead],
+    )
+    .await?;
+    let mut tx = operator.begin().await?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('rss.execution_epoch','1',true),set_config('rss.storage_target',encode(target,'hex'),true),set_config('rss.storage_lineage',encode(lineage,'hex'),true) FROM public.mdm_installation")
+        .bind(&user.tenant_id).execute(&mut *tx).await?;
+    let endpoint = crate::planning_t2_support::endpoint_in(
+        &mut tx,
+        rss_request_context::TenantId::parse(&user.tenant_id)?,
+        &user.instance_id,
+    )
+    .await?;
+    sqlx::query("INSERT INTO mdm_access.registration_users(tenant_id,device,revision,instance,principal) VALUES($1,$2,1,$3,$4) ON CONFLICT(tenant_id,device) DO UPDATE SET revision=mdm_access.registration_users.revision+1,instance=excluded.instance,principal=excluded.principal")
+        .bind(tenant).bind(endpoint.members[0].device.into_uuid()).bind(&user.instance_id).bind(principal).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let path = format!("{base}/groups/previews");
+    let query = json!({"assetContext":"endpoint","criteria":{"selector":{"kind":"device"},"quantifier":"one","criteria":{
+        "kind":"predicate","field":"device.registration_user.principal_id","op":"eq","value":{"kind":"string","value":principal}}}});
+    // Wait for the running Inventory worker to publish the actual personnel fact.
+    tokio::time::timeout(Duration::from_secs(100), async {
+        loop {
+            let published:bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_assets.personnel_history WHERE tenant_id=$1 AND device=$2 AND field='device.registration_user.principal_id' AND subject=$3 AND value IS NOT NULL)")
+                .bind(tenant).bind(endpoint.members[0].device.into_uuid()).bind(Uuid::parse_str(principal)?).fetch_one(operator).await?;
+            if published { return Ok::<_,anyhow::Error>(()); }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }).await.context("Inventory personnel publication")??;
+    let (status, page) = administrator
+        .call(Method::POST, &path, Some(query.clone()), None)
+        .await?;
+    ensure!(
+        status == 200 && page["items"] == json!([endpoint.object]),
+        "personnel field result: {status} {page}"
+    );
+    ensure!(
+        reader.call(Method::POST, &path, Some(query), None).await?.0 == 403,
+        "missing field permission"
+    );
+    let revoke = format!("/api/v1/identity/tenants/{tenant}/accounts/{principal}/membership");
+    ensure!(
+        administrator
+            .call(Method::POST, &revoke, Some(json!({"enabled":false})), None)
+            .await?
+            .0
+            == 200
+    );
+    ensure!(
+        reader
+            .call(Method::GET, &format!("{base}/user-profiles/me"), None, None)
+            .await?
+            .0
+            == 401
+    );
     Ok(())
 }

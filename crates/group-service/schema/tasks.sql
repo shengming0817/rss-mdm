@@ -20,6 +20,8 @@ CREATE TABLE mdm_assets.group_tasks (
  input jsonb NOT NULL CHECK(octet_length(input::text)<=1048576),
  completed boolean NOT NULL DEFAULT false,
  cursor uuid,definition_progress jsonb,replacement_task uuid,
+ event_cursor jsonb, events_complete boolean NOT NULL DEFAULT false,
+ cleanup_pending boolean NOT NULL DEFAULT false CHECK(NOT cleanup_pending OR completed),
  failure text CHECK(failure IN('superseded','capacity_exceeded','source_unavailable','invalid_input','storage_invariant','automation_suspended','capability_unknown','owner_conflict','permission_denied')),
  PRIMARY KEY(tenant_id,id),
  CHECK(failure IS NULL OR completed),
@@ -27,6 +29,12 @@ CREATE TABLE mdm_assets.group_tasks (
  FOREIGN KEY(tenant_id,replacement_task) REFERENCES mdm_assets.group_tasks(tenant_id,id)
 );
 CREATE INDEX group_tasks_pending ON mdm_assets.group_tasks(tenant_id,target,id) WHERE NOT completed;
+CREATE INDEX group_tasks_cleanup ON mdm_assets.group_tasks(tenant_id,id) WHERE cleanup_pending;
+CREATE TABLE mdm_assets.group_changed_devices (
+ tenant_id uuid NOT NULL,task uuid NOT NULL,device uuid NOT NULL,
+ PRIMARY KEY(tenant_id,task,device),
+ FOREIGN KEY(tenant_id,task) REFERENCES mdm_assets.group_tasks(tenant_id,id) ON DELETE CASCADE
+);
 CREATE TABLE mdm_assets.group_evaluations (
  tenant_id uuid NOT NULL,task uuid NOT NULL,binding text NOT NULL CHECK(binding ~ '^[0-9a-f]{64}$'),
  PRIMARY KEY(tenant_id,task),FOREIGN KEY(tenant_id,task) REFERENCES mdm_assets.group_tasks(tenant_id,id)
@@ -38,7 +46,7 @@ CREATE TABLE mdm_assets.group_evaluation_arrays (
  FOREIGN KEY(tenant_id,task) REFERENCES mdm_assets.group_evaluations(tenant_id,task) ON DELETE CASCADE
 );
 DO $$ DECLARE t text; BEGIN
- FOREACH t IN ARRAY ARRAY['group_tasks','group_evaluations','group_evaluation_arrays'] LOOP
+ FOREACH t IN ARRAY ARRAY['group_tasks','group_changed_devices','group_evaluations','group_evaluation_arrays'] LOOP
   EXECUTE format('ALTER TABLE mdm_assets.%I ENABLE ROW LEVEL SECURITY',t);
   EXECUTE format('ALTER TABLE mdm_assets.%I FORCE ROW LEVEL SECURITY',t);
   EXECUTE format($policy$CREATE POLICY tenant ON mdm_assets.%I USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)$policy$,t);
@@ -46,7 +54,8 @@ DO $$ DECLARE t text; BEGIN
   EXECUTE format('GRANT SELECT,INSERT ON mdm_assets.%I TO mdm_inventory_runtime',t);
  END LOOP;
 END $$;
-GRANT UPDATE(evaluation_page_limit,completed,cursor,definition_progress,replacement_task,failure) ON mdm_assets.group_tasks TO mdm_inventory_runtime;
+GRANT DELETE ON mdm_assets.group_changed_devices TO mdm_inventory_runtime;
+GRANT UPDATE(event_cursor,events_complete,cleanup_pending,evaluation_page_limit,completed,cursor,definition_progress,replacement_task,failure) ON mdm_assets.group_tasks TO mdm_inventory_runtime;
 GRANT UPDATE(state) ON mdm_assets.group_evaluation_arrays TO mdm_inventory_runtime;
 GRANT DELETE ON mdm_assets.group_evaluations,mdm_assets.group_evaluation_arrays TO mdm_inventory_runtime;
 CREATE TABLE mdm_assets.group_dispatch (

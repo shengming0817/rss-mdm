@@ -205,8 +205,8 @@ fn check_plan(label: &str, plan: &Value, expected: u64) {
 #[tokio::test]
 #[ignore = "T2: scoped PostgreSQL scans, exact statistics, live keysets and candidate-only ownership"]
 async fn scoped_pages_and_statistics_charge_only_eligible_history() -> Result<()> {
-    let mut h = Harness::open().await?;
-    let peer = Context::open("shared", &[]).await?;
+    let mut h = Harness::open_in("residual_reads").await?;
+    let peer = Context::open("residual_reads", &[]).await?;
     let result = verify(&mut h, &peer).await;
     peer.close().await;
     h.close().await?;
@@ -290,6 +290,42 @@ async fn verify(h: &mut Harness, peer: &Context) -> Result<()> {
             .0,
         axum::http::StatusCode::OK
     );
+    for (label, needle, ids) in [
+        ("exact-empty", Uuid::from_u128(7001).to_string(), vec![]),
+        ("exact-one", first.to_string(), vec![json!({"id":first})]),
+    ] {
+        let filter = format!("id!={extra};(id=={needle},authorization.state==blocked)");
+        let ((status, page), reads) = super::super::read_cost::measure(
+            &h.c,
+            "operations",
+            label,
+            http(&router, &path, &[("filter", &filter), ("fields", "id")]),
+        )
+        .await?;
+        assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+        assert_eq!(page["items"], json!(ids));
+        assert!(page["nextCursor"].is_null());
+        assert_eq!(reads["operations.candidates"][0], 3);
+        assert_eq!(reads["operations.classified"][0], 3);
+    }
+    let ((status, page), reads) = super::super::read_cost::measure(
+        &h.c,
+        "operations",
+        "one-over-budget",
+        http(
+            &router,
+            &path,
+            &[("filter", "authorization.state==blocked"), ("fields", "id")],
+        ),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{page}"
+    );
+    assert!(page.get("nextCursor").is_none());
+    assert_eq!(reads["operations.candidates"][0], 4);
     let request = h.c.read_auth(proof.clone());
     let audit = h.c.request(&proof)?;
     over_budget(&operations, &request, &audit, &codec, &router, &stats_path).await?;
@@ -472,10 +508,43 @@ async fn sorted_budget(h: &Harness, device: rss_mdm_agent_wire::DeviceId) -> Res
         Err(Error::Unavailable(Failure::Capacity))
     ));
     let last = Uuid::from_u128(4097);
-    let q=SCHEMA.parse(&format!("sort=deadline&limit=1&fields=id&filter=device=={device};id!={};(id=={last},authorization.state==blocked)",Uuid::from_u128(4098)))?;
-    let page = operations.directory(&request, &q, &codec, &audit).await?;
-    assert_eq!(serde_json::to_value(page.items)?, json!([{"id":last}]));
-    assert!(page.next_cursor.is_none());
+    let router = rss_mdm_management_http::operation_reads::http::read_routes()
+        .with_state::<()>(Arc::new(operations))
+        .layer(axum::Extension(codec))
+        .layer(axum::Extension(request))
+        .layer(axum::Extension(audit))
+        .into_axum();
+    let router = axum::Router::new().nest("/api/v1/tenants/{tenant}", router);
+    let path = format!("/api/v1/tenants/{}/operations", h.c.tenant);
+    for (label, needle, items) in [
+        ("one-in-4096", last, vec![json!({"id":last})]),
+        ("none-in-4096", Uuid::from_u128(5000), vec![]),
+    ] {
+        let filter = format!(
+            "device=={device};id!={};(id=={needle},authorization.state==blocked)",
+            Uuid::from_u128(4098)
+        );
+        let ((status, page), reads) = super::super::read_cost::measure(
+            &h.c,
+            "operations",
+            label,
+            http(
+                &router,
+                &path,
+                &[
+                    ("filter", &filter),
+                    ("sort", "deadline"),
+                    ("limit", "1"),
+                    ("fields", "id"),
+                ],
+            ),
+        )
+        .await?;
+        assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+        assert_eq!(page["items"], json!(items));
+        assert!(page["nextCursor"].is_null());
+        assert_eq!(reads["operations.classified"][0], 4096);
+    }
     Ok(())
 }
 

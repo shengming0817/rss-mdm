@@ -231,7 +231,7 @@ impl Groups {
                             task: op.operation_id,
                             expected: op.expected_revision,
                             patch: None,
-                            automatic: true,
+                            automatic: false,
                             at,
                         },
                     )
