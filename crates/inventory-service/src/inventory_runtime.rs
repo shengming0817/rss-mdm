@@ -470,8 +470,14 @@ enum ProjectionWait {
     Blocked,
 }
 impl ProjectionWait {
-    fn from_stop(stop: &rss_projection::Stop) -> Result<Self, &rss_projection::Error> {
-        match stop {
+    fn from_report(report: &rss_projection::Report) -> Result<Self, &rss_projection::Error> {
+        let advanced = report.applied != 0 || report.duplicates != 0 || report.filtered != 0;
+        match &report.stop {
+            rss_projection::Stop::Failed(e)
+                if advanced && e.kind() == rss_projection::ErrorKind::Deadline =>
+            {
+                Ok(Self::Ready)
+            }
             rss_projection::Stop::EventLimit => Ok(Self::Ready),
             rss_projection::Stop::CaughtUp => Ok(Self::Idle),
             rss_projection::Stop::PayloadBudget { .. } => Ok(Self::Blocked),
@@ -836,10 +842,10 @@ impl InventoryRuntime {
                 serde_json::json!({"event":"mdm_inventory_progress","tenant":tenant,"applied":report.applied})
             );
         }
-        ProjectionWait::from_stop(&report.stop).map_err(|error| {
-            eprintln!("{}",serde_json::json!({"event":"mdm_projection_deferred","tenant":tenant,"kind":format!("{:?}",error.kind()),"sqlstate":error.diagnostic().and_then(|d| d.sqlstate())}));
-            WorkerFailure::ProjectionRun
-        })
+        Ok(ProjectionWait::from_report(&report).unwrap_or_else(|error| {
+            eprintln!("{}",serde_json::json!({"event":"mdm_projection_deferred","tenant":tenant,"phase":WorkerFailure::ProjectionRun,"kind":format!("{:?}",error.kind()),"sqlstate":error.diagnostic().and_then(|d| d.sqlstate())}));
+            ProjectionWait::Blocked
+        }))
     }
     async fn projection_handles(
         &self,

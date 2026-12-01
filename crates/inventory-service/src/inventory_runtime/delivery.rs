@@ -1,6 +1,7 @@
 //! Scan only committed heads. Rotation and retry times are disposable process state.
 use super::*;
 use crate::collection::store::{DeliveryError, DeliveryHead};
+use sha2::Digest as _;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -11,7 +12,7 @@ const CONTENTION: Duration = Duration::from_millis(100);
 pub(super) struct Scan {
     after: String,
     progressed: bool,
-    expiry_retry: Option<Instant>,
+    expiry_retry: Option<(Instant, bool)>,
     blocked: BTreeMap<Uuid, Pause>,
 }
 struct Pause {
@@ -51,7 +52,8 @@ impl Scan {
             && !self.progressed
     }
     pub(super) fn failed(&self) -> bool {
-        self.expiry_retry.is_some() || self.blocked.values().any(|pause| pause.failed)
+        self.expiry_retry.is_some_and(|(_, failed)| failed)
+            || self.blocked.values().any(|pause| pause.failed)
     }
     fn end_sweep(&mut self) -> bool {
         self.after.clear();
@@ -103,7 +105,10 @@ impl InventoryRuntime {
             )
             .await
             else {
-                break;
+                if token.is_cancelled() {
+                    break;
+                }
+                return Err(WorkerFailure::PendingReports);
             };
             let Some(head) = candidate.map_err(|_| WorkerFailure::PendingReports)? else {
                 // A successful sweep can expose successors behind the cursor.
@@ -125,6 +130,7 @@ impl InventoryRuntime {
             if head.charge <= policy.delivery_bytes
                 && head.charge > policy.delivery_bytes - pass.bytes
             {
+                tracing::debug!(target:"rss_mdm.inventory_wait",tenant=%binding.tenant(), deferred_report=%head.id, admitted_bytes=pass.bytes, next_charge=head.charge, "Inventory byte allowance exhausted");
                 // It will be first with a fresh byte allowance.
                 break;
             }
@@ -133,10 +139,6 @@ impl InventoryRuntime {
             }
             let started_head = now();
             let outcome = if head.charge > policy.delivery_bytes {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"event":"mdm_inventory_report_exceeds_read_budget","requiredBytes":head.charge,"configuredBytes":policy.delivery_bytes})
-                );
                 Attempt::Failed(WorkerFailure::PendingReports)
             } else {
                 // Reserve even when the downstream result is uncertain.
@@ -154,9 +156,15 @@ impl InventoryRuntime {
                 other => {
                     let failed = matches!(other, Attempt::Failed(_));
                     if let Attempt::Failed(phase) = other {
+                        let event = if head.charge > policy.delivery_bytes {
+                            "mdm_inventory_report_exceeds_read_budget"
+                        } else {
+                            "mdm_inventory_delivery_failure"
+                        };
+                        let stream = format!("{:x}", sha2::Sha256::digest(head.scope.as_bytes()));
                         eprintln!(
                             "{}",
-                            serde_json::json!({"event":"mdm_inventory_delivery_failure","phase":phase,"reportId":head.id})
+                            serde_json::json!({"event":event,"phase":phase,"tenant":binding.tenant().to_string(),"epoch":binding.epoch().get(),"reportId":head.id,"scopeHash":&stream[..24],"requiredBytes":head.charge,"configuredBytes":policy.delivery_bytes})
                         );
                     }
                     let delay = if matches!(other, Attempt::Busy) {
@@ -188,34 +196,41 @@ impl InventoryRuntime {
         token: &CancellationToken,
     ) -> Option<Instant> {
         let started = self.clock.now.now();
-        if let Some(at) = scan.expiry_retry.filter(|at| *at > started) {
+        if let Some((at, _)) = scan.expiry_retry.filter(|(at, _)| *at > started) {
             return Some(at);
         }
-        let hint = admit(deadline, token, self.delivery.next_expiry(binding)).await?;
-        let result = match hint {
-            Ok(Some(ms)) if ms <= 0 => {
-                if token.is_cancelled() || self.clock.now.now() >= deadline.instant() {
-                    return Some(started);
+        scan.expiry_retry = None;
+        // Bound the read independently so the sealed queue retains an admission window.
+        let hint_cutoff =
+            Deadline::at(deadline.instant().min(started + self.clock.policy.pass / 4));
+        let hint = admit(hint_cutoff, token, self.delivery.next_expiry(binding)).await;
+        let (delay, failed) = match hint {
+            None if token.is_cancelled() => return None,
+            Some(Ok(None)) => return None,
+            Some(Ok(Some(ms))) if ms > 0 => {
+                return started.checked_add(Duration::from_millis(ms as u64));
+            }
+            Some(Ok(Some(_)))
+                if !token.is_cancelled() && self.clock.now.now() < deadline.instant() =>
+            {
+                match self.delivery.expire_due(binding, deadline).await {
+                    Ok(0) => (CONTENTION, false),
+                    Ok(_) => return Some(self.clock.now.now()),
+                    Err(_) => (IDLE, true),
                 }
-                self.delivery.expire_due(binding, deadline).await
             }
-            other => other.map(|ms| ms.map(|n| Duration::from_millis(n as u64))),
+            Some(Ok(_)) => return Some(started),
+            None | Some(Err(_)) => (IDLE, true),
         };
-        match result {
-            Ok(delay) => {
-                scan.expiry_retry = None;
-                delay.and_then(|d| started.checked_add(d))
-            }
-            Err(_) => {
-                let retry = self.clock.now.now() + IDLE;
-                scan.expiry_retry = Some(retry);
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"event":"mdm_inventory_expiry_deferred","tenant":binding.tenant().to_string()})
-                );
-                Some(retry)
-            }
+        let next = self.clock.now.now() + delay;
+        scan.expiry_retry = Some((next, failed));
+        if failed {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"mdm_inventory_expiry_deferred","tenant":binding.tenant().to_string()})
+            );
         }
+        Some(next)
     }
 
     async fn deliver_head(

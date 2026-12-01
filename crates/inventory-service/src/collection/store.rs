@@ -441,9 +441,9 @@ pub(crate) struct DeliveryHead {
     pub charge: i64,
 }
 
-/// Only acknowledged transient failures and uncertain commits may defer this exact delivery.
+/// Source admission, row-lock and settlement outcomes for the Inventory worker.
 #[derive(Debug, thiserror::Error)]
-pub enum DeliveryError {
+pub(crate) enum DeliveryError {
     #[error("delivery acknowledgement temporarily unavailable")]
     Temporary,
     #[error("delivery acknowledgement commit unconfirmed")]
@@ -543,7 +543,7 @@ impl Delivery {
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         deadline: rss_request_context::Deadline,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<usize, Error> {
         let profile = self.profile();
         let tenant = binding.tenant().to_string();
         let tenant = tenant.as_str();
@@ -591,14 +591,7 @@ impl Delivery {
                 .err()
                 .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
         );
-        // All due rows can be locked. A positive wait prevents contention from spinning.
-        result.map(|count| {
-            Some(if count > 0 {
-                std::time::Duration::ZERO
-            } else {
-                std::time::Duration::from_millis(100)
-            })
-        })
+        result
     }
     pub(crate) async fn scopes(
         &self,
