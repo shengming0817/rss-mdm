@@ -114,7 +114,7 @@ async fn heads(
     };
 
     rss_mdm_audit_integration::backup::verify_operator(
-        StorageProfile::Da,
+        &config.database.user,
         config.audit.integrity()?,
         key,
         &config
@@ -467,20 +467,20 @@ authorities(&frozen,&config)?;
   };
   rss_mdm_vault_sync::restore_incarnation(&mut c,vault_incarnation).await.map_err(|_|Error::Storage)?;
 
-  // Admit the exact production role while ordinary CONNECT remains fenced.
-  sqlx::query("SET SESSION AUTHORIZATION da_access").execute(&mut c).await.map_err(|_|Error::Storage)?;
-
-  let admitted=rss_mdm_device_access_runtime::installation::verify_standalone_access(&mut c,config.audit.ledger()).await;
-
-  sqlx::query("RESET SESSION AUTHORIZATION").execute(&mut c).await.map_err(|_|Error::Storage)?;
-admitted.map_err(|_|Error::Admission)?;
-
   let expected=config.installation.tenants()?.iter().map(|(t,_)|t.to_string()).collect::<std::collections::BTreeSet<_>>();
 
   let supplied=input.accounts.iter().map(|a|a.tenant.to_string()).collect::<std::collections::BTreeSet<_>>();
 
   if expected!=supplied||input.accounts.len()!=expected.len(){return Err(Error::Configuration)}
-  fence::connection_fence(&mut c,&journal,false).await.map_err(storage)?;
+  let verifiers = [&config.database.user,&config.identity_database.user,&config.inventory_database.user]
+      .into_iter().collect::<std::collections::BTreeSet<_>>();
+  let mut permissions = c.begin().await.map_err(|_|Error::Storage)?;
+  for login in &verifiers {
+      let grant: String = sqlx::query_scalar("SELECT format('GRANT CONNECT ON DATABASE %I TO %I',current_database(),$1::text)")
+          .bind(login.as_str()).fetch_one(&mut *permissions).await.map_err(|_|Error::Storage)?;
+      sqlx::raw_sql(sqlx::AssertSqlSafe(grant)).execute(&mut *permissions).await.map_err(|_|Error::Storage)?;
+  }
+  permissions.commit().await.map_err(|_|Error::Storage)?;
 
   let verify=async {
     let deadline=rss_request_context::Deadline::from_timeout(&crate::host::Timer,std::time::Duration::from_secs(30)).map_err(|_|Error::Configuration)?;
@@ -488,15 +488,25 @@ admitted.map_err(|_|Error::Admission)?;
     drop(admission);
     pool.close().await;
     for account in &input.accounts{crate::maintenance::verify_account(&config,account).await?;
-} Ok::<(),Error>(())}.await;
-
-  if let Err(error)=verify {fence::connection_fence(&mut c,&journal,true).await.map_err(storage)?;
-return Err(error)}
+}
+    let mut finish = c.begin().await.map_err(|_|Error::Storage)?;
+    fence::connection_fence(&mut finish,&journal,true).await.map_err(storage)?;
+    fence::connection_fence(&mut finish,&journal,false).await.map_err(storage)?;
+    for login in verifiers {
+        let connected: bool = sqlx::query_scalar("SELECT has_database_privilege($1::text,current_database(),'CONNECT')")
+            .bind(login).fetch_one(&mut *finish).await.map_err(|_|Error::Storage)?;
+        if !connected {return Err(Error::Admission)}
+    }
+    sqlx::query("UPDATE public.da_restore_operation SET complete=true WHERE singleton").execute(&mut *finish).await.map_err(|_|Error::Storage)?;
+    finish.commit().await.map_err(|_|Error::Storage)?;
+    Ok::<(),Error>(())
+  }.await;
+  if let Err(error)=verify {
+      fence::connection_fence(&mut c,&journal,true).await.map_err(storage)?;
+      return Err(error)
+  }
   let root=Journal::open(&frozen.request.installation_directory).map_err(storage)?;
-root.save("backup-operation.json",&Option::<Uuid>::None).map_err(storage)?;
-
-  sqlx::query("UPDATE public.da_restore_operation SET complete=true WHERE singleton").execute(&mut c).await.map_err(|_|Error::Storage)?;
-
+  root.save("backup-operation.json",&Option::<Uuid>::None).map_err(storage)?;
   Ok(())
  }.await;
 

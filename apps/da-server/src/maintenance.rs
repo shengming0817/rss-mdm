@@ -168,6 +168,7 @@ pub struct OriginalAccount {
 /// Verify an existing account and its exact installed authorization;
 // never initialize or recover it.
 pub async fn verify_account(config: &Config, input: &OriginalAccount) -> Result<()> {
+    let ledger = config.audit.ledger();
     let identity_database = config.identity_database.clone();
 
     let database = config.database.clone();
@@ -206,6 +207,7 @@ pub async fn verify_account(config: &Config, input: &OriginalAccount) -> Result<
   let mut c=sqlx::PgConnection::connect_with(&database.options()?).await.map_err(|_|Error::Storage)?;
 
   let result=async {
+   rss_mdm_device_access_runtime::installation::verify_standalone_access(&mut c,ledger).await.map_err(|_| Error::AdmissionAt("restored Access permissions"))?;
    let mut tx=c.begin().await.map_err(|_|Error::Storage)?;
 
    let remaining=cutoff.remaining(rss_request_context::Clock::now(&host::Timer)).ok_or(Error::Storage)?;

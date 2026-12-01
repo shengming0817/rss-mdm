@@ -17,7 +17,7 @@ pub async fn verify_operator(
         crate::config::AuditConfig::Ledger { key_id, .. } => Some(key_id.as_str()),
     };
     rss_mdm_audit_integration::backup::verify_operator(
-        rss_mdm_install_support::StorageProfile::Mdm,
+        "mdm_access",
         audit.integrity().map_err(|_| Error::Input)?,
         key,
         tenants,

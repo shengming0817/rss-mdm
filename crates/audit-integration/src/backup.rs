@@ -15,7 +15,7 @@ pub struct Head {
 /// Both session_user and current_user must satisfy Audit/Ledger admission.
 /// This permits integrity verification while ordinary runtime CONNECT privileges are fenced.
 pub async fn verify_operator(
-    profile: rss_mdm_install_support::StorageProfile,
+    reader: &str,
     integrity: Integrity,
     key_id: Option<&str>,
     tenants: &[String],
@@ -28,20 +28,18 @@ pub async fn verify_operator(
     let connecting = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(control.total_remaining())
-        .after_connect(move |c, _| {
-            Box::pin(async move {
-                sqlx::query(match profile {
-                    rss_mdm_install_support::StorageProfile::Mdm => {
-                        "SET SESSION AUTHORIZATION mdm_access"
-                    }
-                    rss_mdm_install_support::StorageProfile::Da => {
-                        "SET SESSION AUTHORIZATION da_access"
-                    }
+        .after_connect({
+            let reader = reader.to_owned();
+            move |c, _| {
+                let reader = reader.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('session_authorization',$1,false)")
+                        .bind(reader)
+                        .execute(c)
+                        .await?;
+                    Ok(())
                 })
-                .execute(c)
-                .await?;
-                Ok(())
-            })
+            }
         })
         .connect_with(database.clone());
     let pool = tokio::select! { biased;
