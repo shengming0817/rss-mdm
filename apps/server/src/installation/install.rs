@@ -583,8 +583,6 @@ async fn resume(input: &Input, journal: &Journal, mut saved: Saved) -> Result<Re
             saved.business_authorization,
         )
         .await?;
-    }
-    if saved.receipt.stage == Stage::Platform {
         saved.receipt.stage = Stage::Business;
         journal.save("installation.json", &saved)?;
     }
