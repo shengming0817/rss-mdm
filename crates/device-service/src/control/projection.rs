@@ -6,8 +6,8 @@ use rss_mdm_audit_integration::{
 };
 use rss_mdm_command_projection::{
     self as projection,
-    dispatch::{Decision, Envelope, Owner, command_matches},
-    gate::{Dispatch, Gate},
+    dispatch::{Decision, Envelope, Owner, Publication, check_command},
+    gate::{Dispatch, Gate, Routes},
 };
 use rss_transactional_messaging::{
     error::{MessagingError, MessagingErrorKind},
@@ -28,14 +28,12 @@ fn storage_error(error: Fault) -> PgError {
 }
 
 impl Owner for transactions::Transactions {
-    fn table(dispatch: Dispatch) -> (&'static Gate, OperationOwner) {
+    const ROUTES: Routes = Routes::NativeAndAction;
+    fn table(&self, dispatch: Dispatch) -> (&'static Gate, OperationOwner) {
         match dispatch {
             Dispatch::Native(_) => (&NATIVE, OperationOwner::DeviceControl),
             Dispatch::Action(_) => (&ACTION, OperationOwner::DeviceAction),
         }
-    }
-    fn store(&self) -> &rss_device_command_postgres::PgStore {
-        &self.store
     }
     fn audit(&self) -> &AuditStore {
         &self.audit_store
@@ -52,15 +50,11 @@ impl Owner for transactions::Transactions {
             .await
             .map_err(storage_error)
     }
-    async fn native_scope(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        id: Uuid,
-    ) -> std::result::Result<dc::Scope, PgError> {
-        Ok(storage::load(tx, &self.protection, id)
-            .await
-            .map_err(storage_error)?
-            .scope)
+    async fn publication(&self, tx: &mut PgTransaction<'_>, dispatch: Dispatch) -> std::result::Result<Publication<'_>, PgError> {
+        match dispatch {
+            Dispatch::Native(id) => Ok(Publication::Command(&self.store, storage::load(tx, &self.protection, id).await.map_err(storage_error)?.scope)),
+            Dispatch::Action(_) => Ok(Publication::Run),
+        }
     }
     async fn inspect(
         &self,
@@ -78,16 +72,8 @@ impl Owner for transactions::Transactions {
                     .required_command(tx, &op)
                     .await
                     .map_err(storage_error)?;
-                if !command_matches(&command, message)
-                    || command.spec().coordinate() != op.coordinate
-                {
-                    return Ok(Decision::Reject(RejectKind::Invariant));
-                }
-                if command.status().is_terminal() || now >= command.spec().deadline() {
-                    return Ok(Decision::Reject(RejectKind::Permanent));
-                }
-                if command.status() != dc::Status::Queued {
-                    return Err(PgError::EffectInvariant);
+                if let Some(reason) = check_command(&command, op.coordinate, message, now)? {
+                    return Ok(Decision::Reject(reason));
                 }
                 let authorization =
                     storage::authority_decision(&self.protection, tx, &op, now / 1_000_000)

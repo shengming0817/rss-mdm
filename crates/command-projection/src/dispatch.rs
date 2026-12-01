@@ -1,5 +1,5 @@
-//! The two command owners supply their business facts. RSS owns the transaction and its receipts.
-use super::gate::{Dispatch, Gate, Source};
+//! Command owners supply their business facts. RSS owns the transaction and its receipts.
+use super::gate::{Dispatch, Gate, Routes, Source};
 use rss_device_command::{self as dc, Store};
 use rss_device_command_postgres::PgStore;
 use rss_mdm_audit_integration::{
@@ -30,20 +30,28 @@ impl Decision {
     }
 }
 
+/// Evidence required in addition to the accepted business row.
+pub enum Publication<'a> {
+    Run,
+    Command(&'a PgStore, dc::Scope),
+}
+
 pub trait Owner: Send + Sync {
-    fn table(dispatch: Dispatch) -> (&'static Gate, OperationOwner);
-    fn store(&self) -> &PgStore;
+    const ROUTES: Routes;
+    const SERVICE: &'static str = "command-dispatch";
+    fn profile(&self) -> StorageProfile { StorageProfile::Mdm }
+    fn table(&self, dispatch: Dispatch) -> (&'static Gate, OperationOwner);
     fn audit(&self) -> &AuditStore;
     fn try_lock_device(
         &self,
         tx: &mut PgTransaction<'_>,
         device: Uuid,
     ) -> impl Future<Output = Result<bool, PgError>> + Send;
-    fn native_scope(
+    fn publication(
         &self,
         tx: &mut PgTransaction<'_>,
-        id: Uuid,
-    ) -> impl Future<Output = Result<dc::Scope, PgError>> + Send;
+        dispatch: Dispatch,
+    ) -> impl Future<Output = Result<Publication<'_>, PgError>> + Send;
     fn inspect(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -68,6 +76,27 @@ pub fn command_matches(command: &dc::Command, envelope: &Envelope) -> bool {
             && expected.fingerprint == MessageFingerprint::of(envelope))
 }
 
+/// Verify the frozen identity and classify only confirmed command facts as terminal.
+pub fn check_command(command: &dc::Command, coordinate: dc::Coordinate, message: &Envelope, now: i64) -> Result<Option<RejectKind>, PgError> {
+    if !command_matches(command, message) || command.spec().coordinate() != coordinate {
+        return Ok(Some(RejectKind::Invariant));
+    }
+    if command.status().is_terminal() || now >= command.spec().deadline() {
+        return Ok(Some(RejectKind::Permanent));
+    }
+    if command.status() != dc::Status::Queued {
+        return Err(PgError::EffectInvariant);
+    }
+    Ok(None)
+}
+
+pub fn eligibility_unconfirmed() -> PgError {
+    rss_transactional_messaging::error::MessagingError::new(
+        rss_transactional_messaging::error::MessagingErrorKind::Transient,
+        std::io::Error::other("dispatch eligibility unconfirmed"),
+    ).into()
+}
+
 impl<T: Owner> Effect<T> {
     async fn source(
         &self,
@@ -90,29 +119,29 @@ impl<T: Owner> Effect<T> {
         tx: &mut PgTransaction<'_>,
         message: &Envelope,
     ) -> Result<TerminalDisposition, PgError> {
-        let Some(dispatch) = Dispatch::parse(message.id()) else {
+        let Some(dispatch) = T::ROUTES.parse(message.id()) else {
             return Ok(TerminalDisposition::Rejected(RejectKind::Invariant));
         };
-        if !dispatch.matches_route(message) {
+        if !T::ROUTES.matches_route(dispatch, message) {
             return Ok(TerminalDisposition::Rejected(RejectKind::Invariant));
         }
         let id = dispatch.id();
-        let (gate, operation) = T::table(dispatch);
+        let (gate, operation) = self.owner.table(dispatch);
         let binding = ExecutionBinding::new(self.storage, tx.tenant_id(), tx.expected_epoch());
         let audit = RequestAudit::new(
             Origin::Background,
-            StorageProfile::Mdm,
+            self.owner.profile(),
             binding,
             "command_dispatch",
             AuditIntent::Management,
         );
         audit.owned_operation(operation, id, "command_dispatch", AuditIntent::Management);
-        audit.identify_service("command-dispatch");
+        audit.identify_service(T::SERVICE);
         let prefix = match dispatch {
             Dispatch::Native(_) => "command",
             Dispatch::Action(_) => {
                 audit.target(&id.to_string());
-                "action"
+                if matches!(T::ROUTES, Routes::Enrollment) { "enrollment" } else { "action" }
             }
         };
         // RSS owns this transaction. The batch reports its canonical settlement after the ACK.
@@ -156,20 +185,20 @@ impl<T: Owner> PgConsumerEffect<Vec<u8>> for Effect<T> {
         tx: &mut PgTransaction<'_>,
         message: &Envelope,
     ) -> Result<(), PgError> {
-        let dispatch = Dispatch::parse(message.id()).ok_or(PgError::EffectInvariant)?;
-        let (gate, _) = T::table(dispatch);
+        let dispatch = T::ROUTES.parse(message.id()).ok_or(PgError::EffectInvariant)?;
+        let (gate, _) = self.owner.table(dispatch);
         if !matches!(
             self.source(gate, tx, dispatch.id(), message).await?,
             Source::Accepted
         ) {
             return Err(PgError::EffectInvariant);
         }
-        if let Dispatch::Native(id) = dispatch {
-            let scope = self.owner.native_scope(tx, id).await?;
+        if let Publication::Command(store, scope) = self.owner.publication(tx, dispatch).await? {
+            let id = dispatch.id();
             let ids =
                 [dc::CommandId::parse(&id.to_string()).map_err(|_| PgError::EffectInvariant)?];
             let ids = dc::ExactCommandIds::new(&ids).map_err(|_| PgError::EffectInvariant)?;
-            let commands = self.owner.store().recover_exact(tx, scope, ids).await?;
+            let commands = store.recover_exact(tx, scope, ids).await?;
             let [Some(command)] = commands.as_slice() else {
                 return Err(PgError::EffectInvariant);
             };

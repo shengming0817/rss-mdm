@@ -254,7 +254,7 @@ impl<T: dispatch::Owner> Projection<T> {
             )) => probe.business_finished(),
             Some(TerminalDisposition::Rejected(_)) => probe.dead_lettered(),
             Some(TerminalDisposition::Succeeded) => {
-                let Some(dispatch) = gate::Dispatch::parse(&probe.message.id) else {
+                let Some(dispatch) = T::ROUTES.parse(&probe.message.id) else {
                     return;
                 };
                 let accepted = self
@@ -295,7 +295,7 @@ async fn publication_receipt<T: dispatch::Owner>(
 ) -> Result<bool, PgError> {
     use rss_device_command::Store;
 
-    let receipt = T::table(dispatch).0.receipt;
+    let receipt = owner.table(dispatch).0.receipt;
     let binding = message.binding;
     let fingerprint = message.fingerprint;
     let id = dispatch.id();
@@ -315,13 +315,12 @@ async fn publication_receipt<T: dispatch::Owner>(
     if gate != Some(true) {
         return Ok(false);
     }
-    let gate::Dispatch::Native(id) = dispatch else {
+    let dispatch::Publication::Command(store, scope) = owner.publication(tx, dispatch).await? else {
         return Ok(true);
     };
-    let scope = owner.native_scope(tx, id).await?;
     let id = rss_device_command::CommandId::parse(&id.to_string())
         .map_err(|_| PgError::EffectInvariant)?;
-    Ok(owner.store().load(tx, scope, &id).await?.is_some_and(|cmd| {
+    Ok(store.load(tx, scope, &id).await?.is_some_and(|cmd| {
         cmd.record().dispatched_at.is_some() &&
         matches!(&cmd.record().delivery, rss_device_command::Delivery::Outbox(d)
             if d.domain == message.domain && d.message_id == message.id && d.fingerprint == fingerprint)
