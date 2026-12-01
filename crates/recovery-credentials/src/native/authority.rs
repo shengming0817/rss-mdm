@@ -75,14 +75,15 @@ impl Authority {
             let Some((_, grant)) = self.grants.iter().find(|(p, _)| p == permission) else {
                 return Ok(false);
             };
-            if !grant
-                .valid(
-                    rss_mdm_install_support::StorageProfile::Mdm,
-                    c,
-                    *permission,
-                    now,
-                )
-                .await?
+            if !grant.belongs_to_device(&self.actor, self.device)
+                || !grant
+                    .valid(
+                        rss_mdm_install_support::StorageProfile::Mdm,
+                        c,
+                        *permission,
+                        now,
+                    )
+                    .await?
             {
                 return Ok(false);
             }

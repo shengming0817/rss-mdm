@@ -241,6 +241,61 @@ async fn registered_native_and_enrollment_project_originals() -> Result<()> {
                 .bind(host.c.tenant.to_string()).bind(enrollment).execute(&mut *tx).await?;
             tx.commit().await?;
         }
+        if accepted {
+            use rss_mdm_audit_integration::WriteOutcome;
+            use rss_transactional_messaging_postgres::PgTransactionFault;
+            let source = format!("dispatch.{native}");
+            let before = host
+                .c
+                .audit_count("mdm.business", &native.to_string())
+                .await?;
+            command::check_uncommitted_with(
+                &host.c,
+                &format!("command:{native}:dispatch"),
+                |fault| {
+                    let executor = if matches!(fault, PgTransactionFault::CommitPending) {
+                        &owner
+                    } else {
+                        &peer_owner
+                    };
+                    Ok(executor.inject_projection_fault(fault)?)
+                },
+                async |expected| {
+                    let executor = if expected == WriteOutcome::RollbackFailed {
+                        &peer_owner
+                    } else {
+                        &owner
+                    };
+                    assert_eq!(
+                        executor
+                            .project_batch(host.c.execution(), vec![()])
+                            .await?
+                            .completed,
+                        0
+                    );
+                    command::check_projection_receipt(
+                        &host.c,
+                        &source,
+                        "mdm.recovery.native.dispatch",
+                        false,
+                    )
+                    .await?;
+                    assert_eq!(
+                        host.c
+                            .audit_count("mdm.business", &native.to_string())
+                            .await?,
+                        before
+                    );
+                    command::expire_projection_leases(
+                        &host.c,
+                        &source,
+                        "mdm.recovery.native.dispatch",
+                    )
+                    .await
+                },
+            )
+            .await?;
+        }
         for (id, table, group) in [
             (
                 enrollment,

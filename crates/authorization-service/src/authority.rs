@@ -30,6 +30,15 @@ impl OperationAuthority {
         &self.actor
     }
 
+    /// Match a device-specific frozen grant to the action that is being dispatched.
+    pub fn belongs_to_device(
+        &self,
+        actor: &crate::Actor,
+        device: rss_mdm_agent_wire::DeviceId,
+    ) -> bool {
+        &self.actor == actor && self.scope == (Scope::Device { id: device })
+    }
+
     pub fn from_proof(
         snapshot: &Snapshot,
         proof: &AuthorizedPrincipal,

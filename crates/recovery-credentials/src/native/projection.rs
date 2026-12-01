@@ -72,6 +72,23 @@ impl Owner for Transactions {
                 rss_transactional_messaging::transaction::RejectKind::Invariant,
             ));
         }
+        let permissions = op
+            .request
+            .task
+            .permissions()
+            .map_err(|e| storage_error(e.into()))?;
+        if !op
+            .authority
+            .required
+            .contains(&authorization::Permission::SecurityOperate)
+            || permissions
+                .iter()
+                .any(|permission| !op.authority.required.contains(permission))
+        {
+            return Ok(Decision::Reject(
+                rss_transactional_messaging::transaction::RejectKind::Invariant,
+            ));
+        }
         let command = self
             .required_command(tx, &op)
             .await
