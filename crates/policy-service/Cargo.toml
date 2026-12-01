@@ -7,6 +7,7 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
+rss-mdm-command-projection.workspace = true
 rss-mdm-work-page.workspace = true
 rss-mdm-recovery-observation.workspace = true
 rss-mdm-scope.workspace = true
@@ -57,6 +58,9 @@ ring.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
 tokio = {workspace=true,features=["rt","macros","time","sync"]}
+
+[features]
+integration = ["rss-mdm-command-projection/integration"]
 
 [lints]
 workspace = true

@@ -90,7 +90,18 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         .await
         .context(profile)?;
         personnel(&mut business, &mut reader, &installed.first, &operator).await?;
-        verify_command(serde_json::from_value(runtime)?, tenant).await?;
+        let config = serde_json::from_value(runtime)?;
+        verify_command(&config, tenant).await?;
+        if !partial {
+            assert_wake_read_boundary(&operator, tenant).await?;
+            sqlx::query("GRANT mdm_access TO deployment_writer")
+                .execute(&operator)
+                .await?;
+            assert_browser_grant(&config.command_database, tenant, true).await?;
+            sqlx::query("REVOKE mdm_access FROM deployment_writer")
+                .execute(&operator)
+                .await?;
+        }
         running.close().await?;
         operator.close().await;
     }
@@ -185,7 +196,7 @@ pub(super) async fn verify_credentials(runtime: &Value, logins: [&str; 6]) -> Re
     Ok(())
 }
 
-pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) -> Result<()> {
+pub(super) async fn verify_command(config: &crate::config::Config, tenant: Uuid) -> Result<()> {
     use rss_device_command::{BatchLimit, Coordinate, DeviceId, Scope, Store};
     use rss_transactional_messaging::policy::OperationDeadline;
     let db = &config.command_database;
@@ -232,7 +243,43 @@ pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) 
         .fold(Ok, Err, Err, Err, Err, Err)?;
     runtime.close().await;
     other.close().await;
+    assert_browser_grant(db, tenant, false).await
+}
 
+async fn assert_wake_read_boundary(pool: &sqlx::PgPool, tenant: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(
+        "GRANT EXECUTE ON FUNCTION mdm_planning.configuration_windows_command_pending(uuid)
+         TO mdm_resource_runtime;
+         SET LOCAL ROLE mdm_resource_runtime",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+        .bind(tenant.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let pending: bool =
+        sqlx::query_scalar("SELECT mdm_planning.configuration_windows_command_pending($1)")
+            .bind(Uuid::new_v4())
+            .fetch_one(&mut *tx)
+            .await?;
+    ensure!(!pending);
+    let denied =
+        sqlx::query("SELECT request, authority FROM mdm_planning.configuration_operations")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+    ensure!(denied.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"));
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn assert_browser_grant(
+    db: &crate::config::Database,
+    tenant: Uuid,
+    allowed: bool,
+) -> Result<()> {
     use sqlx::Connection;
     let mut c = sqlx::PgConnection::connect_with(&db.options()?).await?;
     let mut tx = c.begin().await?;
@@ -242,15 +289,21 @@ pub(super) async fn verify_command(config: crate::config::Config, tenant: Uuid) 
     .bind(tenant.to_string())
     .execute(&mut *tx)
     .await?;
-    let rejected = sqlx::query("INSERT INTO mdm_access.certificate_grants(tenant_id,id,operation_id,source,device,platform,spki,secret_digest,request_digest,state,expires_at)
+    let inserted = sqlx::query("INSERT INTO mdm_access.certificate_grants(tenant_id,id,operation_id,source,device,platform,spki,secret_digest,request_digest,state,expires_at)
         VALUES ($1,$2,$3,'browser',$4,'windows',repeat('a',64),repeat('b',64),repeat('c',64),'pending',now()+interval '1 day')")
-        .bind(tenant).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(&mut *tx).await.unwrap_err();
-    let reason = rejected.as_database_error().context("database rejection")?;
-    ensure!(
-        reason.code().as_deref() == Some("42501")
-            && reason.message().contains("row-level security"),
-        "{reason}"
-    );
+        .bind(tenant).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(&mut *tx).await;
+    if allowed {
+        ensure!(
+            inserted?.rows_affected() == 1,
+            "shared login with Registration INSERT"
+        );
+    } else {
+        let error = inserted.expect_err("command-only login selected a non-native grant source");
+        ensure!(
+            error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"),
+            "{error}"
+        );
+    }
     tx.rollback().await?;
     Ok(())
 }

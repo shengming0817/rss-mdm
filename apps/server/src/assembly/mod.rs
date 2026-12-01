@@ -551,7 +551,7 @@ pub(crate) mod query_snapshot;
 
 #[cfg(test)]
 #[path = "../../tests/execution_owners/mod.rs"]
-mod execution_owners_t2;
+pub(crate) mod execution_owners_t2;
 
 mod task_cleanup;
 

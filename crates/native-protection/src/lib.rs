@@ -19,6 +19,21 @@ const TAG: usize = 16;
 #[error("native data protection failed")]
 pub struct Error;
 
+/// A reader may retry with the missing historical key. Malformed or unauthentic
+/// ciphertext under an available key cannot authenticate the stored operation.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("native envelope or authenticated coordinates are invalid")]
+    Invalid,
+    #[error("native envelope key is unavailable")]
+    MissingKey,
+}
+impl From<OpenError> for Error {
+    fn from(_: OpenError) -> Self {
+        Self
+    }
+}
+
 /// One exact key; its derived identity remains stable across protection-key rotation.
 struct Key {
     cipher: aead::LessSafeKey,
@@ -83,24 +98,26 @@ impl Protector {
     pub fn seal_bytes(&self, plain: &[u8], aad: &DerivedAad) -> Result<Vec<u8>, Error> {
         self.active.seal_bytes(plain, aad)
     }
-    fn key_for_bytes(&self, sealed: &[u8]) -> Result<&Key, Error> {
+    fn key_for_bytes(&self, sealed: &[u8]) -> Result<&Key, OpenError> {
         if !(PREFIX + TAG..=PREFIX + MAX_BYTES + TAG).contains(&sealed.len())
             || &sealed[..MAGIC.len()] != MAGIC
         {
-            return Err(Error);
+            return Err(OpenError::Invalid);
         }
         let identity: [u8; 32] = sealed[MAGIC.len()..MAGIC.len() + 32]
             .try_into()
-            .map_err(|_| Error)?;
+            .map_err(|_| OpenError::Invalid)?;
         if identity == self.active.identity {
             Ok(&self.active)
         } else {
-            self.historical.get(&identity).ok_or(Error)
+            self.historical.get(&identity).ok_or(OpenError::MissingKey)
         }
     }
     /// Select exactly the envelope's key identity, then authenticate trusted owner coordinates.
-    pub fn open_bytes(&self, sealed: &[u8], aad: &DerivedAad) -> Result<Plaintext, Error> {
-        self.key_for_bytes(sealed)?.open_bytes(sealed, aad)
+    pub fn open_bytes(&self, sealed: &[u8], aad: &DerivedAad) -> Result<Plaintext, OpenError> {
+        self.key_for_bytes(sealed)?
+            .open_bytes(sealed, aad)
+            .map_err(|_| OpenError::Invalid)
     }
     /// Rewrap a verified envelope under the active key. Active ciphertext is returned unchanged,
     /// making a resumed batch safe to repeat. The business owner commits the result atomically.

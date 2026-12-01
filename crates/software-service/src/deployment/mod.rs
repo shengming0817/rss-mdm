@@ -62,9 +62,7 @@ pub mod worker_wake;
 
 pub use diagnostic::{ConfigIssue, Failure};
 pub use error::Error;
-pub use model::{
-    AttemptPhase, Change, Create, DispatchFailure, DispatchV1, NativeTarget, Task, TaskSummary,
-};
+pub use model::{AttemptPhase, Change, Create, DispatchFailure, NativeTarget, Task, TaskSummary};
 pub use protocol::settle_one as settle_windows_receipt_in;
 use rss_device_command as dc;
 use rss_device_command::Store;

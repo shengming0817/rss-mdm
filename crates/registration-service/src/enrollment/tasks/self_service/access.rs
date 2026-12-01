@@ -10,8 +10,6 @@ pub enum Basis {
     User {
         reference: crate::enrollment::tasks::authorization::session::SessionReference,
     },
-    /// One-way migration terminal marker. It can never authorize new execution.
-    Withdrawn,
 }
 pub fn select(
     config: &rss_mdm_policy::SelfService,

@@ -95,7 +95,12 @@ pub(crate) fn open_row(
         .map_err(crate::installation::database::db)?;
     let plain = protector
         .open_bytes(&sealed, &aad(tenant, &identity, &metadata)?)
-        .map_err(|_| invalid())?;
+        .map_err(|e| match e {
+            rss_mdm_native_protection::OpenError::Invalid => invalid(),
+            rss_mdm_native_protection::OpenError::MissingKey => {
+                Error::Unavailable(Failure::NativeProtection)
+            }
+        })?;
     let input: Create = serde_json::from_slice(plain.expose()).map_err(|_| invalid())?;
     if input.operation_id != operation || Metadata::of(&input)? != metadata {
         return Err(invalid());

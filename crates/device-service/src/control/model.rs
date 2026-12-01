@@ -183,14 +183,6 @@ impl Create {
         Ok(())
     }
 }
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DispatchV1 {
-    pub device: rss_mdm_agent_wire::DeviceId,
-    pub operation_id: Uuid,
-    pub generation: i64,
-    pub epoch: i64,
-}
 #[derive(schemars::JsonSchema, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Change {

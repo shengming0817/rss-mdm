@@ -9,11 +9,9 @@ pub(crate) use uuid::Uuid;
 pub struct Application {
     pub(crate) profile: rss_mdm_install_support::StorageProfile,
     pub audit_store: Arc<rss_mdm_audit_integration::AuditStore>,
-    pub(crate) automation_observation: std::sync::Mutex<
-        rss_mdm_recovery_observation::Observations<
-            rss_transactional_messaging_postgres::PgOutboxRecovery,
-        >,
-    >,
+    pub(crate) automation_observation: rss_mdm_command_projection::Health,
+    pub(crate) projection:
+        Option<rss_mdm_command_projection::Projection<crate::configuration::Transactions>>,
     pub(crate) automation_task: std::sync::OnceLock<rss_runtime::TaskStatus>,
     pub runtime: Arc<PgRuntime>,
     pub reconcile_messaging: rss_reconcile_postgres::PgMessagingStore,
@@ -57,10 +55,30 @@ impl Application {
         ))
         .await
         .map_err(|_| Error::Unavailable(Failure::PolicyAdmission))?;
+        let projection = match &configuration {
+            Some(owner) => Some(
+                rss_mdm_command_projection::Projection::new(
+                    owner.runtime.clone(),
+                    owner.protection.clone(),
+                    crate::configuration::messaging_domain(),
+                    crate::configuration::projection::GROUP,
+                    owner.clone(),
+                    probe.storage(),
+                )
+                .await
+                .map_err(|_| Error::Unavailable(Failure::PolicyAdmission))?,
+            ),
+            None => None,
+        };
         Ok(Self {
             profile,
             audit_store: audit_store.clone(),
-            automation_observation: std::sync::Mutex::new(Default::default()),
+            automation_observation: rss_mdm_command_projection::Health::new(
+                crate::worker::jobs::domain(profile),
+                projection.is_some(),
+                false,
+            ),
+            projection,
             automation_task: std::sync::OnceLock::new(),
             cursor_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, cursor_key),
             objects,

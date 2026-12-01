@@ -408,10 +408,9 @@ pub async fn occurrence_available_in(
 pub fn messaging_domain(
     profile: rss_mdm_install_support::StorageProfile,
 ) -> rss_transactional_messaging::message::MessagingDomain {
-    rss_transactional_messaging::message::MessagingDomain::parse(match profile {
-        rss_mdm_install_support::StorageProfile::Mdm => "mdm.registration.enrollment.v1",
-        rss_mdm_install_support::StorageProfile::Da => "da.registration.enrollment.v1",
-    })
+    rss_transactional_messaging::message::MessagingDomain::parse(
+        crate::storage_profile::sql(profile).enrollment_domain,
+    )
     .expect("fixed Enrollment domain")
 }
 fn dispatch(
@@ -423,9 +422,11 @@ fn dispatch(
     use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
     use rss_transactional_messaging::{message::*, outbox::PendingMessage};
     use sha2::{Digest, Sha256};
-    let payload = checked_input(serde_json::to_vec(
-        &serde_json::json!({"version":1,"policyVersion":version,"taskId":input.id,"device":input.target.device}),
-    ))?;
+    let payload = checked_input(serde_json::to_vec(&dispatch_payload(
+        version,
+        input.id,
+        input.target.device,
+    )))?;
     Ok(PendingMessage::new(MessageEnvelope::new(
         checked_input(MessageId::parse(&format!("enrollment.{}", input.id)))?,
         MessageMetadata::new(
@@ -447,4 +448,12 @@ fn dispatch(
         ),
         payload,
     )))
+}
+
+pub(super) fn dispatch_payload(
+    version: Uuid,
+    id: Uuid,
+    device: rss_mdm_agent_wire::DeviceId,
+) -> serde_json::Value {
+    serde_json::json!({"version":1, "policyVersion":version, "taskId":id, "device":device})
 }

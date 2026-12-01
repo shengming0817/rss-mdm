@@ -1,6 +1,5 @@
 use super::*;
-use rss_transactional_messaging_postgres::{PgError, PgOutboxStore};
-use std::time::Duration;
+use rss_transactional_messaging_postgres::{PgError, PgOutboxWriter};
 pub struct Dependencies {
     pub supersede_batch: rss_device_command::BatchLimit,
     pub recovery_batch: rss_device_command::BatchLimit,
@@ -37,7 +36,7 @@ impl Transactions {
         let audit = audit_store.clone();
         let access = channels.clone();
         let fingerprint_id = protection.fingerprint_id().to_owned();
-        let (outbox, store) = runtime
+        let store = runtime
             .local_tx(probe, deadline(), move |tx| {
                 Box::pin(async move {
                     audit.bind_in(tx).await.map_err(PgError::from)?;
@@ -74,22 +73,14 @@ impl Transactions {
                         )
                         .into());
                     }
-                    let budget = rss_transactional_messaging::policy::DeliveryBudget::new(
-                        Duration::from_secs(60),
-                        Duration::from_secs(6),
-                        Duration::from_secs(6),
-                        Duration::from_secs(6),
-                    )
-                    .map_err(|_| sqlx::Error::Protocol("configuration delivery budget".into()))?;
-                    let outbox = Arc::new(PgOutboxStore::new(caller, messaging_domain(), budget)?);
-                    let store = rss_device_command_postgres::PgStore::new(
+                    let writer = PgOutboxWriter::new(caller, messaging_domain());
+                    rss_device_command_postgres::PgStore::new(
                         tx,
-                        outbox.writer().clone(),
+                        writer,
                         rss_device_command_postgres::CommandClock::Postgres,
                         supersede_batch,
                     )
-                    .await?;
-                    Ok((outbox, store))
+                    .await
                 })
             })
             .await
@@ -110,7 +101,6 @@ impl Transactions {
         .map_err(|_| Error::Unavailable(Failure::PolicyAdmission))?;
         Ok(Self {
             recovery_batch,
-            outbox,
             policy_reader: rss_mdm_policy_postgres::PolicyReader::bind(
                 rss_mdm_install_support::StorageProfile::Mdm,
                 runtime.clone(),

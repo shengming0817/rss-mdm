@@ -246,7 +246,12 @@ owner!(
     |_| "device",
     projection
 );
-owner!(policy, rss_mdm_policy_service::worker::PolicyWork);
+owner!(
+    policy,
+    rss_mdm_policy_service::worker::PolicyWork,
+    |_| "policy",
+    projection
+);
 owner!(script, rss_mdm_script_service::worker::Worker);
 owner!(
     inventory,
@@ -260,11 +265,15 @@ owner!(
 );
 owner!(
     installation,
-    rss_mdm_registration_service::installation::Service
+    rss_mdm_registration_service::installation::Service,
+    |_| "installation",
+    projection
 );
 owner!(
     enrollment,
-    rss_mdm_registration_service::enrollment::tasks::worker::Worker
+    rss_mdm_registration_service::enrollment::tasks::worker::Worker,
+    |_| "enrollment",
+    projection
 );
 owner!(
     device_access,
@@ -285,7 +294,9 @@ owner!(
 );
 owner!(
     native_credentials,
-    rss_mdm_recovery_credentials::native::Service
+    rss_mdm_recovery_credentials::native::Service,
+    |_| "native_credentials",
+    projection
 );
 #[expect(
     clippy::too_many_arguments,

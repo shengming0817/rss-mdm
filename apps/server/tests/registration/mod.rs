@@ -205,7 +205,6 @@ async fn native_grant_binds_original_device_and_replays_once() -> Result<()> {
     service.require_connection_origin(&origin)?;
     assert_eq!(support::counts(&c).await?, before);
 
-    native_install::cold_command().await?;
     resources.close().await?;
     c.close().await;
     Ok(())

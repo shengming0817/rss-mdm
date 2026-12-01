@@ -8,30 +8,43 @@ pub enum Dispatch {
     Native(Uuid),
     Action(Uuid),
 }
-impl Dispatch {
-    pub fn parse(id: &MessageId) -> Option<Self> {
+/// The enrolled producer's current wire protocol. Only its registered routes are accepted.
+#[derive(Clone, Copy)]
+pub enum Routes {
+    Native,
+    NativeAndAction,
+    Enrollment,
+}
+impl Routes {
+    pub fn parse(self, id: &MessageId) -> Option<Dispatch> {
         let (kind, value) = id.as_str().split_once('.')?;
         let uuid = Uuid::parse_str(value).ok()?;
         if uuid.to_string() != value {
             return None;
         }
-        match kind {
-            "dispatch" => Some(Self::Native(uuid)),
-            "action" => Some(Self::Action(uuid)),
+        match (self, kind) {
+            (Self::Native | Self::NativeAndAction, "dispatch") => Some(Dispatch::Native(uuid)),
+            (Self::NativeAndAction, "action") | (Self::Enrollment, "enrollment") => {
+                Some(Dispatch::Action(uuid))
+            }
             _ => None,
         }
     }
+
+    pub fn matches_route(self, dispatch: Dispatch, envelope: &MessageEnvelope<Vec<u8>>) -> bool {
+        let route = match (self, dispatch) {
+            (Self::Enrollment, Dispatch::Action(_)) => "agent.enrollment",
+            (_, Dispatch::Native(_)) => "device.command",
+            (_, Dispatch::Action(_)) => "agent.task",
+        };
+        envelope.metadata().route().as_str() == route
+    }
+}
+impl Dispatch {
     pub fn id(self) -> Uuid {
         match self {
             Self::Native(id) | Self::Action(id) => id,
         }
-    }
-    pub fn matches_route(self, envelope: &MessageEnvelope<Vec<u8>>) -> bool {
-        let route = match self {
-            Self::Native(_) => "device.command",
-            Self::Action(_) => "agent.task",
-        };
-        envelope.metadata().route().as_str() == route
     }
 }
 

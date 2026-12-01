@@ -9,6 +9,7 @@ mod diagnostic;
 pub mod error;
 mod input_storage;
 pub mod model;
+mod projection;
 mod protection;
 mod protocol;
 mod service;
@@ -17,14 +18,14 @@ pub mod transaction;
 pub mod worker_wake;
 pub use diagnostic::{ConfigIssue, Failure};
 pub use error::Error;
-pub use model::{AttemptPhase, Create, DispatchFailure, DispatchV1, NativeTarget, Task};
+pub use model::{AttemptPhase, Create, DispatchFailure, NativeTarget, Task};
 use rss_device_command as dc;
 use rss_device_command::Store as _;
 use rss_mdm_audit_integration::RequestAudit;
 use rss_mdm_authorization_service as authorization;
 use rss_mdm_registration_service::device;
 use rss_request_context::TenantId;
-use rss_transactional_messaging_postgres::{PgError, PgOutboxStore, PgRuntime, PgTransaction};
+use rss_transactional_messaging_postgres::{PgError, PgRuntime, PgTransaction};
 pub use service::{AcceptedReceipt, target};
 use std::{sync::Arc, time::Duration};
 pub use transaction::*;
@@ -58,36 +59,43 @@ pub struct Transactions {
 pub struct Service {
     pub(crate) read_pool: sqlx::PgPool,
     pub(crate) storage: rss_transactional_messaging::fence::StorageIdentity,
-    pub(crate) transactions: Transactions,
-    pub(crate) outbox: Arc<PgOutboxStore<()>>,
+    pub(crate) transactions: Arc<Transactions>,
+    projection: rss_mdm_command_projection::Projection<Transactions>,
     pub(crate) reconcile: rss_mdm_work_page::scheduler::Scheduler,
     pub(crate) worker_budget: Arc<rss_mdm_work_page::capacity::Capacity>,
     pub(crate) recovery_batch: rss_device_command::BatchLimit,
-    pub(crate) readiness: rss_mdm_recovery_observation::Readiness<
-        rss_transactional_messaging_postgres::PgOutboxRecovery,
-    >,
+    pub(crate) readiness: rss_mdm_command_projection::Health,
 }
 impl Service {
-    pub fn new(
+    pub async fn new(
         read_pool: sqlx::PgPool,
         storage: rss_transactional_messaging::fence::StorageIdentity,
         transactions: Transactions,
-        outbox: Arc<PgOutboxStore<()>>,
         reconcile: rss_mdm_work_page::scheduler::Scheduler,
         worker_budget: Arc<rss_mdm_work_page::capacity::Capacity>,
         recovery_batch: rss_device_command::BatchLimit,
-    ) -> Self {
+    ) -> std::result::Result<Self, PgError> {
+        let transactions = Arc::new(transactions);
+        let projection = rss_mdm_command_projection::Projection::new(
+            transactions.runtime.clone(),
+            transactions.protection.clone(),
+            messaging_domain(),
+            projection::GROUP,
+            transactions.clone(),
+            storage,
+        )
+        .await?;
         let readiness = rss_mdm_recovery_observation::Readiness::new(DOMAIN, true, false);
-        Self {
+        Ok(Self {
             read_pool,
             storage,
             transactions,
-            outbox,
+            projection,
             reconcile,
             worker_budget,
             recovery_batch,
             readiness,
-        }
+        })
     }
     pub fn recovery_store(
         &self,
@@ -133,7 +141,6 @@ impl Transactions {
                         supersede_batch,
                     )
                     .await
-                    .map(|(_, store)| store)
                 })
             })
             .await
