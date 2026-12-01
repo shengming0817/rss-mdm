@@ -589,15 +589,16 @@ async fn resume(input: &Input, journal: &Journal, mut saved: Saved) -> Result<Re
         saved.receipt.stage = Stage::Business;
         journal.save("installation.json", &saved)?;
     }
-    if saved.receipt.stage == Stage::Initialized {
-        return Ok(saved.receipt);
-    }
     let mut database =
         sqlx::PgConnection::connect_with(&input.database("mdm_owner")?.options().map_err(invalid)?)
             .await
             .map_err(|_| Error::Storage)?;
+    super::postgres::verify_logins(&mut database, &input.database).await?;
     let connection_budget = super::postgres::connection_budget(&mut database).await?;
     database.close().await.map_err(|_| Error::Storage)?;
+    if saved.receipt.stage == Stage::Initialized {
+        return Ok(saved.receipt);
+    }
     let mut runtime = runtime(input, journal, &saved, connection_budget, management)?;
     let telemetry =
         super::default_telemetry::prepare(input, journal, saved.receipt.instance_id).await?;
@@ -793,7 +794,7 @@ async fn initialize_platform(
     )
     .await
     .map_err(|error| {
-        tracing::error!(%error, "MDM database installation failed");
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", %error, "MDM database installation failed");
         Error::Storage
     })?;
     crate::migration::device_access::install(

@@ -35,6 +35,39 @@ WITH required(schema_name, table_names) AS (VALUES
       ('mdm_resource','artifact_refs','tenant_id, owner, version, sha256, length'),
       ('mdm_resource','field_refs','tenant_id, owner, version, field'),
       ('mdm_resource','profile_refs','tenant_id, owner, version, target, target_version')
+), table_grants AS (
+    SELECT t.schema_name,t.name,g.capability,unnest(g.actions) AS action
+    FROM tables t JOIN (VALUES
+        ('mdm_software_driver','mdm_software_composition',ARRAY['SELECT','INSERT']),
+        ('mdm_software_driver','mdm_software_release',ARRAY['SELECT','INSERT']),
+        ('mdm_software_driver','mdm_software',ARRAY['SELECT']),
+        ('mdm_content_runtime','mdm_content',ARRAY['SELECT']),
+        ('mdm_software_runtime','mdm_publication',ARRAY['SELECT','INSERT'])
+    ) g(capability,schema_name,actions) USING(schema_name)
+    UNION ALL
+    SELECT schema_name,name,'mdm_content_runtime',unnest(CASE
+        WHEN name IN ('uploads','manifests','objects','pins') THEN ARRAY['INSERT','UPDATE','DELETE']
+        ELSE ARRAY['INSERT'] END)
+    FROM tables WHERE schema_name='mdm_content' AND name<>'migrations'
+    UNION ALL
+    SELECT 'mdm_resource',name,'mdm_software_driver','SELECT'
+    FROM unnest(ARRAY['aggregates','immutable']) name
+    UNION ALL VALUES
+        ('mdm_software','versions','mdm_software_driver','INSERT'),
+        ('mdm_software','materials','mdm_software_driver','INSERT'),
+        ('mdm_software_composition','projections','mdm_software_driver','DELETE')
+), column_grants AS (
+    SELECT schema_name,name,capability,action,unnest(columns) AS col
+    FROM (VALUES
+        ('mdm_resource','artifact_refs','mdm_content_runtime','SELECT',ARRAY['tenant_id','sha256','archived']),
+        ('mdm_software','versions','mdm_software_driver','UPDATE',ARRAY['lifecycle']),
+        ('mdm_software_release','aggregates','mdm_software_driver','UPDATE',ARRAY['revision','document','digest','directory']),
+        ('mdm_software_composition','authorities','mdm_software_driver','UPDATE',ARRAY['record']),
+        ('mdm_software_composition','slots','mdm_software_driver','UPDATE',ARRAY['operation','cursor']),
+        ('mdm_software_composition','targets','mdm_software_driver','UPDATE',ARRAY['attempted','acknowledged','call_generation']),
+        ('mdm_software_composition','withdrawals','mdm_software_driver','UPDATE',ARRAY['complete']),
+        ('mdm_software_composition','projections','mdm_software_driver','UPDATE',ARRAY['publication'])
+    ) g(schema_name,name,capability,action,columns)
 ), failures(issue) AS (
     SELECT format('tenant policy: %I.%I',schema_name,name) FROM invalid_policy
     UNION ALL
@@ -46,10 +79,23 @@ WITH required(schema_name, table_names) AS (VALUES
     WHERE t.name='aggregates' AND NOT EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=t.oid
               AND a.attname='directory' AND a.atttypid='jsonb'::regtype AND a.attnotnull AND NOT a.attisdropped)
     UNION ALL
-    SELECT 'publication receipt grant' WHERE NOT has_table_privilege('mdm_software_runtime','mdm_publication.operations','SELECT')
-                                          OR NOT has_table_privilege('mdm_software_runtime','mdm_publication.operations','INSERT')
+    SELECT format('%I needs USAGE on %I',g.capability,g.schema_name)
+    FROM (SELECT capability,schema_name FROM table_grants UNION SELECT capability,schema_name FROM column_grants) g
+    LEFT JOIN pg_roles r ON r.rolname=g.capability LEFT JOIN pg_namespace n ON n.nspname=g.schema_name
+    WHERE has_schema_privilege(r.oid,n.oid,'USAGE') IS NOT TRUE
     UNION ALL
-    SELECT 'content reference read grant' FROM unnest(ARRAY['tenant_id','sha256','archived']) col
-    WHERE NOT has_column_privilege('mdm_content_runtime','mdm_resource.artifact_refs',col,'SELECT')
+    SELECT format('%I needs %s on %I.%I',g.capability,g.action,g.schema_name,g.name)
+    FROM table_grants g JOIN tables t USING(schema_name,name) LEFT JOIN pg_roles r ON r.rolname=g.capability
+    WHERE has_table_privilege(r.oid,t.oid,g.action) IS NOT TRUE
+    UNION ALL
+    SELECT format('%I needs %s on %I.%I.%I',g.capability,g.action,g.schema_name,g.name,g.col)
+    FROM column_grants g JOIN tables t USING(schema_name,name) LEFT JOIN pg_roles r ON r.rolname=g.capability
+    LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attname=g.col AND a.attnum>0 AND NOT a.attisdropped
+    WHERE has_column_privilege(r.oid,t.oid,a.attnum,g.action) IS NOT TRUE
+    UNION ALL
+    SELECT 'mdm_software_driver needs a row lock on mdm_resource.aggregates'
+    FROM tables t LEFT JOIN pg_roles r ON r.rolname='mdm_software_driver'
+    WHERE t.schema_name='mdm_resource' AND t.name='aggregates'
+      AND has_any_column_privilege(r.oid,t.oid,'UPDATE') IS NOT TRUE
 )
 SELECT issue FROM failures LIMIT 1

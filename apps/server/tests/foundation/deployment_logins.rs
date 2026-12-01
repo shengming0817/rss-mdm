@@ -71,6 +71,12 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
                 == shared
         );
         if shared {
+            publication_proof::missing_upload_grant(
+                &operator,
+                &installed.source,
+                diagnostics.path(),
+            )
+            .await?;
             publication_proof::configure(&mut runtime);
         }
         let partial = profile == "installation_partial";

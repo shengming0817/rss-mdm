@@ -105,7 +105,7 @@ impl rss_mdm_install_support::Host for MdmInstallation<'_> {
                         MigrationError::at("software/content", "cannot inspect installed tables")
                     })?;
             if let Some(issue) = issue {
-                tracing::error!(%issue, "software/content installation rejected");
+                tracing::error!(target: "rss_mdm_app::storage_diagnostic", %issue, "software/content installation rejected");
                 return Err(MigrationError::at(
                     "software/content",
                     "installed storage contract differs",

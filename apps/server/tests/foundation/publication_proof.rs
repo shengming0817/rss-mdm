@@ -18,6 +18,35 @@ pub(super) fn configure(runtime: &mut Value) {
     }]);
 }
 
+pub(super) async fn missing_upload_grant(
+    db: &sqlx::PgPool,
+    source: &Value,
+    diagnostics: &Path,
+) -> Result<()> {
+    use crate::installation::install::install;
+    let input = serde_json::from_value(source.clone())?;
+    sqlx::query("REVOKE INSERT ON mdm_content.uploads FROM mdm_content_runtime")
+        .execute(db)
+        .await?;
+    let rejected = Box::pin(install(input)).await;
+    sqlx::query("GRANT INSERT ON mdm_content.uploads TO mdm_content_runtime")
+        .execute(db)
+        .await?;
+    ensure!(matches!(rejected, Err(crate::installation::Error::Storage)));
+    let logged = std::fs::read_to_string(diagnostics)?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|event| {
+            event["fields"]["issue"] == "mdm_content_runtime needs INSERT on mdm_content.uploads"
+        });
+    ensure!(
+        logged,
+        "missing upload grant must be diagnosed by the installer"
+    );
+    Box::pin(install(serde_json::from_value(source.clone())?)).await?;
+    Ok(())
+}
+
 async fn change(browser: &mut Browser, path: &str, revision: u64, input: Value) -> Result<Value> {
     let operation = Uuid::new_v4();
     let body = json!({"operationId":operation,"expectedRevision":revision,"input":input});
