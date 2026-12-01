@@ -193,42 +193,59 @@ async fn datasets(
     tx.commit().await?;
     Ok(())
 }
-async fn query_capacity(scope: CollectionScope) -> Result<()> {
-    let c = Context::open("shared", &[]).await?;
+async fn capacity_inputs(c: &Context, scope: &CollectionScope) -> Result<(Fixture, Http, Value)> {
     for _ in 0..3 {
-        apple_endpoint(&c).await?;
+        apple_endpoint(c).await?;
     }
-    definitions(&c).await?;
-    datasets(&c, &scope, 0..800).await?;
+    definitions(c).await?;
+    datasets(c, scope, 0..800).await?;
     let account = c.account(ADMIN).await?;
-    let fixture = Fixture::open(&c).await?;
-    let http = Http::open(&c, &fixture, Arc::new(c.authenticate(&account).await?)).await?;
-    let input = if scope == CollectionScope::Device {
+    let fixture = Fixture::open(c).await?;
+    let http = Http::open(c, &fixture, Arc::new(c.authenticate(&account).await?)).await?;
+    let input = if *scope == CollectionScope::Device {
         json!({})
     } else {
         json!({"filter":"device.os.name==Windows","scope":{"selector":{"kind":"exact","scope":scope},"quantifier":"one"}})
     };
-    let task = submit(&http, "/device-queries", input.clone()).await?;
-    let mut cursor = None;
+    Ok((fixture, http, input))
+}
+
+async fn first_capacity_page(c: &Context, fixture: &Fixture, task: Uuid) -> Result<Uuid> {
     for _ in 0..4 {
-        assert!(!fixture.work(&c, task, 1).await?);
+        assert!(!fixture.work(c, task, 1).await?);
         let row:(i64,Option<i16>,Option<Uuid>)=sqlx::query_as("SELECT total,evaluation_page_limit,cursor FROM mdm_assets.asset_query_runs WHERE tenant_id=$1::uuid AND id=$2")
             .bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
         if row.0 > 0 {
             assert_eq!((row.0, row.1), (2, Some(2)));
-            cursor = row.2;
-            break;
+            return row.2.context("processed prefix cursor");
         }
     }
-    assert!(cursor.is_some());
-    drop(fixture);
-    let restarted = Fixture::open(&c).await?;
-    restarted.settle(&c, task).await?;
+    anyhow::bail!("worker failed to publish its first prefix")
+}
+
+async fn verify_resumed_capacity(
+    c: &Context,
+    restarted: &Fixture,
+    task: Uuid,
+    cursor: Uuid,
+) -> Result<()> {
+    restarted.settle(c, task).await?;
     let (total,cap,final_cursor,failure):(i64,Option<i16>,Option<Uuid>,Option<String>)=sqlx::query_as(
         "SELECT total,evaluation_page_limit,cursor,failure FROM mdm_assets.asset_query_runs WHERE tenant_id=$1::uuid AND id=$2 AND completed")
         .bind(c.tenant.to_string()).bind(task).fetch_one(&c.operator).await?;
     assert_eq!((total, cap, failure), (3, Some(2), None));
-    assert!(final_cursor > cursor);
+    assert!(final_cursor > Some(cursor));
+    Ok(())
+}
+
+async fn query_capacity(scope: CollectionScope) -> Result<()> {
+    let c = Context::open("shared", &[]).await?;
+    let (fixture, http, input) = capacity_inputs(&c, &scope).await?;
+    let task = submit(&http, "/device-queries", input.clone()).await?;
+    let cursor = first_capacity_page(&c, &fixture, task).await?;
+    drop(fixture);
+    let restarted = Fixture::open(&c).await?;
+    verify_resumed_capacity(&c, &restarted, task, cursor).await?;
     datasets(&c, &scope, 800..2001).await?;
     let task = submit(&http, "/device-queries", input).await?;
     restarted.settle(&c, task).await?;
