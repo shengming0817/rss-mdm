@@ -66,6 +66,26 @@ async fn release(h: &Harness, page: &Page) -> Result<()> {
         .await?;
     anyhow::ensure!(outcome.reclaimed == 3);
     pool.close().await;
+    let (inventory, resource) = open_worker(&h.c, &page.clock, &page.observation).await?;
+    let batch = &page.reports[0];
+    let id = Uuid::parse_str(batch.id().as_str())?;
+    let digest = format!(
+        "{:x}",
+        sha2::digest::Output::<sha2::Sha256>::from(batch.fingerprint(scope)?)
+    );
+    let budget = rss_mdm_audit_integration::budget::AuditBudget::new(Duration::from_secs(3));
+    let cancel = rss_request_context::Cancellation::observe(&budget);
+    let status = inventory
+        .inspect_report(h.c.tenant, scope, id, &digest, deadline, cancel)
+        .await?;
+    assert!(matches!(status.receipt, rt::ReceiptStatus::Expired));
+    assert!(matches!(
+        inventory
+            .inspect_report(h.c.tenant, scope, id, &"0".repeat(64), deadline, cancel)
+            .await,
+        Err(rss_mdm_inventory_service::Error::Unavailable(_))
+    ));
+    rss_runtime::ManagedResource::shutdown(&resource).await?;
     expired_receipts(page, deadline).await
 }
 async fn expired_receipts(page: &Page, deadline: rss_request_context::Deadline) -> Result<()> {
@@ -74,7 +94,7 @@ async fn expired_receipts(page: &Page, deadline: rss_request_context::Deadline) 
     let batch = &page.reports[0];
     assert!(matches!(
         page.observation.lookup(&read, batch.id(), deadline).await?,
-        LookupOutcome::Expired
+        LookupOutcome::Expired(_)
     ));
     assert!(matches!(
         page.observation

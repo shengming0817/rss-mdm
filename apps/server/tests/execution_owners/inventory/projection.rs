@@ -337,20 +337,19 @@ async fn timeout_reduces_page(h: &Harness, page: &Page) -> Result<()> {
 async fn inspect_report_identity(c: &Context, page: &Page) -> Result<()> {
     let (inventory, resource) = history::open_worker(c, &page.clock, &page.observation).await?;
     let original = &page.reports[0];
-    let different = rss_observation::Batch::new(
-        original.id().clone(),
-        original.sequence(),
-        rss_contract::Timepoint::try_from(original.observed_at_seconds() + 1)?,
-        original.coverage().clone(),
-        original.body().clone(),
-    )?;
+    let id = Uuid::parse_str(original.id().as_str())?;
+    let digest = format!(
+        "{:x}",
+        sha2::digest::Output::<sha2::Sha256>::from(original.fingerprint(&page.stream.0)?)
+    );
     let budget = rss_mdm_audit_integration::budget::AuditBudget::new(Duration::from_secs(3));
     let cancel = rss_request_context::Cancellation::observe(&budget);
     let live = inventory
         .inspect_report(
             c.tenant,
             &page.stream.0,
-            original,
+            id,
+            &digest,
             budget.deadline(),
             cancel,
         )
@@ -360,7 +359,8 @@ async fn inspect_report_identity(c: &Context, page: &Page) -> Result<()> {
         .inspect_report(
             c.tenant,
             &page.stream.0,
-            &different,
+            id,
+            &"0".repeat(64),
             budget.deadline(),
             cancel,
         )

@@ -252,9 +252,14 @@ impl PolicyWork {
                             let result = match jobs::target_job(ctx.1)
                                 .and_then(|s| Uuid::parse_str(s).ok())
                             {
-                                Some(id) => jobs::read_in(profile, tx, id)
-                                    .await
-                                    .map(|(_, done, _, _, _)| !done),
+                                Some(id) => {
+                                    rss_mdm_policy_postgres::work::completed_in(profile, tx, id)
+                                        .await
+                                        .map_err(Fault::from)
+                                        .and_then(|done| {
+                                            done.map(|v| !v).ok_or(Error::NotFound.into())
+                                        })
+                                }
                                 None => Err(Error::Malformed.into()),
                             };
                             result.map_err(|e| fault(e, ctx.2))

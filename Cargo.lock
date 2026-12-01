@@ -3059,7 +3059,7 @@ checksum = "3cd14fd5e3b777a7422cca79358c57a8f6e3a703d9ac187448d0daf220c2407f"
 [[package]]
 name = "rss-audit-core"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "bytes",
  "rss-contract",
@@ -3073,7 +3073,7 @@ dependencies = [
 [[package]]
 name = "rss-audit-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-audit-core",
@@ -3094,7 +3094,7 @@ dependencies = [
 [[package]]
 name = "rss-axum"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "axum",
  "futures",
@@ -3116,7 +3116,7 @@ dependencies = [
 [[package]]
 name = "rss-contract"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 
 [[package]]
 name = "rss-da-app"
@@ -3175,7 +3175,7 @@ dependencies = [
 [[package]]
 name = "rss-data-protection"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "hmac 0.12.1",
  "icu_properties",
@@ -3191,7 +3191,7 @@ dependencies = [
 [[package]]
 name = "rss-device-command"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "rss-request-context",
  "rss-transactional-messaging",
@@ -3202,7 +3202,7 @@ dependencies = [
 [[package]]
 name = "rss-device-command-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "rss-device-command",
  "rss-redact",
@@ -3217,7 +3217,7 @@ dependencies = [
 [[package]]
 name = "rss-diag-context"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "thiserror 2.0.20",
 ]
@@ -3225,7 +3225,7 @@ dependencies = [
 [[package]]
 name = "rss-identity-core"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3246,7 +3246,7 @@ dependencies = [
 [[package]]
 name = "rss-identity-oidc"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3270,7 +3270,7 @@ dependencies = [
 [[package]]
 name = "rss-identity-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -3299,7 +3299,7 @@ dependencies = [
 [[package]]
 name = "rss-identity-web-credentials"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "http 1.5.0",
  "rss-identity-core",
@@ -3313,7 +3313,7 @@ dependencies = [
 [[package]]
 name = "rss-ledger"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "bytes",
  "hmac 0.12.1",
@@ -3326,7 +3326,7 @@ dependencies = [
 [[package]]
 name = "rss-ledger-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-ledger",
@@ -5416,7 +5416,7 @@ dependencies = [
 [[package]]
 name = "rss-observation"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "rss-contract",
  "rss-redact",
@@ -5430,7 +5430,7 @@ dependencies = [
 [[package]]
 name = "rss-observation-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-observation",
@@ -5447,7 +5447,7 @@ dependencies = [
 [[package]]
 name = "rss-projection"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "arc-swap",
  "rss-redact",
@@ -5461,7 +5461,7 @@ dependencies = [
 [[package]]
 name = "rss-projection-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-projection",
@@ -5476,7 +5476,7 @@ dependencies = [
 [[package]]
 name = "rss-reconcile"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-redact",
@@ -5489,7 +5489,7 @@ dependencies = [
 [[package]]
 name = "rss-reconcile-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-reconcile",
@@ -5508,7 +5508,7 @@ dependencies = [
 [[package]]
 name = "rss-redact"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "hmac 0.12.1",
  "icu_properties",
@@ -5524,7 +5524,7 @@ dependencies = [
 [[package]]
 name = "rss-redact-derive"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5535,7 +5535,7 @@ dependencies = [
 [[package]]
 name = "rss-request-context"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "thiserror 2.0.20",
  "uuid",
@@ -5544,7 +5544,7 @@ dependencies = [
 [[package]]
 name = "rss-runtime"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "dynosaur",
  "futures",
@@ -5560,7 +5560,7 @@ dependencies = [
 [[package]]
 name = "rss-timeseries"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "rss-contract",
  "rss-request-context",
@@ -5573,7 +5573,7 @@ dependencies = [
 [[package]]
 name = "rss-timeseries-clickhouse"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "base64 0.22.1",
  "clickhouse",
@@ -5599,7 +5599,7 @@ dependencies = [
 [[package]]
 name = "rss-timeseries-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -5620,7 +5620,7 @@ dependencies = [
 [[package]]
 name = "rss-transactional-messaging"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-contract",
@@ -5634,7 +5634,7 @@ dependencies = [
 [[package]]
 name = "rss-transactional-messaging-postgres"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-contract",
@@ -5659,7 +5659,7 @@ dependencies = [
 [[package]]
 name = "rss-transactional-messaging-recovery"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "rss-contract",
  "rss-data-protection",
@@ -5677,7 +5677,7 @@ dependencies = [
 [[package]]
 name = "rss-transactional-messaging-runtime"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "futures",
  "rss-request-context",
@@ -5691,7 +5691,7 @@ dependencies = [
 [[package]]
 name = "rss-transactional-messaging-webhook"
 version = "0.1.0"
-source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=a8d709232583cbc10ababde2710914eb78a74b45#a8d709232583cbc10ababde2710914eb78a74b45"
+source = "git+https://dev.azure.com/shengming0923/rss/_git/rss?rev=9d145005aa4cc7cd2e6533256959003d3397a30b#9d145005aa4cc7cd2e6533256959003d3397a30b"
 dependencies = [
  "base64 0.22.1",
  "bytes",

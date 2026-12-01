@@ -270,7 +270,7 @@ async fn exercise(c: &Context, name: &str) -> Result<()> {
                     deadline()
                 )
                 .await?,
-            LookupOutcome::Expired
+            LookupOutcome::Expired(_)
         ));
         other.close().await;
         Ok::<_, anyhow::Error>(())

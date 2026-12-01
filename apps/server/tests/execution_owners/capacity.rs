@@ -241,10 +241,33 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
                 Ok::<_, anyhow::Error>((status, bytes))
             }
         };
+    let poll = |id: Uuid, credential: rss_mdm_certificate::ClientCertificateEvidence| {
+        let router = router.clone();
+        async move {
+            let request = axum::http::Request::builder()
+                .uri(format!("/reports/{id}"))
+                .header("host", "mdm.example.test")
+                .extension(credential)
+                .body(axum::body::Body::empty())?;
+            let response = router.oneshot(request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await?;
+            Ok::<_, anyhow::Error>((status.as_u16(), bytes))
+        }
+    };
     let send = |bytes, authenticated: bool| send_as(bytes, authenticated.then(|| evidence.clone()));
     assert_eq!(send(body.clone(), false).await?.0, 401);
     let first = send(body.clone(), true).await?;
     assert_eq!(first.0, 202, "{}", String::from_utf8_lossy(&first.1));
+    let pending = poll(id, evidence.clone()).await?;
+    assert_eq!(pending.0, 200);
+    let pending: w::ReportStatus = serde_json::from_slice(&pending.1)?;
+    assert_eq!(pending.observation, w::ObservationStatus::Pending);
+    assert_eq!(pending.projection, w::ProjectionStatus::Pending);
+    assert_eq!(
+        serde_json::to_value(&pending.ack)?,
+        serde_json::from_slice::<serde_json::Value>(&first.1)?
+    );
     let replay = send(body.clone(), true).await?;
     assert_eq!(replay, first);
     let mut changed = values;
@@ -310,21 +333,13 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
     assert_eq!(status.current(), rss_runtime::TaskState::Running);
     locked.rollback().await?;
     notify.notify_one();
-    let budget =
-        rss_mdm_audit_integration::budget::AuditBudget::new(std::time::Duration::from_secs(60));
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             assert_eq!(status.current(), rss_runtime::TaskState::Running);
-            let status = inventory
-                .inspect_report(
-                    h.c.tenant,
-                    &stored.scope,
-                    stored.batch().unwrap(),
-                    budget.deadline(),
-                    rss_request_context::Cancellation::observe(&budget),
-                )
-                .await?;
-            if status.projection == rt::ProjectionStatus::Projected
+            let (code, bytes) = poll(id, evidence.clone()).await?;
+            assert_eq!(code, 200);
+            let received: w::ReportStatus = serde_json::from_slice(&bytes)?;
+            if received.projection == w::ProjectionStatus::Applied
                 && delivery.pending_count(&h.c.tenant.to_string()).await? == 0
             {
                 return Ok::<_, anyhow::Error>(());
@@ -494,12 +509,13 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
         }]),
     )?;
     assert_eq!(
-        send_as(partial.canonical()?, Some(module_certificate))
+        send_as(partial.canonical()?, Some(module_certificate.clone()))
             .await?
             .0,
         202
     );
 
+    assert_eq!(poll(id, module_certificate.clone()).await?.0, 404);
     let receipt: w::ReportAck = serde_json::from_slice(&accepted.1)?;
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
@@ -573,6 +589,14 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
     ))
     .await?;
 
+    sqlx::query(
+        "UPDATE mdm_access.credentials SET state='revoked' WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(module_context.tenant.to_string())
+    .bind(peer.credential())
+    .execute(&module_context.operator)
+    .await?;
+    assert_eq!(poll(partial.report_id(), module_certificate).await?.0, 401);
     module_context.close().await;
     // A still-valid certificate must not authenticate through either Agent entry after a tenant restore.
     assert!(enrollment.authenticate(&evidence).await.is_ok());
@@ -625,6 +649,7 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
             ..
         })
     ));
+    assert_ne!(poll(id, evidence.clone()).await?.0, 200);
     assert!(lifecycle.shutdown().join().await?.is_clean());
     h.close().await
 }

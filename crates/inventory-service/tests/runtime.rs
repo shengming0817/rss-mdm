@@ -69,13 +69,13 @@ fn startup_and_pass_budgets_have_independent_cutoffs() {
 #[test]
 fn expiry_and_absence_never_manufacture_projection_evidence() {
     use rss_observation::LookupOutcome;
-    let expired = DeliveryStatus::from_lookup(LookupOutcome::Expired, false, true);
+    let expired = DeliveryStatus::from_lookup(LookupOutcome::Expired([0; 32]), false, Uuid::nil());
     assert!(matches!(expired.receipt, ReceiptStatus::Expired));
     assert_eq!(expired.projection, ProjectionStatus::Unconfirmed);
-    let applied = DeliveryStatus::from_lookup(LookupOutcome::Expired, true, true);
+    let applied = DeliveryStatus::from_lookup(LookupOutcome::Expired([0; 32]), true, Uuid::nil());
     assert!(matches!(applied.receipt, ReceiptStatus::Expired));
     assert_eq!(applied.projection, ProjectionStatus::Projected);
-    let waiting = DeliveryStatus::from_lookup(LookupOutcome::NotFound, false, true);
+    let waiting = DeliveryStatus::from_lookup(LookupOutcome::NotFound, false, Uuid::nil());
     assert!(matches!(waiting.receipt, ReceiptStatus::NotFound));
     assert_eq!(waiting.projection, ProjectionStatus::PendingReceipt);
     assert!(matches!(

@@ -262,17 +262,17 @@ impl App {
         // RSS PgSource v1 event identity is the exact record fingerprint in lowercase hex.
         let (receipt, event_id) = match &lookup {
             rss_observation::LookupOutcome::Found(record) => {
-                let fingerprint = record.batch().fingerprint(record.scope())?;
-                let id = fingerprint
+                let event = record
+                    .fingerprint
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>();
                 (
-                    serde_json::json!({"status":"found","batchId":record.batch().id().as_str(),"receivedAt":record.received_at(),"decision":record.decision()}),
-                    Some(id),
+                    serde_json::json!({"status":"found","batchId":id.as_str(),"receivedAt":record.received_at,"decision":record.decision}),
+                    Some(event),
                 )
             }
-            rss_observation::LookupOutcome::Expired => {
+            rss_observation::LookupOutcome::Expired(_) => {
                 (serde_json::json!({"status":"expired"}), None)
             }
             rss_observation::LookupOutcome::NotFound => {
@@ -376,7 +376,7 @@ impl BatchProjection {
     fn from_evidence(receipt: &rss_observation::LookupOutcome, settled: bool) -> Self {
         match (receipt, settled) {
             (_, true) => Self::Projected,
-            (rss_observation::LookupOutcome::Expired, false) => Self::Unconfirmed,
+            (rss_observation::LookupOutcome::Expired(_), false) => Self::Unconfirmed,
             _ => Self::NotProjected,
         }
     }
@@ -390,8 +390,8 @@ mod tests {
     #[test]
     fn inspect_distinguishes_missing_evidence_from_a_negative_result() {
         for (lookup, settled, expected) in [
-            (Expired, false, "unconfirmed"),
-            (Expired, true, "projected"),
+            (Expired([0; 32]), false, "unconfirmed"),
+            (Expired([0; 32]), true, "projected"),
             (NotFound, false, "not_projected"),
         ] {
             let result = BatchProjection::from_evidence(&lookup, settled);

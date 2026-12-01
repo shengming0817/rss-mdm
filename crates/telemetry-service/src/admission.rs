@@ -510,18 +510,19 @@ pub(crate) async fn current_on(
         &format!("telemetry.{policy}"),
     )
     .map_err(|_| Error::Storage)?;
-    let run = rss_mdm_inventory_service::collection::store::read_on(
+    let report = rss_mdm_inventory_service::collection::store::sealed_report_in(
         rss_mdm_install_support::StorageProfile::Mdm,
         c,
-        &principal.binding().tenant().to_string(),
+        &expected,
         observation,
     )
     .await
     .map_err(|_| Error::Storage)?;
-    if run.scope != expected {
+    let report = report.ok_or(Error::Storage)?;
+    if report.scope != expected {
         return Err(Error::Storage);
     }
-    Ok(crate::CurrentObservation::Admitted(Box::new(run)))
+    Ok(crate::CurrentObservation::Admitted(Box::new(report)))
 }
 
 /// A descriptive equality fence, never an authentication token or a client-selectable source.

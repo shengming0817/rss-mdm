@@ -315,12 +315,14 @@ async fn current(
         {
             C::NotRequested => wire::TelemetryCurrentState::NotRequested,
             C::Pending => wire::TelemetryCurrentState::Pending,
-            C::Admitted(run) => {
+            C::Admitted(report) => {
                 let (observation, projection) = projection_status(
                     app.inventory
-                        .inspect(
-                            principal.binding(),
-                            &run,
+                        .inspect_report(
+                            principal.tenant(),
+                            &report.scope,
+                            observation,
+                            &report.digest,
                             control.deadline(),
                             rss_request_context::Cancellation::observe(&control),
                         )

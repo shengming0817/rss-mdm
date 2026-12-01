@@ -227,6 +227,116 @@ async fn outcome(c: &Context, task: Uuid) -> Result<Value> {
 }
 
 #[tokio::test]
+#[ignore = "T2: ordinary Policy observation uses tenant-bound completion even when execution input cannot decode"]
+async fn ordinary_job_observes_completion_under_the_execution_epoch() -> Result<()> {
+    let c = Context::open("policy_reruns", &[]).await?;
+    let f = Fixture::open(&c).await?;
+    let worker = Worker::open(&c, &f).await?;
+    let tenant = Uuid::from_bytes(c.tenant.octets());
+    let other = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let epoch = c.execution().epoch().get();
+    let scope = Scope::new(c.tenant, "mdm.policy")?;
+    let target = rss_reconcile::Target::new(scope.clone(), format!("job:{id}"))?;
+    let timer = rss_mdm_policy_service::clock::Timer::new();
+    let token = tokio_util::sync::CancellationToken::new();
+    let control = Control::new(&timer, timer.now() + Duration::from_secs(45), &token);
+    let seed = "INSERT INTO mdm_policy.work(tenant_id,expected_epoch,id,kind,target,input,completed) VALUES($1,$2,$3,'policy_reconcile',$4,$5,$6)";
+    for (t, done) in [(tenant, false), (other, true)] {
+        sqlx::query(seed)
+            .bind(t)
+            .bind(epoch)
+            .bind(id)
+            .bind(id.to_string())
+            .bind(json!({"kind":"policy_reconcile","policy":id}))
+            .bind(done)
+            .execute(&c.operator)
+            .await?;
+    }
+    worker
+        .work
+        .wake(
+            &target,
+            &rss_reconcile::ResourceSet::empty(c.tenant),
+            &control,
+        )
+        .await?;
+    let claim = worker
+        .work
+        .claim_due(&scope, 64, 128, Duration::from_secs(45), &control)
+        .await?
+        .claims
+        .into_iter()
+        .find(|claim| claim.target() == &target)
+        .context("missing ordinary job claim")?;
+    for bytes in [16, 256 * 1024] {
+        sqlx::query("UPDATE mdm_policy.work SET input=$3 WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant)
+            .bind(id)
+            .bind(json!({"invalid":"x".repeat(bytes)}))
+            .execute(&c.operator)
+            .await?;
+        let ReconcileStep::Ready(diff) = worker.work.observe(&claim, &control).await? else {
+            anyhow::bail!("ordinary observation deferred");
+        };
+        assert_ne!(diff.drift(), DriftKind::Converged);
+        assert!(worker.work.apply(&claim, diff, &control).await.is_err());
+    }
+    sqlx::query("UPDATE mdm_policy.work SET completed=true WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant)
+        .bind(id)
+        .execute(&c.operator)
+        .await?;
+    let ReconcileStep::Ready(done) = worker.work.observe(&claim, &control).await? else {
+        anyhow::bail!("completed job deferred");
+    };
+    assert_eq!(done.drift(), DriftKind::Converged);
+    sqlx::query("UPDATE mdm_policy.work SET expected_epoch=$3 WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant)
+        .bind(id)
+        .bind(epoch + 1)
+        .execute(&c.operator)
+        .await?;
+    assert!(worker.work.observe(&claim, &control).await.is_err());
+    sqlx::query("DELETE FROM mdm_policy.work WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant)
+        .bind(id)
+        .execute(&c.operator)
+        .await?;
+    assert_eq!(
+        worker
+            .work
+            .observe(&claim, &control)
+            .await
+            .err()
+            .context("missing job converged")?
+            .kind(),
+        rss_reconcile::ErrorKind::Transient
+    );
+    worker.work.release(&claim, &control).await?;
+    token.cancel();
+    assert_eq!(
+        worker
+            .work
+            .observe(&claim, &control)
+            .await
+            .err()
+            .context("cancelled read succeeded")?
+            .kind(),
+        rss_reconcile::ErrorKind::Cancelled
+    );
+    sqlx::query("DELETE FROM mdm_policy.work WHERE tenant_id=$1 AND id=$2")
+        .bind(other)
+        .bind(id)
+        .execute(&c.operator)
+        .await?;
+    worker.close().await;
+    f.close().await?;
+    c.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "T2: every admitted retirement rerun survives the former latest-64 boundary and reconciles to the exact device operation"]
 async fn every_receipt_reaches_its_device_even_as_new_triggers_arrive() -> Result<()> {
     let c = Context::open("policy_reruns", &[]).await?;
