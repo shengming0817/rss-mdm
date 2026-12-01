@@ -50,9 +50,19 @@ impl Owner for transactions::Transactions {
             .await
             .map_err(storage_error)
     }
-    async fn publication(&self, tx: &mut PgTransaction<'_>, dispatch: Dispatch) -> std::result::Result<Publication<'_>, PgError> {
+    async fn publication(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        dispatch: Dispatch,
+    ) -> std::result::Result<Publication<'_>, PgError> {
         match dispatch {
-            Dispatch::Native(id) => Ok(Publication::Command(&self.store, storage::load(tx, &self.protection, id).await.map_err(storage_error)?.scope)),
+            Dispatch::Native(id) => Ok(Publication::Command(
+                &self.store,
+                storage::load(tx, &self.protection, id)
+                    .await
+                    .map_err(storage_error)?
+                    .scope,
+            )),
             Dispatch::Action(_) => Ok(Publication::Run),
         }
     }

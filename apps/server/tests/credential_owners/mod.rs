@@ -11,7 +11,9 @@ mod registration;
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
-async fn seed(c: &Context) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+pub(in crate::assembly) async fn seed(
+    c: &Context,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
     let mut tx = c.operator.begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('rss.execution_epoch',$2,true),set_config('rss.storage_target',$3,true),set_config('rss.storage_lineage',$4,true)")
         .bind(c.tenant.to_string()).bind(c.execution().epoch().get().to_string()).bind(c.execution().storage().target().iter().map(|b|format!("{b:02x}")).collect::<String>()).bind(c.execution().storage().lineage().iter().map(|b|format!("{b:02x}")).collect::<String>())

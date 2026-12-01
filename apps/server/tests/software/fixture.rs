@@ -4,6 +4,7 @@ use anyhow::Result;
 use std::sync::Arc;
 pub(in crate::assembly) struct Fixture {
     pub(in crate::assembly) resources: Prepared,
+    pub(in crate::assembly) installation: Arc<rss_mdm_registration_service::installation::Service>,
     pub(in crate::assembly) software: crate::assembly::software::Assembly,
 }
 impl Fixture {
@@ -78,12 +79,13 @@ impl Fixture {
             )
             .await?;
 
-            Ok((software,))
+            Ok((software, registration.native))
         }
         .await;
-        let (resources, (software,)) = resources.finish(result).await?;
+        let (resources, (software, installation)) = resources.finish(result).await?;
         Ok(Self {
             resources,
+            installation,
             software,
         })
     }

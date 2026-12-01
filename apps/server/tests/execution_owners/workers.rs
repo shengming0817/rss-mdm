@@ -598,6 +598,15 @@ async fn registered_relay(
     hint: Arc<tokio::sync::Notify>,
     width: usize,
 ) -> Result<rss_runtime::ShutdownStack> {
+    relay_with_credentials(h, hint, width, None).await
+}
+
+async fn relay_with_credentials(
+    h: &Harness,
+    hint: Arc<tokio::sync::Notify>,
+    width: usize,
+    credentials: Option<Arc<rss_mdm_recovery_credentials::native::Service>>,
+) -> Result<rss_runtime::ShutdownStack> {
     let r = &h.a.resources;
     let owner = planning::owner(&h.c, "mdm_policy_runtime").await?;
     let app = crate::assembly::policy::application(
@@ -650,7 +659,7 @@ async fn registered_relay(
             h.a.registration.worker.clone(),
             h.a.access_execution.worker.clone(),
             Vec::new(),
-            None,
+            credentials,
             width,
             h.c.execution().storage(),
             hint,
@@ -1643,3 +1652,6 @@ async fn scheduler_connections_remain_available_to_a_late_tenant() -> Result<()>
 
 #[path = "relay_outcomes.rs"]
 mod relay_outcomes;
+
+#[path = "native_projection.rs"]
+mod native_projection;

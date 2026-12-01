@@ -28,10 +28,19 @@ pub struct DispatchV1 {
     pub epoch: i64,
 }
 impl DispatchV1 {
-    pub fn matches(message: &Envelope, device: rss_mdm_agent_wire::DeviceId, operation_id: Uuid, coordinate: dc::Coordinate) -> bool {
-        serde_json::from_slice(message.payload()).ok() == Some(Self {
-            device, operation_id, generation: coordinate.generation(), epoch: coordinate.epoch(),
-        })
+    pub fn matches(
+        message: &Envelope,
+        device: rss_mdm_agent_wire::DeviceId,
+        operation_id: Uuid,
+        coordinate: dc::Coordinate,
+    ) -> bool {
+        serde_json::from_slice(message.payload()).ok()
+            == Some(Self {
+                device,
+                operation_id,
+                generation: coordinate.generation(),
+                epoch: coordinate.epoch(),
+            })
     }
 }
 
@@ -55,7 +64,9 @@ pub enum Publication<'a> {
 pub trait Owner: Send + Sync {
     const ROUTES: Routes;
     const SERVICE: &'static str = "command-dispatch";
-    fn profile(&self) -> StorageProfile { StorageProfile::Mdm }
+    fn profile(&self) -> StorageProfile {
+        StorageProfile::Mdm
+    }
     fn table(&self, dispatch: Dispatch) -> (&'static Gate, OperationOwner);
     fn audit(&self) -> &AuditStore;
     fn try_lock_device(
@@ -93,7 +104,12 @@ pub fn command_matches(command: &dc::Command, envelope: &Envelope) -> bool {
 }
 
 /// Verify the frozen identity and classify only confirmed command facts as terminal.
-pub fn check_command(command: &dc::Command, coordinate: dc::Coordinate, message: &Envelope, now: i64) -> Result<Option<RejectKind>, PgError> {
+pub fn check_command(
+    command: &dc::Command,
+    coordinate: dc::Coordinate,
+    message: &Envelope,
+    now: i64,
+) -> Result<Option<RejectKind>, PgError> {
     if !command_matches(command, message) || command.spec().coordinate() != coordinate {
         return Ok(Some(RejectKind::Invariant));
     }
@@ -110,7 +126,8 @@ pub fn eligibility_unconfirmed() -> PgError {
     rss_transactional_messaging::error::MessagingError::new(
         rss_transactional_messaging::error::MessagingErrorKind::Transient,
         std::io::Error::other("dispatch eligibility unconfirmed"),
-    ).into()
+    )
+    .into()
 }
 
 impl<T: Owner> Effect<T> {
@@ -157,7 +174,11 @@ impl<T: Owner> Effect<T> {
             Dispatch::Native(_) => "command",
             Dispatch::Action(_) => {
                 audit.target(&id.to_string());
-                if matches!(T::ROUTES, Routes::Enrollment) { "enrollment" } else { "action" }
+                if matches!(T::ROUTES, Routes::Enrollment) {
+                    "enrollment"
+                } else {
+                    "action"
+                }
             }
         };
         // RSS owns this transaction. The batch reports its canonical settlement after the ACK.
@@ -201,7 +222,9 @@ impl<T: Owner> PgConsumerEffect<Vec<u8>> for Effect<T> {
         tx: &mut PgTransaction<'_>,
         message: &Envelope,
     ) -> Result<(), PgError> {
-        let dispatch = T::ROUTES.parse(message.id()).ok_or(PgError::EffectInvariant)?;
+        let dispatch = T::ROUTES
+            .parse(message.id())
+            .ok_or(PgError::EffectInvariant)?;
         let (gate, _) = self.owner.table(dispatch);
         if !matches!(
             self.source(gate, tx, dispatch.id(), message).await?,

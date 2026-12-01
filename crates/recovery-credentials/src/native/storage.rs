@@ -316,7 +316,9 @@ pub async fn required_permissions_on(
 }
 
 /// Validate the tenant-scoped relations used by configuration queries.
-pub async fn verify_configuration_storage_on(c: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
+pub async fn verify_configuration_storage_on(
+    c: &mut PgConnection,
+) -> std::result::Result<(), sqlx::Error> {
     if !sqlx::query_scalar::<_, bool>(include_str!("policy-access.sql"))
         .fetch_one(c)
         .await?

@@ -3,7 +3,7 @@ use super::*;
 use crate::planning_t2_support as planning;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -246,24 +246,12 @@ async fn reconcile(
         audit.finalize(None);
         crate::policy_configuration_t2::step(worker, c.tenant, device).await?;
         loop {
-            let batch = cfg
-                .claim_relay(
-                    c.execution(),
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                    Duration::from_secs(10),
-                )
-                .await
-                .into_result()?;
-            if batch.is_empty() {
+            let progress = worker.project_batch(c.execution(), vec![(), ()]).await?;
+            if progress.completed == 0
+                && progress.scan
+                    == rss_transactional_messaging::outbox::OutboxScanProgress::Complete
+            {
                 break;
-            }
-            for (_, claim) in batch {
-                assert!(
-                    claim
-                        .await
-                        .kind(|_| rss_reconcile::ErrorKind::Transient)
-                        .is_none()
-                );
             }
         }
     }
@@ -616,28 +604,20 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "T2: exact Apple and Recovery privileges and forced tenant policy are admitted on a Policy login"]
-async fn policy_channel_permissions_are_exact() -> Result<()> {
+#[ignore = "T2: Policy and Command connections validate the same tenant-scoped channel relations"]
+async fn configuration_channels_validate_tenant_storage_on_both_connections() -> Result<()> {
     let c = Context::open("shared", &[]).await?;
-    let pool = c.inputs.pool("shared", "mdm_policy_runtime").await?;
-    let mut connection = pool.acquire().await?;
-    rss_mdm_apple_channel::flow_store::verify_policy_access_on(&mut connection).await?;
-    rss_mdm_recovery_credentials::native::storage::verify_policy_access_on(&mut connection).await?;
-    for forbidden in [
-        "SELECT response FROM mdm_apple.attempts LIMIT 0",
-        "DELETE FROM mdm_apple.declarations WHERE false",
-    ] {
-        let error = sqlx::query(forbidden)
-            .execute(&mut *connection)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.as_database_error().and_then(|e| e.code()).as_deref(),
-            Some("42501")
-        );
+    for role in ["mdm_policy_runtime", "mdm_command_runtime"] {
+        let pool = c.inputs.pool("shared", role).await?;
+        let mut connection = pool.acquire().await?;
+        rss_mdm_apple_channel::flow_store::verify_configuration_storage_on(&mut connection).await?;
+        rss_mdm_recovery_credentials::native::storage::verify_configuration_storage_on(
+            &mut connection,
+        )
+        .await?;
+        drop(connection);
+        pool.close().await;
     }
-    drop(connection);
-    pool.close().await;
     c.close().await;
     Ok(())
 }

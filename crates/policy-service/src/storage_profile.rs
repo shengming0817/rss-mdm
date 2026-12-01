@@ -18,8 +18,20 @@ macro_rules! define_storage {
         }
     };
 }
-define_storage!(mdm, "mdm_policy.", "mdm_access.", "mdm_policy.versions", "mdm_policy.assignments");
-define_storage!(da, "rss_da.", "rss_da.", "rss_da.policy_versions", "rss_da.policy_assignments");
+define_storage!(
+    mdm,
+    "mdm_policy.",
+    "mdm_access.",
+    "mdm_policy.versions",
+    "mdm_policy.assignments"
+);
+define_storage!(
+    da,
+    "rss_da.",
+    "rss_da.",
+    "rss_da.policy_versions",
+    "rss_da.policy_assignments"
+);
 pub(crate) const fn sql(profile: StorageProfile) -> &'static Statements {
     match profile {
         StorageProfile::Mdm => &mdm::SQL,

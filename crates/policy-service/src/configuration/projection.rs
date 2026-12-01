@@ -62,8 +62,12 @@ impl Owner for Transactions {
         let op = storage::load(tx, &self.protection, dispatch.id())
             .await
             .map_err(storage_error)?;
-        if !model::DispatchV1::matches(message, op.device, op.id, op.coordinate) || op.request.operation_id != op.id {
-            return Ok(Decision::Reject(rss_transactional_messaging::transaction::RejectKind::Invariant));
+        if !model::DispatchV1::matches(message, op.device, op.id, op.coordinate)
+            || op.request.operation_id != op.id
+        {
+            return Ok(Decision::Reject(
+                rss_transactional_messaging::transaction::RejectKind::Invariant,
+            ));
         }
         let command = self
             .required_command(tx, &op)
@@ -80,9 +84,13 @@ impl Owner for Transactions {
         {
             return Err(eligibility_unconfirmed());
         }
-        if !tx.with_connection_context(&mut (&self.source, &op.authority), |ctx,c| Box::pin(async move {
-            Ok(ctx.1.dispatch_ready(ctx.0, c).await)
-        })).await?.map_err(|e| storage_error(e.into()))? {
+        if !tx
+            .with_connection_context(&mut (&self.source, &op.authority), |ctx, c| {
+                Box::pin(async move { Ok(ctx.1.dispatch_ready(ctx.0, c).await) })
+            })
+            .await?
+            .map_err(|e| storage_error(e.into()))?
+        {
             return Err(eligibility_unconfirmed());
         }
         let mut activity =

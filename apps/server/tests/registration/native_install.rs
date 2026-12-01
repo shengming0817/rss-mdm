@@ -3,7 +3,7 @@ use super::super::software_t2::{Fixture, support as software};
 use super::*;
 use connections::PRIMARY;
 
-pub(super) async fn cold_command() -> Result<()> {
+pub(super) async fn cold_command(cancelled: bool) -> Result<()> {
     let c = Context::open("shared", &[]).await?;
     let n = identity::seed(&c, "windows").await?;
     let materials = support::materials(&c, &n, Uuid::new_v4(), Uuid::new_v4()).await?;
@@ -33,6 +33,39 @@ pub(super) async fn cold_command() -> Result<()> {
     let [w::PolicyEventOperation::Native { id }] = operations.as_slice() else {
         anyhow::bail!("expected one native installation")
     };
+    let bootstrap: Uuid = sqlx::query_scalar("SELECT delivery FROM mdm_access.agent_bootstraps WHERE tenant_id=$1::uuid AND installation=$2")
+        .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+    let before = c
+        .audit_count("mdm.business", &bootstrap.to_string())
+        .await?;
+    if cancelled {
+        command::cancel_queued(&c, bootstrap).await?;
+    }
+    assert_eq!(
+        fixture
+            .installation
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    command::check_owner_projection(
+        &c,
+        "mdm_registration_tasks.operations",
+        bootstrap,
+        "mdm.registration.installation.dispatch",
+        !cancelled,
+        before,
+    )
+    .await?;
+    assert_eq!(
+        fixture
+            .installation
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        0
+    );
     fixture.close().await?;
     let changed_pki = support::pki(&c, &n, &materials, connections::REMAINING, &[]).await?;
     assert_frozen_after_restart(&c, changed_pki, *id).await?;

@@ -19,10 +19,14 @@ impl Routes {
     pub fn parse(self, id: &MessageId) -> Option<Dispatch> {
         let (kind, value) = id.as_str().split_once('.')?;
         let uuid = Uuid::parse_str(value).ok()?;
-        if uuid.to_string() != value { return None; }
+        if uuid.to_string() != value {
+            return None;
+        }
         match (self, kind) {
             (Self::Native | Self::NativeAndAction, "dispatch") => Some(Dispatch::Native(uuid)),
-            (Self::NativeAndAction, "action") | (Self::Enrollment, "enrollment") => Some(Dispatch::Action(uuid)),
+            (Self::NativeAndAction, "action") | (Self::Enrollment, "enrollment") => {
+                Some(Dispatch::Action(uuid))
+            }
             _ => None,
         }
     }

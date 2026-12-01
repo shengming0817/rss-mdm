@@ -244,6 +244,55 @@ pub(crate) async fn check_projection_receipt(
     }
     Ok(())
 }
+/// A confirmed cancellation before projection must leave the command undispatched.
+pub(crate) async fn cancel_queued(c: &Context, id: uuid::Uuid) -> Result<()> {
+    let mut tx = seed_transaction(c).await?;
+    let changed = sqlx::query("UPDATE rss_device_command.commands SET status='cancelled', terminal_at=queued_at+1, version=version+1 WHERE tenant_id=$1::uuid AND command_id=$2 AND status='queued' AND dispatched_at IS NULL")
+        .bind(c.tenant.to_string()).bind(id.to_string()).execute(&mut *tx).await?;
+    anyhow::ensure!(changed.rows_affected() == 1, "missing queued command {id}");
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn check_owner_projection(
+    c: &Context,
+    table: &'static str,
+    id: uuid::Uuid,
+    group: &str,
+    accepted: bool,
+    audit_before: i64,
+) -> Result<()> {
+    let run = table == "mdm_registration_tasks.runs";
+    let source = format!("{}.{id}", if run { "enrollment" } else { "dispatch" });
+    let (gate, paired): (bool,bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT r.gateway_accepted, r.dispatch_fingerprint=i.fingerprint AND i.fingerprint=o.fingerprint
+         AND o.projected_group=i.consumer_group AND o.claim_epoch=r.expected_epoch AND i.claim_epoch=r.expected_epoch
+         FROM {table} r JOIN rss_transactional_messaging.outbox o ON o.tenant_id=r.tenant_id AND o.message_id=$3
+         JOIN rss_transactional_messaging.inbox i ON (i.tenant_id,i.message_id)=(o.tenant_id,o.message_id)
+         WHERE r.tenant_id=$1::uuid AND r.id=$2 AND i.consumer_group=$4")))
+        .bind(c.tenant.to_string()).bind(id).bind(&source).bind(group).fetch_one(&c.operator).await?;
+    assert_eq!((gate, paired), (accepted, true));
+    if accepted {
+        check_projection_receipt(c, &source, group, true).await?;
+    } else {
+        let captured: bool = sqlx::query_scalar("SELECT o.status='dead_letter' AND i.disposition='rejected_permanent'
+            AND d.reason=i.disposition AND d.fingerprint=i.fingerprint AND d.capsule IS NOT NULL
+            FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id)
+            JOIN rss_transactional_messaging.consumer_dead_letter d USING(tenant_id,message_id,consumer_group)
+            WHERE o.tenant_id=$1::uuid AND o.message_id=$2 AND i.consumer_group=$3")
+            .bind(c.tenant.to_string()).bind(&source).bind(group).fetch_one(&c.operator).await?;
+        assert!(captured, "permanent rejection {source}");
+    }
+    let dispatch: Option<bool> = sqlx::query_scalar("SELECT dispatched_at IS NOT NULL FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2")
+        .bind(c.tenant.to_string()).bind(id.to_string()).fetch_optional(&c.operator).await?;
+    assert_eq!(dispatch, (!run).then_some(accepted));
+    assert_eq!(
+        c.audit_count("mdm.business", &id.to_string()).await?,
+        audit_before + i64::from(accepted)
+    );
+    Ok(())
+}
+
 /// Both hosts must resolve their original attempts and a new batch must leave the audit unchanged.
 pub(crate) async fn check_recovered_projection(
     c: &Context,

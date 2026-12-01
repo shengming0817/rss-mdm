@@ -123,6 +123,15 @@ pub(crate) async fn step(
 #[tokio::test]
 #[ignore = "T2: Policy configuration atomic command participation, rollback and restart"]
 async fn configuration_claims_and_commands_share_commit_and_replay_identity() -> Result<()> {
+    configuration_projection(false).await
+}
+#[tokio::test]
+#[ignore = "T2: policy connection commits permanent rejection and protected capture for a cancelled configuration"]
+async fn cancelled_configuration_is_rejected_on_the_policy_connection() -> Result<()> {
+    configuration_projection(true).await
+}
+async fn configuration_projection(cancelled: bool) -> Result<()> {
+    use crate::command_runtime_t2_support as receipts;
     let c = Context::open("shared", &[]).await?;
     let object = planning::endpoint(&c).await?;
     let sentinel = planning::endpoint(&c).await?;
@@ -220,51 +229,53 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
     );
     wake(c.execution(), &app, device).await?;
     step(&worker, c.tenant, device).await?;
-    // The production Policy role owns this outbox relay, including claim and settlement.
-    let configuration = app.configuration.as_ref().expect("MDM configuration");
-    let limit = std::num::NonZeroUsize::new(2).unwrap();
-    let claims = configuration
-        .claim_relay(c.execution(), limit, Duration::from_secs(10))
-        .await
-        .into_result()?;
-    assert_eq!(claims.len(), 1);
-    let (original, delayed) = claims.into_iter().next().unwrap();
-    // Model a claim that arrives near drain: the operation cutoff has passed
-    // but settlement can still release the original lease as a durable Retry.
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(8)).await;
-    tokio::time::resume();
-    assert!(delayed.await.business.into_result().is_err());
-    let retry: bool = sqlx::query_scalar("SELECT status='pending' AND retry_count=1 AND lease_token IS NULL FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2")
-        .bind(c.tenant.to_string()).bind(original.id.as_str()).fetch_one(&c.operator).await?;
-    assert!(retry);
-    tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            let claims = configuration
-                .claim_relay(c.execution(), limit, Duration::from_secs(10))
-                .await
-                .into_result()?;
-            if let Some((retried, claim)) = claims.into_iter().next() {
-                assert_eq!(retried.id, original.id);
-                assert!(
-                    claim
-                        .await
-                        .kind(|_| rss_reconcile::ErrorKind::Transient)
-                        .is_none()
-                );
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await??;
-    assert!(
-        configuration
-            .claim_relay(c.execution(), limit, Duration::from_secs(10))
-            .await
-            .into_result()?
-            .is_empty()
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM mdm_planning.configuration_operations WHERE tenant_id=$1::uuid AND device=$2")
+        .bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&c.operator).await?;
+    let before = c.audit_count("mdm.business", &id.to_string()).await?;
+    if cancelled {
+        receipts::cancel_queued(&c, id).await?;
+    } else {
+        worker.inject_projection_fault(
+            rss_transactional_messaging_postgres::PgTransactionFault::CommitUnknownAfterAck,
+        )?;
+    }
+    assert_eq!(
+        worker
+            .project_batch(c.execution(), vec![(), ()])
+            .await?
+            .completed,
+        usize::from(cancelled)
     );
+    receipts::check_owner_projection(
+        &c,
+        "mdm_planning.configuration_operations",
+        id,
+        "mdm.policy.configuration.dispatch",
+        !cancelled,
+        before,
+    )
+    .await?;
+    worker.verify_relay().await;
+    assert_eq!(
+        worker
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        0
+    );
+    if cancelled {
+        drop(worker);
+        drop(app);
+        drop(owner);
+        use rss_runtime::ManagedResource;
+        scheduler_resource
+            .expect("registered scheduler")
+            .shutdown()
+            .await?;
+        Fixture::close(command).await?;
+        c.close().await;
+        return Ok(());
+    }
     let committed = counts(&c, device).await?;
     assert_eq!(committed, (2, 2, 1, 1, 1, 1, 1, 1));
     let identity:(Uuid,serde_json::Value,String)=sqlx::query_as("SELECT o.id, o.authority, r.actor FROM mdm_planning.configuration_operations AS o INNER JOIN mdm_planning.configuration_receipts AS r USING (tenant_id, id) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2").bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&c.operator).await?;

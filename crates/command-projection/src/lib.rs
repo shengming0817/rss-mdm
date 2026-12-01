@@ -315,7 +315,8 @@ async fn publication_receipt<T: dispatch::Owner>(
     if gate != Some(true) {
         return Ok(false);
     }
-    let dispatch::Publication::Command(store, scope) = owner.publication(tx, dispatch).await? else {
+    let dispatch::Publication::Command(store, scope) = owner.publication(tx, dispatch).await?
+    else {
         return Ok(true);
     };
     let id = rss_device_command::CommandId::parse(&id.to_string())
