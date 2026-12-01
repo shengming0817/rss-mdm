@@ -21,6 +21,19 @@ WITH expected(name,reads) AS (VALUES
  ('rss_da.credential_runs',NULL::text[])
 ), relations AS (
  SELECT c.*,e.reads FROM expected e JOIN pg_class c ON c.oid=to_regclass(e.name)
+), source_acls(acl) AS (
+ SELECT relacl FROM relations
+ UNION ALL
+ SELECT a.attacl FROM relations c JOIN pg_attribute a ON a.attrelid=c.oid WHERE a.attacl IS NOT NULL
+), writers AS (
+ -- Use the installation's existing writer grants, including inherited groups.
+ SELECT oid FROM pg_roles WHERE rolname IN ('mdm_inventory_runtime','mdm_identity_runtime')
+ AND pg_has_role(current_user,oid,'USAGE')
+), management_read AS (
+ SELECT oid FROM pg_policy
+ WHERE polrelid=to_regclass('rss_da.credential_runs') AND polname='credential_host_management_read'
+ AND NOT polpermissive AND polcmd='r' AND polroles=ARRAY['mdm_identity_runtime'::regrole::oid]
+ AND pg_get_expr(polqual,polrelid)=$policy$((da_execution IS NOT NULL) OR pg_has_role(CURRENT_USER, 'mdm_access'::name, 'USAGE'::text))$policy$
 )
 SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
@@ -33,13 +46,14 @@ SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
    OR (SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND a.attname::text=ANY(c.reads))<>cardinality(c.reads)
    OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
     AND has_column_privilege(current_user,c.oid,a.attnum,'SELECT') IS DISTINCT FROM (a.attname::text=ANY(c.reads))) END)
- AND NOT EXISTS(SELECT 1 FROM relations c JOIN pg_attribute col ON col.attrelid=c.oid,LATERAL aclexplode(col.attacl) a
-  WHERE a.grantee=0 OR a.is_grantable AND pg_has_role(current_user,a.grantee,'USAGE'))
- AND NOT EXISTS(SELECT 1 FROM relations c,LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
-  WHERE a.grantee=0 OR a.is_grantable AND pg_has_role(current_user,a.grantee,'USAGE'))
+ AND NOT EXISTS(SELECT FROM source_acls s CROSS JOIN LATERAL aclexplode(s.acl) a
+  WHERE a.grantee=0 OR (pg_has_role(current_user,a.grantee,'USAGE') AND
+   (a.is_grantable OR (a.privilege_type IN ('INSERT','UPDATE','DELETE')
+    AND NOT EXISTS(SELECT FROM writers w WHERE pg_has_role(w.oid,a.grantee,'USAGE'))))))
+ AND EXISTS(SELECT FROM management_read)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE
  EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname<>'tenant'
-  AND p.polpermissive AND p.polcmd IN ('*','r')
+  AND p.polcmd IN ('*','r') AND p.oid NOT IN(SELECT oid FROM management_read)
   AND (0::oid=ANY(p.polroles) OR EXISTS(SELECT FROM pg_roles r WHERE r.oid=ANY(p.polroles) AND pg_has_role(current_user,r.oid,'USAGE'))))
  OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant'
  AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]

@@ -624,13 +624,23 @@ async fn activity_read_correlates_native_cancellation_with_only_coordinate_privi
         }
         drop(c);
         pool.close().await;
-        // Admission rejects an accidental grant of request payload, without publishing it
-        // to another connection or changing other tests' capabilities.
-        let mut probe = h.c.operator.begin().await?;
-        sqlx::query("GRANT SELECT(response) ON mdm_recovery_tasks.requests TO mdm_access").execute(&mut *probe).await?;
-        sqlx::query("SET LOCAL ROLE mdm_access").execute(&mut *probe).await?;
-        assert!(!sqlx::query_scalar::<_,bool>(rss_mdm_timeline_service::ACCESS_ADMISSION_SQL).fetch_one(&mut *probe).await?);
-        probe.rollback().await?;
+        // Role and grant changes exist only inside the probe transaction.
+        for (groups, drift) in [
+            ("mdm_access", "GRANT SELECT(response) ON mdm_recovery_tasks.requests TO timeline_reader"),
+            ("mdm_access", "GRANT INSERT ON mdm_script.runs TO timeline_reader"),
+            ("mdm_access", "GRANT UPDATE(state) ON mdm_script.runs TO timeline_extra"),
+            ("mdm_identity_runtime,mdm_access", "ALTER POLICY credential_host_management_read ON rss_da.credential_runs USING (da_execution IS NOT NULL)"),
+        ] {
+            let mut probe = h.c.operator.begin().await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE timeline_extra; CREATE ROLE timeline_reader LOGIN IN ROLE timeline_extra,{groups}"))).execute(&mut *probe).await?;
+            sqlx::query("SET LOCAL ROLE timeline_reader").execute(&mut *probe).await?;
+            assert!(sqlx::query_scalar::<_,bool>(rss_mdm_timeline_service::ACCESS_ADMISSION_SQL).fetch_one(&mut *probe).await?, "original grants");
+            sqlx::query("RESET ROLE").execute(&mut *probe).await?;
+            sqlx::raw_sql(drift).execute(&mut *probe).await?;
+            sqlx::query("SET LOCAL ROLE timeline_reader").execute(&mut *probe).await?;
+            assert!(!sqlx::query_scalar::<_,bool>(rss_mdm_timeline_service::ACCESS_ADMISSION_SQL).fetch_one(&mut *probe).await?, "{drift}");
+            probe.rollback().await?;
+        }
         Ok(())
     }.await;
     h.close().await?;
