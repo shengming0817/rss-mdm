@@ -231,7 +231,7 @@ impl Groups {
                             task: op.operation_id,
                             expected: op.expected_revision,
                             patch: None,
-                            automatic: true,
+                            automatic: false,
                             at,
                         },
                     )
@@ -322,7 +322,7 @@ impl Groups {
                             task,
                             expected: receipt.group.revision.get() as u64,
                             patch: None,
-                            automatic: true,
+                            automatic: false,
                             at,
                         },
                     )

@@ -1,7 +1,6 @@
 //! Large fixed universes exercise the Group worker, sparse history and publication together.
 use super::*;
 use crate::command_runtime_t2_support::seed_transaction;
-use rss_mdm_agent_wire::DeviceId;
 use rss_mdm_group::AssetContext;
 use rss_mdm_group_postgres as pg;
 use rss_mdm_inventory::AssetCut;
@@ -20,20 +19,15 @@ async fn asset_rows(c: &Context, ids: &[Uuid], absent: bool) -> Result<()> {
         '{}'::text[],current_setting('rss.execution_epoch')::bigint FROM unnest($2::uuid[]) d, mdm.asset_epochs e WHERE e.active
         RETURNING tenant_id,revision,(identity->>'device')::uuid AS device)
         INSERT INTO mdm_access.asset_authority_history(tenant_id,kind,identity,device,revision,document)
-        SELECT tenant_id,'device',device::text,device,revision,CASE WHEN NOT $3 THEN
-        jsonb_build_object('id',device,'channel','mdm','purpose','primary','state','active','epoch',device) END FROM changes")
+        SELECT x.tenant_id,'device',x.device::text,x.device,x.revision,CASE WHEN NOT $3 THEN
+        jsonb_build_object('id',x.device,'channel','mdm','purpose','primary','state','active','epoch',coalesce(d.epoch,x.device)) END
+        FROM changes x LEFT JOIN mdm_access.devices d ON (d.tenant_id,d.id)=(x.tenant_id,x.device)")
         .bind(c.tenant.to_string()).bind(ids).bind(absent).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn device_cut(
-    c: &Context,
-    cut: &AssetCut,
-    ids: &[Uuid],
-    absent: bool,
-    positive: DeviceId,
-) -> Result<Uuid> {
+async fn device_cut(c: &Context, cut: &AssetCut, ids: &[Uuid], absent: bool) -> Result<Uuid> {
     let mut tx = seed_transaction(c).await?;
     let tenant = c.tenant.to_string();
     let base:i64=sqlx::query_scalar("SELECT coalesce((SELECT object_revision FROM mdm_devices.checkpoints WHERE tenant_id=$1::uuid),0)")
@@ -44,9 +38,9 @@ async fn device_cut(
         CASE WHEN d=$4::uuid THEN 1 ELSE 0 END::smallint kind,
         CASE WHEN d=$4::uuid THEN $5::uuid ELSE d END id FROM unnest($2::uuid[]) WITH ORDINALITY src(d,ord)),
         versions AS (INSERT INTO mdm_devices.object_versions(tenant_id,object_kind,object_id,revision,input,devices)
-        SELECT $1::uuid,kind,id,$3+ord,CASE WHEN NOT $6 OR d=$7::uuid THEN jsonb_build_object(
+        SELECT $1::uuid,kind,id,$3+ord,CASE WHEN NOT $6 THEN jsonb_build_object(
         'object',jsonb_build_object('kind',CASE WHEN kind=1 THEN 'association' ELSE 'endpoint' END,'id',id),
-        'association_version',CASE WHEN kind=1 THEN 1 END,'verified',true,
+        'associationVersion',CASE WHEN kind=1 THEN 1 END,'verified',true,
         'members',jsonb_build_array(jsonb_build_object('device',d,'channel','mdm'))) END,ARRAY[d] FROM keys
         RETURNING tenant_id,object_kind,object_id,revision,devices,input),
         heads AS (INSERT INTO mdm_devices.object_heads SELECT tenant_id,object_kind,object_id,revision FROM versions
@@ -55,7 +49,7 @@ async fn device_cut(
         SELECT tenant_id,revision,object_kind,object_id,CASE WHEN $3=0 THEN '{}'::uuid[] ELSE devices END,
         CASE WHEN input IS NULL THEN '{}'::uuid[] ELSE devices END,'identity_changed' FROM versions")
         .bind(&tenant).bind(ids).bind(base).bind(Uuid::from_u128(2)).bind(Uuid::from_u128(1)).bind(absent)
-        .bind(positive.into_uuid()).execute(&mut *tx).await?;
+        .execute(&mut *tx).await?;
     let snapshot = Uuid::new_v4();
     let through = base + ids.len() as i64 + 1;
     sqlx::query(
@@ -191,14 +185,7 @@ async fn matrix(context: AssetContext) -> Result<()> {
     universe.push(positive.into_uuid());
     let associated = context == AssetContext::AssociatedDevice;
     if associated {
-        device_cut(
-            &c,
-            &super::asset_inputs::cut(&c).await?,
-            &universe,
-            false,
-            positive,
-        )
-        .await?;
+        device_cut(&c, &super::asset_inputs::cut(&c).await?, &universe, false).await?;
     }
     let mut ids = Vec::new();
     for _ in 0..2 {
@@ -219,6 +206,9 @@ async fn matrix(context: AssetContext) -> Result<()> {
         let mut touched = universe[..n.saturating_sub(1)].to_vec();
         let deleting = round == 2;
         if n > 0 {
+            if round >= 2 {
+                touched.push(positive.into_uuid());
+            }
             asset_rows(&c, &touched, deleting).await?;
             if n == 1001 {
                 absent_count = touched.len();
@@ -226,15 +216,17 @@ async fn matrix(context: AssetContext) -> Result<()> {
             if n == 2001 {
                 absent_count = 0;
             }
-            let mut tx = seed_transaction(&c).await?;
-            sqlx::query("UPDATE mdm_access.report_sources SET enabled=$3 WHERE tenant_id=$1::uuid AND device=$2")
+            if round < 2 {
+                let mut tx = seed_transaction(&c).await?;
+                sqlx::query("UPDATE mdm_access.report_sources SET enabled=$3 WHERE tenant_id=$1::uuid AND device=$2")
                 .bind(c.tenant.to_string()).bind(positive.into_uuid()).bind(round%2==1).execute(&mut *tx).await?;
-            tx.commit().await?;
-            touched.push(positive.into_uuid());
+                tx.commit().await?;
+                touched.push(positive.into_uuid());
+            }
         }
         let cut = super::asset_inputs::cut(&c).await?;
         if associated {
-            device_cut(&c, &cut, &touched, deleting, positive).await?;
+            device_cut(&c, &cut, &touched, deleting).await?;
         }
         let delta = start(&owners, &c, &proof, ids[0], &cut, true, 1000).await?;
         let full = start(&owners, &c, &proof, ids[1], &cut, false, 1000).await?;
@@ -279,6 +271,9 @@ async fn matrix(context: AssetContext) -> Result<()> {
             }
             let changes:Vec<(i16,Uuid,bool)>=sqlx::query_as("SELECT object_kind,object_id,added FROM mdm_group.member_changes WHERE tenant_id=$1::uuid AND run_id=$2 ORDER BY 1,2")
                 .bind(c.tenant.to_string()).bind(task).fetch_all(&c.operator).await?;
+            if n != 0 {
+                assert_eq!(changes, vec![(0, positive.into_uuid(), members == 1)]);
+            }
             let emitted: bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_transactional_messaging.outbox WHERE tenant_id=$1 AND domain='mdm-group' AND message_id=$2)")
                 .bind(c.tenant.to_string()).bind(format!("group.changed.v1:{task}")).fetch_one(&c.operator).await?;
             assert_eq!(emitted, n != 0);
@@ -400,6 +395,26 @@ async fn full_reasons_follow_frozen_inputs() -> Result<()> {
     let initial = pending().fetch_one(&c.operator).await?;
     assert_eq!(reason(initial).fetch_one(&c.operator).await?, "initial");
     owners.settle(&c, initial).await?;
+    // Identical values may carry new evidence. The ordinary wake signal is empty,
+    // but a frozen delta must see exactly the provenance a full read would return.
+    let mut report = seed_transaction(&c).await?;
+    sqlx::query("UPDATE mdm.inventory SET observed_at=observed_at+1,received_at=received_at+1,batch_id=$3 WHERE tenant_id=$1::uuid AND registration=$2 AND field='device.os.name'")
+        .bind(c.tenant.to_string()).bind(device.into_uuid()).bind(Uuid::new_v4().to_string()).execute(&mut *report).await?;
+    report.commit().await?;
+    let evidence = |task: Uuid| {
+        sqlx::query_scalar::<_,serde_json::Value>("SELECT convert_from(evidence,'UTF8')::jsonb->'provenance' FROM mdm_group.member_rows WHERE run_id=$1 AND object_id=$2")
+        .bind(task).bind(device.into_uuid())
+    };
+    let previous = evidence(initial).fetch_one(&c.operator).await?;
+    let cut = super::asset_inputs::cut(&c).await?;
+    let delta = start(&owners, &c, &proof, group, &cut, true, 1000).await?;
+    owners.settle(&c, delta).await?;
+    let current = evidence(delta).fetch_one(&c.operator).await?;
+    assert_ne!(previous, current);
+    let full = start(&owners, &c, &proof, group, &cut, false, 1000).await?;
+    owners.settle(&c, full).await?;
+    assert_eq!(current, evidence(full).fetch_one(&c.operator).await?);
+
     let mut field = rss_mdm_inventory::builtin::fields()
         .into_iter()
         .find(|f| f.key.as_str() == "device.os.name")

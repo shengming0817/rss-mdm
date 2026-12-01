@@ -164,15 +164,15 @@ mod time {
 pub struct MemberBuild {
     /// Original immutable admission.
     pub request: BuildRequest,
-    /// Last input object atomically persisted with its page.
+    /// Last consumed key, including keys absent from the frozen target.
     pub cursor: Option<rss_mdm_agent_wire::ObjectRef>,
     /// Last key whose membership difference has been durably examined.
     pub difference_cursor: Option<rss_mdm_agent_wire::ObjectRef>,
-    /// Number of input objects already persisted.
+    /// Current live object count, including inherited decisions.
     pub objects: usize,
-    /// Devices evaluated in this calculation; deltas do not count unchanged devices.
+    /// Live objects evaluated during this run.
     pub processed: usize,
-    /// Number of matches already persisted.
+    /// Current member count, including inherited matches.
     pub members: usize,
     /// Whether input enumeration has been sealed.
     pub input_sealed: bool,
@@ -189,7 +189,7 @@ pub struct MemberBuild {
 pub struct DifferenceStep {
     /// Durable progress after the step.
     pub build: MemberBuild,
-    /// Sorted old-or-new member identities, at most 1,000.
+    /// Sorted object keys examined, including unmatched and disappeared objects.
     pub devices: Vec<rss_mdm_agent_wire::ObjectRef>,
 }
 
@@ -352,7 +352,7 @@ impl GroupStore {
         self.sources.build_in(tx, id).await
     }
 
-    /// Validate and persist a nonempty page with its exclusive cursor. Original
+    /// Persist a nonempty key prefix. All its objects may have disappeared. Original
     /// page retries compare their canonical input fingerprint before any writes.
     pub async fn append_build_page_in(
         &self,
@@ -545,8 +545,8 @@ impl GroupStore {
         let kinds = keys.iter().map(|o| o.kind()).collect::<Vec<_>>();
         let uuids = keys.iter().map(|o| o.uuid()).collect::<Vec<_>>();
         tx.with_connection(move |c|Box::pin(async move {
-            sqlx::query("INSERT INTO mdm_group.member_rows(tenant_id,run_id,object_kind,object_id,decision,evidence,evidence_digest) SELECT $1::uuid,$2::uuid,* FROM unnest($3::smallint[],$4::uuid[],$5::text[],$6::bytea[],$7::bytea[])")
-                .bind(&tenant).bind(id.to_string()).bind(kinds).bind(uuids).bind(outcomes).bind(evidence).bind(hashes).execute(&mut *c).await?;
+            sqlx::query("INSERT INTO mdm_group.member_rows(tenant_id,run_id,object_kind,object_id,decision,evidence,evidence_digest,group_id,base_calculation) SELECT $1::uuid,$2::uuid,v.*,$8::uuid,$9 FROM unnest($3::smallint[],$4::uuid[],$5::text[],$6::bytea[],$7::bytea[]) v")
+                .bind(&tenant).bind(id.to_string()).bind(kinds).bind(uuids).bind(outcomes).bind(evidence).bind(hashes).bind(build.request.group.to_string()).bind(build.request.base_calculation).execute(&mut *c).await?;
             sqlx::query("INSERT INTO mdm_group.member_pages(tenant_id,run_id,first_kind,first_id,last_kind,last_id,fingerprint) VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,$7)")
                 .bind(&tenant).bind(id.to_string()).bind(first.kind()).bind(first.uuid()).bind(last.kind()).bind(last.uuid()).bind(fingerprint).execute(&mut *c).await?;
             sqlx::query("UPDATE mdm_group.member_runs SET cursor_kind=$3,cursor=$4,object_count=object_count+$5,member_count=member_count+$6,processed_count=processed_count+$7 WHERE tenant_id=$1::uuid AND id=$2::uuid")

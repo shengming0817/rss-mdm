@@ -18,18 +18,11 @@ pub(crate) async fn metadata(
         let kinds = keys.iter().map(|o| o.kind()).collect::<Vec<_>>();
         let ids = keys.iter().map(|o| o.uuid()).collect::<Vec<_>>();
         return tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query(r#"WITH wanted AS MATERIALIZED (
-                SELECT group_id,base_calculation,floor_revision FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2::uuid
-            ), runs AS MATERIALIZED (
-                SELECT b.id,b.base_calculation FROM mdm_group.member_runs b,wanted w WHERE b.tenant_id=$1::uuid AND b.group_id=w.group_id AND
-                (b.id=$2::uuid OR (b.phase='published' AND b.base_calculation>=w.floor_revision AND b.base_calculation<w.base_calculation))
-            )
-            SELECT k.object_kind,k.object_id,r.run_id,r.decision,r.decision='match' AS matched,r.bytes
+            sqlx::query(r#"SELECT k.object_kind,k.object_id,r.run_id,r.decision,r.decision='match' AS matched,r.bytes
             FROM (SELECT DISTINCT * FROM unnest($3::smallint[],$4::uuid[]) AS keys(object_kind,object_id)) k
             CROSS JOIN LATERAL (
-                SELECT r.run_id,r.decision,octet_length(r.evidence) AS bytes FROM runs b
-                JOIN mdm_group.member_rows r ON (r.tenant_id,r.run_id,r.object_kind,r.object_id)=($1::uuid,b.id,k.object_kind,k.object_id)
-                ORDER BY b.base_calculation DESC LIMIT 1
+                SELECT h.* FROM mdm_group.decision_history($1::uuid,$2::uuid) h
+                WHERE (h.object_kind,h.object_id)=(k.object_kind,k.object_id) ORDER BY h.base_calculation DESC LIMIT 1
             ) r WHERE r.decision IS NOT NULL AND (NOT $6 OR r.decision='match')
             AND ($7::smallint IS NULL OR (k.object_kind,k.object_id)>($7,$8::uuid))
             ORDER BY k.object_kind,k.object_id LIMIT $5"#)
@@ -38,16 +31,12 @@ pub(crate) async fn metadata(
         })).await;
     }
     tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query(r#"WITH wanted AS (
-          SELECT group_id,base_calculation,floor_revision FROM mdm_group.member_runs WHERE tenant_id=$1::uuid AND id=$2::uuid
-        ), latest AS (
-          SELECT DISTINCT ON(r.object_kind,r.object_id) r.object_kind,r.object_id,r.run_id,r.decision='match' AS matched,octet_length(r.evidence) AS bytes,r.decision
-          FROM mdm_group.member_rows r JOIN mdm_group.member_runs b ON(b.tenant_id,b.id)=(r.tenant_id,r.run_id)
-          JOIN wanted w ON b.group_id=w.group_id
-          WHERE r.tenant_id=$1::uuid AND (b.id=$2::uuid OR (b.phase='published' AND b.base_calculation>=w.floor_revision AND b.base_calculation<w.base_calculation))
-          AND ($3::smallint IS NULL OR (r.object_kind,r.object_id)>($3,$4::uuid))
-          ORDER BY r.object_kind,r.object_id,b.base_calculation DESC
-        ) SELECT * FROM latest WHERE bytes IS NOT NULL AND (NOT $6 OR matched) ORDER BY object_kind,object_id LIMIT $5"#)
+        sqlx::query(r#"WITH latest AS (
+          SELECT DISTINCT ON(object_kind,object_id) object_kind,object_id,run_id,decision,bytes
+          FROM mdm_group.decision_history($1::uuid,$2::uuid)
+          WHERE ($3::smallint IS NULL OR (object_kind,object_id)>($3,$4::uuid))
+          ORDER BY object_kind,object_id,base_calculation DESC
+        ) SELECT *,decision='match' AS matched FROM latest WHERE decision IS NOT NULL AND (NOT $6 OR decision='match') ORDER BY object_kind,object_id LIMIT $5"#)
             .bind(tenant).bind(id.to_string()).bind(after.map(ObjectRef::kind)).bind(after.map(ObjectRef::uuid))
             .bind(limit as i64).bind(matched_only).fetch_all(c).await
     })).await

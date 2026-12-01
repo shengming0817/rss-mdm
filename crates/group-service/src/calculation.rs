@@ -235,7 +235,8 @@ impl Groups {
             asset_cut,
             automatic,
         };
-        if selection.patch().is_none()
+        if automatic
+            && selection.patch().is_none()
             && let Some(existing) = self
                 .reusable_group_job_in(
                     tx,
@@ -685,26 +686,26 @@ impl Groups {
                 .current_member_set_in(tx, build.request.group)
                 .await?,
         )?;
-        let definition_changed = if let Some(previous) = previous {
-            checked(self.groups.build_in(tx, previous).await?)?
-                .request
-                .rule_version
-                != build.request.rule_version
-        } else {
-            true
+        let previous = match previous {
+            Some(id) => Some(checked(self.groups.build_in(tx, id).await?)?),
+            None => None,
         };
-        let previous_cut = if let Some(previous) = previous {
-            Some(
-                input_cut(
-                    &checked(self.groups.build_in(tx, previous).await?)?
-                        .request
-                        .input_version,
-                )?
-                .to_json(),
-            )
-        } else {
-            None
-        };
+        // A concurrent publication supersedes this build before it can use the
+        // newer result as the lower bound of an older Device change window.
+        let current =
+            checked(self.groups.get_in(tx, build.request.group).await?)?.ok_or(Error::Conflict)?;
+        if current.calculation_revision != build.request.base_calculation
+            || current.rule_version != build.request.rule_version
+        {
+            return Err(Error::Conflict.into());
+        }
+        let definition_changed = previous
+            .as_ref()
+            .is_none_or(|b| b.request.rule_version != build.request.rule_version);
+        let previous_cut = previous
+            .as_ref()
+            .map(|b| input_cut(&b.request.input_version).map(|c| c.to_json()))
+            .transpose()?;
         let tenant = tx.tenant_id().to_string();
         let next_cut = asset_cut.to_json();
         let identity_changed:bool=tx.with_connection(move|c|Box::pin(async move {
@@ -722,8 +723,7 @@ impl Groups {
         .coordinates
         .authority_version;
         let evidence_changed = if let Some(to) = object_snapshot(&build.request.input_version)? {
-            if let Some(previous) = previous {
-                let prior = checked(self.groups.build_in(tx, previous).await?)?;
+            if let Some(prior) = previous {
                 let from = object_snapshot(&prior.request.input_version)?.ok_or(Error::Conflict)?;
                 let tenant = tx.tenant_id();
                 let reader = self.objects.clone();

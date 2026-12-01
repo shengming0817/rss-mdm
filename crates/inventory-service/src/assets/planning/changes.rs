@@ -42,14 +42,15 @@ impl SnapshotReader {
             to.to_json(),
             roots.to_vec(),
         );
-        Ok(tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar("WITH a AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)),
-                b AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($3))
-                SELECT EXISTS(SELECT FROM mdm.asset_changes x WHERE x.tenant_id=$1::uuid AND x.kind='catalog' AND x.fields && $4
-                AND (SELECT mdm.asset_context_contains(epoch,visibility,ancestors,x.source_epoch,x.writer_xid) FROM b)
-                AND NOT (SELECT mdm.asset_context_contains(epoch,visibility,ancestors,x.source_epoch,x.writer_xid) FROM a))")
+        Ok(tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar(concat!(include_str!("change-window.sql"),
+                "SELECT EXISTS(SELECT FROM window_events WHERE kind='catalog' AND fields && $4)"))
                 .bind(tenant).bind(from).bind(to).bind(roots).fetch_one(c).await
-        })).await?)
+                })
+            })
+            .await?)
     }
 
     /// Time can invalidate personnel evidence even when neither cut gains an asset event.
@@ -95,14 +96,13 @@ impl SnapshotReader {
             roots.to_vec(),
         );
         Ok(tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar("WITH a AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)),
-                b AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($3))
-                SELECT DISTINCT (x.identity->>'device')::uuid AS device FROM mdm.asset_changes x
-                WHERE x.tenant_id=$1::uuid AND x.identity->>'device' IS NOT NULL
-                AND (x.identity->>'device')::uuid > $5 AND (x.kind IN ('device','source','credential') OR x.fields && $4)
-                AND (SELECT mdm.asset_context_contains(epoch,visibility,ancestors,x.source_epoch,x.writer_xid) FROM b)
-                AND NOT (SELECT mdm.asset_context_contains(epoch,visibility,ancestors,x.source_epoch,x.writer_xid) FROM a)
-                ORDER BY device LIMIT $6")
+            sqlx::query_scalar(concat!(include_str!("change-window.sql"),
+                "SELECT DISTINCT (x.identity->>'device')::uuid AS device FROM window_events x
+                WHERE x.identity->>'device' IS NOT NULL AND (x.identity->>'device')::uuid > $5
+                AND (x.kind IN ('device','source','credential') OR x.fields && $4 OR
+                (x.kind='inventory' AND cardinality(x.fields)=0 AND EXISTS(
+                    SELECT FROM mdm.inventory_history h WHERE (h.tenant_id,h.revision)=(x.tenant_id,x.revision) AND h.field=ANY($4))))
+                ORDER BY device LIMIT $6"))
                 .bind(tenant).bind(from).bind(to).bind(roots).bind(after.map_or(Uuid::nil(), |d| d.into_uuid()))
                 .bind(limit as i64).fetch_all(c).await?.into_iter().map(crate::database::device_id).collect()
         })).await?)
