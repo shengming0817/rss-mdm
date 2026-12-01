@@ -126,8 +126,13 @@ impl Agents {
         binding: &access::Binding,
         r: &da::Registration,
     ) -> Result<()> {
-        let (pending, version) = self.prepare_tasks(c, binding, r).await?;
-        self.claim(base).await?;
+        let (pending, version) = self
+            .prepare_tasks(c, binding, r)
+            .await
+            .context("prepare distinct Agent task inputs")?;
+        self.claim(base)
+            .await
+            .context("authenticated Agent task admission")?;
         let (account,credential):(Uuid,Uuid)=sqlx::query_as("SELECT a.id,c.id FROM rss_da.access_runs a JOIN rss_da.credential_runs c USING(tenant_id,device) WHERE a.tenant_id=$1 AND a.device=$2 AND a.binding_id=$3 AND c.policy_version=$4 AND a.da_target IS NULL AND c.da_execution IS NULL")
             .bind(r.tenant).bind(self.device.into_uuid()).bind(pending).bind(version).fetch_one(&c.operator).await?;
         let signed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -178,7 +183,9 @@ impl Agents {
                 .bind(self.device.into_uuid())
                 .fetch_one(&c.operator)
                 .await?;
-        let person = c.account(&[]).await?;
+        let person = c
+            .account(&[rss_mdm_authorization_service::Permission::OperationRead])
+            .await?;
         let mut tx = seed(c).await?;
         let pending = super::super::da_materials::seed_windows_binding(
             &mut tx,
@@ -200,7 +207,9 @@ impl Agents {
         let object = serde_json::from_value(
             json!({"object":ObjectRef::Endpoint(self.device),"associationVersion":null,"verified":true,"members":[{"device":self.device,"channel":"agent"}]}),
         )?;
-        let scope = crate::planning_t2_support::published(c, &object).await?;
+        let scope = crate::planning_t2_support::published(c, &object)
+            .await
+            .context("publish Agent scope")?;
         let version = Uuid::new_v4();
         let schedule = rss_mdm_policy::schedule::Schedule {
             trigger: rss_mdm_policy::schedule::Trigger::CheckIn {
