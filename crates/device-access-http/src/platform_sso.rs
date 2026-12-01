@@ -79,7 +79,7 @@ pub fn browser_routes()
 get_jwks: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/jwks", get(jwks, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action])),
 post_nonce: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/nonce", post(nonce, &contracts::PROTOCOL_APPLE_CHANNEL,
-                &[RouteOperation::Action]).settles_transaction()),
+                &[RouteOperation::Action])),
 post_token: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/token", post(token, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action]).settles_transaction()),
 post_begin: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/begin", post(begin, &contracts::PROTOCOL_APPLE_CHANNEL,
@@ -236,21 +236,8 @@ async fn nonce(
     State(app): State<Arc<HttpState>>,
     Path(_tenant): Path<Uuid>,
     Extension(execution): Extension<ExecutionBinding>,
-    Extension(deadline): Extension<rss_request_context::Deadline>,
-    Extension(audit): Extension<RequestAudit>,
 ) -> Result<Json<service::Nonce>, Error> {
-    service::mutate(
-        execution,
-        app.context.as_ref(),
-        None,
-        &audit,
-        deadline,
-        Action::Nonce,
-    )
-    .await
-    .and_then(service::Outcome::nonce)
-    .map(Json)
-    .map_err(Into::into)
+    Ok(Json(service::login_nonce(runtime(&app)?, execution)?))
 }
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -741,6 +728,26 @@ async fn platform_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn settled_provider_outage_preserves_the_native_token_error() {
+        let response =
+            NativeError::from(rss_mdm_device_access_postgres::Error::Runtime).into_response();
+        assert_eq!(response.status(), 503);
+        assert!(
+            response
+                .extensions()
+                .get::<rss_mdm_audit_integration::completion::ResponseFailure>()
+                .is_none()
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({"error":"temporarily_unavailable"})
+        );
+    }
+
     #[tokio::test]
     async fn uncertain_identity_completion_preserves_outcome_and_issues_no_cookie() {
         use rss_identity_postgres::{AuthorityError, StorageFailure};

@@ -89,6 +89,26 @@ impl Fixture {
             association,
             serde_json::to_value(self.platform.association())?
         );
+        let missing = format!(
+            "{base}/api/v1/apple/platform-sso/{}/browser",
+            Uuid::new_v4()
+        );
+        assert_eq!(
+            client
+                .post(format!("{missing}/missing"))
+                .send()
+                .await?
+                .status(),
+            404
+        );
+        assert_eq!(
+            client
+                .get(format!("{missing}/begin"))
+                .send()
+                .await?
+                .status(),
+            405
+        );
         let unknown = client
             .post(format!(
                 "{base}/api/v1/apple/platform-sso/{tenant}/browser/begin"
@@ -116,6 +136,7 @@ impl Fixture {
         let base = browser.base;
         let client = browser.client;
         self.public_ingress(&browser).await?;
+        stateless_nonce(c, &browser).await?;
         let login = wire::LoginConfiguration {
             authentication: wire::AuthenticationMode::SecureEnclave,
             password_provider: None,
@@ -210,6 +231,33 @@ impl Fixture {
             .context("exchange native proof for the employee Identity session")?;
         paired_browser(&browser, binding.id, &self.public).await
     }
+}
+
+async fn stateless_nonce(c: &Context, browser: &Browser<'_>) -> Result<()> {
+    let Browser {
+        base,
+        client,
+        tenant,
+        ..
+    } = browser;
+    let ticket: Value = read_response(
+        client
+            .post(format!("{base}/api/v1/apple/platform-sso/{tenant}/nonce"))
+            .send()
+            .await?,
+    )
+    .await?;
+    let mut tx = seed(c).await?;
+    let stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM rss_da.psso_challenges WHERE tenant_id=$1 AND id=$2)",
+    )
+    .bind(tenant)
+    .bind(serde_json::from_value::<Uuid>(ticket["id"].clone())?)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    assert!(!stored, "public nonce issuance allocated a challenge row");
+    Ok(())
 }
 
 // A paired consumer can exercise the same installed host while its enrolled device is live.

@@ -224,14 +224,16 @@ pub(super) async fn native_login(
         .append_pair("grant_type", wire::GRANT)
         .append_pair("assertion", &assertion)
         .finish();
-    let (status, response) = post(
-        c,
-        &format!("{path}/token"),
-        "application/x-www-form-urlencoded",
-        body,
-    )
-    .await?;
-    anyhow::ensure!(status.is_success(), "native login: {status} {response}");
+    let url = format!("{path}/token");
+    let redeem = |body| post(c, &url, "application/x-www-form-urlencoded", body);
+    let (status, response) = redeem(body.clone()).await?;
+    anyhow::ensure!(status.is_success(), "native login: {status}");
+    let (repeated, error) = redeem(body).await?;
+    assert_eq!(repeated, 400);
+    assert_eq!(
+        serde_json::from_str::<Value>(&error)?["error"],
+        "invalid_grant"
+    );
     let tokens = decrypt(user, &response)?;
     Ok(tokens["access_token"]
         .as_str()
@@ -298,23 +300,42 @@ pub(super) async fn browser_session(
         nonce: challenge.nonce,
         proof,
     };
-    let complete = || {
+    let response = complete_challenge(c, &url, &cookie, &input).await?;
+    check_issued_session(c, response, expected_principal).await
+}
+
+async fn complete_challenge(
+    c: &Browser<'_>,
+    url: &str,
+    cookie: &str,
+    input: &wire::BrowserComplete,
+) -> Result<reqwest::Response> {
+    let client = c.client;
+    let submit = |origin: &str| {
         client
             .post(format!("{url}/complete"))
-            .header("origin", c.origin)
-            .json(&input)
+            .header("origin", origin)
+            .json(input)
     };
+    let rejected = submit("https://other.example.test")
+        .header("cookie", cookie)
+        .send()
+        .await?;
+    assert_eq!(rejected.status(), 401);
+    assert!(rejected.headers().get("set-cookie").is_none());
+    assert_eq!(rejected.json::<Value>().await?["code"], "invalid_identity");
+    let complete = || submit(c.origin);
     assert_eq!(complete().send().await?.status(), 401);
     let response = complete()
-        .header("cookie", &cookie)
+        .header("cookie", cookie)
         .send()
         .await?
         .error_for_status()?;
     assert_eq!(
-        complete().header("cookie", &cookie).send().await?.status(),
+        complete().header("cookie", cookie).send().await?.status(),
         401
     );
-    check_issued_session(c, response, expected_principal).await
+    Ok(response)
 }
 
 async fn check_issued_session(

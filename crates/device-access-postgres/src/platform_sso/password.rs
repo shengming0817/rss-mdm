@@ -137,12 +137,9 @@ pub async fn login_if_password(
         )
         .await;
     let prepared: Prepared = crate::service::settle(prepared, audit)?;
-    let verified = tokio::time::timeout_at(
-        provider_cutoff
-            .capped(&RuntimeTimer, Duration::from_secs(8))
-            .instant()
-            .into(),
-        prepared.provider.verify(
+    let verified = prepared
+        .provider
+        .verify(
             prepared
                 .reservation
                 .user
@@ -151,10 +148,9 @@ pub async fn login_if_password(
                 .ok_or(Error::Unauthorized)?,
             &claims.password,
             prepared.started_at,
-        ),
-    )
-    .await
-    .unwrap_or(Err(Error::Deadline));
+            provider_cutoff.capped(&RuntimeTimer, Duration::from_secs(8)),
+        )
+        .await;
     drop(claims);
     let state = match &verified {
         Ok(()) => "succeeded",
@@ -266,7 +262,6 @@ async fn prepare(
         || claims.exp <= now
         || claims.exp <= claims.iat
         || claims.exp.saturating_sub(claims.iat) > 300
-        || claims.request_nonce.len() != 43
         || !(16..=256).contains(&claims.nonce.len())
         || claims.jwe_crypto.alg != "ECDH-ES"
         || claims.jwe_crypto.enc != "A256GCM"
@@ -296,9 +291,7 @@ async fn prepare(
     if count >= 4096 {
         return Err(Error::Capacity);
     }
-    let accepted: Option<Uuid> = sqlx::query_scalar("UPDATE rss_da.psso_challenges SET consumed=true WHERE expected_epoch=current_setting('rss.execution_epoch')::bigint AND tenant_id=$1::uuid AND purpose='login' AND nonce_digest=$2 AND NOT consumed AND expires_at>$3 RETURNING id")
-        .bind(&tenant).bind(crypto::digest(&claims.request_nonce)).bind(now).fetch_optional(&mut *c).await.map_err(db)?;
-    let id = accepted.ok_or(Error::Unauthorized)?;
+    let id = service::consume_login_nonce(execution, rt, c, &claims.request_nonce, now).await?;
     let reservation = Reservation {
         user,
         device: parent.id,

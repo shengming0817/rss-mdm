@@ -40,6 +40,7 @@ pub(crate) fn failure(error: AuthorityError) -> Error {
 }
 #[derive(Clone)]
 struct HttpExecution {
+    platform_methods: Arc<[(String, &'static str)]>,
     storage: crate::owner_storage::StorageBinding,
     runtime: Arc<PgRuntime>,
 
@@ -49,10 +50,27 @@ struct HttpExecution {
     management_timeout: Duration,
     federation: Option<rss_identity_postgres::Federation>,
 }
+impl HttpExecution {
+    fn matches_platform_method(&self, request: &Request) -> bool {
+        let matched = request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(|path| path.as_str());
+        let method = if request.method() == axum::http::Method::HEAD {
+            "GET"
+        } else {
+            request.method().as_str()
+        };
+        self.platform_methods
+            .iter()
+            .any(|(path, verb)| Some(path.as_str()) == matched && *verb == method)
+    }
+}
+const PLATFORM_PREFIX: &str = "/api/v1/apple/platform-sso/";
 const TENANT_PREFIXES: [&str; 4] = [
     "/api/v1/identity/tenants/",
     "/api/v1/identity-host/tenants/",
-    "/api/v1/apple/platform-sso/",
+    PLATFORM_PREFIX,
     "/api/v1/tenants/",
 ];
 #[derive(Clone, Copy)]
@@ -146,6 +164,10 @@ async fn execution_scope(
     request: Request,
     next: Next,
 ) -> Response {
+    if request.uri().path().starts_with(PLATFORM_PREFIX) && !scope.matches_platform_method(&request)
+    {
+        return next.run(request).await;
+    }
     let (mut parts, body) = request.into_parts();
     let timeout = if parts.uri.path().starts_with("/api/v1/identity/") {
         scope.timeout
@@ -508,9 +530,21 @@ impl Identity {
             self.federation.is_some(),
         )
     }
-    pub(crate) fn scope_browser(&self, router: Router, management_timeout: Duration) -> Router {
+    pub(crate) fn scope_browser<M: rss_mdm_http_contract::module::Declaration>(
+        &self,
+        browser: rss_mdm_http_contract::Router<(), M>,
+        management_timeout: Duration,
+    ) -> Router {
+        let platform_methods = browser
+            .endpoints()
+            .iter()
+            .filter(|e| e.path.starts_with(PLATFORM_PREFIX))
+            .map(|e| (e.path.clone(), e.method))
+            .collect();
+        let router = browser.into_checked_axum(rss_mdm_http_contract::module::Listener::Browser);
         router.layer(axum::middleware::from_fn_with_state(
             HttpExecution {
+                platform_methods,
                 storage: self.storage.clone(),
                 runtime: self.runtime.clone(),
 

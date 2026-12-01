@@ -121,6 +121,14 @@ async fn scope_failures_are_typed_on_product_and_identity_routes() -> Result<()>
         host::run(configuration, |client, base| async move {
             let contract = crate::http_contract_document().map_err(|e| anyhow::anyhow!("{e:?}"))?;
             identity_http::surface(&contract, false);
+            let disabled = client
+                .post(format!(
+                    "{base}/api/v1/apple/platform-sso/{}/browser/begin",
+                    Uuid::new_v4()
+                ))
+                .send()
+                .await?;
+            assert_eq!(disabled.status(), 404);
             identity_http::federation_surface(&client, &base, &c.tenant.to_string(), false).await?;
             identity_http::anonymous_session(
                 &client,

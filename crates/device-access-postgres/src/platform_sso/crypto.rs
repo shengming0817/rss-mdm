@@ -94,7 +94,7 @@ pub fn kid(key: &PublicKey) -> Result<String, Error> {
 
 pub struct Signer {
     key: PKey<Private>,
-    public: PublicKey,
+    pub(super) public: PublicKey,
     id: String,
 }
 impl Signer {

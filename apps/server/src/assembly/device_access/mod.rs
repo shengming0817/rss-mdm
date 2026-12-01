@@ -399,10 +399,18 @@ pub(crate) fn browser(
     } else {
         (tenant, platform)
     };
-    rss_mdm_http_contract::route_module! {struct DaBrowser for [Browser]{tenant,platform}}
-    DaBrowser { tenant, platform }
-        .assemble()
-        .when("device_access", enabled)
+    rss_mdm_http_contract::route_module! {struct DaBrowser for [Browser]{tenant,platform [optional]}}
+    DaBrowser {
+        tenant,
+        platform: platform
+            .rejections(rss_mdm_management_http::boundary::rejections)
+            .when(
+                "apple_platform_sso",
+                state.is_none_or(|s| s.platform_configuration.is_some()),
+            ),
+    }
+    .assemble()
+    .when("device_access", enabled)
 }
 
 pub(crate) async fn listener(

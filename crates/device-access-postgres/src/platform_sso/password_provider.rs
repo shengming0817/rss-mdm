@@ -101,7 +101,6 @@ impl Provider {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(8))
             .resolve_to_addrs(host, &configuration.addresses);
         if let Some(ca) = ca {
             builder = builder.add_root_certificate(
@@ -147,7 +146,20 @@ impl Provider {
         Ok(())
     }
     /// No retries. All network work completes outside the host's SQL transaction.
-    pub async fn verify(&self, subject: &Subject, password: &str, now: i64) -> Result<(), Error> {
+    pub async fn verify(
+        &self,
+        subject: &Subject,
+        password: &str,
+        now: i64,
+        deadline: rss_request_context::Deadline,
+    ) -> Result<(), Error> {
+        use rss_mdm_audit_integration::budget::RuntimeTimer;
+        use rss_request_context::Clock;
+        let remaining = || {
+            deadline
+                .remaining(RuntimeTimer.now())
+                .ok_or_else(unavailable)
+        };
         if password.is_empty()
             || password.len() > 4096
             || subject.provider != self.configuration.id
@@ -162,6 +174,7 @@ impl Provider {
                 "{}/protocol/openid-connect/token",
                 self.configuration.issuer
             ))
+            .timeout(remaining()?)
             .form(&[
                 ("grant_type", "password"),
                 ("client_id", self.configuration.client_id.as_str()),
@@ -191,6 +204,7 @@ impl Provider {
                 "{}/protocol/openid-connect/token/introspect",
                 self.configuration.issuer
             ))
+            .timeout(remaining()?)
             .form(&[
                 ("token", token.access_token.as_str()),
                 ("token_type_hint", "access_token"),
@@ -241,4 +255,53 @@ async fn bounded(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn slow_provider_is_unavailable_within_the_provider_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let id = Uuid::new_v4();
+        let provider = Provider::new(
+            Configuration {
+                id,
+                revision: 1,
+                issuer: format!("https://localhost:{}/realms/test", address.port()),
+                client_id: "fixture".into(),
+                addresses: vec![address],
+            },
+            Zeroizing::new("fixture".into()),
+            None,
+        )
+        .unwrap();
+        let subject = Subject {
+            provider: id,
+            person: rss_mdm_device_access::Person {
+                instance: Uuid::new_v4(),
+                principal: Uuid::new_v4(),
+            },
+            revision: 1,
+            enabled: true,
+            subject: "employee".into(),
+            username: "employee".into(),
+        };
+        let cutoff = rss_request_context::Deadline::from_timeout(
+            &rss_mdm_audit_integration::budget::RuntimeTimer,
+            Duration::from_millis(150),
+        )
+        .unwrap();
+        let (connection, outcome) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                listener.accept(),
+                provider.verify(&subject, "fixture", 0, cutoff)
+            )
+        })
+        .await
+        .unwrap();
+        assert!(connection.is_ok());
+        assert!(matches!(outcome, Err(Error::Runtime)));
+    }
 }

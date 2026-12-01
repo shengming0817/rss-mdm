@@ -9,7 +9,7 @@ use rss_mdm_agent_wire::platform_sso::*;
 use rss_mdm_audit_integration::RequestAudit;
 use rss_mdm_registration_service::DevicePrincipal;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
@@ -23,7 +23,6 @@ struct Ceremony {
 pub enum Action {
     Bootstrap(Bootstrap),
     Register(Registration),
-    Nonce,
     Login(String),
     Revoke(Uuid, Revocation),
 }
@@ -147,14 +146,6 @@ async fn apply(
         Action::Register(v) => register(execution, app, c, p.ok_or(Error::Unauthorized)?, v, now)
             .await
             .map(Outcome::Registration),
-        Action::Nonce => {
-            let tenant = execution.tenant().to_string();
-            // Serialized bounded capacity; never hold this lock before the Identity guard.
-            store::fence(c, &tenant).await?;
-            challenge(execution, c, "login", &json!({}), now)
-                .await
-                .map(Outcome::Nonce)
-        }
         Action::Login(token) => login(execution, app, c, token, now)
             .await
             .map(Outcome::Login),
@@ -169,6 +160,80 @@ async fn apply(
         .map(Outcome::Revocation),
     }
 }
+const LOGIN_NONCE_TYPE: &str = "rss-apple-login-nonce+jwt";
+
+#[derive(Serialize, Deserialize)]
+struct LoginNonce {
+    jti: Uuid,
+    exp: i64,
+    scope: String,
+}
+
+fn login_scope(
+    rt: &Runtime,
+    execution: rss_transactional_messaging::fence::ExecutionBinding,
+) -> String {
+    use sha2::{Digest, Sha256};
+    crypto::encode(
+        &Sha256::new()
+            .chain_update(execution.storage().target())
+            .chain_update(execution.storage().lineage())
+            .chain_update(execution.epoch().get().to_be_bytes())
+            .chain_update(execution.tenant().to_string().as_bytes())
+            .chain_update(rt.configuration.client_id.as_bytes())
+            .chain_update(rt.origin.as_bytes())
+            .finalize(),
+    )
+}
+
+/// Apple echoes an opaque server nonce. Public issuance needs no database reservation.
+pub fn login_nonce(
+    rt: &Runtime,
+    execution: rss_transactional_messaging::fence::ExecutionBinding,
+) -> Result<Nonce, Error> {
+    let id = Uuid::new_v4();
+    let expires_at = time::OffsetDateTime::now_utc().unix_timestamp() + NONCE_SECONDS;
+    let value = LoginNonce {
+        jti: id,
+        exp: expires_at,
+        scope: login_scope(rt, execution),
+    };
+    let nonce = rt.signer().sign(
+        LOGIN_NONCE_TYPE,
+        &serde_json::to_value(value).map_err(|_| Error::Runtime)?,
+    )?;
+    Ok(Nonce {
+        id,
+        nonce,
+        expires_at,
+    })
+}
+
+/// Both device login methods record the ticket ID in the authenticated transaction.
+pub(super) async fn consume_login_nonce(
+    execution: rss_transactional_messaging::fence::ExecutionBinding,
+    rt: &Runtime,
+    c: &mut PgConnection,
+    nonce: &str,
+    now: i64,
+) -> Result<Uuid, Error> {
+    let kid = crypto::signing_key_id(nonce).map_err(|_| Error::Unauthorized)?;
+    let key = rt.keys.get(&kid).ok_or(Error::Unauthorized)?;
+    let bytes = crypto::verified_payload(nonce, &key.public, LOGIN_NONCE_TYPE)
+        .map_err(|_| Error::Unauthorized)?;
+    let claims: LoginNonce = serde_json::from_slice(&bytes).map_err(|_| Error::Unauthorized)?;
+    if claims.exp <= now || claims.scope != login_scope(rt, execution) {
+        return Err(Error::Unauthorized);
+    }
+    let tenant = execution.tenant().to_string();
+    store::cleanup(c, &tenant, now).await?;
+    let inserted = sqlx::query("INSERT INTO rss_da.psso_challenges(tenant_id,id,purpose,nonce_digest,expires_at,context,consumed) VALUES($1::uuid,$2,'login',$3,$4,'{}',true) ON CONFLICT(tenant_id,id) DO NOTHING")
+        .bind(tenant).bind(claims.jti).bind(crypto::digest(nonce)).bind(claims.exp).execute(c).await.map_err(db)?;
+    if inserted.rows_affected() == 0 {
+        return Err(Error::Unauthorized);
+    }
+    Ok(claims.jti)
+}
 async fn challenge(
     execution: rss_transactional_messaging::fence::ExecutionBinding,
 
@@ -180,10 +245,9 @@ async fn challenge(
     let tenant = execution.tenant().to_string();
     store::cleanup(c, &tenant, now).await?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM rss_da.psso_challenges WHERE tenant_id=$1::uuid AND (purpose='login')=$2",
+        "SELECT count(*) FROM rss_da.psso_challenges WHERE tenant_id=$1::uuid AND purpose IN ('device','user')",
     )
     .bind(&tenant)
-    .bind(purpose == "login")
     .fetch_one(&mut *c)
     .await
     .map_err(db)?;
@@ -559,9 +623,6 @@ async fn login(
         return Err(Error::Unauthorized);
     }
     let nonce = crypto::text(&untrusted, "request_nonce")?;
-    if nonce.len() != 43 {
-        return Err(Error::Unauthorized);
-    }
     let (client_nonce, apv) = super::native::verify(
         uuid::Uuid::parse_str(&execution.tenant().to_string()).map_err(|_| Error::Malformed)?,
         app.runtime()?,
@@ -573,11 +634,7 @@ async fn login(
         now,
     )?;
     let tenant = execution.tenant().to_string();
-    let accepted=sqlx::query("UPDATE rss_da.psso_challenges SET consumed=true WHERE expected_epoch=current_setting('rss.execution_epoch')::bigint AND tenant_id=$1::uuid AND purpose='login' AND nonce_digest=$2 AND NOT consumed AND expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint")
-        .bind(&tenant).bind(crypto::digest(nonce)).execute(&mut *c).await.map_err(db)?;
-    if accepted.rows_affected() != 1 {
-        return Err(Error::Unauthorized);
-    }
+    consume_login_nonce(execution, app.runtime()?, c, nonce, now).await?;
     let access = crypto::random()?;
     let refresh = crypto::random()?;
     sqlx::query("DELETE FROM rss_da.psso_tokens WHERE tenant_id=$1::uuid AND source=$2")
@@ -651,7 +708,6 @@ pub struct Nonce {
 pub enum Outcome {
     Bootstrap(BootstrapResponse),
     Registration(RegistrationReceipt),
-    Nonce(Nonce),
     Login(Value),
     Revocation(RevocationReceipt),
 }
@@ -667,14 +723,6 @@ impl Outcome {
     pub fn registration(self) -> Result<RegistrationReceipt, Error> {
         match self {
             Self::Registration(value) => Ok(value),
-            _ => Err(Error::Storage),
-        }
-    }
-}
-impl Outcome {
-    pub fn nonce(self) -> Result<Nonce, Error> {
-        match self {
-            Self::Nonce(value) => Ok(value),
             _ => Err(Error::Storage),
         }
     }

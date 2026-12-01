@@ -82,6 +82,13 @@ pub(crate) async fn after_authentication(mut request: Request, next: Next) -> Re
         None => next.run(request).await,
     }
 }
+fn response_failure(response: &Response) -> Option<ResponseFailure> {
+    response
+        .extensions()
+        .get::<ResponseFailure>()
+        .copied()
+        .or_else(|| classify(response.extensions().get::<Error>()))
+}
 fn classify(error: Option<&Error>) -> Option<ResponseFailure> {
     match error {
         Some(Error::CommitUnknown) => Some(ResponseFailure::CommitUnknown),
@@ -207,11 +214,7 @@ async fn admit(
         }
         response
     };
-    let failure = response
-        .extensions()
-        .get::<ResponseFailure>()
-        .copied()
-        .or_else(|| classify(response.extensions().get::<Error>()));
+    let failure = response_failure(&response);
     if let Some(replacement) = rss_mdm_audit_integration::completion::complete(
         &envelope.audit_store,
         &audit,
@@ -237,7 +240,7 @@ async fn admit(
     }
     eprintln!(
         "{}",
-        serde_json::json!({"event":"mdm_request","request_id":id,"operation_id":snapshot.operation_id,"status":response.status().as_u16(),"latency_ms":envelope.clock.now().saturating_duration_since(started).as_millis(),"error":response.extensions().get::<Error>()})
+        serde_json::json!({"event":"mdm_request","request_id":id,"operation_id":snapshot.operation_id,"status":response.status().as_u16(),"latency_ms":envelope.clock.now().saturating_duration_since(started).as_millis(),"error":response.extensions().get::<Error>(), "response_failure": failure, "final_failure": response_failure(&response)})
     );
     secure(response, id)
 }
@@ -355,7 +358,7 @@ pub fn rejection_contract(
     }
     response
 }
-pub(crate) fn rejections(_: &str, _: &str) -> Vec<rss_mdm_http_contract::signature::Response> {
+pub fn rejections(_: &str, _: &str) -> Vec<rss_mdm_http_contract::signature::Response> {
     let errors = [
         Error::Malformed,
         Error::Forbidden,
