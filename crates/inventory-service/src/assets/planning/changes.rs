@@ -95,16 +95,26 @@ impl SnapshotReader {
             to.to_json(),
             roots.to_vec(),
         );
-        Ok(tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query_scalar(concat!(include_str!("change-window.sql"),
-                "SELECT DISTINCT (x.identity->>'device')::uuid AS device FROM window_events x
-                WHERE x.identity->>'device' IS NOT NULL AND (x.identity->>'device')::uuid > $5
-                AND (x.kind IN ('device','source','credential') OR x.fields && $4 OR
-                (x.kind='inventory' AND cardinality(x.fields)=0 AND EXISTS(
-                    SELECT FROM mdm.inventory_history h WHERE (h.tenant_id,h.revision)=(x.tenant_id,x.revision) AND h.field=ANY($4))))
-                ORDER BY device LIMIT $6"))
-                .bind(tenant).bind(from).bind(to).bind(roots).bind(after.map_or(Uuid::nil(), |d| d.into_uuid()))
-                .bind(limit as i64).fetch_all(c).await?.into_iter().map(crate::database::device_id).collect()
-        })).await?)
+        Ok(tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    sqlx::query_scalar(concat!(
+                        include_str!("change-window.sql"),
+                        include_str!("changed-devices.sql")
+                    ))
+                    .bind(tenant)
+                    .bind(from)
+                    .bind(to)
+                    .bind(roots)
+                    .bind(after.map_or(Uuid::nil(), |d| d.into_uuid()))
+                    .bind(limit as i64)
+                    .fetch_all(c)
+                    .await?
+                    .into_iter()
+                    .map(crate::database::device_id)
+                    .collect()
+                })
+            })
+            .await?)
     }
 }

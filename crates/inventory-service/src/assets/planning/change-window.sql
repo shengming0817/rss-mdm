@@ -1,22 +1,23 @@
--- Indexable, disjoint candidates for visible(to) minus visible(from). A writer
--- still active at the old snapshot may commit behind its xmax. A restored
--- ancestor is completely visible in its descendant, including such late commits.
 -- ref: PostgreSQL REL_17_6 src/backend/utils/adt/xid8funcs.c
-WITH a AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2)),
-     b AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($3)),
-     window_events AS (
- SELECT x.* FROM a,b,mdm.asset_changes x
- WHERE x.tenant_id=$1::uuid AND x.source_epoch=a.epoch
- AND x.writer_xid>=pg_snapshot_xmax(a.visibility)
- AND (a.epoch=ANY(b.ancestors) OR (a.epoch=b.epoch AND x.writer_xid<pg_snapshot_xmax(b.visibility)
-      AND pg_visible_in_snapshot(x.writer_xid,b.visibility)))
+WITH a AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($2) LIMIT 1),
+     b AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context($3) LIMIT 1),
+     -- The lower epoch gains new writers and formerly in-flight writers. Each
+     -- newly introduced epoch contributes its own disjoint range. Only the
+     -- current epoch has a snapshot visibility ceiling after a restore.
+     ranges(epoch,lo,hi,visibility) AS (
+ SELECT a.epoch, pg_snapshot_xmax(a.visibility), CASE WHEN a.epoch=b.epoch THEN pg_snapshot_xmax(b.visibility) ELSE '18446744073709551615'::xid8 END,
+        CASE WHEN a.epoch=b.epoch THEN b.visibility END FROM a,b WHERE a.epoch=b.epoch OR a.epoch=ANY(b.ancestors)
  UNION ALL
- SELECT x.* FROM a,b,LATERAL pg_snapshot_xip(a.visibility) AS pending(xid),mdm.asset_changes x
- WHERE x.tenant_id=$1::uuid AND x.source_epoch=a.epoch AND x.writer_xid=pending.xid
- AND (a.epoch=ANY(b.ancestors) OR (a.epoch=b.epoch AND pg_visible_in_snapshot(x.writer_xid,b.visibility)))
+ SELECT a.epoch,pending.xid,pending.xid,CASE WHEN a.epoch=b.epoch THEN b.visibility END
+ FROM a,b,LATERAL pg_snapshot_xip(a.visibility) pending(xid) WHERE a.epoch=b.epoch OR a.epoch=ANY(b.ancestors)
  UNION ALL
- SELECT x.* FROM a,b,LATERAL unnest(array_append(b.ancestors,b.epoch)) AS introduced(epoch),mdm.asset_changes x
+ SELECT introduced.epoch,'0'::xid8, CASE WHEN introduced.epoch=b.epoch THEN pg_snapshot_xmax(b.visibility) ELSE '18446744073709551615'::xid8 END,
+        CASE WHEN introduced.epoch=b.epoch THEN b.visibility END FROM a,b,LATERAL unnest(array_append(b.ancestors,b.epoch)) introduced(epoch)
  WHERE introduced.epoch<>a.epoch AND NOT introduced.epoch=ANY(a.ancestors)
- AND x.tenant_id=$1::uuid AND x.source_epoch=introduced.epoch
- AND (introduced.epoch<>b.epoch OR pg_visible_in_snapshot(x.writer_xid,b.visibility))
-)
+ ), window_events AS (
+ SELECT hit.* FROM ranges r CROSS JOIN LATERAL (
+   SELECT x.* FROM mdm.asset_changes x WHERE x.tenant_id=$1::uuid AND x.source_epoch=r.epoch AND x.writer_xid BETWEEN r.lo AND r.hi
+   AND (r.visibility IS NULL OR pg_visible_in_snapshot(x.writer_xid,r.visibility))
+   ORDER BY x.writer_xid,x.revision OFFSET 0
+ ) hit
+ )
