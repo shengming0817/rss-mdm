@@ -134,6 +134,18 @@ impl Fixture {
         )
         .await?;
         tx.commit().await?;
+        let other = Uuid::new_v4();
+        let foreign = client
+            .post(format!(
+                "{base}/api/v1/apple/platform-sso/{other}/browser/begin"
+            ))
+            .header("origin", ORIGIN)
+            .json(&wire::BrowserBegin {
+                binding_id: binding.id,
+            })
+            .send()
+            .await?;
+        crate::host_t2_support::reject(foreign, 403, "permission_denied").await?;
         let mut observation = browser::observation(
             &self.platform,
             registration,

@@ -33,6 +33,7 @@ pub async fn mutate(
     app: &Context,
     principal: Option<&DevicePrincipal>,
     audit: &RequestAudit,
+    deadline: rss_request_context::Deadline,
     action: Action,
 ) -> Result<Outcome, Error> {
     app.runtime()?;
@@ -51,8 +52,10 @@ pub async fn mutate(
         "apple_platform_sso",
         rss_mdm_audit_integration::AuditIntent::Management,
     );
-    let budget =
-        rss_mdm_audit_integration::budget::AuditBudget::new(std::time::Duration::from_secs(10));
+    let budget = rss_mdm_audit_integration::budget::AuditBudget::until(deadline.capped(
+        &rss_mdm_audit_integration::budget::RuntimeTimer,
+        std::time::Duration::from_secs(10),
+    ));
     let outcome = app
         .audit_store
         .write(

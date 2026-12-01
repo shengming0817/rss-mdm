@@ -57,23 +57,27 @@ struct Prepared {
     reservation: Reservation,
     provider: Arc<super::password_provider::Provider>,
 }
-/// Discriminate the signed device request without materializing confidential JSON into a Value.
-pub async fn is_password(
+/// Authenticate the device once before choosing its registered login method.
+pub async fn login_if_password(
     execution: rss_transactional_messaging::fence::ExecutionBinding,
     app: &Context,
+    audit: &RequestAudit,
     token: &str,
-) -> Result<bool, Error> {
-    let kid = crypto::signing_key_id(token)?;
-    let mut tx = app.access.begin(&execution.tenant().to_string()).await?;
-    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM rss_da.psso_sources WHERE tenant_id=$1::uuid AND kind='device' AND signing_kid=$2 AND NOT revoked")
-        .bind(execution.tenant().to_string()).bind(kid).fetch_optional(&mut *tx).await.map_err(db)?;
-    let device = store::read(
-        &mut tx,
-        &execution.tenant().to_string(),
-        id.ok_or(Error::Unauthorized)?,
+    deadline: rss_request_context::Deadline,
+) -> Result<Option<Value>, Error> {
+    use rss_mdm_audit_integration::budget::RuntimeTimer;
+    use rss_request_context::{Clock, Deadline};
+    let now = RuntimeTimer.now();
+    let remaining = deadline.remaining(now).ok_or(Error::Deadline)?;
+    // The already-consumed nonce and provider outcome must settle within the original cutoff.
+    let provider_cutoff =
+        Deadline::at(deadline.instant() - (remaining / 4).min(Duration::from_secs(5)));
+    let device = tokio::time::timeout_at(
+        provider_cutoff.instant().into(),
+        signing_device(execution, app, token),
     )
-    .await?;
-    tx.rollback().await.map_err(db)?;
+    .await
+    .map_err(|_| Error::Deadline)??;
     let bytes = crypto::verified_payload(
         token,
         device.signing.as_ref().ok_or(Error::Unauthorized)?,
@@ -85,38 +89,15 @@ pub async fn is_password(
     }
     let method: Method = serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)?;
     match method.grant_type.as_str() {
-        "password" => Ok(true),
-        GRANT => Ok(false),
-        _ => Err(Error::Malformed),
+        GRANT => return Ok(None),
+        "password" => {}
+        _ => return Err(Error::Malformed),
     }
-}
-pub async fn login(
-    execution: rss_transactional_messaging::fence::ExecutionBinding,
-    app: &Context,
-    audit: &RequestAudit,
-    token: &str,
-) -> Result<Value, Error> {
     audit.bind_scope(execution)?;
-    let kid = crypto::signing_key_id(token)?;
-    let mut read = app.access.begin(&execution.tenant().to_string()).await?;
-    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM rss_da.psso_sources WHERE tenant_id=$1::uuid AND kind='device' AND signing_kid=$2 AND NOT revoked")
-        .bind(execution.tenant().to_string()).bind(&kid).fetch_optional(&mut *read).await.map_err(db)?;
-    let device = store::read(
-        &mut read,
-        &execution.tenant().to_string(),
-        id.ok_or(Error::Unauthorized)?,
-    )
-    .await?;
-    read.rollback().await.map_err(db)?;
-    let bytes = crypto::verified_payload(
-        token,
-        device.signing.as_ref().ok_or(Error::Unauthorized)?,
-        LOGIN_TYPE,
-    )?;
     let claims: Claims = serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)?;
     drop(bytes);
     let user = Uuid::parse_str(&claims.sub).map_err(|_| Error::Unauthorized)?;
-    let budget = AuditBudget::new(Duration::from_secs(10));
+    let budget = AuditBudget::until(provider_cutoff.capped(&RuntimeTimer, Duration::from_secs(10)));
     let operation = Uuid::new_v4();
     audit.owned_operation(
         rss_mdm_audit_integration::operation::OperationOwner::DeviceAccess,
@@ -156,8 +137,11 @@ pub async fn login(
         )
         .await;
     let prepared: Prepared = crate::service::settle(prepared, audit)?;
-    let verified = tokio::time::timeout(
-        Duration::from_secs(8),
+    let verified = tokio::time::timeout_at(
+        provider_cutoff
+            .capped(&RuntimeTimer, Duration::from_secs(8))
+            .instant()
+            .into(),
         prepared.provider.verify(
             prepared
                 .reservation
@@ -177,7 +161,7 @@ pub async fn login(
         Err(Error::Unauthorized | Error::Forbidden) => "rejected",
         Err(_) => "unavailable",
     };
-    let final_budget = AuditBudget::new(Duration::from_secs(5));
+    let final_budget = AuditBudget::until(deadline.capped(&RuntimeTimer, Duration::from_secs(5)));
     let result = app
         .audit_store
         .write(
@@ -221,7 +205,25 @@ pub async fn login(
         .await;
     let result = crate::service::settle(result, audit)?;
     verified?;
-    Ok(result)
+    Ok(Some(result))
+}
+async fn signing_device(
+    execution: rss_transactional_messaging::fence::ExecutionBinding,
+    app: &Context,
+    token: &str,
+) -> Result<store::Source, Error> {
+    let kid = crypto::signing_key_id(token)?;
+    let mut tx = app.access.begin(&execution.tenant().to_string()).await?;
+    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM rss_da.psso_sources WHERE tenant_id=$1::uuid AND kind='device' AND signing_kid=$2 AND NOT revoked")
+        .bind(execution.tenant().to_string()).bind(kid).fetch_optional(&mut *tx).await.map_err(db)?;
+    let device = store::read(
+        &mut tx,
+        &execution.tenant().to_string(),
+        id.ok_or(Error::Unauthorized)?,
+    )
+    .await?;
+    tx.rollback().await.map_err(db)?;
+    Ok(device)
 }
 async fn prepare(
     execution: rss_transactional_messaging::fence::ExecutionBinding,
