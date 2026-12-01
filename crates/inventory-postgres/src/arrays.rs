@@ -5,12 +5,21 @@ use rss_mdm_inventory::{FieldDefinition, FieldKey, Scalar};
 use rss_request_context::TenantId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, Row, postgres::PgBindIterExt};
+use std::io::{self, Write};
 use std::collections::BTreeMap;
 mod scan;
 pub use scan::{ArrayScanState, ScanChunk, advance_scan, start_scan};
 const PREFIX: &[u8] = b"{\"kind\":\"array\",\"value\":[";
 const SUFFIX: &[u8] = b"]}";
+ 
+const MAX_ITEMS_PER_WRITE: usize = 128;
+const WRITE_BYTES: usize = 1024 * 1024;
+// Sixfold JSON text escaping and structural overhead within the whole-value scalar budget.
+const MAX_CANONICAL_ITEM: usize = 6 * 16 * 1024 * 1024 + 128 * 200_000;
+// Five parameter lengths, hyphenated tenant UUID, hex version, three binary array headers.
+const FIXED_BIND_BYTES: usize = 5 * 4 + 36 + 64 + 3 * 20;
+const ITEM_BIND_BYTES: usize = 3 * 4 + 2 * 8;
 
 /// Immutable version metadata. Resolve resource/source authority before reading this value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,13 +42,26 @@ pub struct Metadata {
 pub(crate) struct Prepared {
     pub metadata: Metadata,
     definition: Vec<u8>,
-    items: Vec<Vec<u8>>,
+    items: Vec<Scalar>,
     ends: Vec<i64>,
 }
-pub(crate) fn prepare(definition: &FieldDefinition, values: &[Scalar]) -> Result<Prepared> {
-    let Scalar::Array(values) = definition.canonical_value(Scalar::Array(values.to_vec()))? else {
-        anyhow::bail!("array definition");
-    };
+// SHA and offsets see the same bytes, without allocating an encoded copy of the array.
+#[derive(Default)]
+struct CanonicalHash {
+    hash: Sha256,
+    bytes: usize,
+}
+impl Write for CanonicalHash {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes = self.bytes.checked_add(buf.len()).ok_or_else(|| io::Error::other("array byte overflow"))?;
+        self.hash.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+/// Both producers supply the owned output of canonical_value for this frozen definition.
+pub(crate) fn prepare_canonical(definition: &FieldDefinition, items: Vec<Scalar>) -> Result<Prepared> {
     let field = definition.key;
     let definition = serde_json::to_vec(definition)?;
     ensure!(
@@ -47,26 +69,20 @@ pub(crate) fn prepare(definition: &FieldDefinition, values: &[Scalar]) -> Result
         "array field definition capacity"
     );
     let definition_digest = format!("{:x}", Sha256::digest(&definition));
-    let mut hash = Sha256::new();
-    hash.update(PREFIX);
-    let mut items = Vec::with_capacity(values.len());
-    let mut ends = Vec::with_capacity(values.len());
-    let mut bytes = 0usize;
-    for value in &values {
-        let item = serde_json::to_vec(value)?;
-        if !items.is_empty() {
-            hash.update(b",");
-            bytes += 1;
+    let mut encoded = CanonicalHash::default();
+    encoded.write_all(PREFIX)?;
+    let mut ends = Vec::with_capacity(items.len());
+    for (ordinal, item) in items.iter().enumerate() {
+        if ordinal > 0 {
+            encoded.write_all(b",")?;
         }
-        bytes = bytes
-            .checked_add(item.len())
-            .ok_or_else(|| anyhow::anyhow!("array byte overflow"))?;
-        hash.update(&item);
-        ends.push(i64::try_from(bytes)?);
-        items.push(item);
+        let start = encoded.bytes;
+        serde_json::to_writer(&mut encoded, item)?;
+        ensure!(encoded.bytes - start <= MAX_CANONICAL_ITEM, "array item size");
+        ends.push(i64::try_from(encoded.bytes - PREFIX.len())?);
     }
-    hash.update(SUFFIX);
-    let digest = format!("{:x}", hash.finalize());
+    encoded.write_all(SUFFIX)?;
+    let digest = format!("{:x}", encoded.hash.finalize());
     let version = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(1, &definition_digest, &digest))?)
@@ -78,13 +94,33 @@ pub(crate) fn prepare(definition: &FieldDefinition, values: &[Scalar]) -> Result
             field,
             definition_digest,
             count: items.len(),
-            bytes: bytes + PREFIX.len() + SUFFIX.len(),
+            bytes: encoded.bytes,
             digest,
         },
         definition,
         items,
         ends,
     })
+}
+
+impl Prepared {
+    fn item_bytes(&self, ordinal: usize) -> usize {
+        let start = if ordinal == 0 { 0 } else { self.ends[ordinal - 1] + 1 };
+        (self.ends[ordinal] - start) as usize
+    }
+
+    fn batch_end(&self, start: usize) -> usize {
+        let mut bytes = FIXED_BIND_BYTES;
+        let limit = self.items.len().min(start + MAX_ITEMS_PER_WRITE);
+        for ordinal in start..limit {
+            bytes += ITEM_BIND_BYTES + self.item_bytes(ordinal);
+            if bytes > WRITE_BYTES {
+                // A validated oversized item makes progress alone.
+                return ordinal.max(start + 1);
+            }
+        }
+        limit
+    }
 }
 
 pub(crate) async fn store(c: &mut PgConnection, tenant: TenantId, value: &Prepared) -> Result<()> {
@@ -100,14 +136,18 @@ pub(crate) async fn store(c: &mut PgConnection, tenant: TenantId, value: &Prepar
         );
         return Ok(());
     }
-    for (batch, items) in value.items.chunks(128).enumerate() {
-        let start = batch * 128;
-        let ordinals = (start..start + items.len())
-            .map(|n| n as i64)
-            .collect::<Vec<_>>();
-        let ends = value.ends[start..start + items.len()].to_vec();
+    let mut start = 0;
+    while start < value.items.len() {
+        let end = value.batch_end(start);
+        let mut items = Vec::with_capacity(end - start);
+        for ordinal in start..end {
+            let mut payload = Vec::with_capacity(value.item_bytes(ordinal));
+            serde_json::to_writer(&mut payload, &value.items[ordinal])?;
+            items.push(payload);
+        }
         sqlx::query("INSERT INTO mdm.array_items(tenant_id,version,ordinal,payload,digest,prefix_bytes) SELECT $1::uuid,$2,q.ordinal,q.payload,sha256(q.payload),q.bytes FROM unnest($3::bigint[],$4::bytea[],$5::bigint[]) q(ordinal,payload,bytes)")
-            .bind(tenant.to_string()).bind(&m.version).bind(ordinals).bind(items).bind(ends).execute(&mut *c).await?;
+            .bind(tenant.to_string()).bind(&m.version).bind((start as i64..end as i64).bind_iter()).bind(items).bind(&value.ends[start..end]).execute(&mut *c).await?;
+        start = end;
     }
     Ok(())
 }
@@ -259,6 +299,12 @@ mod tests {
         };
         definition
     }
+    fn prepare(definition: &FieldDefinition, items: &[Scalar]) -> Result<Prepared> {
+        let Scalar::Array(items) = definition.canonical_value(Scalar::Array(items.to_vec()))? else {
+            anyhow::bail!("expected array");
+        };
+        prepare_canonical(definition, items)
+    }
     #[test]
     fn ordinal_index_and_digest_preserve_exact_empty_and_unicode_canonical_arrays() {
         let definition = definition();
@@ -281,12 +327,9 @@ mod tests {
             assert_eq!(prepared.metadata.count, values.len());
             let mut bytes = 0;
             for (ordinal, item) in prepared.items.iter().enumerate() {
-                bytes += item.len() + usize::from(ordinal > 0);
+                bytes += serde_json::to_vec(item).unwrap().len() + usize::from(ordinal > 0);
                 assert_eq!(prepared.ends[ordinal], bytes as i64);
-                assert_eq!(
-                    serde_json::from_slice::<Scalar>(item).unwrap(),
-                    values[ordinal]
-                );
+                assert_eq!(item, &values[ordinal]);
             }
             assert_eq!(
                 prepare(&definition, &values).unwrap().metadata,

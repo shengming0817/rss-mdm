@@ -1,9 +1,7 @@
 use crate::arrays;
 use rss_mdm_inventory::{
-    CollectedValue, CollectionField, CollectionProgress, FieldKey, Scalar, Source, UnknownReason,
-    ValueType,
+    CollectedValue, CollectionField, FieldKey, Scalar, Source, UnknownReason,
 };
-use rss_observation::Body;
 use rss_request_context::TenantId;
 use sqlx::{PgConnection, postgres::PgBindIterExt};
 use std::collections::HashSet;
@@ -27,32 +25,6 @@ pub(super) struct Report {
     pub sequence: i64,
 }
 
-/// Explicit changes first, then absent snapshot fields, both in their original order.
-fn changes<'a>(
-    bindings: impl Iterator<Item = &'a CollectionField> + Clone + 'a,
-    body: &'a Body,
-) -> impl Iterator<Item = (&'a CollectionField, Option<&'a [u8]>)> {
-    let mut remaining = bindings.clone();
-    let explicit = body.changes().iter().map(move |change| {
-        let binding = remaining
-            .find(|b| b.definition.key.as_str() == change.key().as_str())
-            .expect("validated ordered collection change");
-        (binding, change.value())
-    });
-    let mut present = body.changes().iter().peekable();
-    let missing = matches!(body, Body::Snapshot(_))
-        .then_some(bindings)
-        .into_iter()
-        .flatten()
-        .filter(move |b| {
-            present
-                .next_if(|c| c.key().as_str() == b.definition.key.as_str())
-                .is_none()
-        })
-        .map(|b| (b, None));
-    explicit.chain(missing)
-}
-
 struct FieldRow {
     key: FieldKey,
     scope: String,
@@ -65,7 +37,7 @@ struct FieldRow {
 impl FieldRow {
     fn new(
         field: &CollectionField,
-        bytes: Option<&[u8]>,
+        outcome: CollectedValue,
         received: i64,
     ) -> Result<Self, sqlx::Error> {
         let definition = &field.definition;
@@ -73,10 +45,6 @@ impl FieldRow {
             .scope
             .canonical()
             .map_err(|_| sqlx::Error::Protocol("invalid field scope".into()))?;
-        let outcome = bytes
-            .map(|b| CollectedValue::decode(definition, b))
-            .transpose()
-            .map_err(|_| sqlx::Error::Protocol("invalid collected value".into()))?;
         let mut row = Self {
             key: definition.key,
             scope,
@@ -86,28 +54,28 @@ impl FieldRow {
             array: None,
         };
         row.state = match outcome {
-            Some(CollectedValue::Value(value)) => {
+            CollectedValue::Value(value) => {
                 let value = definition
                     .canonical_value(value)
                     .map_err(|_| sqlx::Error::Protocol("invalid asset value".into()))?;
                 if let Scalar::Array(items) = value {
                     row.array =
-                        Some(arrays::prepare(definition, &items).map_err(arrays::storage_error)?);
+                        Some(arrays::prepare_canonical(definition, items).map_err(arrays::storage_error)?);
                 } else {
                     row.value =
                         Some(serde_json::to_string(&value).expect("canonical scalar encoding"));
                 }
                 "known"
             }
-            Some(CollectedValue::Unknown { reason }) => match reason {
+            CollectedValue::Unknown { reason } => match reason {
                 UnknownReason::UnorderedConflict => "unknown_conflict",
                 UnknownReason::Incomplete => "unknown_incomplete",
                 UnknownReason::NativeStatus => "unknown_native",
                 UnknownReason::EvidenceLimit => "unknown_limit",
             },
-            Some(CollectedValue::Null) => "null",
-            Some(CollectedValue::Unsupported) => "unsupported",
-            None | Some(CollectedValue::Deleted) => "deleted",
+            CollectedValue::Null => "null",
+            CollectedValue::Unsupported => "unsupported",
+            CollectedValue::Deleted => "deleted",
         };
         Ok(row)
     }
@@ -145,37 +113,23 @@ impl Report {
     pub(super) async fn write(
         &self,
         conn: &mut PgConnection,
-        progress: &CollectionProgress,
-        body: &Body,
+        fields: impl Iterator<Item = (CollectionField, CollectedValue, Option<i64>)>,
     ) -> Result<(), sqlx::Error> {
         let fixed = self.fixed_bytes();
         let mut rows = Vec::with_capacity(ROWS);
         let mut bound = fixed;
         let mut array_bytes = 0;
-        for (field, bytes) in changes(progress.definition().bindings().iter(), body) {
-            // Only versions go over the wire here. Limit the input retained for array preparation
-            // separately, before preparing the next array. A large single field still makes progress.
-            let input = if matches!(field.definition.value_type, ValueType::Array { .. }) {
-                bytes.map_or(0, <[u8]>::len)
-            } else {
-                0
-            };
-            if !rows.is_empty() && (rows.len() == ROWS || array_bytes + input > BYTES) {
-                self.flush(conn, &rows).await?;
-                rows.clear();
-                bound = fixed;
-                array_bytes = 0;
-            }
+        for (field, value, field_time) in fields {
             let received = if self.source == Source::AgentBuiltin {
-                progress.fields()[&field.definition.key]
-                    .received_at
-                    .unwrap_or(self.received)
+                field_time.unwrap_or(self.received)
             } else {
                 self.received
             };
-            let row = FieldRow::new(field, bytes, received)?;
+            let row = FieldRow::new(&field, value, received)?;
             let cost = row.bind_bytes();
-            if !rows.is_empty() && bound + cost > BYTES {
+            // Version references are short even when the retained canonical array is large.
+            let input = row.array.as_ref().map_or(0, |array| array.metadata.bytes);
+            if !rows.is_empty() && (rows.len() == ROWS || bound + cost > BYTES || array_bytes + input > BYTES) {
                 self.flush(conn, &rows).await?;
                 rows.clear();
                 bound = fixed;
@@ -228,86 +182,3 @@ impl Report {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rss_mdm_inventory::{CollectionScope, FieldDefinition, Platform, Sensitivity};
-    use rss_observation::{Change, Id};
-    use std::cell::Cell;
-
-    #[test]
-    fn snapshot_completion_visits_each_ordered_input_at_most_twice() {
-        for count in [1, 16, 128, 4096] {
-            let fields: Vec<_> = (0..count)
-                .map(|i| CollectionField {
-                    scope: CollectionScope::Device,
-                    definition: FieldDefinition {
-                        key: FieldKey::parse(&format!("custom.group.f{i:04}")).unwrap(),
-                        version: 1,
-                        value_type: ValueType::Boolean,
-                        nullable: false,
-                        manual: false,
-                        sources: [(Source::AgentBuiltin, 0)].into(),
-                        platforms: [Platform::Windows].into(),
-                        sensitivity: Sensitivity::Standard,
-                        unit: None,
-                        searchable: false,
-                        item_key: None,
-                        time_series: None,
-                    },
-                })
-                .collect();
-            for stride in [1, 7, count + 1] {
-                let present: Vec<_> = fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| (i + 1) % stride == 0)
-                    .map(|(_, f)| {
-                        Change::upsert(Id::new(f.definition.key.as_str()).unwrap(), vec![1])
-                    })
-                    .collect();
-                for body in [
-                    Body::Snapshot(present.clone()),
-                    Body::Partial(present.clone()),
-                    Body::Delta {
-                        baseline: Id::new("baseline").unwrap(),
-                        previous: 1,
-                        changes: present.clone(),
-                    },
-                ] {
-                    let visits = Cell::new(0);
-                    let actual: Vec<_> = changes(
-                        fields.iter().inspect(|_| visits.set(visits.get() + 1)),
-                        &body,
-                    )
-                    .map(|(f, v)| (f.definition.key, v.is_some()))
-                    .collect();
-                    let mut expected: Vec<_> = fields
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| (i + 1) % stride == 0)
-                        .map(|(_, f)| (f.definition.key, true))
-                        .collect();
-                    if matches!(body, Body::Snapshot(_)) {
-                        expected.extend(
-                            fields
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, _)| (i + 1) % stride != 0)
-                                .map(|(_, f)| (f.definition.key, false)),
-                        );
-                    }
-                    assert_eq!(actual, expected);
-                    assert!(visits.get() <= 2 * count);
-                    if matches!(body, Body::Snapshot(_)) {
-                        eprintln!(
-                            "snapshot_lookup fields={count} explicit={} binding_visits={}",
-                            present.len(),
-                            visits.get()
-                        );
-                    }
-                }
-            }
-        }
-    }
-}

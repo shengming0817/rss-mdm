@@ -78,7 +78,7 @@ pub async fn assign_in(
         evidence: evidence.clone(),
         last_known: None,
     };
-    rss_mdm_inventory::resolve(definition, vec![fact.clone()])?;
+    let resolved = rss_mdm_inventory::resolve(definition, vec![fact])?;
     let old=sqlx::query("SELECT revision,fact,last_known_version FROM mdm.manual_assignments WHERE tenant_id=$1::uuid AND device=$2 AND field=$3 FOR UPDATE")
         .bind(tenant.to_string()).bind(device.into_uuid()).bind(field.as_str()).fetch_optional(&mut *c).await?;
     if old
@@ -90,40 +90,34 @@ pub async fn assign_in(
     {
         return Ok(None);
     }
-    let mut document = serde_json::to_value(&fact)?;
-    let mut last_version = None;
-    let array = if let State::Known(Scalar::Array(values)) = state {
-        Some(crate::arrays::prepare(definition, values)?)
+    let array = if let State::Known(Scalar::Array(items)) = resolved.state {
+        Some(crate::arrays::prepare_canonical(definition, items)?)
     } else {
         None
     };
-    let value_version = array.as_ref().map(|a| a.metadata.version.clone());
-    if let State::Known(value) = state {
-        document["lastKnown"] = serde_json::json!({"value":value,"evidence":evidence});
-        if value_version.is_some() {
-            document["state"]
-                .as_object_mut()
-                .ok_or_else(|| anyhow::anyhow!("manual state"))?
-                .remove("value");
-            document["lastKnown"]
-                .as_object_mut()
-                .ok_or_else(|| anyhow::anyhow!("manual last known"))?
-                .remove("value");
-            last_version = value_version.clone();
-        }
-    } else if let Some(old) = &old {
-        let old: serde_json::Value = old.try_get("fact")?;
-        document["lastKnown"] = old["lastKnown"].clone();
-    }
-    if !matches!(state, State::Known(_)) {
-        last_version = old
-            .as_ref()
-            .map(|row| row.try_get("last_known_version"))
-            .transpose()?
-            .flatten();
-    }
+    let value_version = array.as_ref().map(|a| &a.metadata.version);
+    let (document, last_version) = if let Some(version) = value_version {
+        (serde_json::json!({
+            "state": {"kind": "known"},
+            "evidence": evidence,
+            "lastKnown": {"evidence": evidence}
+        }), Some(version.clone()))
+    } else {
+        let mut document = serde_json::to_value(&resolved.sources[0])?;
+        let last_version = if let State::Known(value) = state {
+            document["lastKnown"] = serde_json::json!({"value":value,"evidence":evidence});
+            None
+        } else if let Some(old) = &old {
+            document["lastKnown"] = old.try_get::<serde_json::Value, _>("fact")?["lastKnown"].take();
+            old.try_get("last_known_version")?
+        } else {
+            None
+        };
+        (document, last_version)
+    };
+    drop(resolved.sources);
     let revision=sqlx::query_scalar("INSERT INTO mdm.manual_assignments(tenant_id,device,field,revision,fact,value_version,last_known_version) SELECT $1::uuid,$2,$3,1,$5,$6,$7 WHERE $4=0 ON CONFLICT(tenant_id,device,field) DO NOTHING RETURNING revision")
-        .bind(tenant.to_string()).bind(device.into_uuid()).bind(field.as_str()).bind(expected).bind(&document).bind(&value_version).bind(&last_version).fetch_optional(&mut *c).await?;
+        .bind(tenant.to_string()).bind(device.into_uuid()).bind(field.as_str()).bind(expected).bind(&document).bind(value_version).bind(&last_version).fetch_optional(&mut *c).await?;
     let revision = if revision.is_some() {
         revision
     } else {

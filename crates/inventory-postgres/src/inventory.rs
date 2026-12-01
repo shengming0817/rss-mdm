@@ -110,11 +110,10 @@ impl<C: rss_observation::Clock> PgEffect for Inventory<C> {
             .map_err(|e| rejected(event.position(), e))?;
         let report_scope = record.scope().clone();
         let report_batch = record.batch().clone();
-        let frozen = expected.clone();
         let progress = tx
             .with_connection(move |c| {
                 Box::pin(async move {
-                    crate::collection_result_in(c, &report_scope, &report_batch, &frozen)
+                    crate::collection_result_in(c, &report_scope, &report_batch, &expected)
                         .await
                         .map_err(|_| {
                             sqlx::Error::Protocol("invalid collection result reference".into())
@@ -129,9 +128,7 @@ impl<C: rss_observation::Clock> PgEffect for Inventory<C> {
         let coverage = serde_json::to_string(record.batch().coverage())
             .map_err(|error| rejected(event.position(), error))?;
         let tenant_id = projection.source().tenant();
-        let body = progress
-            .body()
-            .map_err(|e| rejected(event.position(), e))?
+        let fields = progress.into_projection_fields()
             .ok_or_else(|| rejected(event.position(), rss_projection::ErrorKind::SourceContract))?;
         let report = fields::Report {
             tenant: tenant_id,
@@ -154,7 +151,7 @@ impl<C: rss_observation::Clock> PgEffect for Inventory<C> {
                 .map_err(|e| rejected(event.position(), e))?,
         };
         tx.with_connection(move |conn| {
-            Box::pin(async move { report.write(conn, &progress, &body).await })
+            Box::pin(async move { report.write(conn, fields).await })
         })
         .await?;
         Ok(PgEffectOutcome::Applied)

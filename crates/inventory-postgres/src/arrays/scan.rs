@@ -132,9 +132,6 @@ pub async fn advance_scan(
         definition.key == m.field && m.count <= *max_items as usize,
         "scan field/count"
     );
-    // Canonical JSON can escape each text byte sixfold; structural overhead is bounded
-    // by the existing 200,000-node scalar contract. This bounds corrupt payload fetches.
-    const MAX_CANONICAL_ITEM: usize = 6 * 16 * 1024 * 1024 + 128 * 200_000;
     let index: Vec<(i64,i64,i32)> = sqlx::query_as("SELECT ordinal,prefix_bytes,item_bytes FROM mdm.array_items WHERE tenant_id=$1::uuid AND version=$2 AND ordinal>=$3 ORDER BY ordinal LIMIT 1000")
         .bind(tenant.to_string()).bind(&m.version).bind(i64::try_from(state.next)?).fetch_all(&mut *c).await?;
     let mut selected = Vec::new();
@@ -146,7 +143,7 @@ pub async fn advance_scan(
         );
         let size = usize::try_from(size)?;
         ensure!(
-            size <= MAX_CANONICAL_ITEM && size <= m.bytes,
+            size <= super::MAX_CANONICAL_ITEM && size <= m.bytes,
             "scan item size"
         );
         if !selected.is_empty() && used.checked_add(size).is_none_or(|n| n > 1024 * 1024) {
