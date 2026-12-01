@@ -12,8 +12,6 @@ pub fn target(tenant: TenantId, device: &rss_mdm_agent_wire::DeviceId) -> rss_re
     )
     .expect("bounded digest")
 }
-impl Service {}
-
 async fn receipt<T: serde::Serialize + ?Sized>(
     tx: &mut PgTransaction<'_>,
     id: Uuid,
@@ -120,8 +118,6 @@ async fn created(
     Ok(response)
 }
 
-impl Service {}
-
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AcceptedReceipt {
@@ -130,8 +126,6 @@ pub struct AcceptedReceipt {
     pub revision: i64,
     pub accepted: bool,
 }
-
-impl crate::installation::Transactions {}
 
 impl Transactions {
     pub async fn queue_authorized_in(

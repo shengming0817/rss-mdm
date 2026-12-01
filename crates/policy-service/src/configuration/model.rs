@@ -183,14 +183,7 @@ impl Create {
         Ok(())
     }
 }
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DispatchV1 {
-    pub device: rss_mdm_agent_wire::DeviceId,
-    pub operation_id: Uuid,
-    pub generation: i64,
-    pub epoch: i64,
-}
+pub use rss_mdm_command_projection::dispatch::DispatchV1;
 
 /// Native exchange phases; database values are decoded fail-closed.
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

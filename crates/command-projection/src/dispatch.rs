@@ -19,6 +19,22 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub type Envelope = MessageEnvelope<Vec<u8>>;
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DispatchV1 {
+    pub device: rss_mdm_agent_wire::DeviceId,
+    pub operation_id: Uuid,
+    pub generation: i64,
+    pub epoch: i64,
+}
+impl DispatchV1 {
+    pub fn matches(message: &Envelope, device: rss_mdm_agent_wire::DeviceId, operation_id: Uuid, coordinate: dc::Coordinate) -> bool {
+        serde_json::from_slice(message.payload()).ok() == Some(Self {
+            device, operation_id, generation: coordinate.generation(), epoch: coordinate.epoch(),
+        })
+    }
+}
+
 pub enum Decision {
     Accept(Box<Activity>),
     Reject(RejectKind),

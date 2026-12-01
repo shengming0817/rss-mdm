@@ -22,7 +22,7 @@ pub async fn verify_authority(c: &mut sqlx::PgConnection) -> Result<(), sqlx::Er
             "configuration authority rejected: {name}"
         )));
     }
-    let valid:bool=sqlx::query_scalar("SELECT relkind='v' AND reloptions @> ARRAY['security_invoker=true','security_barrier=true'] AND relowner=(SELECT oid FROM pg_roles WHERE rolname='mdm_owner') FROM pg_class WHERE oid='mdm_planning.configuration_execution_facts'::regclass").fetch_one(c).await?;
+    let valid:bool=sqlx::query_scalar("SELECT relkind='v' AND reloptions @> ARRAY['security_invoker=true','security_barrier=true'] FROM pg_class WHERE oid='mdm_planning.configuration_execution_facts'::regclass").fetch_one(c).await?;
     if !valid {
         return Err(sqlx::Error::Protocol(
             "configuration directory projection".into(),

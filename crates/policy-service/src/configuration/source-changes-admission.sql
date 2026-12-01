@@ -10,7 +10,7 @@ SELECT EXISTS(SELECT 1 FROM pg_class c WHERE c.oid=to_regclass('mdm_planning.con
   WHERE a.attname IS NULL OR a.atttypid<>to_regtype(e.type) OR a.attnotnull<>e.required OR (e.name='cursor' AND a.attcollation<>0))
  AND EXISTS(SELECT 1 FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype='p' AND k.convalidated AND NOT k.condeferrable
   AND k.conkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=c.oid AND attname='tenant_id')])
- AND (SELECT count(*) FROM pg_policy p WHERE p.polrelid=c.oid AND polroles && (ARRAY[0::oid] || ARRAY(SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(current_user,oid,'MEMBER'))))=1
+ AND (SELECT count(*) FROM pg_policy p WHERE p.polrelid=c.oid AND polpermissive AND NOT (polcmd='r' AND polroles=ARRAY[c.relowner]))=1
  AND EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]
   AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'
   AND pg_get_expr(p.polqual,p.polrelid)=pg_get_expr(p.polwithcheck,p.polrelid)))

@@ -64,6 +64,9 @@ impl Owner for Transactions {
         let op = storage::load(tx, &self.protection, dispatch.id())
             .await
             .map_err(storage_error)?;
+        if !model::DispatchV1::matches(message, op.device, op.id, op.coordinate) || op.request.operation_id != op.id {
+            return Ok(Decision::Reject(rss_transactional_messaging::transaction::RejectKind::Invariant));
+        }
         let command = self
             .required_command(tx, &op)
             .await
@@ -72,7 +75,16 @@ impl Owner for Transactions {
         if let Some(reason) = check_command(&command, op.coordinate, message, now)? {
             return Ok(Decision::Reject(reason));
         }
-        if !storage::receipt_valid(tx, &op)
+        let authority = &op.authority;
+        let tenant = tx.tenant_id();
+        if authority.installation().device != op.device
+            || matches!(authority, authority::Authority::Cleanup { operation, .. } if *operation != op.id) {
+            return Ok(Decision::Reject(rss_transactional_messaging::transaction::RejectKind::Invariant));
+        }
+        let ready = tx.with_connection_context(&mut (&self.materials, authority), move |ctx, c| Box::pin(async move {
+            Ok(ctx.1.dispatch_ready(ctx.0, c, tenant).await)
+        })).await?.map_err(|e| storage_error(e.into()))?;
+        if !ready || !storage::receipt_valid(tx, &op)
             .await
             .map_err(storage_error)?
             || !storage::authority_valid(self.materials.clone(), tx, &op)

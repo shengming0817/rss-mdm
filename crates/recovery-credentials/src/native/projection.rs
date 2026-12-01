@@ -63,6 +63,9 @@ impl Owner for Transactions {
         let op = storage::load(tx, &self.protection, dispatch.id())
             .await
             .map_err(storage_error)?;
+        if !model::DispatchV1::matches(message, op.device, op.id, op.coordinate) || op.request.operation_id != op.id || op.authority.device != op.device || op.authority.operation != op.id {
+            return Ok(Decision::Reject(rss_transactional_messaging::transaction::RejectKind::Invariant));
+        }
         let command = self
             .required_command(tx, &op)
             .await

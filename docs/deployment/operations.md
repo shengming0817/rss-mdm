@@ -99,7 +99,7 @@ Ledger 启动会校验既有链身份并认证有界记录窗口，同 key ID �
 
 relay 的完整 messageId 保留类型前缀：`dispatch.<UUID>` 关联同 UUID 的 operation，`action.<UUID>` 关联企业任务 run；recovery 的 `target` 是设备文本 ID 的 SHA-256 scope，结合 `mdm_devices.control_operations` 的 device 字段 定位。使用有设备读取权限的管理查询查看 command、最新 attempt 和 CollectionRun。`phase` 区分 claim、accept、settle 与 runner/scan；relay 的 `status` 保留原事务的 not_started、rolled_back、rollback_failed、commit_unknown 或 fenced，`cause` 单独记录闭合原因。fingerprint 使用原始 32 字节的十六进制值；partition 使用分区键的 SHA-256，避免记录分区文本。外部投递和本地投影分别使用 `mdm_relay_failure`、`mdm_projection_failure`，发现权限故障使用 `mdm_relay_discovery_failed`。claim 尚未取得可信消息身份时只记录 owner、tenant、epoch，不补造 message_id。精确终态回读可以解除消息故障，但不把原未知事务改写为成功。日志不携带预期值、原生正文或浏览器凭据。恢复后确认告警停止、同一 command 可继续收敛；终态任务不得因重启复活。启动核对当前候选安装账本与各能力的必要权限、租户隔离和可信函数，不比较全库结构快照；恢复验证见当前安装联合冷备。
 
-Device 与 Software 使用同库投影。监控 `mdm_command_relay_failure` 的 `projection`（业务与审计事务结算）、`projection_cleanup`（独立来源重试失败）及 `projection_source`（单条来源异常或隔离）。投影由 RSS 统一提交，业务与 Audit 的最终事务诊断取自该事件。`owner`、`tenant`、`epoch`、`message_id` 和 `cause` 用于定位。来源在 ingress 前被隔离时只有来源坐标，`status`、已验证指纹及分区字段仅在实际取得相应证据时出现。已确认回滚并成功让出设备锁的任务由原分区重试。
+Device、Software、Policy Configuration、Registration Installation、Enrollment 和 Native Credentials 使用同库投影。配置、安装和原生凭据命令以 `dispatch.<UUID>` 关联业务操作和设备命令；Enrollment 以 `enrollment.<UUID>` 关联注册任务。成功时业务回执、审计、Inbox 和 Outbox 一起提交，设备命令同时记录投递时间。确认过期或终止的原消息留下配对的永久拒绝与死信回执。监控 `mdm_command_relay_failure` 的 `projection`（业务与审计事务结算）、`projection_cleanup`（独立来源重试失败）及 `projection_source`（单条来源异常或隔离）。投影由 RSS 统一提交，业务与 Audit 的最终事务诊断取自该事件。`owner`、`tenant`、`epoch`、`message_id` 和 `cause` 用于定位。来源在 ingress 前被隔离时只有来源坐标，`status`、已验证指纹及分区字段仅在实际取得相应证据时出现。已确认回滚并成功让出设备锁的任务由原分区重试。
 
 安装失败保持服务停止并保留证据。回退指停止新部署后恢复原有独立部署及其一致数据库/密钥备份；新代码没有中央认证回退路径。仅在新候选和 smoke 通过后，按精确镜像身份、归档目录和专属缓存记录清理本任务废弃产物，不进行全局 prune。
 
