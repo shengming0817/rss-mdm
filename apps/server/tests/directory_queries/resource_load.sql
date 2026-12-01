@@ -6,8 +6,9 @@ WITH template AS (
         CASE WHEN n IN (1,$4-1,$4) THEN 'Égrappe Σ %_\'
              WHEN n%16=0 THEN 'Atelier'
              WHEN n%97=0 THEN NULL
+             WHEN n%13=0 THEN 'Égrappe Σ xy\'
              ELSE 'Ordinary ' || n::text END AS name
-    FROM generate_series(1,$4) n
+    FROM generate_series(1,$4::integer) n
 ), headers AS (
     SELECT id, revision, directory, header,
         jsonb_strip_nulls(jsonb_build_object('name',name,'description',repeat('d',4096),'category','Other')) AS presentation

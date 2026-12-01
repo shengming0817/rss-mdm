@@ -57,6 +57,9 @@ def prepared(root, modules, binary, command, resources):
         version = subprocess.run([binary_path, '-v'], capture_output=True, text=True, check=True)
         resources.append(dict(kind='nginx', identity=version.stderr.strip(), action='host-loopback'))
     environment = Environment(root, group='foundation-t2')
+    if 'inventory_mixed' in profiles(modules):
+        # Two complete hosts plus the producer, observer and gated transactions.
+        environment.extra = {'MDM_PG_MAX_CONNECTIONS': '512'}
     environment.root.mkdir(parents=True, exist_ok=True, mode=0o700)
     held = lock_file(environment.root / '.prepare.lock')
     require(held is not None, 'foundation environment is already in use')
@@ -167,12 +170,11 @@ def prepared(root, modules, binary, command, resources):
                             schema=schema, installation=installation))
                 if profile == 'residual_reads':
                     environment.sql('ALTER DATABASE ' + name + ' SET log_executor_stats=on; '
+                                    'ALTER DATABASE ' + name + ' SET log_parameter_max_length=0; '
                                     'ALTER DATABASE ' + name + ' SET log_min_error_statement=log')
             manifest = directory / 'inputs.json' 
             private(manifest, dict(installation=installation, databases=values, directory=str(directory)))
             inputs = {'RSS_MDM_T2_ENV': str(manifest)}
-            if 'inventory.collection' in modules:
-                inputs['RSS_MDM_T2_SERVER'] = str(binary)
             since = str(int(time.time()))
             yield inputs
             if 'residual_reads' in values:

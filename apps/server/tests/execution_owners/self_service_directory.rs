@@ -12,14 +12,20 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
     let h = Harness::open_in("residual_reads").await?;
     let (policy, _) = h.policy("directory-self-service").await?;
     let (sentinel, _) = h.policy("directory-sentinel").await?;
-    let mut ids=vec![policy,sentinel];
-    for n in 0..7 { ids.push(h.policy(&format!("catalog-{n}")).await?.0); }
+    let mut ids = vec![policy, sentinel];
+    for n in 0..7 {
+        ids.push(h.policy(&format!("catalog-{n}")).await?.0);
+    }
     ids.sort_unstable();
     // Only the last candidate matches; both policy versions and sort ties are real.
-    let policy=*ids.last().unwrap();
+    let policy = *ids.last().unwrap();
     let mut tx = command::seed_transaction(&h.c).await?;
     for &id in &ids {
-        let name=if id==policy {"Directory Install"} else {"Sentinel"};
+        let name = if id == policy {
+            "Directory Install"
+        } else {
+            "Sentinel"
+        };
         sqlx::query("UPDATE mdm_policy.policies SET definition=jsonb_set(definition,'{selfService}',$3) WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(id)
             .bind(json!({"access":{"kind":"device"},"published":true,"allowAi":false,"riskLevel":2,"presentation":{"displayName":name,"category":"Tools","description":"","prerequisites":"","sideEffects":"","keywords":[]}})).execute(&mut *tx).await?;
     }
@@ -161,43 +167,84 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
             assert!(page["items"][0].get("task").is_none());
         }
     }
-    let fetch = |source:&str,filter:&str,cursor:Option<&str>| {
-        let mut q=url::form_urlencoded::Serializer::new(String::new());
-        q.extend_pairs([("source",source),("filter",filter),("sort","policyRevision,policyId"),("fields","policyId"),("limit","1")]);
-        if let Some(token)=cursor{q.append_pair("cursor",token);}
-        let uri=format!("/self-service?{}",q.finish());
-        let router=router.clone();
-        let evidence=evidence.clone();
+    let fetch = |source: &str, filter: &str, cursor: Option<&str>| {
+        let mut q = url::form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([
+            ("source", source),
+            ("filter", filter),
+            ("sort", "policyRevision,policyId"),
+            ("fields", "policyId"),
+            ("limit", "1"),
+        ]);
+        if let Some(token) = cursor {
+            q.append_pair("cursor", token);
+        }
+        let uri = format!("/self-service?{}", q.finish());
+        let router = router.clone();
+        let evidence = evidence.clone();
         async move {
-            let response=router.oneshot(axum::http::Request::builder().uri(uri).header("host","mdm.example.test").extension(evidence).body(axum::body::Body::empty())?).await?;
-            let status=response.status();
-            let body:Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),1024*1024).await?)?;
-            Ok::<_,anyhow::Error>((status,body))
+            let response = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .header("host", "mdm.example.test")
+                        .extension(evidence)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            let status = response.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1024 * 1024).await?,
+            )?;
+            Ok::<_, anyhow::Error>((status, body))
         }
     };
-    for (source,eligible) in [("human",true),("ai",false)] {
-        let absent=Uuid::new_v4();
-        let filter=format!("policyId=ge={};(policyId=={absent},displayName=='Directory Install')",ids[0]);
-        let mut cursor=None::<String>;
-        let mut found=Vec::new();
+    for (source, eligible) in [("human", true), ("ai", false)] {
+        let absent = Uuid::new_v4();
+        let filter = format!(
+            "policyId=ge={};(policyId=={absent},displayName=='Directory Install')",
+            ids[0]
+        );
+        let mut cursor = None::<String>;
+        let mut found = Vec::new();
         for n in 0..ids.len() {
-            let input=cursor.as_deref();
-            let ((status,page),reads)=super::super::read_cost::measure(source,fetch(source,&filter,input)).await?;
-            assert_eq!(status,200,"{page}");
-            assert_eq!(reads["self_service.candidates"][0],if n+1==ids.len(){1}else{2});
-            let items=page["items"].as_array().unwrap();
-            assert_eq!(items.len(),usize::from(eligible && n+1==ids.len()));
-            found.extend(items.iter().filter_map(|v|v["policyId"].as_str().map(str::to_owned)));
-            if n==1 {
-                let (_,again)=fetch(source,&filter,input).await?;
-                assert_eq!(again["items"],page["items"]);
-                assert_eq!(again["nextCursor"],page["nextCursor"]);
-                assert_eq!(fetch(if eligible{"ai"}else{"human"},&filter,input).await?.0,409);
+            let input = cursor.as_deref();
+            let ((status, page), reads) =
+                super::super::read_cost::measure(source, fetch(source, &filter, input)).await?;
+            assert_eq!(status, 200, "{page}");
+            assert_eq!(
+                reads["self_service.candidates"][0],
+                if n + 1 == ids.len() { 1 } else { 2 }
+            );
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), usize::from(eligible && n + 1 == ids.len()));
+            found.extend(
+                items
+                    .iter()
+                    .filter_map(|v| v["policyId"].as_str().map(str::to_owned)),
+            );
+            if n == 1 {
+                let (_, again) = fetch(source, &filter, input).await?;
+                assert_eq!(again["items"], page["items"]);
+                assert_eq!(again["nextCursor"], page["nextCursor"]);
+                assert_eq!(
+                    fetch(if eligible { "ai" } else { "human" }, &filter, input)
+                        .await?
+                        .0,
+                    409
+                );
             }
-            cursor=page["nextCursor"].as_str().map(str::to_owned);
-            assert_eq!(cursor.is_some(),n+1<ids.len());
+            cursor = page["nextCursor"].as_str().map(str::to_owned);
+            assert_eq!(cursor.is_some(), n + 1 < ids.len());
         }
-        assert_eq!(found,if eligible{vec![policy.to_string()]}else{vec![]});
+        assert_eq!(
+            found,
+            if eligible {
+                vec![policy.to_string()]
+            } else {
+                vec![]
+            }
+        );
     }
     let response = router
         .oneshot(

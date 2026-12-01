@@ -323,10 +323,13 @@ pub fn observe_json_batch(stage: &'static str, rows: &[Value]) {
                 self.0 += data.len();
                 Ok(data.len())
             }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
         let mut count = Count(0);
-        serde_json::to_writer(&mut count, rows).expect("JSON values write to an infallible counter");
+        serde_json::to_writer(&mut count, rows)
+            .expect("JSON values write to an infallible counter");
         tracing::debug!(target:"rss_mdm.query_read",stage,rows=rows.len(),payload_bytes=count.0,"residual predicate JSON input");
     }
 }

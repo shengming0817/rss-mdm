@@ -5,7 +5,7 @@ use sqlx::Connection;
 use std::collections::BTreeMap;
 
 /// Leave the reserved PostgreSQL slots and one ordinary deployment connection outside the runtime budget.
-pub(super) async fn connection_budget(connection: &mut sqlx::PgConnection) -> Result<u32> {
+pub(crate) async fn connection_budget(connection: &mut sqlx::PgConnection) -> Result<u32> {
     let available: i32 = sqlx::query_scalar(
         "SELECT current_setting('max_connections')::int \
          - current_setting('superuser_reserved_connections')::int \
