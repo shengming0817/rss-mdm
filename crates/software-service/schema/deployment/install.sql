@@ -299,6 +299,7 @@ CREATE FUNCTION mdm_software_deployment.windows_pending_operations(p_device uuid
  JOIN mdm_access.devices r ON(r.tenant_id,r.id)=(o.tenant_id,o.device)
  WHERE o.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid
   AND o.device=p_device AND o.id>p_after
+  AND (o.expected_epoch=current_setting('rss.execution_epoch')::bigint OR d.status='received')
   AND r.state='active' AND o.gateway_accepted AND o.dispatch_failure IS NULL
   AND o.input_context->>'platform'='windows' AND d.status IN ('published','received')
   AND (o.input_context->>'deadline')::bigint>extract(epoch FROM clock_timestamp())

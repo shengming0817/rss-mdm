@@ -147,6 +147,9 @@ impl SoftwareService {
         let mut offer_activity = None;
         let mut run = db::load_run(tx, id).await?;
         belongs(&run, p)?;
+        if run.expected_epoch != tx.expected_epoch().get() {
+            return Ok(None);
+        }
         if run.evidence_run().is_some() {
             return Ok(None);
         }
@@ -267,6 +270,9 @@ impl SoftwareService {
     ) -> Result<()> {
         let run = db::load_run(tx, signed.payload.task_id()).await?;
         belongs(&run, p)?;
+        if run.expected_epoch != tx.expected_epoch().get() {
+            return Err(Error::Conflict.into());
+        }
         run.source.audit(audit);
         audit.target(&run.id.to_string());
         let plan = db::load_source(&self.transactions, tx, run.source).await?;
@@ -298,6 +304,11 @@ impl SoftwareService {
     ) -> Result<()> {
         let run = db::load_run(tx, id).await?;
         belongs(&run, p)?;
+        if matches!(input.event(), wire::TaskEvent::Start)
+            && run.expected_epoch != tx.expected_epoch().get()
+        {
+            return Err(Error::Forbidden.into());
+        }
         run.source.audit(audit);
         audit.target(&id.to_string());
         let plan = db::load_source(&self.transactions, tx, run.source).await?;
@@ -347,6 +358,11 @@ impl SoftwareService {
         let service = self;
         let mut run = db::load_run(tx, id).await?;
         belongs(&run, p)?;
+        if matches!(input.event(), wire::TaskEvent::Start)
+            && run.expected_epoch != tx.expected_epoch().get()
+        {
+            return Err(Error::Forbidden.into());
+        }
         service
             .transactions
             .audit_store

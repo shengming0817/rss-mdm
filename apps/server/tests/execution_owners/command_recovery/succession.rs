@@ -52,3 +52,44 @@ async fn same_device_native_control_survives_tenant_promotion() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "T2: an older published Software Run cannot block the actual Agent claim of a current independent effect"]
+async fn agent_claim_skips_the_prior_epoch_run() -> Result<()> {
+    use crate::assembly::software_t2::support::queued_agent_for_epoch;
+    let mut h = Harness::with_capabilities("shared", &[w::Capability::SoftwareMsiSystemV1]).await?;
+    let device = *h.p.device();
+    let old = queued_agent_for_epoch(
+        &h.c,
+        device,
+        h.scope,
+        "epoch-agent-old",
+        "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+    )
+    .await?;
+    let before:Value=sqlx::query_scalar("SELECT to_jsonb(r) FROM mdm_software_deployment.action_runs r WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(old).fetch_one(&h.c.operator).await?;
+    h.c.promote_tenant().await?;
+    h.p = material::reauthenticate_agent(&h.c, &device).await?;
+    let replacement = Fixture::open(&h.c).await?;
+    let old_fixture = std::mem::replace(&mut h.a, replacement);
+    let (audit, delivery) = super::super::delivery(&h.c, &h.a).await?;
+    h.audit = audit;
+    h.delivery = delivery;
+    Fixture::close(old_fixture).await?;
+    let current = queued_agent_for_epoch(
+        &h.c,
+        device,
+        h.scope,
+        "epoch-agent-current",
+        "{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}",
+    )
+    .await?;
+    // Keep the historical row first in the same available_at/id ordering used by the production picker.
+    let old_first:bool=sqlx::query_scalar("SELECT a.available_at<=b.available_at FROM mdm_software_deployment.action_runs a JOIN mdm_software_deployment.action_runs b USING(tenant_id) WHERE a.tenant_id=$1::uuid AND a.id=$2 AND b.id=$3").bind(h.c.tenant.to_string()).bind(old).bind(current).fetch_one(&h.c.operator).await?;
+    assert!(old_first);
+    let offer = h.claim().await?;
+    assert_eq!(offer.payload.task_id(), current);
+    let after:Value=sqlx::query_scalar("SELECT to_jsonb(r) FROM mdm_software_deployment.action_runs r WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(old).fetch_one(&h.c.operator).await?;
+    assert_eq!(after, before);
+    h.close().await
+}

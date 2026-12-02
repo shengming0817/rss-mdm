@@ -713,3 +713,41 @@ pub(super) async fn offer(
 
     Ok(offered)
 }
+
+/// The shared Agent delivery proof borrows Software's existing formal admission fixture.
+pub(in crate::assembly) async fn queued_agent_for_epoch(
+    c: &Context,
+    device: rss_mdm_agent_wire::DeviceId,
+    scope: Uuid,
+    name: &str,
+    product: &str,
+) -> Result<Uuid> {
+    let resource = software_definition(c, name, r::SoftwareExport::Disabled, name, |spec| {
+        spec["behavior"]["detect"]["productCode"] = json!(product);
+    })
+    .await?;
+    let (policy, _) = policy(
+        c,
+        &resource,
+        scope,
+        rss_mdm_policy::SoftwareChannel::Agent,
+        vec![],
+    )
+    .await?;
+    let fixture = super::reopen(c).await?;
+    let id = Uuid::new_v4();
+    assert!(accepted(
+        &accept(c, &fixture, policy, &owner::Target { device }, id).await?
+    ));
+    assert_eq!(
+        fixture
+            .software
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    fixture.close().await?;
+    Ok(id)
+}

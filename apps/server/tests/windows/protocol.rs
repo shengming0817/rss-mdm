@@ -1335,3 +1335,89 @@ async fn promoted_policy_receives_delete_then_verifies_with_get() -> Result<()> 
     c.close().await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "T2: current Windows polling skips a published historical native control and fences its cached Execute after promotion"]
+async fn native_control_dispatch_and_replay_follow_the_authorized_epoch() -> Result<()> {
+    use rss_mdm_device_service::control::device_control::{Action, Input};
+    let mut c = Context::open("shared", &[]).await?;
+    let n = identity::seed(&c, "windows").await?;
+    let windows = windows(&c, &n).await?;
+    let h = host(&c, &n, windows.clone()).await?;
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query("INSERT INTO mdm_windows.capabilities(tenant_id,device,protocol_epoch,os_version,edition,session,observed_at) VALUES($1::uuid,$2,$3,'10.0.22631.0',4,17,1)").bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(n.epoch).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let account = c
+        .account(&[rss_mdm_authorization_service::Permission::DeviceWipe])
+        .await?;
+    let proof = c.authenticate(&account).await?;
+    let old = uuid::Uuid::from_u128(1);
+    let input = |id| Input {
+        operation_id: id,
+        deadline: time::OffsetDateTime::now_utc().unix_timestamp() + 300,
+        action: Action::Wipe { confirmed: true },
+    };
+    h.assembly
+        .service
+        .create_control(&proof, &n.device, &input(old), &c.request(&proof)?)
+        .await?;
+    assert_eq!(
+        h.assembly
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    let before = command::native_facts(&c, false, old).await?;
+    assert_eq!(before["command"]["status"], "published");
+    assert_eq!(before["attempts"], serde_json::json!([]));
+    h.close().await?;
+    c.promote_tenant().await?;
+    let h = host(&c, &n, windows.clone()).await?;
+    let proof = c.authenticate(&account).await?;
+    let current = uuid::Uuid::from_u128(2);
+    h.assembly
+        .service
+        .create_control(&proof, &n.device, &input(current), &c.request(&proof)?)
+        .await?;
+    assert_eq!(
+        h.assembly
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    let http = client(&n)?;
+    let limits = CodecLimits::default();
+    send(
+        &http,
+        &h,
+        &first_package(&n, "/ManagementServer/MDM.svc", "client-secret", 17)?,
+    )
+    .await?;
+    let request = s::encode(&next(&n, 2, 212, true), &limits)?;
+    let sent = send(&http, &h, &request).await?;
+    assert!(
+        s::decode(&sent, &limits)?
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, s::Command::Exec { .. }))
+    );
+    let attempts:Vec<uuid::Uuid>=sqlx::query_scalar("SELECT operation FROM mdm_windows.attempts WHERE tenant_id=$1::uuid AND device=$2 AND phase='execute' ORDER BY operation").bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_all(&c.operator).await?;
+    assert_eq!(attempts, vec![current]);
+    assert_eq!(command::native_facts(&c, false, old).await?, before);
+    let issued = command::native_facts(&c, false, current).await?;
+    h.close().await?;
+    c.promote_tenant().await?;
+    let h = host(&c, &n, windows).await?;
+    assert!(
+        send(&http, &h, &request).await.is_err(),
+        "old cached mutation response was replayed"
+    );
+    assert_eq!(command::native_facts(&c, false, current).await?, issued);
+    h.close().await?;
+    c.close().await;
+    Ok(())
+}

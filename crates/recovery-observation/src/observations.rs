@@ -468,6 +468,19 @@ impl<R> Observations<R> {
                 stage,
                 error,
             } => {
+                if self
+                    .failures
+                    .get(&Key::Attempt(target.clone()))
+                    .is_some_and(|prior| {
+                        matches!(
+                            prior.kind,
+                            ErrorKind::CommitUnknown | ErrorKind::RollbackFailed
+                        )
+                    })
+                {
+                    // A later failed probe cannot settle an earlier unobserved transaction.
+                    return;
+                }
                 self.record(
                     Key::Attempt(target.clone()),
                     Err(error.kind()),
@@ -577,6 +590,28 @@ mod tests {
     use super::*;
     use rss_transactional_messaging::message::{MessageFingerprint, MessageId, MessagingDomain};
 
+    #[test]
+    fn a_failed_probe_cannot_replace_unknown_business_settlement() {
+        let tenant =
+            rss_request_context::TenantId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let target = Target::new(Scope::new(tenant, "jobs").unwrap(), "original").unwrap();
+        for unknown in [ErrorKind::CommitUnknown, ErrorKind::RollbackFailed] {
+            let mut state: Observations = Observations::default();
+            for kind in [unknown, ErrorKind::Transient, ErrorKind::Fenced] {
+                state.observe(
+                    &Observation::AttemptFailed {
+                        target: target.clone(),
+                        stage: Stage::Apply,
+                        error: rss_reconcile::Error::new(kind),
+                    },
+                    None,
+                );
+            }
+            assert_eq!(state.snapshot().latest_failure.unwrap().failure, unknown);
+            state.settled(&target, Completion::Converged);
+            assert_eq!(state.snapshot().unresolved_attempts, 0);
+        }
+    }
     #[test]
     fn projection_isolation_preserves_original_certainty_and_matches_its_source() {
         use rss_transactional_messaging::{
