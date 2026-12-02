@@ -33,9 +33,14 @@ class Installation:
         self.root=root;self.compose_file=compose;self.project=project;self.ports_file=None
         self.prefix=['docker','compose','--env-file',str(environment or root/'.env'),'-p',project,'-f',str(compose)]
 
-    def compose(self,*args,rejected=None):
+    def compose(self,*args,rejected=None,retry_busy=False):
         files=['-f',str(self.ports_file)] if self.ports_file else []
-        result=subprocess.run([*self.prefix,*files,*args],capture_output=True,text=True,timeout=600)
+        deadline=time.monotonic()+90
+        while True:
+            result=subprocess.run([*self.prefix,*files,*args],capture_output=True,text=True,timeout=600)
+            if (not retry_busy or not result.returncode or 'busy: preserve the operation' not in result.stderr
+                    or time.monotonic()>=deadline): break
+            time.sleep(.5)
         if rejected is not None:
             check(result.returncode != 0 and rejected in result.stderr, 'expected product rejection: '+rejected)
             return ''
@@ -48,8 +53,8 @@ class Installation:
     def read(self,path):
         return self.script('from pathlib import Path;print(Path('+repr(path)+').read_text(),end="")')
 
-    def product(self,command,path='/var/lib/rss-mdm/installation-input.json',rejected=None):
-        return self.compose('run','--rm','--no-deps','--user','10001:10001','--entrypoint','/usr/local/bin/rss-mdm-installer','init',command,'--config',path,rejected=rejected)
+    def product(self,command,path='/var/lib/rss-mdm/installation-input.json',rejected=None,*,retry_busy=False):
+        return self.compose('run','--rm','--no-deps','--user','10001:10001','--entrypoint','/usr/local/bin/rss-mdm-installer','init',command,'--config',path,rejected=rejected,retry_busy=retry_busy)
 
     def cleanup(self):
         self.compose('down','--volumes','--remove-orphans')
@@ -79,7 +84,12 @@ class Browser:
 
     def call(self, method, path, data=None, operation=None):
         body=json.dumps(data) if data is not None else None
-        status,headers,raw=self.request(method,path,body,operation,'application/json' if body is not None else None)
+        for attempt in range(4):
+            status,headers,raw=self.request(method,path,body,operation,'application/json' if body is not None else None)
+            if status!=429 or attempt==3 or (method!='GET' and operation is None):break
+            delay=headers.get('Retry-After','1')
+            if not delay.isdecimal() or int(delay)>5:break
+            time.sleep(max(1,int(delay)))
         if raw and headers.get('Content-Type','').startswith('application/json'):
             value=json.loads(raw)
         elif path=='/' and status==200:

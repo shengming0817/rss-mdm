@@ -126,7 +126,7 @@ struct Deployment {
 fn owner(root: &Journal) -> Result<Journal> {
     // The installer template supplies only the immutable installation coordinate.
     let initial: crate::config::Config = root.load("runtime.json")?.ok_or(Error::Corrupt)?;
-    Journal::open(&root.path(&format!(
+    Journal::open_shared(&root.path(&format!(
         "rss-mdm-{}",
         initial.runtime_binding.host_id.simple()
     ))?)

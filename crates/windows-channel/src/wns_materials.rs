@@ -30,6 +30,7 @@ pub struct Receipt {
     pub operation_id: Uuid,
     pub revision: i64,
     pub package_family_name: String,
+    pub state: String,
     pub qualified_at: Option<i64>,
     pub attempted_at: Option<i64>,
     pub failure_reason: Option<String>,
@@ -64,6 +65,7 @@ fn receipt(row: &sqlx::postgres::PgRow) -> Result<Receipt, Error> {
         operation_id: row.try_get("operation_id").map_err(db)?,
         revision: row.try_get("revision").map_err(db)?,
         package_family_name: row.try_get("pfn").map_err(db)?,
+        state: row.try_get("state").map_err(db)?,
         qualified_at: row.try_get("qualified_at").map_err(db)?,
         attempted_at: row.try_get("attempted_at").map_err(db)?,
         failure_reason: row.try_get("failure_reason").map_err(db)?,
@@ -91,7 +93,7 @@ pub async fn prepare(
     let bytes = Zeroizing::new(serde_json::to_vec(&(actor, input)).map_err(corrupt)?);
     let binding = request_aad(tenant, id)?;
     if let Some(row) =
-        sqlx::query("SELECT * FROM mdm_wns.versions WHERE tenant_id=$1::uuid AND operation_id=$2")
+        sqlx::query("SELECT r.*,v.fingerprint_key,v.fingerprint FROM mdm_wns.operation_receipts r JOIN mdm_wns.versions v USING(tenant_id,operation_id) WHERE tenant_id=$1::uuid AND operation_id=$2")
             .bind(tenant)
             .bind(id)
             .fetch_optional(&mut *c)
@@ -135,7 +137,7 @@ pub async fn prepare(
         .seal_bytes(&material, &aad(tenant, revision)?)
         .map_err(corrupt)?;
     let fingerprint = key.mac(&bytes, &binding).map_err(corrupt)?;
-    let row=sqlx::query("INSERT INTO mdm_wns.versions(tenant_id,revision,operation_id,actor,fingerprint_key,fingerprint,pfn,sid_digest,configuration,material) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *").bind(tenant).bind(revision).bind(id).bind(actor).bind(key.fingerprint_id()).bind(fingerprint.as_slice()).bind(&input.package_family_name).bind(sid_digest).bind(configuration).bind(encrypted).fetch_one(&mut *c).await.map_err(db)?;
+    let row=sqlx::query("INSERT INTO mdm_wns.versions(tenant_id,revision,operation_id,actor,fingerprint_key,fingerprint,pfn,sid_digest,configuration,material) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *,'pending'::text AS state").bind(tenant).bind(revision).bind(id).bind(actor).bind(key.fingerprint_id()).bind(fingerprint.as_slice()).bind(&input.package_family_name).bind(sid_digest).bind(configuration).bind(encrypted).fetch_one(&mut *c).await.map_err(db)?;
     sqlx::query("UPDATE mdm_wns.heads SET revision=$2 WHERE tenant_id=$1::uuid")
         .bind(tenant)
         .bind(revision)
@@ -173,7 +175,7 @@ pub async fn directory(
             .fetch_one(&mut *c)
             .await
             .map_err(db)?;
-    let rows=sqlx::query("SELECT operation_id,revision,pfn,qualified_at,attempted_at,failure_reason,selected,revoked FROM mdm_wns.versions WHERE tenant_id=$1::uuid AND (revision=$2 OR revision=$3 OR revision=$4)").bind(tenant).bind(revision).bind(desired_revision).bind(applied).fetch_all(c).await.map_err(db)?;
+    let rows=sqlx::query("SELECT * FROM mdm_wns.operation_receipts WHERE tenant_id=$1::uuid AND (revision=$2 OR revision=$3 OR revision=$4)").bind(tenant).bind(revision).bind(desired_revision).bind(applied).fetch_all(c).await.map_err(db)?;
     let values = rows.iter().map(receipt).collect::<Result<Vec<_>, _>>()?;
     Ok(Directory {
         revision,
@@ -368,13 +370,14 @@ pub async fn operation_receipt(
         None,
     )
     .map_err(|_| Error::Forbidden)?;
-    let value = if let Some(row) =
-        sqlx::query("SELECT * FROM mdm_wns.versions WHERE tenant_id=$1::uuid AND operation_id=$2")
-            .bind(p.tenant_id())
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?
+    let value = if let Some(row) = sqlx::query(
+        "SELECT * FROM mdm_wns.operation_receipts WHERE tenant_id=$1::uuid AND operation_id=$2",
+    )
+    .bind(p.tenant_id())
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
     {
         Operation::Material(receipt(&row)?)
     } else {
@@ -669,7 +672,7 @@ async fn history(
                 .map_err(|_| Error::Conflict)
         })
         .transpose()?;
-    let rows=sqlx::query("SELECT operation_id,revision,pfn,qualified_at,attempted_at,failure_reason,selected,revoked FROM mdm_wns.versions WHERE tenant_id=$1::uuid AND ($2::bigint IS NULL OR revision<$2) ORDER BY revision DESC LIMIT $3").bind(p.tenant_id()).bind(before).bind((q.limit()+1) as i64).fetch_all(&mut *tx).await.map_err(db)?;
+    let rows=sqlx::query("SELECT * FROM mdm_wns.operation_receipts WHERE tenant_id=$1::uuid AND ($2::bigint IS NULL OR revision<$2) ORDER BY revision DESC LIMIT $3").bind(p.tenant_id()).bind(before).bind((q.limit()+1) as i64).fetch_all(&mut *tx).await.map_err(db)?;
     let more = rows.len() > q.limit();
     let items = rows
         .iter()

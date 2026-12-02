@@ -25,9 +25,23 @@ pub struct Network {
 
 impl Config {
     pub(crate) fn compile(&self) -> Result<Policies, Error> {
+        Self::compile_networks(self.networks.iter())
+    }
+
+    pub(crate) fn compile_for(&self, tenant: Uuid, reference: &str) -> Result<Policies, Error> {
+        Self::compile_networks(
+            self.networks
+                .iter()
+                .filter(|net| net.tenant == tenant && net.reference == reference),
+        )
+    }
+
+    fn compile_networks<'a>(
+        selected: impl Iterator<Item = &'a Network>,
+    ) -> Result<Policies, Error> {
         use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
         let mut networks = Vec::new();
-        for network in &self.networks {
+        for network in selected {
             if network.ca_files.len() > 16 {
                 return Err(Error::Invalid);
             }

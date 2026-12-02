@@ -1,12 +1,12 @@
 //! 部署进程消费领域待办；运行服务不持有供应方管理员凭据。
-use super::storage::{self, Trust};
-use crate::installation::{Error, Result, install::Input};
+use super::storage;
+use crate::installation::{Error, Result, install::Input, local::Journal};
 use rss_mdm_content_service::connections;
 use rss_request_context::TenantId;
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-async fn scope(c: &mut PgConnection, tenant: Uuid) -> Result<()> {
+pub(super) async fn scope(c: &mut PgConnection, tenant: Uuid) -> Result<()> {
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
         .bind(tenant.to_string())
         .execute(c)
@@ -14,32 +14,57 @@ async fn scope(c: &mut PgConnection, tenant: Uuid) -> Result<()> {
         .map_err(|_| Error::Storage)?;
     Ok(())
 }
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Request {
-    pub installation: Input,
-    pub tenant: Uuid,
+pub struct Installation {
+    pub(super) directory: std::path::PathBuf,
+    owner_database: crate::config::Database,
 }
-/// Explicit tenant material maintenance using the installation's shared keys and original owners.
-pub async fn run(request: Request) -> Result<()> {
-    let input = &request.installation;
-    if request.tenant.is_nil() {
+
+impl Installation {
+    pub(super) async fn connect(
+        &self,
+        root: &Journal,
+        tenant: Uuid,
+        load: fn(&Journal) -> Result<serde_json::Value>,
+    ) -> Result<(crate::config::Config, PgConnection)> {
+        if tenant.is_nil() || self.owner_database.user != "mdm_owner" {
+            return Err(Error::Input);
+        }
+        let config = configuration(root, load)?;
+        let mut c =
+            PgConnection::connect_with(&self.owner_database.options().map_err(|_| Error::Input)?)
+                .await
+                .map_err(|_| Error::Storage)?;
+        verify(&mut c, &config, tenant).await?;
+        Ok((config, c))
+    }
+}
+
+fn configuration(
+    root: &Journal,
+    load: fn(&Journal) -> Result<serde_json::Value>,
+) -> Result<crate::config::Config> {
+    for marker in [
+        "backup-operation.json",
+        "configuration-operation.json",
+        "protection-operation.json",
+    ] {
+        if root.load::<Option<Uuid>>(marker)?.flatten().is_some() {
+            return Err(Error::Busy);
+        }
+    }
+    serde_json::from_value(load(root)?).map_err(|_| Error::Corrupt)
+}
+async fn verify_installation(c: &mut PgConnection, config: &crate::config::Config) -> Result<()> {
+    if !crate::migration::owner_admitted(&mut *c)
+        .await
+        .map_err(|_| Error::Storage)?
+    {
         return Err(Error::Input);
     }
-    let root = crate::installation::local::Journal::open(&input.directory)?;
-    let config: crate::config::Config =
-        serde_json::from_value(crate::installation::runtime_files::current(&root)?)
-            .map_err(|_| Error::Corrupt)?;
-    let mut c = PgConnection::connect_with(
-        &input
-            .database("mdm_owner")?
-            .options()
-            .map_err(|_| Error::Input)?,
-    )
-    .await
-    .map_err(|_| Error::Storage)?;
     crate::migration::verify_identity(
-        &mut c,
+        &mut *c,
         &crate::migration::Installation {
             instance_id: config.identity.instance_id.clone(),
             target: config.storage_binding.target,
@@ -49,152 +74,169 @@ pub async fn run(request: Request) -> Result<()> {
     )
     .await
     .map_err(|_| Error::Conflict)?;
+    Ok(())
+}
+async fn verify(c: &mut PgConnection, config: &crate::config::Config, tenant: Uuid) -> Result<()> {
+    verify_installation(c, config).await?;
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM public.mdm_tenants WHERE tenant_id=$1 AND NOT deleted AND tenant_id<>(SELECT management_tenant_id FROM public.mdm_installation))")
-        .bind(request.tenant).fetch_one(&mut c).await.map_err(|_|Error::Storage)?;
+            .bind(tenant).fetch_one(&mut *c).await.map_err(|_|Error::Storage)?;
     if !exists {
         return Err(Error::Input);
     }
-    wns_tenant(&config, &mut c, request.tenant).await?;
-    super::mail::qualify_tenant(input, &config, &mut c, request.tenant).await?;
-    super::webhook::qualify_tenant(&config, &mut c, request.tenant).await?;
-    c.close().await.map_err(|_| Error::Storage)
-}
-
-pub(crate) const SCAN_CONNECTIONS: u32 = 2;
-const TENANT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
-
-/// One fair pass from the existing installation maintenance container. No provider is needed at startup.
-pub async fn storage_connections(input: Input) -> Result<()> {
-    let root = crate::installation::local::Journal::open(&input.directory)?;
-    let config: crate::config::Config =
-        serde_json::from_value(crate::installation::runtime_files::requested(&root)?)
-            .map_err(|_| Error::Corrupt)?;
-    // Waiting for work and contacting a provider must not hold the installation replay lock.
-    drop(root);
-    let path = input.directory.join("s3-trust/origins.json");
-    let trusts: Vec<Trust> = if path.try_exists().map_err(|_| Error::Storage)? {
-        crate::config::load(&path).map_err(|_| Error::Input)?
-    } else {
-        Vec::new()
-    };
-    let options = input
-        .database("mdm_owner")?
-        .options()
-        .map_err(|_| Error::Input)?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(SCAN_CONNECTIONS)
-        .acquire_timeout(std::time::Duration::from_secs(6))
-        .connect_with(options.options([("lock_timeout", "2000"), ("statement_timeout", "6000")]))
-        .await
-        .map_err(|_| Error::Storage)?;
-    let mut wake = sqlx::postgres::PgListener::connect_with(&pool)
-        .await
-        .map_err(|_| Error::Storage)?;
-    wake.listen("mdm_work").await.map_err(|_| Error::Storage)?;
-    let mut c = pool.acquire().await.map_err(|_| Error::Storage)?;
-    crate::migration::verify_identity(
-        &mut c,
-        &crate::migration::Installation {
-            instance_id: config.identity.instance_id.clone(),
-            target: config.storage_binding.target,
-            lineage: config.storage_binding.lineage,
-            audit_mode: config.audit.mode(),
-        },
-    )
-    .await
-    .map_err(|_| Error::Conflict)?;
-    // Each pass is finite. Attempt times rotate slow candidates behind untouched tenants.
-    let tenants = pending_storage_tenants(&mut c).await?;
-    let deadline =
-        rss_request_context::Clock::now(&crate::lifecycle::RuntimeTimer) + TENANT_TIMEOUT * 2;
-    for tenant in tenants {
-        if rss_request_context::Clock::now(&crate::lifecycle::RuntimeTimer) >= deadline {
-            break;
-        }
-        let cutoff = deadline
-            .min(rss_request_context::Clock::now(&crate::lifecycle::RuntimeTimer) + TENANT_TIMEOUT);
-        match tokio::time::timeout_at(
-            cutoff.into(),
-            storage_tenant(&input, &config, &mut c, tenant, &trusts),
-        )
-        .await
-        {
-            Ok(Ok(())) => (),
-            Ok(Err(error)) => eprintln!("S3 tenant maintenance failed for {tenant}: {error}"),
-            Err(_) => eprintln!("S3 tenant maintenance timed out for {tenant}"),
-        }
-    }
-    drop(c);
-    // LISTEN precedes discovery, so a registration during the scan wakes the next pass.
-    // The timeout also recovers missed notifications and transient provider failures.
-    let notified = async {
-        loop {
-            if wake.recv().await.map_err(|_| Error::Storage)?.payload() == "storage_connections" {
-                return Ok(());
-            }
-        }
-    };
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30), notified)
-        .await
-        .unwrap_or(Ok(()));
-    drop(wake);
-    pool.close().await;
-    result
-}
-/// A history entry remains readable and can be an explicit migration target.
-/// Only the current connection head may consume the automatic maintenance page.
-pub(crate) async fn pending_storage_tenants(c: &mut PgConnection) -> Result<Vec<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT v.tenant_id FROM mdm_content_connections.heads h JOIN mdm_content_connections.versions v USING(tenant_id,revision) JOIN public.mdm_tenants t USING(tenant_id)
-         WHERE NOT t.deleted AND NOT v.revoked AND (v.state='pending' OR
-           v.failure_reason IN ('activation_pending','activation_unconfirmed','activation_waiting_for_maintenance') OR
-           (v.failure_reason='migration_required' AND v.expires_at<=extract(epoch FROM clock_timestamp())))
-         ORDER BY v.attempted_at NULLS FIRST,v.tenant_id,v.revision LIMIT 8")
-        .fetch_all(c).await.map_err(|_| Error::Storage)
-}
-
-async fn storage_tenant(
-    input: &Input,
-    config: &crate::config::Config,
-    c: &mut PgConnection,
-    tenant: Uuid,
-    trusts: &[Trust],
-) -> Result<()> {
-    let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
-    scope(&mut tx, tenant).await?;
-    sqlx::query("UPDATE mdm_content_connections.versions v SET attempted_at=clock_timestamp(),
-          state=CASE WHEN expires_at<=extract(epoch FROM clock_timestamp()) THEN 'rejected' ELSE state END,
-          failure_reason=CASE WHEN expires_at<=extract(epoch FROM clock_timestamp()) THEN 'credentials_expired' ELSE failure_reason END
-          FROM mdm_content_connections.heads h WHERE h.tenant_id=$1 AND h.tenant_id=v.tenant_id AND h.revision=v.revision AND v.state='qualified' AND v.failure_reason IS NOT NULL")
-        .bind(tenant).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
-    let operations: Vec<Uuid> = sqlx::query_scalar("SELECT v.operation_id FROM mdm_content_connections.versions v JOIN mdm_content_connections.heads h USING(tenant_id,revision) WHERE v.tenant_id=$1 AND v.state='pending' AND NOT v.revoked").bind(tenant).fetch_all(&mut *tx).await.map_err(|_| Error::Storage)?;
-    tx.commit().await.map_err(|_| Error::Storage)?;
-    let protection = config.native_protector().map_err(|_| Error::Corrupt)?;
-    for operation in operations {
-        if !storage_attempt(c, tenant, operation).await? {
-            continue;
-        }
-        if let Err(error) =
-            storage_operation(input, c, tenant, operation, protection.as_ref(), trusts).await
-        {
-            storage_failure(c, tenant, operation, error).await?;
-        }
-    }
-
-    activate_latest(c, tenant, protection.as_ref(), input, config).await?;
-
     Ok(())
 }
 
-async fn wns_tenant(
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Integration {
+    S3,
+    Smtp,
+    Wns,
+    Webhook,
+}
+
+impl Integration {
+    pub(super) fn coordinate(self, tenant: Uuid) -> Result<String> {
+        serde_json::to_string(&(tenant, self)).map_err(|_| Error::Input)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub installation: Installation,
+    pub tenant: Uuid,
+    pub integration: Integration,
+    pub operation_id: Uuid,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Receipt {
+    tenant: Uuid,
+    integration: Integration,
+    operation_id: Uuid,
+    revision: i64,
+    state: String,
+    failure_reason: Option<String>,
+}
+
+pub async fn run(request: &Request) -> Result<Receipt> {
+    if request.operation_id.is_nil() {
+        return Err(Error::Input);
+    }
+    tokio::time::timeout(TENANT_TIMEOUT, async {
+        let root = Journal::open_shared(&request.installation.directory)?;
+        let (config, mut c) = request
+            .installation
+            .connect(
+                &root,
+                request.tenant,
+                crate::installation::runtime_files::current,
+            )
+            .await?;
+        let receipt = execute(request, &config, &mut c).await?;
+        c.close().await.map_err(|_| Error::Storage)?;
+        Ok(receipt)
+    })
+    .await
+    .map_err(|_| Error::Storage)?
+}
+
+pub(crate) fn execute<'a>(
+    request: &'a Request,
+    config: &'a crate::config::Config,
+    c: &'a mut PgConnection,
+) -> futures::future::BoxFuture<'a, Result<Receipt>> {
+    Box::pin(async move {
+        let tenant = request.tenant;
+        let operation = request.operation_id;
+        if matches!(request.integration, Integration::S3 | Integration::Smtp) {
+            let stable: bool =
+                sqlx::query_scalar("SELECT pg_try_advisory_lock_shared(hashtextextended($1,3452))")
+                    .bind(request.integration.coordinate(tenant)?)
+                    .fetch_one(&mut *c)
+                    .await
+                    .map_err(|_| Error::Storage)?;
+            if !stable {
+                return Err(Error::Busy);
+            }
+        }
+        let coordinate = serde_json::to_string(&(tenant, request.integration, operation))
+            .map_err(|_| Error::Input)?;
+        // The dedicated connection owns this lock across the external call and final settlement.
+        let locked: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1,3451))")
+                .bind(coordinate)
+                .fetch_one(&mut *c)
+                .await
+                .map_err(|_| Error::Storage)?;
+        if !locked {
+            return Err(Error::Busy);
+        }
+        let query = match request.integration {
+            Integration::S3 => {
+                Box::pin(storage_material(
+                    &request.installation,
+                    config,
+                    c,
+                    tenant,
+                    operation,
+                ))
+                .await?;
+                "SELECT revision,CASE WHEN revoked THEN 'revoked' ELSE state END,failure_reason FROM mdm_content_connections.versions WHERE tenant_id=$1 AND operation_id=$2"
+            }
+            Integration::Smtp => {
+                super::mail::qualify(config, c, tenant, operation).await?;
+                "SELECT revision,state,failure_reason FROM mdm_mail.operation_receipts WHERE tenant_id=$1 AND operation_id=$2"
+            }
+            Integration::Wns => {
+                wns(config, c, tenant, operation).await?;
+                "SELECT revision,state,failure_reason FROM mdm_wns.operation_receipts WHERE tenant_id=$1 AND operation_id=$2"
+            }
+            Integration::Webhook => {
+                let observed = super::webhook::qualify(config, c, tenant, operation).await?;
+                return Ok(Receipt {
+                    tenant,
+                    integration: request.integration,
+                    operation_id: operation,
+                    revision: observed.material.revision,
+                    state: observed.state,
+                    failure_reason: observed.material.failure_reason,
+                });
+            }
+        };
+        let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
+        scope(&mut tx, tenant).await?;
+        let (revision, state, failure_reason) = sqlx::query_as(query)
+            .bind(tenant)
+            .bind(operation)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?
+            .ok_or(Error::Input)?;
+        tx.commit().await.map_err(|_| Error::Storage)?;
+        Ok(Receipt {
+            tenant,
+            integration: request.integration,
+            operation_id: operation,
+            revision,
+            state,
+            failure_reason,
+        })
+    })
+}
+
+async fn wns(
     runtime: &crate::config::Config,
     c: &mut PgConnection,
     tenant: Uuid,
+    operation: Uuid,
 ) -> Result<()> {
     let key = runtime.native_protector().map_err(|_| Error::Corrupt)?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    let revision:Option<i64>=sqlx::query_scalar("SELECT v.revision FROM mdm_wns.versions v JOIN mdm_wns.heads h USING(tenant_id,revision) WHERE v.tenant_id=$1 AND NOT revoked AND qualified_at IS NULL AND (attempted_at IS NULL OR attempted_at<extract(epoch FROM clock_timestamp())-60)").bind(tenant).fetch_optional(&mut *tx).await.map_err(|_|Error::Storage)?;
+    let revision:Option<i64>=sqlx::query_scalar("SELECT v.revision FROM mdm_wns.versions v JOIN mdm_wns.heads h USING(tenant_id,revision) WHERE v.tenant_id=$1 AND v.operation_id=$2 AND NOT revoked AND qualified_at IS NULL AND (attempted_at IS NULL OR attempted_at<extract(epoch FROM clock_timestamp())-60)").bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_|Error::Storage)?;
     let Some(revision) = revision else {
         tx.rollback().await.map_err(|_| Error::Storage)?;
         return Ok(());
@@ -236,22 +278,161 @@ async fn wns_tenant(
     Ok(())
 }
 
-fn trusted_origin<'a>(trusts: &'a [Trust], endpoint: &str) -> Result<Option<&'a Trust>> {
-    let mut matching = trusts.iter().filter(|trust| trust.endpoint == endpoint);
-    let selected = matching.next();
-    if matching.next().is_some() {
-        return Err(Error::Input);
+pub(crate) const SCAN_CONNECTIONS: u32 = 2;
+const TENANT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+
+/// One fair pass from the existing installation maintenance container. No provider is needed at startup.
+pub async fn storage_connections(input: Input) -> Result<()> {
+    let installation = Installation {
+        directory: input.directory.clone(),
+        owner_database: input.database("mdm_owner")?,
+    };
+    let options = installation
+        .owner_database
+        .options()
+        .map_err(|_| Error::Input)?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(SCAN_CONNECTIONS)
+        .acquire_timeout(std::time::Duration::from_secs(6))
+        .connect_with(options.options([("lock_timeout", "2000"), ("statement_timeout", "6000")]))
+        .await
+        .map_err(|_| Error::Storage)?;
+    let mut wake = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .map_err(|_| Error::Storage)?;
+    wake.listen("mdm_work").await.map_err(|_| Error::Storage)?;
+    let mut c = pool.acquire().await.map_err(|_| Error::Storage)?;
+    let snapshot = {
+        let root = Journal::open_shared(&installation.directory)?;
+        configuration(&root, crate::installation::runtime_files::requested)?
+    };
+    verify_installation(&mut c, &snapshot).await?;
+    let operations = pending_storage_operations(&mut c).await?;
+    drop(c);
+    let deadline =
+        rss_request_context::Clock::now(&crate::lifecycle::RuntimeTimer) + TENANT_TIMEOUT * 2;
+    for (tenant, operation_id) in operations {
+        if rss_request_context::Clock::now(&crate::lifecycle::RuntimeTimer) >= deadline {
+            break;
+        }
+        let cutoff = deadline
+            .min(rss_request_context::Clock::now(&crate::lifecycle::RuntimeTimer) + TENANT_TIMEOUT);
+        let request = Request {
+            installation: installation.clone(),
+            tenant,
+            operation_id,
+            integration: Integration::S3,
+        };
+        let attempt = async {
+            let root = Journal::open_shared(&installation.directory)?;
+            let config = configuration(&root, crate::installation::runtime_files::requested)?;
+            // Detaching releases the session lock even when the per-operation timeout cancels this future.
+            let mut c = pool.acquire().await.map_err(|_| Error::Storage)?.detach();
+            verify(&mut c, &config, tenant).await?;
+            let receipt = execute(&request, &config, &mut c).await?;
+            c.close().await.map_err(|_| Error::Storage)?;
+            Ok::<_, Error>(receipt)
+        };
+        match tokio::time::timeout_at(cutoff.into(), attempt).await {
+            Ok(Ok(receipt)) => println!(
+                "{}",
+                serde_json::to_string(&receipt).expect("public material receipt")
+            ),
+            Ok(Err(error)) => {
+                eprintln!("S3 maintenance failed for {tenant}/{operation_id}: {error}")
+            }
+            Err(_) => eprintln!("S3 maintenance timed out for {tenant}/{operation_id}"),
+        }
     }
-    Ok(selected)
+    // LISTEN precedes discovery, so a registration during the scan wakes the next pass.
+    // The timeout also recovers missed notifications and transient provider failures.
+    let notified = async {
+        loop {
+            if wake.recv().await.map_err(|_| Error::Storage)?.payload() == "storage_connections" {
+                return Ok(());
+            }
+        }
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), notified)
+        .await
+        .unwrap_or(Ok(()));
+    drop(wake);
+    pool.close().await;
+    result
+}
+/// A history entry remains readable and can be an explicit migration target.
+/// Only the current connection head may consume the automatic maintenance page.
+pub(crate) async fn pending_storage_operations(c: &mut PgConnection) -> Result<Vec<(Uuid, Uuid)>> {
+    sqlx::query_as(
+        "SELECT v.tenant_id,v.operation_id FROM mdm_content_connections.heads h JOIN mdm_content_connections.versions v USING(tenant_id,revision) JOIN public.mdm_tenants t USING(tenant_id)
+         WHERE NOT t.deleted AND NOT v.revoked AND (v.state='pending' OR
+           v.failure_reason IN ('activation_pending','activation_unconfirmed','activation_waiting_for_maintenance') OR
+           (v.failure_reason='migration_required' AND v.expires_at<=extract(epoch FROM clock_timestamp())))
+         ORDER BY v.attempted_at NULLS FIRST,v.tenant_id,v.revision LIMIT 8")
+        .fetch_all(c).await.map_err(|_| Error::Storage)
 }
 
-async fn storage_operation(
-    input: &Input,
+async fn storage_material(
+    installation: &Installation,
+    config: &crate::config::Config,
     c: &mut PgConnection,
     tenant: Uuid,
     operation: Uuid,
+) -> Result<()> {
+    let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
+    scope(&mut tx, tenant).await?;
+    let state:Option<String> = sqlx::query_scalar("UPDATE mdm_content_connections.versions v SET attempted_at=clock_timestamp(),
+        state=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'rejected' ELSE state END,
+        failure_reason=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'credentials_expired' ELSE failure_reason END
+        FROM mdm_content_connections.heads h WHERE h.tenant_id=v.tenant_id AND h.revision=v.revision
+        AND v.tenant_id=$1 AND v.operation_id=$2 AND NOT v.revoked AND (v.state='pending' OR (v.state='qualified' AND v.failure_reason IS NOT NULL)) RETURNING v.state")
+        .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_| Error::Storage)?;
+    let approved: Option<(sqlx::types::Json<storage::Verifier>,Vec<u8>)>=sqlx::query_as("SELECT verifier,private_ca FROM mdm_content_connections.approved_materials WHERE tenant_id=$1 AND operation_id=$2")
+    .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_| Error::Storage)?;
+    let Some((sqlx::types::Json(verifier), ca)) = approved else {
+        sqlx::query("UPDATE mdm_content_connections.versions v SET failure_reason='profile_unavailable', attempted_at=clock_timestamp()
+          WHERE v.tenant_id=$1 AND v.operation_id=$2 AND NOT v.revoked AND v.state IN('qualified','pending')
+            AND NOT EXISTS(SELECT FROM mdm_content.settings s JOIN mdm_content.generations g ON g.tenant_id=s.tenant_id AND g.id=s.active_generation
+                           WHERE s.tenant_id=v.tenant_id AND (g.descriptor->'value'->'storage'->>'revision')::bigint=v.revision)")
+            .bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
+        return tx.commit().await.map_err(|_| Error::Storage);
+    };
+    tx.commit().await.map_err(|_| Error::Storage)?;
+    let protection = config.native_protector().map_err(|_| Error::Corrupt)?;
+    if state.as_deref() == Some("pending") {
+        let result = storage_operation(
+            &installation.directory,
+            c,
+            tenant,
+            operation,
+            &verifier,
+            &ca,
+            &protection,
+        )
+        .await;
+        if let Err(error) = result {
+            storage_failure(c, tenant, operation, error).await?;
+        }
+    }
+    activate(
+        c,
+        tenant,
+        operation,
+        &protection,
+        &installation.owner_database,
+        config,
+    )
+    .await
+}
+
+async fn storage_operation(
+    directory: &std::path::Path,
+    c: &mut PgConnection,
+    tenant: Uuid,
+    operation: Uuid,
+    verifier: &storage::Verifier,
+    ca: &[u8],
     protection: &rss_mdm_native_protection::Protector,
-    trusts: &[Trust],
 ) -> Result<()> {
     let id = TenantId::parse(&tenant.to_string()).map_err(|_| Error::Corrupt)?;
 
@@ -263,40 +444,21 @@ async fn storage_operation(
     connections::lock_candidate(&mut tx, id, pending.receipt.revision, "pending")
         .await
         .map_err(connection_error)?;
-    let target = &pending.receipt.target;
-    let Some(trust) = trusted_origin(trusts, &target.endpoint)? else {
-        sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason='origin_not_admitted' WHERE tenant_id=$1 AND operation_id=$2 AND state='pending'").bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
-        tx.commit().await.map_err(|_| Error::Storage)?;
-        return Ok(());
-    };
     let metadata = connections::Metadata {
-        target: target.clone(),
-        private_ca: crate::config::read(&trust.ca_file, 1024 * 1024, false)
-            .map_err(|_| Error::Input)?
-            .to_vec(),
+        target: pending.receipt.target.clone(),
+        private_ca: ca.to_vec(),
     };
-    reqwest::Certificate::from_pem_bundle(&metadata.private_ca)
-        .ok()
-        .filter(|roots| !roots.is_empty() && roots.len() <= 16)
-        .ok_or(Error::Input)?;
     tx.commit().await.map_err(|_| Error::Storage)?;
-    let result = storage::prepare(
-        &input.directory,
-        target,
-        &trust.boundary_verifier,
-        &metadata.private_ca,
+    let result = Box::pin(storage::prepare(
+        directory,
+        &metadata.target,
+        verifier,
+        ca,
         tenant,
         operation,
         &pending.credentials,
-    )
+    ))
     .await;
-    if crate::config::read(&trust.ca_file, 1024 * 1024, false)
-        .map_err(|_| Error::Input)?
-        .as_slice()
-        != metadata.private_ca
-    {
-        return Err(Error::Input);
-    }
     finish_qualification(
         c,
         id,
@@ -353,14 +515,6 @@ fn connection_error(error: rss_mdm_content_service::Error) -> Error {
         _ => Error::Storage,
     }
 }
-async fn storage_attempt(c: &mut PgConnection, tenant: Uuid, operation: Uuid) -> Result<bool> {
-    let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
-    scope(&mut tx, tenant).await?;
-    let state: Option<String> = sqlx::query_scalar("UPDATE mdm_content_connections.versions SET attempted_at=clock_timestamp(),state=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'rejected' ELSE state END,failure_reason=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'credentials_expired' ELSE failure_reason END WHERE tenant_id=$1 AND operation_id=$2 AND state='pending' AND NOT revoked RETURNING state")
-        .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_| Error::Storage)?;
-    tx.commit().await.map_err(|_| Error::Storage)?;
-    Ok(state.as_deref() == Some("pending"))
-}
 async fn storage_failure(
     c: &mut PgConnection,
     tenant: Uuid,
@@ -369,7 +523,7 @@ async fn storage_failure(
 ) -> Result<()> {
     let (rejected, reason) = match error {
         Error::Storage | Error::DatabaseAccess(_) => return Err(error),
-        Error::Conflict => (true, "qualification_rejected"),
+        Error::Conflict | Error::ConfigurationConflict(_) => (true, "qualification_rejected"),
         Error::Corrupt => (false, "credential_material_unavailable"),
         Error::Input | Error::Capacity(_) | Error::MinimumCapacity { .. } => {
             (false, "provider_configuration_unavailable")
@@ -383,11 +537,12 @@ async fn storage_failure(
     tx.commit().await.map_err(|_| Error::Storage)
 }
 
-async fn activate_latest(
+async fn activate(
     c: &mut PgConnection,
     tenant: Uuid,
+    operation: Uuid,
     protection: &rss_mdm_native_protection::Protector,
-    input: &Input,
+    owner_database: &crate::config::Database,
     config: &crate::config::Config,
 ) -> Result<()> {
     // Qualification and activation have different external failure boundaries. Retry the
@@ -395,8 +550,8 @@ async fn activate_latest(
     let id = TenantId::parse(&tenant.to_string()).map_err(|_| Error::Corrupt)?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    let qualified:Option<(i64,i64)>=sqlx::query_as("SELECT v.revision,v.execution_epoch FROM mdm_content_connections.versions v JOIN mdm_content_connections.heads h USING(tenant_id,revision) WHERE tenant_id=$1 AND state='qualified' AND v.failure_reason IS NOT NULL AND NOT revoked AND (expires_at IS NULL OR expires_at>extract(epoch FROM clock_timestamp()))")
-        .bind(tenant).fetch_optional(&mut *tx).await.map_err(|_|Error::Storage)?;
+    let qualified:Option<(i64,i64)>=sqlx::query_as("SELECT v.revision,v.execution_epoch FROM mdm_content_connections.versions v JOIN mdm_content_connections.heads h USING(tenant_id,revision) WHERE tenant_id=$1 AND operation_id=$2 AND state='qualified' AND v.failure_reason IS NOT NULL AND NOT revoked AND (expires_at IS NULL OR expires_at>extract(epoch FROM clock_timestamp()))")
+        .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_|Error::Storage)?;
     tx.commit().await.map_err(|_| Error::Storage)?;
     if let Some((revision, epoch)) = qualified {
         let result = connections::prepare_activation(
@@ -428,7 +583,7 @@ async fn activate_latest(
                 let operation = prepared.operation;
                 publish(
                     config,
-                    &input.database("mdm_owner")?,
+                    owner_database,
                     binding,
                     operation,
                     Publication::Connection(prepared),

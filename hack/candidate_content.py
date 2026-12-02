@@ -9,6 +9,18 @@ import uuid
 from candidate_installation_driver import check, qualify_agent_packages, until
 
 
+def grant_identity(admin, prefix, bucket='content'):
+    key, secret = secrets.token_hex(10), secrets.token_hex(24)
+    policy = dict(Version='2012-10-17',Statement=[
+        dict(Effect='Allow',Action=['s3:GetBucketVersioning'], Resource=['arn:aws:s3:::'+bucket]),
+        dict(Effect='Allow',Action=['s3:PutObject','s3:GetObject','s3:GetObjectVersion','s3:DeleteObjectVersion',
+            's3:AbortMultipartUpload','s3:ListMultipartUploadParts'],Resource=['arn:aws:s3:::'+bucket+'/'+prefix+'/*'])])
+    admin('PUT','/rustfs/admin/v3/add-canned-policy?name='+key,json.dumps(policy).encode())
+    admin('PUT','/rustfs/admin/v3/add-user?accessKey='+key,json.dumps(dict(secretKey=secret,status='enabled')).encode())
+    admin('PUT','/rustfs/admin/v3/set-user-or-group-policy?isGroup=false&policyName='+key+'&userOrGroup='+key)
+    return dict(accessKey=key,secretKey=secret)
+
+
 class RustFS:
     def __init__(self, owner, inputs, image):
         self.name = owner.project + '-s3'
@@ -38,15 +50,7 @@ class RustFS:
         check(result.returncode==0, 'RustFS fixture provisioning '+method+' '+path.split('?')[0])
 
     def identity(self, prefix, bucket='content'):
-        key, secret = secrets.token_hex(10), secrets.token_hex(24)
-        policy = dict(Version='2012-10-17',Statement=[
-            dict(Effect='Allow',Action=['s3:GetBucketVersioning'], Resource=['arn:aws:s3:::'+bucket]),
-            dict(Effect='Allow',Action=['s3:PutObject','s3:GetObject','s3:GetObjectVersion','s3:DeleteObjectVersion',
-                's3:AbortMultipartUpload','s3:ListMultipartUploadParts'],Resource=['arn:aws:s3:::'+bucket+'/'+prefix+'/*'])])
-        self.admin('PUT','/rustfs/admin/v3/add-canned-policy?name='+key,json.dumps(policy).encode())
-        self.admin('PUT','/rustfs/admin/v3/add-user?accessKey='+key,json.dumps(dict(secretKey=secret,status='enabled')).encode())
-        self.admin('PUT','/rustfs/admin/v3/set-user-or-group-policy?isGroup=false&policyName='+key+'&userOrGroup='+key)
-        return dict(accessKey=key,secretKey=secret)
+        return grant_identity(self.admin, prefix, bucket)
 
     def verify(self, owner, business, peer, visitor):
         # Test secrets are inside a private temporary parent with no published provider ports.
@@ -67,14 +71,23 @@ class RustFS:
             (self.trust/name).write_text(value)
         shutil.copy(self.inputs/'ca.crt', self.trust/'ca.crt')
         shared = '/var/lib/rss-mdm/installation/s3-trust/'
-        trust = dict(endpoint='https://rustfs:9000',ca_file=shared+'ca.crt',boundary_verifier=dict(
-            access_key_file=shared+'accessKey',secret_key_file=shared+'secretKey'))
-        (self.trust/'origins.json').write_text(json.dumps([trust]))
-        # Stage new deployment trust after the shared service is running, exactly as an operator can.
+        verifier_files = dict(access_key_file=shared+'accessKey',secret_key_file=shared+'secretKey')
         owner.compose('run','--rm','--no-deps','-v',str(self.trust)+':/trust:ro','--entrypoint','sh','init',
-            '-ec','install -d -m 700 -o 10001 -g 10001 "$1"; for f in ca.crt accessKey secretKey origins.json; do '
-            'install -m 600 -o 10001 -g 10001 "/trust/$f" "$1/$f.new"; mv "$1/$f.new" "$1/$f"; done','sh',shared)
-        target = dict(endpoint=trust['endpoint'],region='us-east-1',bucket='content',prefix='managed')
+            '-ec','install -d -m 700 -o 10001 -g 10001 "$1"; for f in ca.crt accessKey secretKey; do '
+            'install -m 600 -o 10001 -g 10001 "/trust/$f" "$1/$f"; done','sh',shared)
+        target = dict(endpoint='https://rustfs:9000',region='us-east-1',bucket='content',prefix='managed')
+        host_id = json.loads(owner.read('/var/lib/rss-mdm/installation/installation.json'))['receipt']['hostId']
+        runtime = '/var/lib/rss-mdm/installation/rss-mdm-'+uuid.UUID(host_id).hex+'/requested-runtime.json'
+        loaded = json.loads(owner.read(runtime))
+        db = dict(loaded['access_database'], user='mdm_owner', password_file='/var/lib/rss-mdm/installation/database-mdm_owner.password')
+        locator = dict(directory='/var/lib/rss-mdm/installation',owner_database=db)
+        def approve(selected):
+            request = dict(installation=locator,tenant=business.tenant,change=dict(kind='approve_s3',profile=dict(
+                id=selected['prefix'],target=selected,ca_file=shared+'ca.crt',boundary_verifier=verifier_files)))
+            file='/var/lib/rss-mdm/content-profile.json'
+            owner.script("from pathlib import Path; import os; os.umask(0o077); Path("+repr(file)+").write_text("+repr(json.dumps(request))+")")
+            owner.product('configure-material-profile',file,retry_busy=True)
+        approve(target)
         route = business.business_path('/storage/connections')
         def submit(credentials, expected, selected=target):
             operation = str(uuid.uuid4())
@@ -86,21 +99,18 @@ class RustFS:
         def receipt(operation):
             return business.call('GET',route+'/operations/'+operation)[1]
         # A credential that can read the independent verifier object must be rejected.
-        rejected = submit(self.identity('managed'),0)
+        rejected = submit(self.identity('*'),0)
         until(lambda: receipt(rejected)['state']=='rejected')
         check(business.call('GET',route)[1]['activeRevision'] is None,'failed proof left tenant unbound')
-        original_credentials = self.identity('managed/'+business.tenant)
-        def replace_ca(source):
-            owner.compose('run','--rm','--no-deps','-v',str(self.trust)+':/trust:ro','--entrypoint','sh','init',
-                '-ec','install -m 600 -o 10001 -g 10001 "/trust/$1" "$2/ca.new" && mv "$2/ca.new" "$2/ca.crt"',
-                'sh',source,shared)
-        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
-            '-subj','/CN=unrelated test CA','-keyout',str(self.trust/'unused.key'),'-out',str(self.trust/'unrelated.pem')],
-            check=True,capture_output=True)
-        replace_ca('unrelated.pem')
+        original_credentials = self.identity(business.tenant+'/managed')
+        def stage_verifier(filename):
+            owner.compose('run','--rm','--no-deps','-v',str(self.trust)+':/trust:ro','--entrypoint','sh','init','-ec',
+                'install -m 600 -o 10001 -g 10001 "/trust/$1" "$2/secret.new" && mv "$2/secret.new" "$2/secretKey"', 'sh',filename,shared)
+        (self.trust/'unavailable').write_text(secrets.token_hex(24))
+        stage_verifier('unavailable')
         first = submit(original_credentials,1)
         until(lambda: receipt(first)['failureReason']=='provider_qualification_failed')
-        replace_ca('ca.crt')
+        stage_verifier('secretKey')
         until(lambda: business.call('GET',route)[1]['activeRevision']==2)
         migrations = business.business_path('/storage/migrations')
         original = business.call('GET',migrations)[1]['activeGeneration']
@@ -112,20 +122,17 @@ class RustFS:
         check(baseline(peer.tenant)=='blocked:content_unbound','B content defaults remain deferred')
         check(business.call('GET',business.business_path('/resources'))[1]['items'],'A default resources published')
         path, expected = qualify_agent_packages(business,peer,visitor)
-        submit(self.identity('managed/'+business.tenant),2)
+        submit(self.identity(business.tenant+'/managed'),2)
         until(lambda: business.call('GET',route)[1]['activeRevision']==3)
         check(business.call('GET',migrations)[1]['activeGeneration']==original,'same-marker rotation')
         self.admin('DELETE','/rustfs/admin/v3/remove-user?accessKey='+original_credentials['accessKey'])
         check(visitor.request('GET',path)[2]==expected, 'new credentials read the original content')
         check(business.call('GET',route)[1]['applied']['revision']==3, 'running process loaded rotated credentials')
-        changed = submit(self.identity('new/'+business.tenant),3,dict(target,prefix='new'))
+        approve(dict(target,prefix='new'))
+        changed = submit(self.identity(business.tenant+'/new'),3,dict(target,prefix='new'))
         until(lambda: receipt(changed)['failureReason']=='migration_required')
         check(business.call('GET',route)[1]['activeRevision']==3,'different target preserves source')
-        host_id = json.loads(owner.read('/var/lib/rss-mdm/installation/installation.json'))['receipt']['hostId']
-        runtime = '/var/lib/rss-mdm/installation/rss-mdm-'+uuid.UUID(host_id).hex+'/requested-runtime.json'
         private = '/var/lib/rss-mdm/content-migration.json'
-        loaded = json.loads(owner.read(runtime))
-        db = dict(loaded['access_database'], user='mdm_owner', password_file='/var/lib/rss-mdm/installation/database-mdm_owner.password')
         def request_migration():
             operation = str(uuid.uuid4())
             revision = business.call('GET',migrations)[1]['storageRevision']
@@ -147,12 +154,12 @@ class RustFS:
         finally:
             lock.stdin.close()
             lock.wait(timeout=15)
-        expiring = self.identity('managed/'+business.tenant)
+        expiring = self.identity(business.tenant+'/managed')
         expiring['expiresAt']=int(time.time())+65
         expiry_op=submit(expiring,4)
         until(lambda: receipt(expiry_op)['failureReason']=='activation_waiting_for_maintenance')
         until(lambda: receipt(expiry_op)['failureReason']=='credentials_expired')
-        resume=submit(self.identity('managed/'+business.tenant),5)
+        resume=submit(self.identity(business.tenant+'/managed'),5)
         until(lambda: receipt(resume)['failureReason']=='activation_waiting_for_maintenance')
         status,cancelled=business.call('POST',migrations+'/operations/'+operation+'/cancel')
         check(status==200 and cancelled['phase']=='cancelled','original migration cancelled')

@@ -17,7 +17,10 @@ pub struct Target {
     pub prefix: String,
 }
 impl Target {
-    fn validate(&self, tenant: TenantId) -> Result<(), Error> {
+    pub fn workload_namespace(&self, tenant: TenantId) -> String {
+        format!("{tenant}/{}", self.prefix)
+    }
+    pub fn validate(&self, tenant: TenantId) -> Result<(), Error> {
         if self.endpoint.len() > 2048
             || self.prefix.split('/').any(|part| {
                 part.is_empty()
@@ -37,7 +40,7 @@ impl Target {
             endpoint: self.endpoint.clone(),
             region: self.region.clone(),
             bucket: self.bucket.clone(),
-            namespace: format!("{}/{tenant}", self.prefix),
+            namespace: self.workload_namespace(tenant),
             credentials_reference: "content-connection".into(),
             private_ca_pem: None,
             max_concurrent: 1,
@@ -228,16 +231,14 @@ pub async fn qualify(
     if !operator || observed_at <= 0 || observed_at > now {
         return Err(Error::Configuration);
     }
-    let current = operation_receipt(c, tenant, operation).await?;
-    if current.state == "qualified" {
-        return Ok(current);
-    }
-    if current.state != "pending" || current.revoked || current.expires_at.is_some_and(|t| t <= now)
-    {
+    let updated=sqlx::query("UPDATE mdm_content_connections.versions SET qualified_at=$3,state='qualified',failure_reason='activation_pending'
+        WHERE tenant_id=$1::uuid AND operation_id=$2 AND state='pending' AND private_ca=$4 AND target=$5
+        AND NOT revoked AND (expires_at IS NULL OR expires_at>$6)")
+        .bind(tenant.to_string()).bind(operation).bind(observed_at).bind(&metadata.private_ca)
+        .bind(sqlx::types::Json(&metadata.target)).bind(now).execute(&mut *c).await.map_err(db)?;
+    if updated.rows_affected() != 1 {
         return Err(Error::Conflict);
     }
-    sqlx::query("UPDATE mdm_content_connections.versions SET qualified_at=$3,private_ca=$4,state='qualified',failure_reason='activation_pending' WHERE tenant_id=$1::uuid AND operation_id=$2 AND state='pending' AND target=$5")
-        .bind(tenant.to_string()).bind(operation).bind(observed_at).bind(&metadata.private_ca).bind(serde_json::to_value(&metadata.target).map_err(|_| Error::Metadata)?).execute(&mut *c).await.map_err(db)?;
     operation_receipt(c, tenant, operation).await
 }
 pub async fn require_live(

@@ -1,18 +1,11 @@
 //! Real bounded HTTPS receiver confirmation. Ordinary HTTP callers cannot manufacture qualification.
+use super::reconcile::scope;
 use crate::installation::{Error, Result, install::Input, local::Journal};
 use rss_mdm_webhook_service::materials;
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection};
 use std::time::Duration;
 use uuid::Uuid;
-async fn scope(c: &mut PgConnection, tenant: Uuid) -> Result<()> {
-    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
-        .bind(tenant.to_string())
-        .execute(c)
-        .await
-        .map_err(|_| Error::Storage)?;
-    Ok(())
-}
 async fn probe(attempt: &materials::ConfirmationAttempt<'_>) -> Result<Vec<u8>> {
     let network = attempt.network();
     let mut http = reqwest::Client::builder()
@@ -159,64 +152,59 @@ pub async fn export(input: Export) -> Result<ExportReceipt> {
     })
 }
 
-pub(crate) async fn qualify_tenant(
+pub(crate) async fn qualify(
     config: &crate::config::Config,
     c: &mut PgConnection,
     tenant: Uuid,
-) -> Result<()> {
+    operation: Uuid,
+) -> Result<materials::Observation> {
     let protection = config.native_protector().map_err(|_| Error::Corrupt)?;
-    let policies = config.webhooks.compile().map_err(|_| Error::Corrupt)?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    let directory = materials::directory(&mut tx, tenant)
+    let material = materials::by_operation(&mut tx, tenant, operation)
         .await
-        .map_err(|_| Error::Storage)?;
-    tx.rollback().await.map_err(|_| Error::Storage)?;
-    for material in directory.materials {
-        qualify_material(c, tenant, &policies, protection.as_ref(), material).await?;
+        .map_err(|_| Error::Storage)?
+        .ok_or(Error::Input)?;
+    let policies = config
+        .webhooks
+        .compile_for(tenant, &material.network_reference)
+        .map_err(|_| Error::Corrupt)?;
+    if material.confirmed || material.revoked {
+        return Ok(material.observe(tenant, &policies));
     }
-
-    Ok(())
-}
-
-async fn qualify_material(
-    c: &mut PgConnection,
-    tenant: Uuid,
-    policies: &rss_mdm_webhook_service::network::Policies,
-    protection: &rss_mdm_native_protection::Protector,
-    material: materials::Material,
-) -> Result<()> {
     let now = crate::clock::Clock::unix_seconds(&crate::clock::SystemClock)
         .map_err(|_| Error::Storage)?;
-    let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
-    scope(&mut tx, tenant).await?;
     let attempt = materials::begin_confirmation(
         &mut tx,
         tenant,
         &material.reference,
         material.revision,
-        policies,
+        &policies,
         now,
-        protection,
+        &protection,
     )
     .await
     .map_err(|_| Error::Storage)?;
     tx.commit().await.map_err(|_| Error::Storage)?;
-    let Some(attempt) = attempt else {
-        return Ok(());
-    };
-    let response = probe(&attempt).await;
+    if let Some(attempt) = attempt {
+        let response = probe(&attempt).await;
+        let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
+        scope(&mut tx, tenant).await?;
+        materials::finish_confirmation(
+            &mut tx,
+            &attempt,
+            response.as_ref().ok().map(Vec::as_slice),
+            &protection,
+        )
+        .await
+        .map_err(|_| Error::Conflict)?;
+        tx.commit().await.map_err(|_| Error::Storage)?;
+    }
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    materials::finish_confirmation(
-        &mut tx,
-        &attempt,
-        response.as_ref().ok().map(Vec::as_slice),
-        protection,
-    )
-    .await
-    .map_err(|_| Error::Conflict)?;
-    tx.commit().await.map_err(|_| Error::Storage)?;
-
-    Ok(())
+    let current = materials::by_operation(&mut tx, tenant, operation)
+        .await
+        .map_err(|_| Error::Storage)?
+        .ok_or(Error::Input)?;
+    Ok(current.observe(tenant, &policies))
 }

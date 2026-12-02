@@ -276,6 +276,13 @@ class T2Status(unittest.TestCase):
             self.assertIn('telemetry.shared_installation', selected)
             self.assertNotIn('foundation.lifecycle', selected)
 
+    def test_material_commands_and_domains_select_the_installed_product(self):
+        for path in ('apps/server/src/commands.rs', 'crates/mail-service/schema/install.sql',
+                     'crates/mail-service/src/store.rs', 'crates/content-service/schema/connections.sql',
+                     'crates/content-service/schema/relations.sql', 'crates/content-service/src/connections.rs',
+                     'crates/content-service/src/migration.rs'):
+            self.assertIn('foundation.lifecycle', affected([path]), path)
+
     def test_real_shutdown_inputs_select_the_existing_lifecycle_proof(self):
         from ci_registry import ROOT
         for path, expected in (

@@ -146,11 +146,9 @@ docker compose --env-file /absolute/sit/compose.env up -d --no-deps --force-recr
 # 复用已导入卷内的原请求，保留原 operation_id / expected_revision。
 docker compose --env-file /absolute/sit/compose.env run --rm --no-deps --user 10001:10001 \
   --entrypoint /usr/local/bin/rss-mdm-installer init configure-host --config /var/lib/rss-mdm/channels-request.json
-docker compose --env-file /absolute/sit/compose.env run --rm --no-deps --user 10001:10001 \
-  --entrypoint /usr/local/bin/rss-mdm-installer init maintain-materials --config /var/lib/rss-mdm/materials-request.json
 ```
 
-维护输入、证书和秘密导入命名卷的方法见[Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)。领域材料变更完成后读取当前租户状态。只有回执 `deploymentRequired=true` 的实际部署变更才需要导出、重建并复验原操作；此时 `applied=null`、仅文件保存或历史观察均不能算已加载。
+复验材料时，将保存的单项请求从 stdin 交给 `maintain-materials`，使用原租户、集成和操作 UUID。私有请求的调用命令及证书导入方法见 [Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)。领域材料变更完成后读取当前租户状态。只有回执 `deploymentRequired=true` 的实际部署变更才需要导出、重建并复验原操作；此时 `applied=null`、仅文件保存或历史观察均不能算已加载。
 
 服务端 SIT 部署检查必须覆盖：
 
@@ -220,7 +218,22 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 正式 Compose 默认没有内容存储。平台管理员可完成开通，业务管理员可登录并管理设置。内置采集制品及其策略在首次绑定后沿原初始化意图发布。若需使用持久卷，在所有 Compose 命令中叠加 `-f deployment/content-volume.compose.yaml`，供首次授权写入使用。
 
-部署维护进程从安装目录的 `s3-trust/origins.json` 加载获准 HTTPS 源站。正式 Compose 中的绝对目录是 `/var/lib/rss-mdm/installation/s3-trust`。安装后按[Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)导入信任根和受限验证凭据，再原子替换 origins.json。目录权限 0700，文件权限 0600，所有者为 UID 10001。维护进程在下一轮读取，运行服务无需重启。每条记录包含 `endpoint`、`ca_file`、`boundary_verifier`。文件路径使用容器内绝对路径。验证身份通过 `access_key_file`、`secret_key_file` 和可选 `session_token_file` 引用受限凭据，需要读取桶版本配置并读写同一共享前缀内保留的 `<prefix>/.rss-qualification/<tenant>/` 探针前缀。
+部署方通过 `configure-material-profile` 为业务租户批准准确的 S3 目标和 CA。使用[维护输入](operations.md#compose-维护材料与数据库-tls-续期)，将 `change` 设为 `{"kind":"approve_s3","profile":{"id":"primary","target":{"endpoint":"https://rustfs:9000","region":"us-east-1","bucket":"content","prefix":"managed"},"ca_file":"/var/lib/rss-mdm/installation/s3-trust/11111111-1111-4111-8111-111111111111/primary-1/ca.pem","boundary_verifier":{"access_key_file":"/var/lib/rss-mdm/installation/s3-trust/11111111-1111-4111-8111-111111111111/primary-1/access","secret_key_file":"/var/lib/rss-mdm/installation/s3-trust/11111111-1111-4111-8111-111111111111/primary-1/secret"}}}`。受限验证身份须可读取桶版本配置并读写 `<prefix>/.rss-qualification/<tenant>/`。业务提交按目标匹配本租户的批准项，同时冻结实际 CA 字节。冻结迁移保留其目标批准，完成或取消后可更换。撤批停止其它待验候选的外呼；已启用材料引用原版本。后台按当前租户 head 自动推进，运维也可把原操作 ID 交给 `maintain-materials`。
+
+维护容器通过共享状态卷读取验证凭据。将含 `ca.pem`、`access` 和 `secret` 的该代运维私有目录只读挂入一次性 `init` 容器，然后批准目标；同样的路径供手动维护和后台使用。
+
+```sh
+docker compose --env-file /absolute/deployment/compose.env run --rm --no-deps \
+  -v /absolute/private/s3-verifier:/verifier:ro --entrypoint sh init -ec '
+  dest=/var/lib/rss-mdm/installation/s3-trust/11111111-1111-4111-8111-111111111111/primary-1
+  install -d -m 0700 -o 10001 -g 10001 "$(dirname "$dest")"
+  mkdir -m 0700 "$dest"
+  install -d -m 0700 -o 10001 -g 10001 "$dest"
+  for name in ca.pem access secret; do
+    install -m 0600 -o 10001 -g 10001 "/verifier/$name" "$dest/$name.new"
+    mv "$dest/$name.new" "$dest/$name"
+  done'
+```
 
 业务管理员携带稳定的 UUID `Idempotency-Key` 提交 `POST /api/v1/tenants/{tenant}/storage/connections`。示例正文如下。
 
@@ -228,7 +241,7 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 {"expectedRevision":0,"target":{"endpoint":"https://rustfs:9000","region":"us-east-1","bucket":"content","prefix":"managed"},"credentials":{"accessKey":"<workload-access-key>","secretKey":"<workload-secret-key>"}}
 ```
 
-共享桶的供应方管理员须先按租户签发权限：对象操作仅授予 `<prefix>/<tenant UUID>/*`，桶级操作限于版本读取和该前缀所需的分段操作。租户管理员导入这一受限身份。准入会独立验证一个同级探针对象的确切版本被拒绝，并验证租户内实际 I/O。该观察不能列出 IAM 组、继承或额外前缀的有效权限；供应方负责核对并持续维持这些权限。真实候选场景使用 RustFS。完整 IAM 权限证明单独跟踪于 [#3468](https://dev.azure.com/shengming0923/rss/_workitems/edit/3468)。
+共享桶的供应方管理员须先按租户签发权限：对象操作仅授予 `<tenant UUID>/<prefix>/*`，桶级操作限于版本读取和该前缀所需的分段操作。租户管理员导入这一受限身份。准入会独立验证一个同级探针对象的确切版本被拒绝，并验证租户内实际 I/O。该观察不能列出 IAM 组、继承或额外前缀的有效权限；供应方负责核对并持续维持这些权限。真实候选场景使用 RustFS。完整 IAM 权限证明单独跟踪于 [#3468](https://dev.azure.com/shengming0923/rss/_workitems/edit/3468)。
 
 受限身份需要租户内版本化读写与精确版本删除权限。临时材料同时传入 `sessionToken` 和 `expiresAt`。服务加密保存材料，部署维护进程自动验证真实读写及对已确认存在的外部探针版本的访问拒绝，随后处理首绑或同目标凭据轮换。查询原操作 `GET /api/v1/tenants/{tenant}/storage/connections/operations/{id}` 可见失败原因。连接目录的 `activeRevision` 为已提交的活动绑定，`applied` 为当前进程已有的加载观察。更改已有物理目标按[内容存储迁移](operations.md#内容存储迁移)执行。
 

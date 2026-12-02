@@ -10,7 +10,7 @@ CREATE TABLE mdm_content_connections.versions (
  fingerprint_key text NOT NULL, fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32),
  state text NOT NULL DEFAULT 'pending' CHECK(state IN('pending','qualified','rejected')),
  failure_reason text, attempted_at timestamptz,
- private_ca bytea,
+ private_ca bytea NOT NULL,
  qualified_at bigint, expires_at bigint, revoked boolean NOT NULL DEFAULT false,
  PRIMARY KEY(tenant_id,revision), UNIQUE(tenant_id,operation_id),
  CHECK(state<>'qualified' OR (private_ca IS NOT NULL AND qualified_at IS NOT NULL))
@@ -30,6 +30,21 @@ REVOKE ALL ON SCHEMA mdm_content_connections FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA mdm_content_connections FROM PUBLIC;
 GRANT USAGE ON SCHEMA mdm_content_connections TO mdm_access,mdm_content_runtime;
 GRANT SELECT ON ALL TABLES IN SCHEMA mdm_content_connections TO mdm_access,mdm_content_runtime;
+-- The deployment definition also contains private administrator file references.
+CREATE TABLE mdm_content_connections.profiles (
+ tenant_id uuid NOT NULL, id text NOT NULL, target jsonb NOT NULL, verifier jsonb NOT NULL, private_ca bytea NOT NULL,
+ PRIMARY KEY(tenant_id,id), UNIQUE(tenant_id,target)
+);
+ALTER TABLE mdm_content_connections.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mdm_content_connections.profiles FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON mdm_content_connections.profiles USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+REVOKE ALL ON mdm_content_connections.profiles FROM PUBLIC,mdm_access,mdm_content_runtime;
+-- Deployment-only projection shared by qualification and migration admission.
+CREATE VIEW mdm_content_connections.approved_materials WITH (security_invoker=true) AS
+ SELECT v.tenant_id,v.revision,v.operation_id,v.state,v.revoked,v.expires_at,p.verifier,p.private_ca
+ FROM mdm_content_connections.versions v
+ JOIN mdm_content_connections.profiles p ON p.tenant_id=v.tenant_id AND p.target=v.target AND p.private_ca=v.private_ca;
+REVOKE ALL ON mdm_content_connections.approved_materials FROM PUBLIC,mdm_access,mdm_content_runtime;
 -- Only this bounded insertion capability is delegated. Runtime cannot claim provider qualification.
 CREATE FUNCTION mdm_content_connections.reserve(p_revision bigint,p_operation uuid,p_target jsonb,p_credentials bytea,p_fingerprint_key text,p_fingerprint bytea,p_expires bigint) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $reserve$
@@ -39,7 +54,10 @@ BEGIN
  INSERT INTO mdm_content_connections.heads VALUES(tenant,0) ON CONFLICT DO NOTHING;
  SELECT revision INTO current_revision FROM mdm_content_connections.heads WHERE tenant_id=tenant FOR UPDATE;
  IF current_revision<>p_revision THEN RAISE EXCEPTION 'connection revision conflict'; END IF;
- INSERT INTO mdm_content_connections.versions(tenant_id,revision,operation_id,target,storage_target,storage_lineage,execution_epoch,credentials,fingerprint_key,fingerprint,expires_at) VALUES(tenant,p_revision+1,p_operation,p_target,current_setting('rss.storage_target'),current_setting('rss.storage_lineage'),current_setting('rss.execution_epoch')::bigint,p_credentials,p_fingerprint_key,p_fingerprint,p_expires);
+ INSERT INTO mdm_content_connections.versions(tenant_id,revision,operation_id,target,storage_target,storage_lineage,execution_epoch,credentials,fingerprint_key,fingerprint,expires_at,private_ca)
+ SELECT tenant,p_revision+1,p_operation,p_target,current_setting('rss.storage_target'),current_setting('rss.storage_lineage'),current_setting('rss.execution_epoch')::bigint,p_credentials,p_fingerprint_key,p_fingerprint,p_expires,private_ca
+ FROM mdm_content_connections.profiles WHERE tenant_id=tenant AND target=p_target;
+ IF NOT FOUND THEN RAISE EXCEPTION 'profile unavailable'; END IF;
  UPDATE mdm_content_connections.versions SET state='rejected', failure_reason='superseded'
  WHERE tenant_id=tenant AND revision=current_revision AND state='pending';
  UPDATE mdm_content_connections.versions SET failure_reason=NULL

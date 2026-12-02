@@ -108,7 +108,7 @@ async fn tenant_use_fence_blocks_delete_and_wrong_binding_does_not_claim() -> Re
 #[tokio::test]
 #[ignore = "T2: deployment discovers only the current tenant connection before limiting its work page"]
 async fn historical_connections_do_not_starve_another_tenants_first_binding() -> Result<()> {
-    use crate::installation::providers::reconcile::pending_storage_tenants;
+    use crate::installation::providers::reconcile::pending_storage_operations;
     let inputs = Inputs::load()?;
     let operator = inputs.pool("shared", "postgres").await?;
     let owner = inputs.pool("shared", "mdm_owner").await?;
@@ -132,7 +132,7 @@ async fn historical_connections_do_not_starve_another_tenants_first_binding() ->
             SELECT $1,n,gen_random_uuid(),jsonb_build_object('endpoint','https://storage.example.test','region','us-east-1','bucket','content','prefix','managed'),
                 repeat('01',16),repeat('02',16),1,'credentials','key',decode(repeat('00',32),'hex'),
                 CASE WHEN $2::bigint=1 THEN 'pending' ELSE 'qualified' END,
-                CASE WHEN n<$2 THEN 'migration_required' END,CASE WHEN $2::bigint>1 THEN 'ca'::bytea END,CASE WHEN $2::bigint>1 THEN 1 END,CASE WHEN n<$2 THEN 2 END,
+                CASE WHEN n<$2 THEN 'migration_required' END,'ca'::bytea,CASE WHEN $2::bigint>1 THEN 1 END,CASE WHEN n<$2 THEN 2 END,
                 CASE WHEN n<$2 THEN 'epoch'::timestamptz ELSE now() END
             FROM generate_series(1,$2::bigint) AS n")
             .bind(id).bind(head).execute(&mut *tx).await?;
@@ -140,13 +140,13 @@ async fn historical_connections_do_not_starve_another_tenants_first_binding() ->
     sqlx::query("SELECT set_config('rss.tenant_id','',true)")
         .execute(&mut *tx)
         .await?;
-    let page = pending_storage_tenants(&mut tx).await?;
+    let page = pending_storage_operations(&mut tx).await?;
     assert!(
-        page.contains(&pending),
+        page.iter().any(|(tenant, _)| *tenant == pending),
         "queued first binding must fit in the maintenance page"
     );
     assert!(
-        !page.contains(&past),
+        !page.iter().any(|(tenant, _)| *tenant == past),
         "historical candidates cannot consume a work slot"
     );
     tx.rollback().await?;

@@ -2,6 +2,7 @@
 mod signed_http;
 pub mod storage;
 
+pub mod profiles;
 pub mod reconcile;
 
 pub mod mail;

@@ -8,6 +8,9 @@ use std::{net::SocketAddr, os::unix::fs::PermissionsExt, path::Path};
 #[path = "lifecycle_maintenance.rs"]
 mod maintenance;
 
+#[path = "material_profiles.rs"]
+mod material_profiles;
+
 #[path = "lifecycle_telemetry.rs"]
 mod telemetry;
 
@@ -530,10 +533,11 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         let after = peer.ready(tenant).await?;
         ensure!(before["observation"] == after["observation"], "new tenant changed running process");
         ensure!(count_before == resource_count().await? && runtime_before == std::fs::read(&runtime_path)?, "new tenant changed installation resources");
-        let replayed = install(serde_json::from_value(installation_input.clone())?).await.context("replay original installation")?;
-        ensure!(replayed.operation_id == first.operation_id && replayed.tenant_id == first.tenant_id, "installer replay changed original identities");
         gateway.probe(&administrator.ca_file).await?;
         crate::installation::runtime_files::observe_installation(serde_json::from_value(installation_input.clone())?).await.context("observe initial installation")?;
+        Box::pin(material_profiles::exercise(&installation_input,&mut business,&mut peer,first.tenant_id,Uuid::parse_str(tenant)?,&operator)).await?;
+        let replayed = install(serde_json::from_value(installation_input.clone())?).await.context("replay original installation")?;
+        ensure!(replayed.operation_id == first.operation_id && replayed.tenant_id == first.tenant_id, "installer replay changed original identities");
         Ok::<_, anyhow::Error>(())
     }.await;
     if exercise.is_err() {

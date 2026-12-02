@@ -147,7 +147,7 @@ async fn load_connection(
         endpoint: metadata.target.endpoint.clone(),
         region: metadata.target.region.clone(),
         bucket: metadata.target.bucket.clone(),
-        namespace: format!("{}/{}", metadata.target.prefix, tenant),
+        namespace: metadata.target.workload_namespace(tenant),
         credentials_reference: "content-connection".into(),
         private_ca_pem: Some(metadata.private_ca.clone()),
         max_concurrent: 1,
@@ -430,9 +430,9 @@ async fn generation_snapshots(
             material["content"]["storage"] =
                 serde_json::to_value(storage).map_err(|_| Error::Corrupt)?;
             if restore {
-                restore_generation(c, journal, tenant_id, id, &material).await?;
+                Box::pin(restore_generation(c, journal, tenant_id, id, &material)).await?;
             } else {
-                capture_generation(c, journal, tenant_id, id, &material).await?;
+                Box::pin(capture_generation(c, journal, tenant_id, id, &material)).await?;
             }
         }
     }

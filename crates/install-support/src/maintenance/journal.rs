@@ -15,6 +15,13 @@ pub struct Journal {
 }
 impl Journal {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::locked(root, false)
+    }
+    /// Concurrent material consumers read the applied installation under the same cold-backup fence.
+    pub fn open_shared(root: &Path) -> Result<Self> {
+        Self::locked(root, true)
+    }
+    fn locked(root: &Path, shared: bool) -> Result<Self> {
         if !root.is_absolute() || root.components().any(|p| matches!(p, Component::ParentDir)) {
             return Err(Error::Input);
         }
@@ -57,7 +64,15 @@ impl Journal {
         if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
             return Err(Error::Input);
         }
-        lock.try_lock().map_err(|_| Error::Busy)?;
+        if shared {
+            lock.try_lock_shared()
+        } else {
+            lock.try_lock()
+        }
+        .map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => Error::Busy,
+            std::fs::TryLockError::Error(_) => Error::Storage,
+        })?;
         Ok(Self {
             root: root.into(),
             _lock: lock,

@@ -1,10 +1,15 @@
 //! Command-line parsing, dispatch and public receipts.
 use crate::{ProcessError, config};
-pub async fn execute() -> Result<(), ProcessError> {
+// Erase the one-shot dispatch future at the library boundary. The binary drives one command.
+pub fn execute() -> futures::future::LocalBoxFuture<'static, Result<(), ProcessError>> {
+    Box::pin(dispatch())
+}
+
+async fn dispatch() -> Result<(), ProcessError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "rss-mdm install|observe-installation|maintain-storage-connections|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-database-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
+            "rss-mdm install|observe-installation|configure-material-profile|maintain-storage-connections|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-database-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
         );
         return Ok(());
     }
@@ -144,9 +149,31 @@ async fn installation(command: &str, path: &std::path::Path) -> Result<(), Proce
                 .map_err(|e| setup_failure("storage.connections", e))
         }
         #[cfg(unix)]
-        "maintain-materials" => crate::installation::providers::reconcile::run(config::load(path)?)
-            .await
-            .map_err(|e| setup_failure("installation.materials", e)),
+        "configure-material-profile" => {
+            crate::installation::providers::profiles::configure(config::load(path)?)
+                .await
+                .map_err(|e| setup_failure("installation.material_profile", e))
+        }
+        #[cfg(unix)]
+        "maintain-materials" => {
+            use crate::installation::providers::reconcile;
+            let request: reconcile::Request = config::load(path)?;
+            let receipt = reconcile::run(&request).await.map_err(|e|{
+                use crate::installation::Error;
+                let reason=match &e {
+                    Error::Busy=>"busy", Error::Conflict|Error::ConfigurationConflict(_)=>"conflict", Error::Corrupt=>"corrupt",
+                    Error::Storage|Error::DatabaseAccess(_)=>"storage_unavailable",
+                    Error::Input|Error::Capacity(_)|Error::MinimumCapacity{..}=>"input_rejected",
+                };
+                println!("{}",serde_json::json!({"tenant":request.tenant,"integration":request.integration,"operationId":request.operation_id,"revision":null,"state":"not_completed","failureReason":reason}));
+                setup_failure("installation.materials",e)
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string(&receipt).expect("public material receipt")
+            );
+            Ok(())
+        }
         #[cfg(unix)]
         "maintain-content-storage" => {
             let receipt = crate::installation::content_storage::maintain(config::load(path)?)
@@ -337,7 +364,7 @@ fn setup_failure(stage: &'static str, error: crate::installation::Error) -> Proc
                 issue: crate::ConfigIssue::MinimumCapacity { field, minimum },
             };
         }
-        Error::Capacity(field) => field,
+        Error::Capacity(field) | Error::ConfigurationConflict(field) => field,
         Error::DatabaseAccess(connection) => connection,
         Error::Input => "input_rejected: correct deployment inputs before retrying",
         Error::Busy => {

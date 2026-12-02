@@ -367,6 +367,11 @@ async fn prepare_on(
     if operation.source_generation != source.generation {
         return Err(Error::Conflict);
     }
+    let approved:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_content_connections.approved_materials WHERE tenant_id=$1::uuid AND revision=$2)")
+        .bind(execution.tenant().to_string()).bind(operation.target_revision).fetch_one(&mut *c).await.map_err(|_|storage())?;
+    if !approved {
+        return blocked(c, execution.tenant(), operation_id, "profile_unavailable").await;
+    }
     if operation.phase == Phase::Ready {
         target(execution, source, &operation)
             .await?

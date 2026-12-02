@@ -169,7 +169,7 @@ impl Backend {
                     endpoint: metadata.target.endpoint.clone(),
                     region: metadata.target.region.clone(),
                     bucket: metadata.target.bucket.clone(),
-                    namespace: format!("{}/{}", metadata.target.prefix, tenant),
+                    namespace: metadata.target.workload_namespace(tenant),
                     credentials_reference: "content-connection".into(),
                     private_ca_pem: Some(metadata.private_ca.clone()),
                     max_concurrent: config.max_concurrent,

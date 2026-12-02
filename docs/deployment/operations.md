@@ -151,7 +151,7 @@ docker compose --env-file /absolute/sit/compose.env run --rm --no-deps --user 10
 
 准备阶段冻结内容变更，排空上传、解析和 GC 后复制与验证；源端读取继续。目标准备完成后短暂阻止新读取并排空读句柄；在同一个审计事务中切换活动代次。内容入口重新加载目标并记录观察后恢复准入；其它设备管理不随内容维护停止。`committed` 表示数据库已切换，实际应用观察仍须单独核对，不能仅凭复制数量或 readiness 判断完成。
 
-失败或提交结果未知时保留原 operation，查询回执后重跑相同维护命令。`content_operations_active` 等待真实操作结束；`source_outcome_unresolved` 表示原写删义务未确认；`target_copy_unconfirmed` 需恢复目标连通性、权限或完整性后重试。过期凭据和超时不能视为未发生写入。切换前可 POST `/api/v1/tenants/{tenant}/storage/migrations/operations/{id}/cancel` 恢复源端写入；正在执行的维护操作需先结束，已提交的切换不能取消或自动回退。
+失败或提交结果未知时保留原 operation，查询回执后重跑相同维护命令。`content_operations_active` 等待真实操作结束；`source_outcome_unresolved` 表示原写删义务未确认；`target_copy_unconfirmed` 需恢复目标连通性、权限或完整性后重试。已接单的迁移若失去目标批准，原回执记录 `profile_unavailable`。恢复同一目标和 CA 后可重跑原操作。已经冻结或正在切换时，改变该目标的批准会返回 `profile_in_use_by_migration`，须先恢复原迁移或取消。过期凭据和超时不能视为未发生写入。切换前可 POST `/api/v1/tenants/{tenant}/storage/migrations/operations/{id}/cancel` 恢复源端写入；正在执行的维护操作需先结束，已提交的切换不能取消或自动回退。
 
 源代次、凭据引用及未决目标默认保留，普通 GC 只处理活动代次。备份枚举保留和进行中的代次及确切身份标记；恢复仍须提供原数据库、密钥及全部受保护物理版本。源保留会占用物理容量，不构成切换后回退承诺，不提供自动源清理。
 
@@ -239,7 +239,7 @@ Windows 保护配置现在使用 `protocol_protection`，包含 `active_file`、
 
 ### SMTP 固定资格投递
 
-部署输入 `mail_profiles` 给出受限 profile ID、`hostname`、确切 `address`、`tls`（`implicit` 或 `starttls`）和 `ca_file`。普通服务只提交 profile ID，不接收任意服务器地址或 CA 管理材料。`POST /api/v1/tenants/{tenant}/smtp` 接受 `expectedRevision`、`profile`、`sender`、`recipient`、`username`、`password`，要求最近认证的业务管理会话、注册配置写权限与 `Idempotency-Key`。这一动作授权发送一封固定资格消息，不接收主题、正文、附件或额外收件人。
+部署方通过 `configure-material-profile` 的 `approve_smtp` 给出本租户获准的 profile ID、`hostname`、确切 `address`、`tls`（`implicit` 或 `starttls`）和 `ca_file`。普通服务只提交 profile ID，不接收任意服务器地址或 CA 管理材料。`POST /api/v1/tenants/{tenant}/smtp` 接受 `expectedRevision`、`profile`、`sender`、`recipient`、`username`、`password`，要求最近认证的业务管理会话、注册配置写权限与 `Idempotency-Key`。这一动作授权发送一封固定资格消息，不接收主题、正文、附件或额外收件人。
 
 邮件 owner 加密保存凭据；一次性维护命令对精确地址验证 TLS 名字、认证并实际投递。STARTTLS 失败不会降级，TLS 后重新 EHLO，再执行 AUTH PLAIN。DATA 发送前提交持久检查点；服务器明确拒绝与连接中断/响应丢失分别记录，未知结果不自动重投。`GET /api/v1/tenants/{tenant}/smtp/operations/{id}` 查询原操作，`GET /api/v1/tenants/{tenant}/smtp` 返回版本及选择状态。`accepted` 仅表示 SMTP DATA 取得 250 回应，不证明收件箱送达。正式 DTO 见 [Mail schema](../guides/http-contract.md#按需导出)。未知操作应按原 Message-ID 从邮件系统核对，不能用新操作掩盖原结果。
 
@@ -351,15 +351,51 @@ Compose 拓扑与配置归属见[安装指南](installation.md#单机部署设�
 
 ## Compose 维护材料与数据库 TLS 续期
 
-维护命令复用初始化镜像，显式覆盖入口并使用 UID10001，不启动常驻进程。配置、材料和数据库权限仍属于各领域；产品命令不管理容器。秘密通过 stdin 导入卷内指定的 0600 文件：
+维护命令复用初始化镜像，显式覆盖入口并使用 UID10001，不启动常驻进程。配置、材料和数据库权限仍属于各领域；产品命令不管理容器。每次调用都在一次性容器内创建独立的私有请求文件，命令结束即删除。设置 `command=configure-material-profile` 可运行同一入口。
 
 ```sh
-docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 -T --entrypoint python3 init -c 'import pathlib,sys;p=pathlib.Path("/var/lib/rss-mdm/maintenance.json");p.write_bytes(sys.stdin.buffer.read());p.chmod(0o600)' < /absolute/private/maintenance.json
-# 任一现有维护命令均使用相同入口；这里执行一次配置准备与实际进程观察。
-docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 --entrypoint /usr/local/bin/rss-mdm-installer init maintain-materials --config /var/lib/rss-mdm/materials-request.json
+command=maintain-materials
+docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 -T --entrypoint sh init -ec '
+  umask 077
+  request=$(mktemp)
+  trap "rm -f -- \"$request\"" EXIT
+  cat > "$request"
+  /usr/local/bin/rss-mdm-installer "$1" --config "$request"
+' sh "$command" < /absolute/private/request.json
 ```
 
-`maintain-materials` 输入为 `{ "installation": 原安装输入, "tenant": 明确租户 UUID }`，消费该租户的原供应方待办；不分配宿主或管理进程。领域材料保持原 operation 与版本，失败沿原记录重试。只有实际部署变更才通过 `configure-host` 导出配置、受控重建服务并重放原操作，核对 requested revision、摘要和当前进程观察。
+批准 SMTP 前，用部署账号把该次批准的 CA 写入状态卷。每一代 CA 使用新路径，部署文件从 stdin 传入。
+
+```sh
+docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 -T --entrypoint sh init -ec '
+  umask 077
+  dir=/var/lib/rss-mdm/installation/mail-trust/11111111-1111-4111-8111-111111111111
+  mkdir -p "$dir"
+  set -C
+  cat > "$dir/primary-1.pem"
+' < /absolute/private/mail-ca.pem
+```
+
+两个部署命令复用相同的安装定位。下例批准一个租户的 SMTP profile，私有请求文件仅供安装器读取。
+
+```json
+{
+  "installation": {
+    "directory": "/var/lib/rss-mdm/installation",
+    "owner_database": {
+      "host": "postgres", "port": 5432, "name": "mdm", "user": "mdm_owner",
+      "password_file": "/var/lib/rss-mdm/installation/database-mdm_owner.password",
+      "ca_file": "/var/lib/rss-mdm/inputs/postgres-ca.crt"
+    }
+  },
+  "tenant": "11111111-1111-4111-8111-111111111111",
+  "change": {"kind":"approve_smtp","profile":{"id":"primary","hostname":"mail.example.org","address":"192.0.2.25:465","tls":"implicit","ca_file":"/var/lib/rss-mdm/installation/mail-trust/11111111-1111-4111-8111-111111111111/primary-1.pem"}}
+}
+```
+
+用上述 Compose 命令将子命令换为 `configure-material-profile`，并指向该私有文件。S3 使用 `approve_s3`，字段见[对象存储开通](installation.md#对象存储开通与凭据更新)。单个租户同一 S3 目标只能属于一个 profile，重复制定其他名称返回 `target_already_approved`。同名批准更新当前目标；`{"kind":"withdraw_smtp","id":"primary"}` 或 `withdraw_s3` 撤下批准。提交新候选时固定获准目标和 CA。历史和活动版本继续使用原材料。恢复部署时，在原私有路径提供 S3 边界验证凭据，数据库备份保存 profile、CA 和领域版本。
+
+运行 `maintain-materials` 时保留 `installation` 和 `tenant`，将 `change` 换成 `"integration":"smtp","operation_id":"原提交的 UUID"`。集成可选 `s3`、`smtp`、`wns`、`webhook`。请求解析成功后从 stdout 读取一份 JSON 回执，通过 `revision`、`state`、`failureReason` 核对结果。退出 0 表示已读到领域结果，仍须核对回执。执行受阻时返回非零、`revision=null` 和稳定原因码；请求文件本身无效时仅在 stderr 报错。已有更新候选时，旧待验材料的 `superseded` 回执提示改查当前 revision。可恢复故障沿同一操作重新运行。SMTP 的 `unknown` 需要按原 Message-ID 核对。遇到 `profile_unavailable` 时核对部署批准项，目标已更换则提交新候选。其它租户或集成可以独立调用。Webhook 的 `confirmed` 和 `confirmedAt` 保留历史确认。原操作的 `state=policy_changed` 与 `failureReason=network_policy_changed` 表示该确认不适用于当前策略。
 
 `rotate-protection` 的 distributing/activating 阶段同样先导出文件，保持原 operation；运维分阶段重建服务，再重复原命令取得真实观察，全部宿主确认后才切换写钥及重加密。不会自动恢复旧容器；需要回退时由运维恢复先前已确认的配置和 Compose 版本，保留原密钥。
 

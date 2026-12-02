@@ -62,7 +62,34 @@ pub struct Material {
     pub confirmed_at: Option<i64>,
     pub failure_reason: Option<String>,
 }
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Observation {
+    #[serde(flatten)]
+    pub material: Material,
+    pub state: String,
+}
 impl Material {
+    pub fn state(&self, tenant: Uuid, policies: &crate::network::Policies) -> &'static str {
+        if self.revoked {
+            return "revoked";
+        }
+        match policies.resolve(tenant, &self.network_reference, &self.endpoint) {
+            Ok(policy) if self.qualified_for(policy) => "confirmed",
+            Ok(policy) if self.configuration_sha256 == policy.digest => "pending",
+            _ => "policy_changed",
+        }
+    }
+    pub fn observe(mut self, tenant: Uuid, policies: &crate::network::Policies) -> Observation {
+        let state = self.state(tenant, policies);
+        if state == "policy_changed" {
+            self.failure_reason = Some("network_policy_changed".into());
+        }
+        Observation {
+            material: self,
+            state: state.into(),
+        }
+    }
+
     pub(crate) fn qualified_for(&self, policy: &crate::network::Policy) -> bool {
         self.confirmed
             && self.confirmed_at.is_some()
@@ -349,6 +376,21 @@ pub async fn transition(
     result.revision = result.revision.checked_add(1).ok_or(Error::Conflict)?;
     sqlx::query("UPDATE mdm_webhook.key_heads SET revision=$3,active_revision=$4,retiring_revision=$5 WHERE tenant_id=$1 AND reference=$2").bind(tenant).bind(&input.reference).bind(result.revision).bind(result.active_revision).bind(result.retiring_revision).execute(c).await?;
     Ok(result)
+}
+/// Current qualification of the original candidate, projected without its encrypted key.
+pub async fn by_operation(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    operation: Uuid,
+) -> Result<Option<Material>, Error> {
+    sqlx::query("SELECT * FROM mdm_webhook.key_materials WHERE tenant_id=$1 AND operation_id=$2")
+        .bind(tenant)
+        .bind(operation)
+        .fetch_optional(c)
+        .await?
+        .as_ref()
+        .map(material)
+        .transpose()
 }
 pub async fn directory(c: &mut PgConnection, tenant: Uuid) -> Result<Directory, Error> {
     let heads = sqlx::query(

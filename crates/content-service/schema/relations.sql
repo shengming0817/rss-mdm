@@ -41,7 +41,7 @@ BEGIN
  IF tenant IS NULL OR p_operation='00000000-0000-0000-0000-000000000000' OR p_generation='00000000-0000-0000-0000-000000000000' OR p_revision<=0 OR p_target<=0 OR pg_column_size(p_request)>32768 THEN RAISE EXCEPTION 'invalid migration request'; END IF;
  SELECT active_generation,revision,maintenance INTO source,active_revision,mode FROM mdm_content.settings WHERE tenant_id=tenant FOR UPDATE;
  IF source IS NULL OR active_revision<>p_revision OR mode<>'normal' THEN RAISE EXCEPTION 'storage revision conflict'; END IF;
- IF NOT EXISTS(SELECT 1 FROM mdm_content_connections.versions WHERE tenant_id=tenant AND revision=p_target AND state='qualified' AND NOT revoked AND (expires_at IS NULL OR expires_at>extract(epoch FROM clock_timestamp()))) THEN RAISE EXCEPTION 'target not qualified'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM mdm_content_connections.approved_materials WHERE tenant_id=tenant AND revision=p_target AND state='qualified' AND NOT revoked AND (expires_at IS NULL OR expires_at>extract(epoch FROM clock_timestamp()))) THEN RAISE EXCEPTION 'target not qualified'; END IF;
  INSERT INTO mdm_content.migrations(tenant_id,operation_id,source_generation,target_generation,expected_revision,target_revision,request,phase) VALUES(tenant,p_operation,source,p_generation,p_revision,p_target,p_request,'requested');
 END $migration$;
 ALTER FUNCTION mdm_content.request_migration(uuid,bigint,bigint,uuid,jsonb) OWNER TO mdm_owner;
@@ -105,7 +105,7 @@ BEGIN
  IF m.phase='committed' THEN RETURN true; END IF;
  IF (m.request->'value'->>'expectedEpoch')::bigint IS DISTINCT FROM current_setting('rss.execution_epoch')::bigint THEN RAISE EXCEPTION 'migration execution fenced' USING ERRCODE='PZ001'; END IF;
  IF m.phase<>'ready' THEN RAISE EXCEPTION 'migration not ready'; END IF;
- IF NOT EXISTS(SELECT 1 FROM mdm_content_connections.versions WHERE tenant_id=tenant AND revision=m.target_revision AND state='qualified' AND NOT revoked AND (expires_at IS NULL OR expires_at>extract(epoch FROM clock_timestamp()))) THEN RAISE EXCEPTION 'target not qualified'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM mdm_content_connections.approved_materials WHERE tenant_id=tenant AND revision=m.target_revision AND state='qualified' AND NOT revoked AND (expires_at IS NULL OR expires_at>extract(epoch FROM clock_timestamp()))) THEN RAISE EXCEPTION 'target not qualified'; END IF;
  UPDATE mdm_content.settings SET active_generation=m.target_generation,revision=revision+1,maintenance='switching'
  WHERE tenant_id=tenant AND active_generation=m.source_generation AND revision=m.expected_revision AND maintenance='switching' AND operation=p_operation;
  IF NOT FOUND THEN RAISE EXCEPTION 'source generation conflict'; END IF;

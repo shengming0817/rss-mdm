@@ -9,8 +9,9 @@ use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Trust {
-    pub endpoint: String,
+pub struct Profile {
+    pub id: String,
+    pub target: Target,
     pub ca_file: PathBuf,
     pub boundary_verifier: Verifier,
 }
@@ -150,13 +151,11 @@ pub async fn prepare(
     operation: uuid::Uuid,
     material: &Workload,
 ) -> Result<i64> {
-    let namespace = format!("{}/{tenant}", target.prefix);
-    // An operator may replace a bad CA and retry this same candidate. Never import probe
-    // coordinates obtained under the previous trust material into a new qualification.
-    use sha2::{Digest, Sha256};
-    let ca_digest = Sha256::digest(ca);
-    let journal =
-        Journal::open(&directory.join(format!("storage-{tenant}-{operation}-{ca_digest:x}")))?;
+    let namespace = target.workload_namespace(
+        rss_request_context::TenantId::parse(&tenant.to_string()).map_err(|_| Error::Input)?,
+    );
+    // The reservation freezes the target and CA. Retries recover the exact probe versions.
+    let journal = Journal::open(&directory.join(format!("storage-{tenant}-{operation}")))?;
     let workload = store(target, namespace.clone(), ca, material).await?;
     let verifier = Workload {
         expires_at: None,

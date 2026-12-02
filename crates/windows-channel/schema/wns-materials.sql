@@ -100,4 +100,10 @@ REVOKE ALL ON FUNCTION mdm_wns.next_provider_wakeup() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_wns.next_provider_wakeup() TO mdm_access;
 REVOKE ALL ON FUNCTION mdm_wns.provider_available(bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_wns.provider_available(bytea) TO mdm_access;
+CREATE VIEW mdm_wns.operation_receipts WITH (security_invoker=true) AS
+ SELECT v.tenant_id,v.operation_id,v.revision,v.pfn,v.qualified_at,v.attempted_at,v.failure_reason,v.selected,v.revoked,
+ CASE WHEN v.revoked THEN 'revoked' WHEN v.qualified_at IS NOT NULL THEN 'qualified'
+      WHEN v.revision<h.revision THEN 'superseded' ELSE 'pending' END AS state
+ FROM mdm_wns.versions v JOIN mdm_wns.heads h USING(tenant_id);
+GRANT SELECT ON mdm_wns.operation_receipts TO mdm_access;
 COMMIT;

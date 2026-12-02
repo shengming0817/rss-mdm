@@ -72,12 +72,48 @@ async fn transition(
     Ok(receipt)
 }
 
+fn revised_policy(
+    resources: &Prepared,
+    dir: &std::path::Path,
+    change: &str,
+) -> Result<rss_mdm_webhook_service::network::Policies> {
+    let mut config = resources.config.webhooks.clone();
+    let network = &mut config.networks[0];
+    match change {
+        "unrelated reference" => {
+            let mut other = network.clone();
+            other.reference = "same-tenant-other".into();
+            config.networks.push(other);
+        }
+        "equivalent sets" => {
+            network.addresses.extend_from_within(..);
+            network.cidrs.extend_from_within(..);
+            network.ca_files.extend_from_within(..);
+            config.networks.reverse();
+        }
+        "hostname" => network.hostname = "other.localhost".into(),
+        "port" => {
+            network.port = if network.port == 443 { 8443 } else { 443 };
+            for address in &mut network.addresses {
+                address.set_port(network.port);
+            }
+        }
+        "address" => network
+            .addresses
+            .push(format!("[::ffff:127.0.0.2]:{}", network.port).parse()?),
+        "CIDR" => network.cidrs.push("192.0.2.0/24".parse()?),
+        "root" => network.ca_files.push(dir.join("server.pem")),
+        _ => unreachable!(),
+    }
+    Ok(config.compile()?)
+}
 // Exercise the activation decision against independent changes, using the same confirmed
 // candidate each time. Rolling back leaves the real head available for the relay scenario.
 async fn check_policy_scope(
     c: &Context,
     resources: &Prepared,
     dir: &std::path::Path,
+    operation: Uuid,
 ) -> Result<()> {
     for (change, accepted) in [
         ("unrelated reference", true),
@@ -88,36 +124,20 @@ async fn check_policy_scope(
         ("CIDR", false),
         ("root", false),
     ] {
-        let mut config = resources.config.webhooks.clone();
-        let network = &mut config.networks[0];
-        match change {
-            "unrelated reference" => {
-                let mut other = network.clone();
-                other.reference = "same-tenant-other".into();
-                config.networks.push(other);
-            }
-            "equivalent sets" => {
-                network.addresses.extend_from_within(..);
-                network.cidrs.extend_from_within(..);
-                network.ca_files.extend_from_within(..);
-                config.networks.reverse();
-            }
-            "hostname" => network.hostname = "other.localhost".into(),
-            "port" => {
-                network.port = if network.port == 443 { 8443 } else { 443 };
-                for address in &mut network.addresses {
-                    address.set_port(network.port);
-                }
-            }
-            "address" => network
-                .addresses
-                .push(format!("[::ffff:127.0.0.2]:{}", network.port).parse()?),
-            "CIDR" => network.cidrs.push("192.0.2.0/24".parse()?),
-            "root" => network.ca_files.push(dir.join("server.pem")),
-            _ => unreachable!(),
-        }
-        let policies = config.compile()?;
+        let policies = revised_policy(resources, dir, change)?;
         let mut tx = seed_transaction(c).await?;
+        let tenant = c.tenant.to_string().parse()?;
+        let observed = materials::by_operation(&mut tx, tenant, operation)
+            .await?
+            .context("original Webhook material")?
+            .observe(tenant, &policies);
+        assert!(observed.material.confirmed);
+        assert_eq!(observed.state == "confirmed", accepted);
+        assert_eq!(observed.state == "policy_changed", !accepted);
+        assert_eq!(
+            observed.material.failure_reason.as_deref(),
+            (!accepted).then_some("network_policy_changed")
+        );
         let result = materials::transition(
             &mut tx,
             c.tenant.to_string().parse()?,
@@ -150,15 +170,11 @@ async fn check_policy_scope(
     Ok(())
 }
 
-async fn qualify(c: &Context, resources: &Prepared) -> Result<()> {
-    let mut owner =
-        sqlx::PgConnection::connect_with(&c.inputs.options("webhook_relay", "mdm_owner")?).await?;
-    crate::installation::providers::webhook::qualify_tenant(
-        &resources.config,
-        &mut owner,
-        c.tenant.to_string().parse()?,
-    )
-    .await?;
+#[path = "material_maintenance.rs"]
+mod maintenance;
+
+async fn qualify(c: &Context, resources: &Prepared, operation: Uuid) -> Result<()> {
+    maintenance::run(c, resources, "webhook", operation).await?;
     Ok(())
 }
 
@@ -441,13 +457,29 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
         )
         .into_future(),
     );
+    let first_key = prepare(&first, &resources, 0, 1).await?;
+    let second_key = prepare(&second, &resources, 0, 2).await?;
+    Box::pin(maintenance::smtp_isolation(
+        &first,
+        &resources,
+        dir,
+        &ca,
+        async {
+            for (c, key) in [(&first, &first_key), (&second, &second_key)] {
+                qualify(c, &resources, key.operation_id).await?;
+                assert_eq!(
+                    probes.try_recv()?,
+                    (c.tenant.to_string().parse::<Uuid>()?, key.revision)
+                );
+            }
+            Ok(())
+        },
+    ))
+    .await?;
     for (index, c) in [&first, &second].into_iter().enumerate() {
         let network = &resources.config.webhooks.networks[index];
-        let candidate = prepare(c, &resources, 0, index as u8 + 1).await?;
-        qualify(c, &resources).await?;
-        assert_eq!(probes.try_recv()?, (network.tenant, candidate.revision));
         if index == 0 {
-            check_policy_scope(c, &resources, dir).await?;
+            check_policy_scope(c, &resources, dir, first_key.operation_id).await?;
         }
         transition(
             c,
@@ -535,7 +567,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     emit(&first, stale_a).await?;
     settled(&first, stale_a, false).await?;
     assert!(receipts.try_recv().is_err());
-    qualify(&first, &resources).await?;
+    qualify(&first, &resources, pending.operation_id).await?;
     assert!(probes.try_recv().is_err());
     let (attempt,reason): (Option<i64>,String) = sqlx::query_as("SELECT attempted_at,failure_reason FROM mdm_webhook.key_materials WHERE tenant_id=$1 AND operation_id=$2").bind(first_id).bind(pending.operation_id).fetch_one(&first.operator).await?;
     assert_eq!(attempt, None);
@@ -554,7 +586,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
         unconfirmed.err().and_then(|e| e.downcast().ok()),
         Some(rss_mdm_webhook_service::Error::Conflict)
     ));
-    qualify(&first, &resources).await?;
+    qualify(&first, &resources, fresh.operation_id).await?;
     assert_eq!(probes.try_recv()?, (first_id, fresh.revision));
     let head = transition(
         &first,
@@ -570,7 +602,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     settled(&first, recovered, true).await?;
     assert_eq!(receipts.try_recv()?, recovered);
     let next = prepare(&first, &resources, head.revision, 4).await?;
-    qualify(&first, &resources).await?;
+    qualify(&first, &resources, next.operation_id).await?;
     assert_eq!(probes.try_recv()?, (first_id, next.revision));
     let rotation = transition(
         &first,
@@ -615,7 +647,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     assert_eq!(exited.retiring_revision, None);
     // Establish another overlap to demonstrate revocation cannot fall back to the old key.
     let final_key = prepare(&first, &resources, exited.revision, 5).await?;
-    qualify(&first, &resources).await?;
+    qualify(&first, &resources, final_key.operation_id).await?;
     assert_eq!(probes.try_recv()?, (first_id, final_key.revision));
     let final_head = transition(
         &first,

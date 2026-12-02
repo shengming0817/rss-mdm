@@ -67,7 +67,9 @@ pub async fn maintain(input: Input) -> Result<Receipt> {
         )
         .await
         .map_err(|_| Error::Storage)?;
-        if !matches!(operation.phase, Phase::Ready | Phase::Committed) {
+        if operation.blocked_reason.is_some()
+            || !matches!(operation.phase, Phase::Ready | Phase::Committed)
+        {
             return Ok(operation);
         }
         publish(

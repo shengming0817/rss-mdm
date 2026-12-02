@@ -1,11 +1,10 @@
 //! 租户邮件材料和一次测试投递回执；网络副作用由部署进程消费。
 use crate::{
     Error, Result,
-    transport::{Credentials, Endpoint, Tls},
+    transport::{Credentials, Endpoint},
 };
 use rss_mdm_native_protection::{DerivedAad, ProtectionContext, Protector};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -31,6 +30,7 @@ struct Secret {
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Pending,
+    Superseded,
     Submitting,
     Accepted,
     Failed,
@@ -39,6 +39,7 @@ pub enum State {
 fn state(value: &str) -> Result<State> {
     match value {
         "pending" => Ok(State::Pending),
+        "superseded" => Ok(State::Superseded),
         "submitting" => Ok(State::Submitting),
         "accepted" => Ok(State::Accepted),
         "failed" => Ok(State::Failed),
@@ -172,7 +173,9 @@ pub async fn prepare(
     let fingerprint = key
         .mac(&request, &request_aad)
         .map_err(|_| Error::Storage)?;
-    let row=sqlx::query("INSERT INTO mdm_mail.versions(tenant_id,revision,operation_id,fingerprint_key,fingerprint,profile,sender,recipient,credentials) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *").bind(tenant).bind(revision).bind(operation).bind(key.fingerprint_id()).bind(fingerprint.as_slice()).bind(&input.profile).bind(&input.sender).bind(&input.recipient).bind(encrypted).fetch_one(&mut *c).await.map_err(db)?;
+    let row=sqlx::query("INSERT INTO mdm_mail.versions(tenant_id,revision,operation_id,fingerprint_key,fingerprint,profile,sender,recipient,credentials) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *").bind(tenant).bind(revision).bind(operation).bind(key.fingerprint_id()).bind(fingerprint.as_slice()).bind(&input.profile).bind(&input.sender).bind(&input.recipient).bind(encrypted).fetch_one(&mut *c).await.map_err(|e| {
+        if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("P0002") { Error::Input } else { db(e) }
+    })?;
     sqlx::query("UPDATE mdm_mail.heads SET revision=$2 WHERE tenant_id=$1::uuid")
         .bind(tenant)
         .bind(revision)
@@ -196,7 +199,7 @@ pub async fn directory(c: &mut PgConnection, tenant: &str) -> Result<Directory> 
             .fetch_one(&mut *c)
             .await
             .map_err(db)?;
-    let rows=sqlx::query("SELECT operation_id,revision,profile,state,attempted_at,accepted_at,failure_reason FROM mdm_mail.versions WHERE tenant_id=$1::uuid AND (revision=$2 OR revision=$3)").bind(tenant).bind(revision).bind(selected_revision).fetch_all(c).await.map_err(db)?;
+    let rows=sqlx::query("SELECT * FROM mdm_mail.operation_receipts WHERE tenant_id=$1::uuid AND (revision=$2 OR revision=$3)").bind(tenant).bind(revision).bind(selected_revision).fetch_all(c).await.map_err(db)?;
     let values = rows.iter().map(receipt).collect::<Result<Vec<_>>>()?;
     Ok(Directory {
         revision,
@@ -210,13 +213,14 @@ pub async fn directory(c: &mut PgConnection, tenant: &str) -> Result<Directory> 
     })
 }
 pub async fn operation(c: &mut PgConnection, tenant: &str, operation: Uuid) -> Result<Receipt> {
-    let row =
-        sqlx::query("SELECT * FROM mdm_mail.versions WHERE tenant_id=$1::uuid AND operation_id=$2")
-            .bind(tenant)
-            .bind(operation)
-            .fetch_one(c)
-            .await
-            .map_err(db)?;
+    let row = sqlx::query(
+        "SELECT * FROM mdm_mail.operation_receipts WHERE tenant_id=$1::uuid AND operation_id=$2",
+    )
+    .bind(tenant)
+    .bind(operation)
+    .fetch_one(c)
+    .await
+    .map_err(db)?;
     receipt(&row)
 }
 async fn owner(c: &mut PgConnection) -> Result<()> {
@@ -231,7 +235,7 @@ async fn owner(c: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 pub struct Pending {
-    pub receipt: Receipt,
+    pub endpoint: Endpoint,
     pub credentials: Credentials,
     pub sender: String,
     pub recipient: String,
@@ -241,10 +245,8 @@ pub async fn pending(
     tenant: &str,
     operation: Uuid,
     key: &Protector,
-    endpoint: &Endpoint,
 ) -> Result<Pending> {
     owner(c).await?;
-    endpoint.validate()?;
     let row = sqlx::query(
         "SELECT * FROM mdm_mail.versions WHERE tenant_id=$1::uuid AND operation_id=$2 FOR UPDATE",
     )
@@ -253,25 +255,18 @@ pub async fn pending(
     .fetch_one(&mut *c)
     .await
     .map_err(db)?;
-    let value = receipt(&row)?;
-    let digest = Sha256::digest(serde_json::to_vec(endpoint).map_err(|_| Error::Input)?).to_vec();
-    let previous: Option<Vec<u8>> = row.try_get("endpoint_digest").map_err(db)?;
-    if previous.as_ref().is_some_and(|old| old != &digest) {
-        return Err(Error::Conflict);
-    }
-    if previous.is_none() {
-        sqlx::query("UPDATE mdm_mail.versions SET endpoint_digest=$3,hostname=$4,address=$5,tls_mode=$6,tls_roots=$7 WHERE tenant_id=$1::uuid AND operation_id=$2").bind(tenant).bind(operation).bind(digest).bind(&endpoint.hostname).bind(endpoint.address.to_string()).bind(match endpoint.tls{Tls::Implicit=>"implicit",Tls::Starttls=>"starttls"}).bind(&endpoint.ca_pem).execute(&mut *c).await.map_err(db)?;
-    }
+    let revision: i64 = row.try_get("revision").map_err(db)?;
+    let sqlx::types::Json(endpoint) = row.try_get("endpoint").map_err(db)?;
     let encrypted: Vec<u8> = row.try_get("credentials").map_err(db)?;
     let bytes = key
         .open_bytes(
             &encrypted,
-            &aad(tenant, &value.revision.to_string(), "smtp.credentials")?,
+            &aad(tenant, &revision.to_string(), "smtp.credentials")?,
         )
         .map_err(|_| Error::Storage)?;
     let secret: Secret = serde_json::from_slice(bytes.expose()).map_err(|_| Error::Storage)?;
     Ok(Pending {
-        receipt: value,
+        endpoint,
         credentials: Credentials {
             username: secret.username,
             password: secret.password,
@@ -283,7 +278,10 @@ pub async fn pending(
 /// DATA 前提交；调用者必须在此事务真正提交后才继续网络发送。
 pub async fn submitting(c: &mut PgConnection, tenant: &str, operation: Uuid) -> Result<()> {
     owner(c).await?;
-    let result=sqlx::query("UPDATE mdm_mail.versions SET state='submitting',attempted_at=floor(extract(epoch FROM clock_timestamp()))::bigint,failure_reason=NULL WHERE tenant_id=$1::uuid AND operation_id=$2 AND state IN('pending','failed') AND endpoint_digest IS NOT NULL").bind(tenant).bind(operation).execute(c).await.map_err(db)?;
+    let result=sqlx::query("WITH head AS (SELECT revision FROM mdm_mail.heads WHERE tenant_id=$1::uuid FOR SHARE)
+          UPDATE mdm_mail.versions SET state='submitting',attempted_at=floor(extract(epoch FROM clock_timestamp()))::bigint,failure_reason=NULL
+          WHERE tenant_id=$1::uuid AND operation_id=$2 AND state IN('pending','failed') AND revision=(SELECT revision FROM head)")
+        .bind(tenant).bind(operation).execute(c).await.map_err(db)?;
     if result.rows_affected() != 1 {
         return Err(Error::Conflict);
     }
