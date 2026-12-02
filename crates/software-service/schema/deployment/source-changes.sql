@@ -16,6 +16,9 @@ CREATE FUNCTION mdm_software_deployment.accept_deployment_inputs() RETURNS void 
 SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  PERFORM rss_transactional_messaging.check_execution();
+ -- An already accepted generation needs no checkpoint write or row lock.
+ IF EXISTS(SELECT FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=current_setting('rss.tenant_id')::uuid
+  AND expected_epoch=current_setting('rss.execution_epoch')::bigint) THEN RETURN; END IF;
  INSERT INTO mdm_software_deployment.device_source_dispatch AS d(tenant_id,expected_epoch)
  VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint)
  ON CONFLICT(tenant_id) DO UPDATE SET

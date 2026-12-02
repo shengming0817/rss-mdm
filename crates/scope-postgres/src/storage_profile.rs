@@ -293,6 +293,9 @@ CREATE FUNCTION "###, $schema, r###"accept_scope_inputs() RETURNS void LANGUAGE 
 SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  PERFORM rss_transactional_messaging.check_execution();
+ -- An already accepted generation needs no checkpoint write or row lock.
+ IF EXISTS(SELECT FROM "###, $asset_dispatch, r###" WHERE tenant_id=current_setting('rss.tenant_id')::uuid
+  AND expected_epoch=current_setting('rss.execution_epoch')::bigint) THEN RETURN; END IF;
  INSERT INTO "###, $asset_dispatch, r###" AS d(tenant_id,expected_epoch)
  VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint)
  ON CONFLICT(tenant_id) DO UPDATE SET

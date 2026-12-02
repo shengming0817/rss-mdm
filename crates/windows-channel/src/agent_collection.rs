@@ -95,7 +95,7 @@ pub async fn receive(
     history: &s::Expected,
     facts: &mut Vec<rss_mdm_audit_integration::Fact>,
 ) -> Result<s::Message, Error> {
-    let rows=sqlx::query("SELECT w.id, w.channel_state, w.template_state, r.sealed_at, r.expected_epoch=current_setting('rss.execution_epoch')::bigint AS current_epoch FROM mdm_windows.collections AS w INNER JOIN mdm_access.collection_runs AS r USING (tenant_id, id) WHERE w.tenant_id = CAST($1 AS uuid) AND w.device = $2 AND w.session_id = $3 AND w.kind = 'agent' AND w.protocol_epoch = $4 ORDER BY w.first_command")
+    let rows=sqlx::query("SELECT w.id, w.channel_state, w.template_state, r.sealed_at, r.expected_epoch<current_setting('rss.execution_epoch')::bigint AS retired FROM mdm_windows.collections AS w INNER JOIN mdm_access.collection_runs AS r USING (tenant_id, id) WHERE w.tenant_id = CAST($1 AS uuid) AND w.device = $2 AND w.session_id = $3 AND w.kind = 'agent' AND w.protocol_epoch = $4 ORDER BY w.first_command")
         .bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(message.header.session_id.to_string()).bind(p.epoch()).fetch_all(&mut *c).await.map_err(db)?;
     let mut consumed = std::collections::BTreeSet::new();
     for row in rows {
@@ -117,7 +117,7 @@ pub async fn receive(
             .filter(|cmd| refs(cmd).is_some_and(|(m, c)| state.owns(m, c)))
             .cloned()
             .collect();
-        if !row.try_get::<bool, _>("current_epoch").map_err(db)? {
+        if row.try_get::<bool, _>("retired").map_err(db)? {
             consumed.extend(commands.iter().filter_map(refs));
             continue;
         }

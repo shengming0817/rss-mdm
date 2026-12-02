@@ -353,8 +353,8 @@ async fn ddm_sync_returns_only_committed_current_user_and_publication() -> Resul
 mod configuration;
 
 #[tokio::test]
-#[ignore = "T2: a sent historical PKG gets only correlated readback, while an unsent historical PKG stays undispatched"]
-async fn historical_software_observation_requires_original_execute() -> Result<()> {
+#[ignore = "T2: historical sent Software is discoverable, accepts its original receipt and cannot resend or invent PKG installation evidence"]
+async fn historical_software_receipt_requires_original_execute() -> Result<()> {
     use crate::assembly::software_t2::{self as software, support as sw};
     use rss_mdm_agent_wire::runtime::PolicyEventDecision;
     use rss_mdm_software_service::deployment as owner;
@@ -469,36 +469,47 @@ async fn historical_software_observation_requires_original_execute() -> Result<(
         })
         .await?;
         let d = delivery(&c, &a).await?;
+        let candidates = owner::Transaction::inspect(
+            &a.resources.storage.runtime,
+            c.execution(),
+            (&a.software.service, &p),
+            |args, tx| {
+                Box::pin(async move {
+                    args.0
+                        .apple_candidates_in(tx, args.1, "", Uuid::nil())
+                        .await
+                })
+            },
+        )
+        .await?;
+        assert_eq!(candidates.contains(&id), sent);
+        let udid: String = sqlx::query_scalar(
+            "SELECT udid FROM mdm_apple.devices WHERE tenant_id=$1::uuid AND device=$2",
+        )
+        .bind(c.tenant.to_string())
+        .bind(n.device.into_uuid())
+        .fetch_one(&c.operator)
+        .await?;
+        let idle = rss_mdm_apple_mdm::protocol::xml(rss_mdm_apple_mdm::protocol::dictionary([
+            ("UDID", udid.as_str().into()),
+            ("Status", "Idle".into()),
+        ]))?;
+        manage(&d, &apple, &p, &c, idle).await?;
         if sent {
-            let packet =
-                configuration::next_command(&d, &apple, &p, &c, "InstalledApplicationList").await?;
-            let command = Uuid::parse_str(packet["CommandUUID"].as_string().unwrap())?;
-            let original: (Uuid, String) = sqlx::query_as(
-                "SELECT operation,phase FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND id=$2",
-            )
-            .bind(c.tenant.to_string())
-            .bind(command)
-            .fetch_one(&c.operator)
-            .await?;
-            assert_eq!(original, (id, "observe".into()));
-        } else {
-            let udid: String = sqlx::query_scalar(
-                "SELECT udid FROM mdm_apple.devices WHERE tenant_id=$1::uuid AND device=$2",
-            )
-            .bind(c.tenant.to_string())
-            .bind(n.device.into_uuid())
-            .fetch_one(&c.operator)
-            .await?;
-            let idle =
-                rss_mdm_apple_mdm::protocol::xml(rss_mdm_apple_mdm::protocol::dictionary([
-                    ("UDID", udid.into()),
-                    ("Status", "Idle".into()),
-                ]))?;
-            manage(&d, &apple, &p, &c, idle).await?;
+            let execute: Uuid = sqlx::query_scalar(
+                "SELECT id FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase='execute'",
+            ).bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+            manage(&d, &apple, &p, &c, receipt(&udid, execute, None)?).await?;
+            let result: (i64,String,String) = sqlx::query_as(
+                "SELECT expected_epoch,state->>'execution',result->>'effect' FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2",
+            ).bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+            assert_eq!(result, (1, "unknown".into(), "unknown".into()));
         }
         let (execute, observe):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE phase='execute'),count(*) FILTER(WHERE phase='observe') FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
         assert_eq!(execute, i64::from(sent));
-        assert_eq!(observe, i64::from(sent));
+        // A PKG receipt identifier is not an application bundle identity. The existing
+        // native owner cannot invent an InstalledApplicationList query for this package.
+        assert_eq!(observe, 0);
         drop(d);
         a.close().await?;
         c.close().await;
