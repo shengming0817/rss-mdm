@@ -268,8 +268,16 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
         serde_json::to_value(&pending.ack)?,
         serde_json::from_slice::<serde_json::Value>(&first.1)?
     );
-    let replay = send(body.clone(), true).await?;
-    assert_eq!(replay, first);
+    let mut padded = body.clone();
+    padded.resize(w::MAX_REPORT_BYTES, b' ');
+    assert_eq!(send(padded.clone(), true).await?, first);
+    padded.push(b' ');
+    let (status, error) = send(padded, true).await?;
+    assert_eq!(status, 400);
+    assert_eq!(
+        serde_json::from_slice::<w::ErrorBody>(&error)?.code,
+        w::ErrorCode::MalformedRequest
+    );
     let mut changed = values;
     changed.last_mut().expect("registered boolean field").value =
         w::CollectedValue::Value(w::Scalar::Boolean(false));
