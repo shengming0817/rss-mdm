@@ -51,12 +51,20 @@ class Connection(socketserver.BaseRequestHandler):
                     peers[1 - peers.index(source)].sendall(data)
 
 
-def serve(directory, callback):
+def host_addresses():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
         route.connect(("192.0.2.1", 9))
-        address = route.getsockname()[0]
-    if not any(ipaddress.ip_address(address) in ipaddress.ip_network(cidr)
-               for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        yield route.getsockname()[0]
+    # A VPN can own the default route while the LAN address is still reachable locally.
+    for *_, endpoint in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM):
+        yield endpoint[0]
+
+
+def serve(directory, callback):
+    networks = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+    address = next((address for address in host_addresses()
+                    if any(ipaddress.ip_address(address) in network for network in networks)), None)
+    if address is None:
         raise ValueError("the native T2 host requires an RFC1918 address for the private issuer")
     directory.mkdir(mode=0o700)
     with Relay((address, 0), Connection) as relay:
