@@ -12,6 +12,7 @@ pub struct WindowsOperation {
     pub receipt: bool,
     pub observe: bool,
     pub replay: bool,
+    pub historical_observation: bool,
     pub software: bool,
     pub agent_minimum_os: Option<[u16; 4]>,
     pub minimum_os: Option<[u16; 4]>,
@@ -63,6 +64,11 @@ impl Transactions {
                 && within_deadline
                 && (active || (software && status == "applied"))
                 && receipt_valid,
+            historical_observation: !current
+                && matches
+                && within_deadline
+                && status == "received"
+                && receipt_valid,
             replay: current && matches && within_deadline && active && valid && ready,
             software,
             agent_minimum_os: None,
@@ -75,11 +81,11 @@ impl Transactions {
         c: &mut PgConnection,
         p: &device::DevicePrincipal,
     ) -> std::result::Result<Vec<WindowsOperation>, Error> {
-        let ids=sqlx::query_as::<_,(Uuid,bool)>("SELECT o.id,o.expected_epoch<>$4 FROM mdm_planning.configuration_operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.input_context ->> 'platform' = 'windows' AND o.input_context ->> 'purpose' = $3 AND (o.expected_epoch=$4 OR d.status='received') AND o.gateway_accepted AND o.dispatch_failure IS NULL AND d.status IN ('published', 'received') AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) ORDER BY o.id LIMIT 64").bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(p.purpose().as_str()).bind(p.binding().epoch().get()).fetch_all(&mut *c).await.map_err(db)?;
+        let ids=sqlx::query_scalar::<_,Uuid>("SELECT o.id FROM mdm_planning.configuration_operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.input_context ->> 'platform' = 'windows' AND o.input_context ->> 'purpose' = $3 AND (o.expected_epoch=$4 OR d.status='received') AND o.gateway_accepted AND o.dispatch_failure IS NULL AND d.status IN ('published', 'received') AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) ORDER BY o.id LIMIT 64").bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(p.purpose().as_str()).bind(p.binding().epoch().get()).fetch_all(&mut *c).await.map_err(db)?;
         let mut output = Vec::new();
-        for (id, historical) in ids {
+        for id in ids {
             let op = self.windows_operation_on(c, p, id).await?;
-            if op.dispatch || (historical && op.observe) {
+            if op.dispatch || op.historical_observation {
                 output.push(op);
             }
         }

@@ -35,3 +35,23 @@ pub async fn execute_may_have_run_on(
     sqlx::query_scalar("SELECT bool_or(NOT (state='not_now' AND accepted)) FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase='execute' AND state<>'pending'")
         .bind(tenant).bind(id).fetch_one(c).await.map_err(crate::database::db)
 }
+
+/// Release only the original terminal Profile's reservation. The caller holds
+/// the device lock through cancellation and any successor's material reservation.
+pub async fn release_unexecuted_profile_on(
+    c: &mut PgConnection,
+    tenant: TenantId,
+    device: rss_mdm_agent_wire::DeviceId,
+    operation: uuid::Uuid,
+) -> Result<(), crate::Error> {
+    let tenant = tenant.to_string();
+    let evidence = execute_may_have_run_on(c, &tenant, operation).await?;
+    if evidence != Some(true) {
+        sqlx::query("UPDATE mdm_apple.profiles p SET retired_at=floor(extract(epoch FROM clock_timestamp()))::bigint
+            FROM rss_device_command.commands d WHERE (d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text)
+            AND d.terminal_at IS NOT NULL AND d.status<>'applied' AND p.tenant_id=$1::uuid AND p.device=$2 AND p.operation=$3
+            AND p.retired_at IS NULL AND p.observed_at IS NULL AND (p.dispatched_at IS NULL OR $4)")
+            .bind(tenant).bind(device.into_uuid()).bind(operation).bind(evidence==Some(false)).execute(c).await.map_err(crate::database::db)?;
+    }
+    Ok(())
+}

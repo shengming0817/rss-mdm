@@ -308,6 +308,21 @@ impl Channels for ConfigurationChannels {
                 .map_err(apple_error)
         })
     }
+    fn release_unexecuted_profile<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        device: rss_mdm_agent_wire::DeviceId,
+        operation: Uuid,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            rss_mdm_apple_channel::command_binding::release_unexecuted_profile_on(
+                c, tenant, device, operation,
+            )
+            .await
+            .map_err(apple_error)
+        })
+    }
     fn execute_may_have_run<'a>(
         &'a self,
         c: &'a mut PgConnection,

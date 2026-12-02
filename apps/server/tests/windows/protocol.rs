@@ -1305,7 +1305,13 @@ async fn promoted_policy_receives_delete_then_verifies_with_get() -> Result<()> 
     .await?;
     let mut poll = next(&n, 2, 212, true);
     poll.header.session_id = 18;
-    let response = send(&http, &h, &s::encode(&poll, &limits)?).await?;
+    let poll = s::encode(&poll, &limits)?;
+    let response = send(&http, &h, &poll).await?;
+    assert_eq!(
+        send(&http, &h, &poll).await?,
+        response,
+        "lost readback response replays its exact bytes"
+    );
     let reply = s::decode(&response, &limits)?;
     let get = reply
         .commands

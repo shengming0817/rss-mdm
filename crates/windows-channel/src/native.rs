@@ -499,7 +499,10 @@ pub(crate) async fn send_on(
     }
     let cap=sqlx::query_as::<_,(String,i32)>("SELECT os_version, edition FROM mdm_windows.capabilities WHERE (tenant_id = CAST($1 AS uuid) AND device = $2) AND capabilities.protocol_epoch = $3").bind(&tenant).bind(p.device().into_uuid()).bind(p.epoch()).fetch_optional(&mut *c).await.map_err(db)?;
     for op in source.candidates(c, p).await? {
-        if (!op.dispatch && !op.observe) || !op.matches || (op.user && !user_available) {
+        if (!op.dispatch && !op.historical_observation)
+            || !op.matches
+            || (op.user && !user_available)
+        {
             continue;
         }
         let request = &op.request;
@@ -1132,10 +1135,14 @@ pub async fn replay_on(
     p: &DevicePrincipal,
     m: &Message,
 ) -> std::result::Result<(), Error> {
-    let ids=sqlx::query_scalar::<_,Uuid>("SELECT DISTINCT a.operation FROM mdm_windows.attempts AS a WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 AND a.credential = $3 AND a.session = $4 AND (a.message = $5 OR EXISTS (SELECT 1 FROM mdm_windows.attempt_frames AS f WHERE f.tenant_id = a.tenant_id AND f.attempt = a.id AND f.message = $5)) AND a.protocol_epoch = $6")
+    let attempts=sqlx::query_as::<_,(Uuid,bool)>("SELECT a.operation, a.phase='observe'
+        AND EXISTS(SELECT FROM mdm_windows.attempt_items i WHERE (i.tenant_id,i.attempt)=(a.tenant_id,a.id) AND i.kind='get')
+        AND NOT EXISTS(SELECT FROM mdm_windows.attempt_items i WHERE (i.tenant_id,i.attempt)=(a.tenant_id,a.id) AND i.kind NOT IN ('get','sequence','atomic'))
+        FROM mdm_windows.attempts AS a WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 AND a.credential = $3 AND a.session = $4 AND (a.message = $5 OR EXISTS (SELECT 1 FROM mdm_windows.attempt_frames AS f WHERE f.tenant_id = a.tenant_id AND f.attempt = a.id AND f.message = $5)) AND a.protocol_epoch = $6")
       .bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(p.credential()).bind(i64::from(m.header.session_id)).bind(i64::from(m.header.message_id)).bind(p.epoch()).fetch_all(&mut *c).await.map_err(db)?;
-    for id in ids {
-        if !source.operation(c, p, id).await?.replay {
+    for (id, read_only) in attempts {
+        let op = source.operation(c, p, id).await?;
+        if !(op.replay || (op.historical_observation && read_only)) {
             return Err(Error::Forbidden);
         }
     }

@@ -164,7 +164,12 @@ pub(super) async fn next_command(
                         .as_dictionary()
                         .and_then(|v| v.get("PayloadIdentifier"))
                         .and_then(plist::Value::as_string)
-                        == Some("org.example.policy.firewall")
+                        .is_some_and(|root| {
+                            matches!(
+                                root,
+                                "org.example.policy.firewall" | "org.example.policy.replacement"
+                            )
+                        })
                 {
                     return Ok(packet);
                 }
@@ -522,7 +527,15 @@ async fn profile_succession(declined: bool) -> Result<()> {
         exit: rss_mdm_policy::Exit::Retain,
         resource_digest: [2; 32],
     };
-    persist_policy(&c, policy, version, json!({"scope":scope,"action":{"resource":{"id":"policy-apple-test","version":"1","platform":"macos","architecture":"aarch64","variant":"default"},"kind":"configuration","exit":"retain"}}), serde_json::to_value(frozen)?).await?;
+    let definition = json!({"scope":scope,"action":{"resource":{"id":"policy-apple-test","version":"1","platform":"macos","architecture":"aarch64","variant":"default"},"kind":"configuration","exit":"retain"}});
+    persist_policy(
+        &c,
+        policy,
+        version,
+        definition.clone(),
+        serde_json::to_value(frozen)?,
+    )
+    .await?;
     let owner = planning::owner(&c, "mdm_policy_runtime").await?;
     let app = crate::assembly::policy::application(
         &crate::authority_t2_support::background()?,
@@ -558,10 +571,42 @@ async fn profile_succession(declined: bool) -> Result<()> {
         reply.insert("Status".into(), "NotNow".into());
         reply.insert("CommandUUID".into(), packet["CommandUUID"].clone());
         plist_send(&d, &apple, &p, &c, reply).await?;
-    } else {
-        sqlx::query("UPDATE mdm_policy.policies SET state='disabled',revision=revision+1 WHERE tenant_id=$1::uuid AND id=$2")
-            .bind(c.tenant.to_string()).bind(policy).execute(&c.operator).await?;
+        let next_policy = Uuid::new_v4();
+        let next_version = Uuid::new_v4();
+        let mut replacement = native.clone();
+        let Task::Macos {
+            request: rss_mdm_apple_mdm::native::request::Request::InstallProfile { profile },
+        } = &mut replacement.apply
+        else {
+            unreachable!()
+        };
+        profile.identifier = "org.example.policy.replacement".into();
+        profile.uuid = Uuid::new_v4();
+        let frozen = Frozen::Configuration {
+            native: Protected::seal(
+                &key,
+                c.tenant,
+                Owner::Policy {
+                    policy: next_policy,
+                    version: next_version,
+                },
+                &replacement,
+            )?,
+            platform: rss_mdm_policy::Platform::Macos,
+            exit: rss_mdm_policy::Exit::Retain,
+            resource_digest: [3; 32],
+        };
+        persist_policy(
+            &c,
+            next_policy,
+            next_version,
+            definition,
+            serde_json::to_value(frozen)?,
+        )
+        .await?;
     }
+    sqlx::query("UPDATE mdm_policy.policies SET state='disabled',revision=revision+1 WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(policy).execute(&c.operator).await?;
     let previous = c.execution();
     c.promote_tenant().await?;
     let credential = rss_mdm_registration_service::device::ChannelMount::new(
@@ -579,6 +624,11 @@ async fn profile_succession(declined: bool) -> Result<()> {
         reconcile(&c, &owner, cfg, &n.device, &worker).await?;
         let replacement = next_command(&d, &apple, &p, &c, "InstallProfile").await?;
         assert_ne!(replacement["CommandUUID"], packet["CommandUUID"]);
+        assert_eq!(
+            signed_profile(&replacement).await?.as_dictionary().unwrap()["PayloadIdentifier"]
+                .as_string(),
+            Some("org.example.policy.replacement")
+        );
         let retired:bool=sqlx::query_scalar("SELECT p.retired_at IS NOT NULL AND a.state='not_now' AND a.accepted AND d.status='cancelled'
             FROM mdm_apple.attempts a JOIN mdm_apple.profiles p USING(tenant_id,operation) JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text)
             WHERE a.tenant_id=$1::uuid AND a.id=$2").bind(c.tenant.to_string()).bind(Uuid::parse_str(packet["CommandUUID"].as_string().unwrap())?).fetch_one(&c.operator).await?;
@@ -610,7 +660,7 @@ async fn profile_succession(declined: bool) -> Result<()> {
             .bind(tenant)
             .execute(&mut *tx)
             .await?;
-        let visible:i64=sqlx::query_scalar("SELECT count(tenant_id) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND identifier='org.example.policy.firewall'").bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_one(&mut *tx).await?;
+        let visible:i64=sqlx::query_scalar("SELECT count(tenant_id) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND identifier IN ('org.example.policy.firewall','org.example.policy.replacement')").bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_one(&mut *tx).await?;
         assert_eq!(visible, expected);
         tx.rollback().await?;
     }

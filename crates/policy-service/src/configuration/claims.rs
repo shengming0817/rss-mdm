@@ -257,6 +257,18 @@ async fn cancel_objects(
         {
             return Err(Error::Conflict.into());
         }
+        if op.request.profile_target().is_some() {
+            let tenant = tx.tenant_id();
+            let channels = service.channels.clone();
+            tx.with_connection(move |c| {
+                Box::pin(async move {
+                    Ok(channels
+                        .release_unexecuted_profile(c, tenant, op.device, id)
+                        .await)
+                })
+            })
+            .await??;
+        }
     }
     Ok(())
 }
