@@ -363,6 +363,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
         Uuid::new_v4(),
     );
     let overlap = Uuid::new_v4();
+    let stale_a = Uuid::new_v4();
     let (probed, mut probes) = mpsc::unbounded_channel();
     let confirm = move |headers: HeaderMap, body: axum::body::Bytes| {
         let probed = probed.clone();
@@ -373,6 +374,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
                 (t, 1) if t == second_id => 2,
                 (t, 4) if t == first_id => 3,
                 (t, 6) if t == first_id => 4,
+                (t, 9) if t == first_id => 5,
                 _ => panic!("unexpected receiver challenge"),
             };
             assert_eq!(
@@ -404,7 +406,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
                 let event: Event = serde_json::from_slice(&body)
                     .expect("the signed Webhook body contains the event");
                 let expected = if event.tenant_id == first_id {
-                    if event.event_id == overlap {
+                    if event.event_id == overlap || event.event_id == stale_a {
                         format!(
                             "{} {}",
                             signature(&headers, &body, 4),
@@ -530,7 +532,6 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     let service = open_service(&first, &resources).await?;
     let token = tokio_util::sync::CancellationToken::new();
     let runner = tokio::spawn(service.clone().run(token.clone()));
-    let stale_a = Uuid::new_v4();
     emit(&first, stale_a).await?;
     settled(&first, stale_a, false).await?;
     assert!(receipts.try_recv().is_err());
@@ -584,12 +585,54 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     emit(&first, overlap).await?;
     settled(&first, overlap, true).await?;
     assert_eq!(receipts.try_recv()?, overlap);
-    transition(
+    let blocked_exit = transition(
         &first,
         &resources,
         rotation.revision,
+        materials::Action::RetirePrevious,
+    )
+    .await;
+    assert!(matches!(
+        blocked_exit.err().and_then(|err| err.downcast().ok()),
+        Some(rss_mdm_webhook_service::Error::Conflict)
+    ));
+    let mut tx = seed_transaction(&first).await?;
+    let source: Uuid = sqlx::query_scalar("SELECT id FROM mdm_webhook.deliveries WHERE tenant_id=$1 AND event_id=$2 AND source_delivery IS NULL")
+        .bind(first_id).bind(stale_a).fetch_one(&mut *tx).await?;
+    let replay =
+        rss_mdm_webhook_service::fanout::replay(&mut tx, first_id, source, Uuid::new_v4()).await?;
+    assert_eq!(replay["sourceDelivery"], serde_json::json!(source));
+    tx.commit().await?;
+    settled(&first, stale_a, true).await?;
+    assert_eq!(receipts.try_recv()?, stale_a);
+    let exited = transition(
+        &first,
+        &resources,
+        rotation.revision,
+        materials::Action::RetirePrevious,
+    )
+    .await?;
+    assert_eq!(exited.retiring_revision, None);
+    // Establish another overlap to demonstrate revocation cannot fall back to the old key.
+    let final_key = prepare(&first, &resources, exited.revision, 5).await?;
+    qualify(&first, &resources).await?;
+    assert_eq!(probes.try_recv()?, (first_id, final_key.revision));
+    let final_head = transition(
+        &first,
+        &resources,
+        final_key.revision,
+        materials::Action::Activate {
+            material_revision: final_key.revision,
+        },
+    )
+    .await?;
+    assert_eq!(final_head.retiring_revision, Some(next.revision));
+    transition(
+        &first,
+        &resources,
+        final_head.revision,
         materials::Action::Revoke {
-            material_revision: next.revision,
+            material_revision: final_key.revision,
         },
     )
     .await?;

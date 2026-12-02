@@ -318,10 +318,28 @@ pub async fn transition(
             }
         }
         Action::RetirePrevious => {
-            if result.retiring_revision.is_none() {
-                return Err(Error::Conflict);
-            }
-            let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_webhook.deliveries d JOIN mdm_webhook.versions v ON(v.tenant_id,v.subscription,v.version)=(d.tenant_id,d.subscription,d.target_version) LEFT JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id AND o.message_id=d.id::text AND o.domain='mdm-webhook-delivery' WHERE d.tenant_id=$1 AND v.settings->>'keyReference'=$2 AND ((o.status IS NOT NULL AND o.status<>'published') OR (o.status IS NULL AND d.last_outcome IS DISTINCT FROM 'received')))").bind(tenant).bind(&input.reference).fetch_one(&mut *c).await?;
+            let retiring = result.retiring_revision.ok_or(Error::Conflict)?;
+            // A replay leaves its original dead letter intact. Its child owns the remaining
+            // work, including further retries. An already claimed send may still be in flight.
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                   SELECT FROM mdm_webhook.key_materials k
+                   JOIN mdm_webhook.versions v ON v.tenant_id=k.tenant_id
+                     AND v.settings->>'keyReference'=k.reference
+                     AND v.settings->>'networkReference'=k.network_reference
+                   JOIN mdm_webhook.deliveries d ON (d.tenant_id,d.subscription,d.target_version)
+                       =(v.tenant_id,v.subscription,v.version)
+                   LEFT JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id
+                     AND o.message_id=d.id::text AND o.domain='mdm-webhook-delivery'
+                   WHERE k.tenant_id=$1 AND k.reference=$2 AND k.revision=$3
+                     AND (NOT v.retired OR o.status='publishing')
+                     AND CASE WHEN o.status='published' THEN false
+                              WHEN o.status='dead_letter' OR o.status IS NULL THEN
+                                  (o.status IS NOT NULL OR d.last_outcome IS DISTINCT FROM 'received')
+                                  AND NOT EXISTS (SELECT FROM mdm_webhook.deliveries child
+                                      WHERE child.tenant_id=d.tenant_id AND child.source_delivery=d.id)
+                              ELSE true END)",
+            ).bind(tenant).bind(&input.reference).bind(retiring).fetch_one(&mut *c).await?;
             if pending {
                 return Err(Error::Conflict);
             }
