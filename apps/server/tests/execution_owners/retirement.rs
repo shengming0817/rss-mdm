@@ -768,7 +768,6 @@ async fn force_retirement_preserves_prior_epoch_collection() -> Result<()> {
     .fetch_one(&h.c.operator)
     .await?;
     assert!(before["sealed_at"].is_null());
-    let retirement = accept(&h, &object).await?;
     h.c.promote_tenant().await?;
     let replacement = Fixture::open(&h.c).await?;
     Fixture::close(std::mem::replace(&mut h.a, replacement)).await?;
@@ -801,6 +800,7 @@ async fn force_retirement_preserves_prior_epoch_collection() -> Result<()> {
     )
     .await?;
     tx.commit().await?;
+    let retirement = accept(&h, &object).await?;
     let account =
         h.c.account(&[
             rss_mdm_authorization_service::Permission::InventoryRead,
