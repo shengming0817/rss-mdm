@@ -216,6 +216,8 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 本节为管理 HTTP 合同。正式控制台需选用已消费 `target`、`credentials` 和可空 `activeGeneration` 的前端版本；原 profile 表单不能操作该接口。前端接入见 [#3467](https://dev.azure.com/shengming0923/rss/_workitems/edit/3467)。
 
+安装器从普通 PostgreSQL 连接数中预留五条给部署操作。S3 监听和发现最多占两条，发布事务及审计读取各占一条，原部署维护保留一条。配置多个可选遥测后端时须按实际连接池总量设置 `MDM_PG_MAX_CONNECTIONS`。
+
 正式 Compose 默认没有内容存储。平台管理员可完成开通，业务管理员可登录并管理设置。内置采集制品及其策略在首次绑定后沿原初始化意图发布。若需使用持久卷，在所有 Compose 命令中叠加 `-f deployment/content-volume.compose.yaml`，供首次授权写入使用。
 
 部署维护进程从安装目录的 `s3-trust/origins.json` 加载获准 HTTPS 源站。正式 Compose 中的绝对目录是 `/var/lib/rss-mdm/installation/s3-trust`。安装后按[Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)导入信任根和受限验证凭据，再原子替换 origins.json。目录权限 0700，文件权限 0600，所有者为 UID 10001。维护进程在下一轮读取，运行服务无需重启。每条记录包含 `endpoint`、`ca_file`、`boundary_verifier`。文件路径使用容器内绝对路径。验证身份通过 `access_key_file`、`secret_key_file` 和可选 `session_token_file` 引用受限凭据，需要读取桶版本配置并读写同一共享前缀内保留的 `<prefix>/.rss-qualification/<tenant>/` 探针前缀。
