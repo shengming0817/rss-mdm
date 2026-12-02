@@ -172,7 +172,7 @@ async fn configuration_removal_survives_tenant_promotion() -> Result<()> {
         c.promote_tenant().await?;
         let (app, worker) = f.runtime(&c).await?;
         if cut == Cut::Queued {
-            let cutoff = std::time::Instant::now() + Duration::from_secs(6);
+            let cutoff = crate::authority_t2_support::identity_cutoff().instant();
             assert!(
                 app.configuration_input_suspended(c.execution(), cutoff)
                     .await?
