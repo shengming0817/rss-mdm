@@ -102,39 +102,11 @@ async fn removal(c: &Context, device: DeviceId) -> Result<(Uuid, String)> {
     .await?)
 }
 
-async fn settle_old(c: &Context, worker: &PolicyWork, device: DeviceId, epoch: i64) -> Result<()> {
-    let timer = rss_mdm_policy_service::clock::Timer::new();
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let control = rss_reconcile::Control::new(&timer, Duration::from_secs(10), &cancel);
+async fn check_released(c: &Context, device: DeviceId, epoch: i64) -> Result<()> {
     let target = format!(
         "configuration:{:x}:{epoch}",
         Sha256::digest(device.to_string().as_bytes())
     );
-    let batch = worker
-        .claim_due(
-            &rss_reconcile::Scope::new(c.tenant, "mdm.policy")?,
-            16,
-            64,
-            Duration::from_secs(30),
-            &control,
-        )
-        .await?;
-    let mut found = false;
-    for claim in batch.claims {
-        if claim.target().entity() == target {
-            let ReconcileStep::Ready(diff) = worker.observe(&claim, &control).await? else {
-                anyhow::bail!("old device ticket deferred")
-            };
-            assert_eq!(diff.drift(), rss_reconcile::DriftKind::Converged);
-            worker
-                .finish(&claim, rss_reconcile::Completion::Converged, &control)
-                .await?;
-            found = true;
-        } else {
-            worker.release(&claim, &control).await?;
-        }
-    }
-    assert!(found);
     let released:bool=sqlx::query_scalar("SELECT result='converged' AND next_run IS NULL AND token IS NULL AND queue_ticket IS NULL
         AND EXISTS(SELECT FROM rss_reconcile.target_resources r WHERE (r.tenant_id,r.reconciler,r.entity)=(t.tenant_id,t.reconciler,t.entity))
         AND NOT EXISTS(SELECT FROM rss_reconcile.target_resources r WHERE (r.tenant_id,r.reconciler,r.entity)=(t.tenant_id,t.reconciler,t.entity) AND r.waiting_ticket IS NOT NULL)
@@ -191,11 +163,12 @@ async fn configuration_removal_survives_tenant_promotion() -> Result<()> {
         assert_eq!(original["inbox"].is_null(), cut == Cut::Queued);
         let applied = facts(&c, apply).await?;
         assert_eq!(applied["inbox"]["disposition"], "succeeded");
-        let epoch = c.execution().epoch().get();
+        let previous = c.execution();
         drop((app, worker));
         c.promote_tenant().await?;
         let (app, worker) = f.runtime(&c).await?;
-        settle_old(&c, &worker, f.device, epoch).await?;
+        step(&worker, previous, &f.device).await?;
+        check_released(&c, f.device, previous.epoch().get()).await?;
         f.reconcile(&c, &app, &worker).await?;
         let (current, _) = removal(&c, f.device).await?;
         if cut == Cut::Queued {

@@ -32,10 +32,18 @@ pub(super) fn occurrence_job(
     version: Uuid,
     occurrence: &str,
     publication: Option<Uuid>,
+    calendar_epoch: Option<i64>,
 ) -> Result<Uuid> {
     work_id(
         b"retirement-occurrence/v1",
-        &(tenant.octets(), policy, version, occurrence, publication),
+        &(
+            tenant.octets(),
+            policy,
+            version,
+            occurrence,
+            publication,
+            calendar_epoch,
+        ),
     )
 }
 
@@ -48,26 +56,15 @@ pub(super) async fn enqueue_occurrence_in(
     occurrence: RetirementOccurrence,
     publication: Option<Uuid>,
 ) -> Result<()> {
-    let id = match occurrence {
-        RetirementOccurrence::Explicit { .. } => occurrence_job(
-            tx.tenant_id(),
-            policy,
-            version,
-            &occurrence.identity(),
-            publication,
-        )?,
-        RetirementOccurrence::Calendar { at } => work_id(
-            b"retirement-calendar-page/v1",
-            &(
-                tx.tenant_id().octets(),
-                policy,
-                version,
-                at,
-                publication,
-                tx.expected_epoch().get(),
-            ),
-        )?,
-    };
+    let calendar = matches!(occurrence, RetirementOccurrence::Calendar { .. });
+    let id = occurrence_job(
+        tx.tenant_id(),
+        policy,
+        version,
+        &occurrence.identity(),
+        publication,
+        calendar.then(|| tx.expected_epoch().get()),
+    )?;
     jobs::enqueue_job_in(
         profile,
         reconcile,

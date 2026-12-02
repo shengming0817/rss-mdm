@@ -90,10 +90,7 @@ impl DurableStore for PolicyWork {
             let control = &settlement;
             let calendar = jobs::calendar_epoch(claim.target().entity()).is_some();
             if let Some(current) = control
-                .run(rss_mdm_work_page::epoch::successor(
-                    &self.read_pool,
-                    binding,
-                ))
+                .run(crate::worker::epoch::successor(&self.read_pool, binding))
                 .await?
             {
                 // Register the successor before releasing the last recurring wake.
@@ -121,15 +118,11 @@ impl DurableStore for PolicyWork {
                     .record_settled(claim.target(), Completion::Converged);
                 return Ok(());
             }
-            let input = calendar
-                || rss_mdm_work_page::epoch::input(claim.target().entity(), "configuration-inputs")
-                    .is_some();
             let configuration =
                 crate::configuration::recovery::owns_entity(claim.target().entity());
-            if rss_mdm_work_page::epoch::input(claim.target().entity(), "configuration-inputs")
-                .is_some()
-                && matches!(completion, Completion::Suspended { .. })
-            {
+            let configuration_inputs =
+                super::epoch::input(claim.target().entity(), "configuration-inputs").is_some();
+            if configuration_inputs && matches!(completion, Completion::Suspended { .. }) {
                 let result = self
                     .service
                     .runtime
@@ -175,7 +168,7 @@ impl DurableStore for PolicyWork {
                     return Err(ReconcileError::new(ErrorKind::BindingChanged));
                 }
             }
-            if !input && !configuration && matches!(completion, Completion::Suspended { .. }) {
+            if !calendar && !configuration && matches!(completion, Completion::Suspended { .. }) {
                 let entity = claim.target().entity();
                 let id = jobs::target_job(entity).and_then(|s| Uuid::parse_str(s).ok());
                 if id.is_none() {

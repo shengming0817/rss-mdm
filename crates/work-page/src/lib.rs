@@ -2,7 +2,6 @@
 mod admission;
 pub use admission::Work;
 pub mod capacity;
-pub mod epoch;
 pub mod external;
 pub mod reconcile;
 pub mod relay;

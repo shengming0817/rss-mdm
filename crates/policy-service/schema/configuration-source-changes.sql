@@ -15,11 +15,10 @@ CREATE TABLE mdm_planning.configuration_source_dispatch (
 CREATE FUNCTION mdm_planning.accept_configuration_inputs() RETURNS void LANGUAGE sql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
  SELECT rss_transactional_messaging.check_execution();
- INSERT INTO mdm_planning.configuration_source_dispatch(tenant_id,expected_epoch)
- VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint) ON CONFLICT(tenant_id) DO NOTHING;
- UPDATE mdm_planning.configuration_source_dispatch AS d SET expected_epoch=current_setting('rss.execution_epoch')::bigint,
+ INSERT INTO mdm_planning.configuration_source_dispatch AS d(tenant_id,expected_epoch)
+ VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint) ON CONFLICT(tenant_id) DO UPDATE SET expected_epoch=excluded.expected_epoch,
    to_cut=NULL, event_after=0, page_through=NULL, cursor=NULL, relation_watermark=d.relation_consumed, relation_cursor=NULL, failure=NULL
- WHERE d.tenant_id=current_setting('rss.tenant_id')::uuid AND d.expected_epoch<current_setting('rss.execution_epoch')::bigint
+ WHERE d.expected_epoch<excluded.expected_epoch
 $$;
 REVOKE ALL ON FUNCTION mdm_planning.accept_configuration_inputs() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_planning.accept_configuration_inputs() TO mdm_policy_runtime;

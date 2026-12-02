@@ -2,7 +2,7 @@
 use rss_reconcile::{Error, ErrorKind};
 use rss_transactional_messaging::fence::{Epoch, ExecutionBinding};
 
-pub fn input(entity: &str, name: &str) -> Option<Epoch> {
+pub(crate) fn input(entity: &str, name: &str) -> Option<Epoch> {
     let (kind, number) = entity.rsplit_once(':')?;
     if kind != name {
         return None;
@@ -11,13 +11,8 @@ pub fn input(entity: &str, name: &str) -> Option<Epoch> {
     (number == epoch.get().to_string()).then_some(epoch)
 }
 
-/// A higher generation can settle a scheduler ticket only on its original storage lineage.
-pub async fn superseded(pool: &sqlx::PgPool, binding: ExecutionBinding) -> Result<bool, Error> {
-    Ok(successor(pool, binding).await?.is_some())
-}
-
 /// Resolve a higher authorized generation on the original storage lineage.
-pub async fn successor(
+pub(super) async fn successor(
     pool: &sqlx::PgPool,
     binding: ExecutionBinding,
 ) -> Result<Option<ExecutionBinding>, Error> {

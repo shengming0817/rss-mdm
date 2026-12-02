@@ -15,7 +15,7 @@ fn device_target(entity: &str) -> Option<(&str, Epoch)> {
 }
 
 pub(crate) fn target_epoch(entity: &str) -> Option<Epoch> {
-    rss_mdm_work_page::epoch::input(entity, "configuration-inputs")
+    crate::worker::epoch::input(entity, "configuration-inputs")
         .or_else(|| device_target(entity).map(|(_, epoch)| epoch))
 }
 
@@ -43,7 +43,7 @@ impl Transactions {
         tx: &mut PgTransaction<'_>,
         entity: &str,
     ) -> Result<bool> {
-        if rss_mdm_work_page::epoch::input(entity, "configuration-inputs").is_some() {
+        if crate::worker::epoch::input(entity, "configuration-inputs").is_some() {
             return source_changes::pending_in(tx, self.source.clone()).await;
         }
         let Some(device) = self.device_in(tx, entity).await? else {
@@ -89,7 +89,7 @@ impl Transactions {
         cut: Option<&rss_mdm_inventory::AssetCut>,
         audit: &RequestAudit,
     ) -> Result<()> {
-        if rss_mdm_work_page::epoch::input(entity, "configuration-inputs").is_some() {
+        if crate::worker::epoch::input(entity, "configuration-inputs").is_some() {
             source_changes::advance_in(tx, self, self.source.clone(), cut.ok_or(Error::Malformed)?)
                 .await?;
             return source_changes::clear_failure_in(tx).await;

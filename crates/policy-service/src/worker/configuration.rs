@@ -41,24 +41,22 @@ impl PolicyWork {
             .configuration
             .as_ref()
             .ok_or_else(|| reconcile_error(Error::Unsupported))?;
-        let cut =
-            if rss_mdm_work_page::epoch::input(claim.target().entity(), "configuration-inputs")
-                .is_some()
-            {
-                let budget =
-                    rss_mdm_audit_integration::budget::AuditBudget::new(control.remaining());
-                Some(
-                    rss_mdm_inventory_service::assets::cut::capture(
-                        &self.service.audit_store,
-                        binding.tenant(),
-                        &budget,
-                    )
-                    .await
-                    .map_err(|_| reconcile_error(Error::Unavailable(Failure::PolicyStorage)))?,
+        let cut = if crate::worker::epoch::input(claim.target().entity(), "configuration-inputs")
+            .is_some()
+        {
+            let budget = rss_mdm_audit_integration::budget::AuditBudget::new(control.remaining());
+            Some(
+                rss_mdm_inventory_service::assets::cut::capture(
+                    &self.service.audit_store,
+                    binding.tenant(),
+                    &budget,
                 )
-            } else {
-                None
-            };
+                .await
+                .map_err(|_| reconcile_error(Error::Unavailable(Failure::PolicyStorage)))?,
+            )
+        } else {
+            None
+        };
         let audit = RequestAudit::new(
             rss_mdm_audit_integration::Origin::Background,
             self.profile(),

@@ -106,17 +106,17 @@ async fn wake(
 }
 pub(crate) async fn step(
     worker: &rss_mdm_policy_service::worker::PolicyWork,
-    c: &Context,
+    binding: rss_transactional_messaging::fence::ExecutionBinding,
     device: &rss_mdm_agent_wire::DeviceId,
 ) -> Result<()> {
     let timer = rss_mdm_policy_service::clock::Timer::new();
     let cancel = tokio_util::sync::CancellationToken::new();
     let control = rss_reconcile::Control::new(&timer, Duration::from_secs(10), &cancel);
-    let scope = rss_reconcile::Scope::new(c.tenant, "mdm.policy")?;
+    let scope = rss_reconcile::Scope::new(binding.tenant(), "mdm.policy")?;
     let expected = format!(
         "configuration:{:x}:{}",
         Sha256::digest(device.to_string().as_bytes()),
-        c.execution().epoch().get()
+        binding.epoch().get()
     );
     let batch = worker
         .claim_due(&scope, 16, 64, Duration::from_secs(30), &control)
@@ -127,9 +127,15 @@ pub(crate) async fn step(
             let ReconcileStep::Ready(diff) = worker.observe(&claim, &control).await? else {
                 anyhow::bail!("configuration observation deferred")
             };
-            let result = worker.apply(&claim, diff, &control).await;
-            worker.release(&claim, &control).await?;
-            anyhow::ensure!(matches!(result?, ReconcileStep::Ready(())));
+            if diff.drift() == rss_reconcile::DriftKind::Converged {
+                worker
+                    .finish(&claim, rss_reconcile::Completion::Converged, &control)
+                    .await?;
+            } else {
+                let result = worker.apply(&claim, diff, &control).await;
+                worker.release(&claim, &control).await?;
+                anyhow::ensure!(matches!(result?, ReconcileStep::Ready(())));
+            }
             applied = true;
         } else {
             worker.release(&claim, &control).await?;
@@ -210,7 +216,7 @@ impl Projection {
 
     async fn reconcile(&self, c: &Context, app: &Application, worker: &PolicyWork) -> Result<()> {
         wake(c.execution(), app, &self.device).await?;
-        step(worker, c, &self.device).await
+        step(worker, c.execution(), &self.device).await
     }
 
     async fn queued(&self, c: &Context, app: &Application, worker: &PolicyWork) -> Result<Uuid> {
@@ -385,7 +391,7 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
     .await?;
     tx.commit().await?;
     wake(c.execution(), &app, device).await?;
-    assert!(step(&worker, &c, device).await.is_err());
+    assert!(step(&worker, c.execution(), device).await.is_err());
     let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
     sqlx::query("INSERT INTO rss_device_command.commands SELECT * FROM jsonb_populate_record(NULL::rss_device_command.commands,$1)").bind(&original).execute(&mut *tx).await?;
     tx.commit().await?;

@@ -244,7 +244,7 @@ async fn reconcile(
         .await
         .map_err(|e| anyhow::anyhow!("configuration reconcile pass {pass}: {e:?}"))?;
         audit.finalize(None);
-        crate::policy_configuration_t2::step(worker, c, device).await?;
+        crate::policy_configuration_t2::step(worker, c.execution(), device).await?;
         loop {
             let progress = worker.project_batch(c.execution(), vec![(), ()]).await?;
             if progress.completed == 0

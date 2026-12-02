@@ -12,7 +12,7 @@ pub const fn event_domain(profile: rss_mdm_install_support::StorageProfile) -> &
     }
 }
 pub(crate) fn calendar_epoch(entity: &str) -> Option<rss_transactional_messaging::fence::Epoch> {
-    rss_mdm_work_page::epoch::input(entity, "schedules")
+    crate::worker::epoch::input(entity, "schedules")
 }
 
 pub(crate) async fn wake_calendar_in(

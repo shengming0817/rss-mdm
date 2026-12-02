@@ -230,11 +230,9 @@ impl PolicyWork {
             self.check_claim(claim)?;
             control.check()?;
             if control
-                .run(rss_mdm_work_page::epoch::superseded(
-                    &self.read_pool,
-                    binding,
-                ))
+                .run(crate::worker::epoch::successor(&self.read_pool, binding))
                 .await?
+                .is_some()
             {
                 return Ok(ReconcileStep::Ready(ReconcileDiff::between(
                     DesiredState::present(false),
@@ -828,26 +826,6 @@ impl PolicyWork {
             );
         result
     }
-    pub async fn retired_relay_binding(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-    ) -> bool {
-        let started = self.service.automation_observation.relay_mark();
-        if matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                rss_mdm_work_page::epoch::superseded(&self.read_pool, binding),
-            )
-            .await,
-            Ok(Ok(true))
-        ) {
-            self.service
-                .automation_observation
-                .relay_claim(binding, started, Ok(()));
-            return true;
-        }
-        false
-    }
     pub async fn project_batch<S: Send>(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
@@ -856,14 +834,23 @@ impl PolicyWork {
         rss_mdm_command_projection::BatchProgress,
         rss_mdm_command_projection::BatchFailure,
     > {
-        match &self.service.projection {
-            Some(projection) => {
-                projection
-                    .batch(&self.service.automation_observation, binding, slots)
-                    .await
-            }
-            None => Ok(Default::default()),
+        let Some(projection) = &self.service.projection else {
+            return Ok(Default::default());
+        };
+        let observation = &self.service.automation_observation;
+        let started = observation.relay_mark();
+        if matches!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                super::epoch::successor(&self.read_pool, binding)
+            )
+            .await,
+            Ok(Ok(Some(_)))
+        ) {
+            observation.relay_claim(binding, started, Ok(()));
+            return Ok(Default::default());
         }
+        projection.batch(observation, binding, slots).await
     }
     pub async fn verify_relay(&self) {
         if let Some(projection) = &self.service.projection
