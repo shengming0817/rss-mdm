@@ -399,8 +399,13 @@ pub(in crate::installation) async fn prepare(
             purpose,
             device_origin,
         )?;
-        // Freeze original trust bytes before exporting; CRL refresh cannot change a resumed operation.
-        let trust_file = freeze_trust(&owner, &trust)?;
+        // Trust belongs to this configuration candidate; reusable keys and signing intents do not.
+        let snapshot = materials
+            .as_ref()
+            .map(|_| Journal::open(&configuration.path(purpose_name(purpose))?))
+            .transpose()?;
+        let snapshot = snapshot.as_ref().unwrap_or(&owner);
+        let trust_file = freeze_trust(snapshot, &trust)?;
         let provider = json!({"purpose":purpose,"issuer":issuer_digest,"origin":profile.origin,"tls_root_file":root_file,
             "provisioner":name,"kid":kid,"provisioner_key_file":owner.path("provisioner.pk8")?,"scep_url":scep_name.map(|name|format!("{public}/scep/{name}"))});
         owner.secret(
@@ -418,7 +423,11 @@ pub(in crate::installation) async fn prepare(
             )?;
         }
         bind_runtime(runtime, purpose, &issuer_digest, provider, callbacks)?;
-        admitted.push(owner.load::<Trust>("trust.json")?.ok_or(Error::Corrupt)?);
+        admitted.push(
+            snapshot
+                .load::<Trust>("trust.json")?
+                .ok_or(Error::Corrupt)?,
+        );
     }
     bindings.insert(
         "_directory".into(),

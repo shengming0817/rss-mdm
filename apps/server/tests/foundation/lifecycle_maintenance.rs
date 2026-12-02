@@ -632,6 +632,21 @@ async fn ca_replay(
     let original = desired(root, first.host_id)?;
     initialize_ca(&cli).await?;
     let prepared = desired(root, first.host_id)?;
+    let bindings_path = root
+        .join("installation")
+        .join(format!("ca-bindings-{}.json", first.tenant_id));
+    let bindings: Value = serde_json::from_slice(&std::fs::read(&bindings_path)?)?;
+    let trust_file = PathBuf::from(
+        bindings["agent"]["trust_file"]
+            .as_str()
+            .context("original CA admission snapshot")?,
+    );
+    let trust_bytes = std::fs::read(&trust_file)?;
+    let trust: rss_mdm_agent_wire::pki::Trust = serde_json::from_slice(&trust_bytes)?;
+    use base64::Engine as _;
+    let crl = openssl::x509::X509Crl::from_der(
+        &base64::engine::general_purpose::STANDARD.decode(&trust.issuers[0].crl)?,
+    )?;
     let before = &prepared["device_pki"][0];
     let key = std::fs::read(
         before["provisioner_key_file"]
@@ -655,9 +670,44 @@ async fn ca_replay(
         "expected_revision":original["runtime_binding"]["revision"],"change":{"kind":"enrollment_entries","settings":{"windows":null,"macos":"https://mdm.example.test/after-ca"}}});
     Box::pin(configure::run(serde_json::from_value(other)?)).await?;
     let advanced = desired(root, first.host_id)?;
+    let remaining = openssl::asn1::Asn1Time::days_from_now(0)?
+        .diff(crl.next_update().context("fixture CRL nextUpdate")?)?;
+    let remaining = i64::from(remaining.days) * 86400 + i64::from(remaining.secs);
+    ensure!(
+        remaining <= 20,
+        "recovery fixture requires a short-lived CRL"
+    );
+    tokio::time::sleep(Duration::from_secs(remaining.max(0) as u64 + 1)).await;
+    ensure!(
+        rss_mdm_device_trust::DeviceTrust::new(
+            trust.clone(),
+            trust.purpose,
+            chrono::Utc::now().timestamp()
+        )
+        .is_err(),
+        "the original CA admission snapshot must have expired"
+    );
     // The caller repeats the exact initialize-ca input: operation and revision are selected by its owner.
     initialize_ca(&cli).await?;
     let resumed = desired(root, first.host_id)?;
+    let bindings: Value = serde_json::from_slice(&std::fs::read(&bindings_path)?)?;
+    let resumed_trust_file = PathBuf::from(
+        bindings["agent"]["trust_file"]
+            .as_str()
+            .context("successor CA admission snapshot")?,
+    );
+    ensure!(resumed_trust_file != trust_file);
+    ensure!(
+        std::fs::read(&trust_file)? == trust_bytes,
+        "original snapshot changed"
+    );
+    let current: rss_mdm_agent_wire::pki::Trust =
+        serde_json::from_slice(&std::fs::read(resumed_trust_file)?)?;
+    rss_mdm_device_trust::DeviceTrust::new(
+        current.clone(),
+        current.purpose,
+        chrono::Utc::now().timestamp(),
+    )?;
     ensure!(
         resumed["runtime_binding"]["operation_id"] != prepared["runtime_binding"]["operation_id"]
     );

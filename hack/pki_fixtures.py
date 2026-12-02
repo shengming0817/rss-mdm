@@ -84,6 +84,9 @@ def running(root, env, *, case, windows=False, agent=False, agent_origin=None, a
     config['root'] = [config['root']]
     config['kms'] = dict(type='softkms')
     config['crl'] = dict(enabled=True, generateOnRevoke=True, cacheDuration='10m', renewPeriod='1m')
+    if not (windows or agent):
+        # The installation recovery journey crosses a real signed CRL's nextUpdate.
+        config['crl'] = dict(enabled=True, generateOnRevoke=True, cacheDuration='20s', renewPeriod='5s')
     config['authority']['backdate'] = '0s'
     private(configuration, config)
     if agent:
