@@ -54,7 +54,7 @@ async fn report(c: &Context, app: &Application, id: Uuid) -> Result<()> {
                         DeviceEvent::Received,
                         DeviceEvent::Reported(command.spec().expected()),
                     ] {
-                        store
+                        let transition = store
                             .report(
                                 tx,
                                 &DeviceReport {
@@ -66,6 +66,7 @@ async fn report(c: &Context, app: &Application, id: Uuid) -> Result<()> {
                                 },
                             )
                             .await?;
+                        assert_eq!(transition.outcome, rss_device_command::Outcome::Advanced);
                     }
                     Ok(())
                 })
