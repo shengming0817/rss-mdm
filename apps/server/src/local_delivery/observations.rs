@@ -158,20 +158,6 @@ impl Observations {
     pub(super) fn confirmed(&mut self, original: &Arc<Pending>) {
         self.pending.retain(|item| !Arc::ptr_eq(item, original));
     }
-    #[cfg(test)]
-    pub(super) fn statuses(&self) -> Vec<&'static str> {
-        self.pending
-            .iter()
-            .map(|item| match item.evidence.as_ref() {
-                Evidence::Consumer { business, .. } => {
-                    rss_mdm_recovery_observation::status(business.as_ref())
-                }
-                Evidence::Source { failure, .. } => {
-                    rss_mdm_recovery_observation::status(failure.attempt().as_attempt())
-                }
-            })
-            .collect()
-    }
     pub(super) fn failed(&self) -> bool {
         self.truncated || !self.pending.is_empty()
     }

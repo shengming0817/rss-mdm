@@ -59,8 +59,6 @@ thiserror.workspace = true
 tokio-util.workspace = true
 tokio = {workspace=true,features=["rt","macros","time","sync"]}
 
-[features]
-integration = ["rss-mdm-command-projection/integration"]
 
 [lints]
 workspace = true

@@ -30,7 +30,6 @@ pub struct Push {
     pub(crate) material_revision: Option<i64>,
     clock: std::sync::Arc<dyn rss_observation::Clock>,
     client: reqwest::Client,
-    token_url: String,
 
     sid: String,
     secret: Zeroizing<String>,
@@ -153,31 +152,12 @@ impl Push {
             material_revision: None,
             clock,
             client,
-            token_url: "https://login.live.com/accesstoken.srf".into(),
-
             pfn,
             sid,
             secret: Zeroizing::new(secret),
             configuration,
             token: tokio::sync::Mutex::new(TokenState::Empty),
         })
-    }
-    #[cfg(feature = "integration")]
-    pub(crate) fn with_loopback_provider(
-        mut self,
-        port: u16,
-        root: reqwest::Certificate,
-    ) -> Result<Self, Error> {
-        self.client = reqwest::Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(6))
-            .add_root_certificate(root)
-            .build()
-            .map_err(unavailable)?;
-        self.token_url = format!("https://localhost:{port}/accesstoken.srf");
-        Ok(self)
     }
     pub(crate) fn now(&self) -> tokio::time::Instant {
         self.clock.now().into()
@@ -213,7 +193,7 @@ impl Push {
     async fn refresh(&self) -> Result<(Zeroizing<String>, Instant), Error> {
         let mut response = self
             .client
-            .post(&self.token_url)
+            .post("https://login.live.com/accesstoken.srf")
             .form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", self.sid.as_str()),
@@ -257,15 +237,6 @@ impl Push {
     }
     pub(crate) async fn send(&self, channel: &str, token: &str) -> Result<Receipt, Error> {
         let uri = channel_uri(channel)?;
-        #[cfg(feature = "integration")]
-        let uri = if self.token_url.starts_with("https://localhost:") {
-            let mut local = reqwest::Url::parse(&self.token_url).map_err(unavailable)?;
-            local.set_path(uri.path());
-            local.set_query(uri.query());
-            local
-        } else {
-            uri
-        };
 
         let response = self
             .client

@@ -924,17 +924,6 @@ impl PolicyWork {
             projection.verify(probe).await;
         }
     }
-    #[cfg(feature = "integration")]
-    pub fn inject_projection_fault(
-        &self,
-        fault: rss_transactional_messaging_postgres::PgTransactionFault,
-    ) -> std::result::Result<(), PgError> {
-        self.service
-            .projection
-            .as_ref()
-            .ok_or(PgError::EffectInvariant)?
-            .inject(fault)
-    }
 }
 
 impl Reconciler<rss_reconcile_postgres::PgClaim> for PolicyWork {

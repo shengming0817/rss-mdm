@@ -74,6 +74,3 @@ workspace = true
 rss-audit-core.workspace = true
 
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
-
-[features]
-integration = ["rss-mdm-command-projection/integration", "rss-transactional-messaging-postgres/integration"]

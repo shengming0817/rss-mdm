@@ -191,8 +191,6 @@ impl SchedulingConfig {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Compiled {
-    #[cfg(test)]
-    pub connection_limit: u32,
     pub external: ExternalLimits,
     pub device_drain: Duration,
     pub commands_drain: Duration,
@@ -285,8 +283,6 @@ impl BackgroundConfig {
             std::num::NonZeroUsize::new(commands.concurrency()).ok_or_else(bad)?,
         );
         let compiled = Compiled {
-            #[cfg(test)]
-            connection_limit: 0,
             external: self
                 .external_calls
                 .compile()
@@ -404,11 +400,6 @@ impl BackgroundConfig {
         if total > self.database_connection_budget {
             return Err(bad());
         }
-        #[cfg(test)]
-        let compiled = Compiled {
-            connection_limit: total,
-            ..compiled
-        };
         Ok(compiled)
     }
 }

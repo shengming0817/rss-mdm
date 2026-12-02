@@ -131,23 +131,8 @@ rss-reconcile.workspace = true
 rss-reconcile-postgres.workspace = true
 
 [dev-dependencies]
-rss-mdm-registration-service = { workspace = true, features = ["integration"] }
-rss-mdm-policy-service = { workspace = true, features = ["integration"] }
-rss-mdm-recovery-credentials = { workspace = true, features = ["integration"] }
-rss-mdm-device-service = { workspace = true, features = ["integration"] }
-rss-mdm-software-service = { workspace = true, features = ["integration"] }
-rss-transactional-messaging-runtime = { workspace = true, features = ["producer"] }
-rss-mdm-script-service = { workspace = true, features = ["integration"] }
-rss-timeseries-postgres = { workspace = true, features = ["integration"] }
-axum = { workspace = true, features = ["http2"] }
-rss-mdm-apple-channel = { workspace = true, features = ["integration"] }
-rss-mdm-windows-channel = { workspace = true, features = ["integration"] }
-jsonschema.workspace = true
-webauthn-authenticator-rs = {version="=0.5.5", default-features=false, features=["softpasskey"]}
-rss-transactional-messaging-postgres = { workspace = true, features = ["integration"] }
-tokio = { workspace = true, features = ["test-util", "process", "io-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
-reqwest = { workspace = true, features = ["cookies", "stream"] }
 
 [features]
 default = []

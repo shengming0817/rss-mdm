@@ -116,15 +116,6 @@ impl<T: dispatch::Owner> Projection<T> {
         self
     }
 
-    #[cfg(feature = "integration")]
-    pub fn inject(
-        &self,
-        fault: rss_transactional_messaging_postgres::PgTransactionFault,
-    ) -> Result<(), PgError> {
-        self.engine
-            .inject_next_projection_fault(fault, std::future::ready(()))
-    }
-
     pub async fn batch<S: Send>(
         &self,
         health: &Health,

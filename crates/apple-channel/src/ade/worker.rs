@@ -189,7 +189,7 @@ async fn cycle(
             Duration::from_millis(100)
         });
     };
-    let mut client = management::remote_client(app, token)?;
+    let mut client = client::Client::new(token)?;
     let response = perform(app, &tenant, &work, &mut client).await;
     finish(execution, app, &tenant, &work, response).await?;
     Ok(Duration::ZERO)

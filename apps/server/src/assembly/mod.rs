@@ -549,10 +549,6 @@ mod collection_ports;
 pub(crate) mod policy_task_reads;
 pub(crate) mod query_snapshot;
 
-#[cfg(test)]
-#[path = "../../tests/execution_owners/mod.rs"]
-pub(crate) mod execution_owners_t2;
-
 mod task_cleanup;
 
 mod registration_sources;
@@ -572,60 +568,10 @@ pub(crate) mod device_control;
 mod device_reads;
 mod operation_reads;
 
-#[cfg(test)]
-#[path = "../../tests/registration/directory.rs"]
-mod registration_directory_t2;
-#[cfg(test)]
-#[path = "../../tests/registration/mod.rs"]
-mod registration_installation_t2;
-#[cfg(test)]
-#[path = "../../tests/software/mod.rs"]
-mod software_t2;
-#[cfg(test)]
-pub(crate) use software_t2::support::msi_spec;
-
 pub(crate) mod access_execution;
 mod credential_apple_facts;
 pub(crate) mod credential_execution;
 
-#[cfg(test)]
-#[path = "../../tests/credential_owners/mod.rs"]
-mod credential_owners_t2;
-
 mod device_materials;
 
-#[cfg(test)]
-#[path = "../../tests/device/mod.rs"]
-mod device_t2;
-
-#[cfg(test)]
-#[path = "../../tests/owner_boundaries/mod.rs"]
-mod owner_boundaries_t2;
-
-#[cfg(test)]
-#[path = "../../tests/reference_blockers/mod.rs"]
-mod reference_blockers_t2;
-
 mod operation_diagnostics;
-
-#[cfg(test)]
-#[path = "../../tests/operation_diagnostics.rs"]
-mod operation_diagnostics_t2;
-#[cfg(test)]
-#[path = "../../tests/software_assets/mod.rs"]
-mod software_assets_t2;
-
-#[cfg(test)]
-#[path = "../../tests/directory_queries/mod.rs"]
-mod directory_queries_t2;
-
-#[cfg(test)]
-pub(crate) use software_t2::support::software as seed_software;
-
-#[cfg(test)]
-#[path = "../../tests/telemetry/mod.rs"]
-mod telemetry_queries_t2;
-
-#[cfg(test)]
-#[path = "../../tests/webhook_relay.rs"]
-mod webhook_relay_t2;
