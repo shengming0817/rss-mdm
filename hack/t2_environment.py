@@ -164,6 +164,9 @@ def prepared(root, modules, binary, command, resources, junit):
                         fresh.reset()
                     isolated.callback(fresh.reset)
                     fresh.up()
+                    if profile == 'installation':
+                        from t2_material_storage import provider as material_storage
+                        private(fresh.root/'material-profile.json', isolated.enter_context(material_storage(fresh)))
                     if profile == 'shared_telemetry':
                         from t2_telemetry import providers as telemetry_providers
                         private(directory/'telemetry-providers.json', isolated.enter_context(telemetry_providers(root, fresh)))

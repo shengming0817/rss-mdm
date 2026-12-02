@@ -144,11 +144,13 @@ pub(crate) async fn execute(
         }
         Integration::Smtp => {
             super::mail::qualify(config, c, tenant, operation).await?;
-            "SELECT revision,state,failure_reason FROM mdm_mail.versions WHERE tenant_id=$1 AND operation_id=$2"
+            "SELECT v.revision,CASE WHEN v.state IN('pending','failed') AND v.revision<h.revision THEN 'superseded' ELSE v.state END,v.failure_reason
+             FROM mdm_mail.versions v JOIN mdm_mail.heads h USING(tenant_id) WHERE v.tenant_id=$1 AND v.operation_id=$2"
         }
         Integration::Wns => {
             wns(config, c, tenant, operation).await?;
-            "SELECT revision,CASE WHEN revoked THEN 'revoked' WHEN qualified_at IS NOT NULL THEN 'qualified' ELSE 'pending' END,failure_reason FROM mdm_wns.versions WHERE tenant_id=$1 AND operation_id=$2"
+            "SELECT v.revision,CASE WHEN revoked THEN 'revoked' WHEN qualified_at IS NOT NULL THEN 'qualified' WHEN v.revision<h.revision THEN 'superseded' ELSE 'pending' END,failure_reason
+             FROM mdm_wns.versions v JOIN mdm_wns.heads h USING(tenant_id) WHERE v.tenant_id=$1 AND v.operation_id=$2"
         }
         Integration::Webhook => {
             super::webhook::qualify(config, c, tenant, operation).await?;
@@ -236,10 +238,7 @@ async fn storage_material(
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
     let approved:Option<(sqlx::types::Json<storage::Profile>,Vec<u8>)> = sqlx::query_as(
-        "SELECT p.definition,p.private_ca FROM mdm_content_connections.versions v
-         JOIN mdm_content_connections.profiles p ON p.tenant_id=v.tenant_id AND p.id=v.profile
-         WHERE v.tenant_id=$1 AND v.operation_id=$2 AND (p.definition->>'endpoint',p.definition->>'region',p.definition->>'bucket',p.definition->>'namespace',p.private_ca)
-           =(v.endpoint,v.region,v.bucket,v.namespace,v.private_ca)")
+        "SELECT definition,private_ca FROM mdm_content_connections.approved_materials WHERE tenant_id=$1 AND operation_id=$2")
         .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_|Error::Storage)?;
     let Some((sqlx::types::Json(profile), ca)) = approved else {
         sqlx::query("UPDATE mdm_content_connections.versions v SET failure_reason='profile_unavailable'

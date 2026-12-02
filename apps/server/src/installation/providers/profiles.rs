@@ -41,6 +41,21 @@ pub async fn configure(request: Request) -> Result<()> {
     let (_, mut c) = request.installation.connect(&root, request.tenant).await?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, request.tenant).await?;
+    // A target cannot lose approval midway through physical migration or its final cutover.
+    if matches!(
+        request.change,
+        Change::ApproveS3 { .. } | Change::WithdrawS3 { .. }
+    ) {
+        let acquired: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,30042))")
+                .bind(request.tenant.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| Error::Storage)?;
+        if !acquired {
+            return Err(Error::Busy);
+        }
+    }
     let write = match &request.change {
         Change::ApproveS3 { profile } => {
             if profile.id.is_empty()

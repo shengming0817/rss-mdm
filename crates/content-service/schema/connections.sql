@@ -33,6 +33,14 @@ ALTER TABLE mdm_content_connections.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_content_connections.profiles FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_content_connections.profiles USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 REVOKE ALL ON mdm_content_connections.profiles FROM PUBLIC,mdm_access,mdm_content_runtime;
+-- Deployment-only projection shared by qualification and migration admission.
+CREATE VIEW mdm_content_connections.approved_materials WITH (security_invoker=true) AS
+ SELECT v.tenant_id,v.revision,v.operation_id,v.state,v.revoked,v.expires_at,p.definition,p.private_ca
+ FROM mdm_content_connections.versions v
+ JOIN mdm_content_connections.profiles p ON p.tenant_id=v.tenant_id AND p.id=v.profile
+ WHERE (p.definition->>'endpoint',p.definition->>'region',p.definition->>'bucket',p.definition->>'namespace',p.private_ca)
+      =(v.endpoint,v.region,v.bucket,v.namespace,v.private_ca);
+REVOKE ALL ON mdm_content_connections.approved_materials FROM PUBLIC,mdm_access,mdm_content_runtime;
 -- Only this bounded insertion capability is delegated. Runtime cannot claim provider qualification.
 CREATE FUNCTION mdm_content_connections.reserve(p_revision bigint,p_operation uuid,p_profile text,p_generated boolean,p_credentials bytea,p_fingerprint_key text,p_fingerprint bytea,p_expires bigint) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $reserve$

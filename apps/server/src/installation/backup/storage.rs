@@ -147,7 +147,8 @@ async fn load_connection(
         endpoint: metadata.endpoint.clone(),
         region: metadata.region.clone(),
         bucket: metadata.bucket.clone(),
-        namespace: format!("{}/{}", metadata.namespace, tenant),
+        namespace: domain::workload_namespace(tenant_id, &metadata.namespace)
+            .map_err(|_| Error::Corrupt)?,
         credentials_reference: "content-connection".into(),
         private_ca_pem: Some(metadata.private_ca.clone()),
         max_concurrent: 1,

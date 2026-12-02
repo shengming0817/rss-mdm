@@ -166,7 +166,13 @@ impl Backend {
                     endpoint: metadata.endpoint.clone(),
                     region: metadata.region.clone(),
                     bucket: metadata.bucket.clone(),
-                    namespace: format!("{}/{}", metadata.namespace, tenant),
+                    namespace: crate::connections::workload_namespace(
+                        tenant
+                            .to_string()
+                            .parse()
+                            .map_err(|_| Error::Configuration)?,
+                        &metadata.namespace,
+                    )?,
                     credentials_reference: "content-connection".into(),
                     private_ca_pem: Some(metadata.private_ca.clone()),
                     max_concurrent: config.max_concurrent,

@@ -56,7 +56,11 @@ pub(super) async fn exercise(
     owner["password_file"] = json!(directory.join("database-mdm_owner.password"));
     let installation = json!({"directory":directory,"owner_database":owner});
     let ca = &source["deployment"]["trust_file"];
-    let mut profile = json!({"id":"primary","endpoint":"https://s3-one.example.test","region":"us-east-1","bucket":"content","namespace":"deploy","ca_file":ca,"rustfs_administrator":null,"boundary_verifier":{"access_key_file":directory.join("verifier-access"),"secret_key_file":directory.join("verifier-secret"),"session_token_file":null}});
+    let provider_dir = Path::new(ca.as_str().context("CA path")?)
+        .parent()
+        .context("provider directory")?;
+    let mut profile: Value =
+        serde_json::from_slice(&std::fs::read(provider_dir.join("material-profile.json"))?)?;
     let old = Uuid::new_v4();
     let current = Uuid::new_v4();
     change(
@@ -81,7 +85,7 @@ pub(super) async fn exercise(
         denied == 409,
         "peer used unapproved storage profile: {denied}"
     );
-    profile["endpoint"] = json!("https://s3-two.example.test");
+    profile["namespace"] = json!("second");
     change(
         &installation,
         a,
@@ -92,16 +96,103 @@ pub(super) async fn exercise(
     ensure!(maintain(&installation, a, "s3", old).await?["failureReason"] == "profile_unavailable");
     body["expectedRevision"] = json!(1);
     submit(business, &path, 202, &body, current).await?;
-    let bound:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT endpoint,private_ca FROM mdm_content_connections.versions WHERE tenant_id=$1 ORDER BY revision")
+    let bound:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT namespace,private_ca FROM mdm_content_connections.versions WHERE tenant_id=$1 ORDER BY revision")
         .bind(a).fetch_all(operator).await?;
     let ca_bytes = std::fs::read(ca.as_str().context("CA path")?)?;
     ensure!(
         bound
-            == vec![
-                ("https://s3-one.example.test".into(), ca_bytes.clone()),
-                ("https://s3-two.example.test".into(), ca_bytes)
+            == [
+                ("first".into(), ca_bytes.clone()),
+                ("second".into(), ca_bytes)
             ]
     );
+    let qualified = maintain(&installation, a, "s3", current).await?;
+    ensure!(
+        qualified["state"] == "qualified",
+        "RustFS qualification: {qualified}"
+    );
+    let mut peer_profile = profile.clone();
+    peer_profile["namespace"] = json!(format!("second/{a}/nested"));
+    change(
+        &installation,
+        b,
+        json!({"kind":"approve_s3","profile":peer_profile}),
+    )
+    .await?;
+    submit(
+        peer,
+        &format!("/api/v1/tenants/{b}/storage/connections"),
+        202,
+        &json!({"expectedRevision":0,"profile":"primary","source":{"kind":"generate"}}),
+        current,
+    )
+    .await?;
+    let peer_result = maintain(&installation, b, "s3", current).await?;
+    ensure!(
+        peer_result["state"] == "qualified",
+        "peer qualification with same operation ID: {peer_result}"
+    );
+    for (tenant, scope) in [(a, "second".to_owned()), (b, format!("second/{a}/nested"))] {
+        let evidence: Value = serde_json::from_slice(&std::fs::read(
+            directory.join(format!("storage-{tenant}-{current}/qualified.json")),
+        )?)?;
+        ensure!(evidence["namespace"] == format!("{tenant}/{scope}"));
+    }
+    let migrations = format!("/api/v1/tenants/{a}/storage/migrations");
+    business.call(Method::GET, &path, None, None).await?;
+    let (status, history) = business.call(Method::GET, &migrations, None, None).await?;
+    ensure!(status == 200, "migration directory: {history}");
+    let migration = Uuid::new_v4();
+    let migration_body =
+        json!({"expectedStorageRevision":history["storageRevision"],"targetRevision":2});
+    submit(business, &migrations, 202, &migration_body, migration).await?;
+    let storage_input = |op| {
+        serde_json::from_value(
+            json!({"runtime_file":directory.join("runtime.json"),"tenant":a,"owner_database":owner,"operation_id":op}),
+        )
+    };
+    let committed = Box::pin(crate::installation::content_storage::maintain(
+        storage_input(migration)?,
+    ))
+    .await?;
+    ensure!(
+        committed.phase == rss_mdm_content_service::migration::Phase::Committed,
+        "{phase:?}: {reason:?}",
+        phase = committed.phase,
+        reason = committed.blocked_reason
+    );
+    profile["namespace"] = json!("third");
+    change(
+        &installation,
+        a,
+        json!({"kind":"approve_s3","profile":profile}),
+    )
+    .await?;
+    let (status, active) = business.call(Method::GET, &path, None, None).await?;
+    ensure!(
+        status == 200 && active["activeRevision"] == 2 && active["applied"]["revision"] == 2,
+        "active S3: {active}"
+    );
+    let third = Uuid::new_v4();
+    body["expectedRevision"] = json!(2);
+    submit(business, &path, 202, &body, third).await?;
+    let qualified = maintain(&installation, a, "s3", third).await?;
+    ensure!(
+        qualified["state"] == "qualified",
+        "updated RustFS target: {qualified}"
+    );
+    let (_, history) = business.call(Method::GET, &migrations, None, None).await?;
+    let migration_body =
+        json!({"expectedStorageRevision":history["storageRevision"],"targetRevision":3});
+    change(
+        &installation,
+        a,
+        json!({"kind":"withdraw_s3","id":"primary"}),
+    )
+    .await?;
+    submit(business, &migrations, 409, &migration_body, Uuid::new_v4()).await?;
+    let (status, active) = business.call(Method::GET, &path, None, None).await?;
+    ensure!(status == 200 && active["activeRevision"] == 2 && active["applied"]["revision"] == 2);
 
     let smtp = format!("/api/v1/tenants/{a}/smtp");
     let cert = Path::new(

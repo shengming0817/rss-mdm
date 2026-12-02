@@ -354,7 +354,7 @@ Compose 拓扑与配置归属见[安装指南](installation.md#单机部署设�
 维护命令复用初始化镜像，显式覆盖入口并使用 UID10001，不启动常驻进程。配置、材料和数据库权限仍属于各领域；产品命令不管理容器。秘密通过 stdin 导入卷内指定的 0600 文件：
 
 ```sh
-docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 -T --entrypoint python3 init -c 'import pathlib,sys;p=pathlib.Path("/var/lib/rss-mdm/maintenance.json");p.write_bytes(sys.stdin.buffer.read());p.chmod(0o600)' < /absolute/private/maintenance.json
+docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 -T --entrypoint python3 init -c 'import pathlib,sys;p=pathlib.Path("/var/lib/rss-mdm/materials-request.json");p.write_bytes(sys.stdin.buffer.read());p.chmod(0o600)' < /absolute/private/materials-request.json
 # 任一现有维护命令均使用相同入口；这里执行一次配置准备与实际进程观察。
 docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 --entrypoint /usr/local/bin/rss-mdm-installer init maintain-materials --config /var/lib/rss-mdm/materials-request.json
 ```
@@ -368,7 +368,7 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
     "owner_database": {
       "host": "postgres", "port": 5432, "name": "mdm", "user": "mdm_owner",
       "password_file": "/var/lib/rss-mdm/installation/database-mdm_owner.password",
-      "ca_file": "/inputs/pg-ca.crt"
+      "ca_file": "/var/lib/rss-mdm/inputs/postgres-ca.crt"
     }
   },
   "tenant": "11111111-1111-4111-8111-111111111111",
@@ -378,7 +378,7 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
 
 用上述 Compose 命令将子命令换为 `configure-material-profile`，并指向该私有文件。S3 使用 `approve_s3`，字段见[对象存储开通](installation.md#对象存储开通与凭据更新)。同名批准更新当前目标；`{"kind":"withdraw_smtp","id":"primary"}` 或 `withdraw_s3` 撤下批准。提交新候选时固定获准目标和 CA。历史和活动版本继续使用原材料。恢复部署时，在原私有路径提供 RustFS 管理员和边界验证凭据，数据库备份保存 profile、CA 和领域版本。
 
-运行 `maintain-materials` 时保留 `installation` 和 `tenant`，将 `change` 换成 `"integration":"smtp","operation_id":"原提交的 UUID"`。集成可选 `s3`、`smtp`、`wns`、`webhook`。每次读取一份 JSON 回执，通过 `revision`、`state`、`failureReason` 核对结果。可恢复故障沿同一操作重新运行。SMTP 的 `unknown` 需要按原 Message-ID 核对。遇到 `profile_unavailable` 时核对部署批准项，目标已更换则提交新候选。其它租户或集成可以独立调用。
+运行 `maintain-materials` 时保留 `installation` 和 `tenant`，将 `change` 换成 `"integration":"smtp","operation_id":"原提交的 UUID"`。集成可选 `s3`、`smtp`、`wns`、`webhook`。请求解析成功后从 stdout 读取一份 JSON 回执，通过 `revision`、`state`、`failureReason` 核对结果。退出 0 表示已读到领域结果，仍须核对回执。执行受阻时返回非零、`revision=null` 和稳定原因码；请求文件本身无效时仅在 stderr 报错。已有更新候选时，旧待验材料的 `superseded` 回执提示改查当前 revision。可恢复故障沿同一操作重新运行。SMTP 的 `unknown` 需要按原 Message-ID 核对。遇到 `profile_unavailable` 时核对部署批准项，目标已更换则提交新候选。其它租户或集成可以独立调用。
 
 `rotate-protection` 的 distributing/activating 阶段同样先导出文件，保持原 operation；运维分阶段重建服务，再重复原命令取得真实观察，全部宿主确认后才切换写钥及重加密。不会自动恢复旧容器；需要回退时由运维恢复先前已确认的配置和 Compose 版本，保留原密钥。
 

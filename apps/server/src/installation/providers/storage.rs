@@ -55,20 +55,11 @@ pub(super) fn namespace(profile: &Profile, tenant: uuid::Uuid) -> Result<String>
             .bucket
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
-        || profile.namespace.is_empty()
-        || profile.namespace.len() > 512
-        || !profile
-            .namespace
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
-        || profile
-            .namespace
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Err(Error::Input);
     }
-    Ok(format!("{}/{}", profile.namespace, tenant))
+    rss_mdm_content_service::connections::workload_namespace(tenant, &profile.namespace)
+        .map_err(|_| Error::Input)
 }
 fn policy(bucket: &str, namespace: &str) -> Value {
     json!({"Version":"2012-10-17","Statement":[
@@ -455,7 +446,7 @@ pub async fn prepare(
             .map(|p| crate::config::secret(p).map_err(|_| Error::Input))
             .transpose()?,
     };
-    let foreign_namespace = format!("{}/.rss-qualification/{tenant}", profile.namespace);
+    let foreign_namespace = format!(".rss-qualification/{tenant}");
     let boundary = store(profile, foreign_namespace.clone(), ca, &verifier).await?;
     let body = format!("rss-mdm-storage:{tenant}:{operation}");
     let foreign = probe(&boundary, &journal, "boundary", operation, body.as_bytes()).await?;

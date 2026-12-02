@@ -148,7 +148,13 @@ async fn installation(command: &str, path: &std::path::Path) -> Result<(), Proce
             use crate::installation::providers::reconcile;
             let request: reconcile::Request = config::load(path)?;
             let receipt = reconcile::run(&request).await.map_err(|e|{
-                eprintln!("{}",serde_json::json!({"tenant":request.tenant,"integration":request.integration,"operationId":request.operation_id,"failureReason":e.to_string()}));
+                use crate::installation::Error;
+                let reason=match &e {
+                    Error::Busy=>"busy", Error::Conflict=>"conflict", Error::Corrupt=>"corrupt",
+                    Error::Storage|Error::DatabaseAccess(_)=>"storage_unavailable",
+                    Error::Input|Error::Capacity(_)|Error::MinimumCapacity{..}=>"input_rejected",
+                };
+                println!("{}",serde_json::json!({"tenant":request.tenant,"integration":request.integration,"operationId":request.operation_id,"revision":null,"state":"not_completed","failureReason":reason}));
                 setup_failure("installation.materials",e)
             })?;
             println!(

@@ -220,7 +220,7 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 业务管理员调用 `POST /api/v1/tenants/{tenant}/storage/connections`，携带 UUID `Idempotency-Key`，请求包含 `expectedRevision`、`profile`、`source`。`source.kind=generate` 在领域保护侧生成 RustFS 工作负载身份；`source.kind=import` 导入 `access_key`、`secret_key`，可选 `session_token` 和 `expires_at`，临时 token 必须有有效期限。材料加密入库后返回 202，供应方准备异步执行。`GET /api/v1/tenants/{tenant}/storage/connections` 投影当前目录；`GET /api/v1/tenants/{tenant}/storage/connections/operations/{id}` 查询原操作，未知提交不得换操作 ID 重建凭据。
 
-管理员提交候选的事务固定端点、桶、命名空间与 CA 字节。维护进程在外呼前核对当前批准项。自动创建验证 IAM 用户、策略和绑定；两条路径都验证 TLS、桶版本控制、真实版本化读写、精确版本删除以及对已确认存在的外部前缀对象的拒绝。失败保持原操作和凭据，可恢复重试；运行服务无权限自行标记供应方校验成功。桶须预先存在并启用版本控制。每个租户使用 `namespace/<tenant UUID>`；更新凭据不能改绑到其它桶或前缀。
+管理员提交候选的事务固定端点、桶、命名空间与 CA 字节。维护进程在外呼前核对当前批准项。自动创建验证 IAM 用户、策略和绑定；两条路径都验证 TLS、桶版本控制、真实版本化读写、精确版本删除以及对已确认存在的外部前缀对象的拒绝。失败保持原操作和凭据，可恢复重试；运行服务无权限自行标记供应方校验成功。桶须预先存在并启用版本控制。每个租户使用 `<tenant UUID>/namespace`；更新凭据不能改绑到其它桶或前缀。
 
 数据库记录每个租户的活动存储代次。同目标凭据经原身份标记验证后切换材料引用，异目标必须执行迁移。运行配置 `content.storage` 仅承担首次初始化，运行时按已提交的活动绑定刷新；不接受运行凭据文件。候选失败保留源绑定，过期或撤销材料仍拒绝使用。资格回执是当次验证证据，不代表供应方永久健康。
 

@@ -267,6 +267,22 @@ pub async fn require_live(
         Err(Error::Configuration)
     }
 }
+/// The tenant owns the first path component even when two approved relative paths overlap.
+pub fn workload_namespace(tenant: Uuid, namespace: &str) -> Result<String, Error> {
+    let path = format!("{tenant}/{namespace}");
+    if tenant.is_nil()
+        || path.len() > 512
+        || !namespace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
+        || namespace
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(path)
+}
 pub struct Loaded {
     pub metadata: Metadata,
     pub credentials: Credentials,

@@ -6,6 +6,7 @@ CREATE TABLE mdm_mail.versions(
  fingerprint_key text NOT NULL,fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32),
  profile text NOT NULL CHECK(length(profile) BETWEEN 1 AND 128),sender text NOT NULL,recipient text NOT NULL,
  credentials bytea NOT NULL,endpoint jsonb NOT NULL,
+ state text NOT NULL DEFAULT 'pending' CHECK(state IN('pending','submitting','accepted','failed','unknown')),
  attempted_at bigint,accepted_at bigint,failure_reason text CHECK(failure_reason IN('profile_unavailable','tls_or_authentication_failed','submission_unknown','rejected_by_server')),
  PRIMARY KEY(tenant_id,revision),UNIQUE(tenant_id,operation_id),FOREIGN KEY(tenant_id) REFERENCES mdm_mail.heads(tenant_id)
 );
