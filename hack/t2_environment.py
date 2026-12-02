@@ -236,6 +236,8 @@ def prepared(root, modules, binary, command, resources, junit):
             manifest = directory / 'inputs.json'
             private(manifest, dict(installation=installation, databases=values, directory=str(directory)))
             inputs = {'RSS_MDM_T2_ENV': str(manifest)}
+            if 'foundation.lifecycle' in modules:
+                inputs['RSS_MDM_T2_INSTALLER'] = str(binary)
             since = str(int(time.time()))
             yield inputs
             if 'residual_reads' in values:

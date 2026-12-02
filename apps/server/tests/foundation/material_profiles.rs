@@ -1,12 +1,35 @@
 //! Exercise the deployed profile command and reserve candidates using real tenant sessions.
 use super::*;
-use crate::installation::providers::{profiles, reconcile};
+use std::io::Write as _;
+use std::process::Stdio;
+use tempfile::NamedTempFile;
+use tokio::process::{Child, Command};
+
+fn launch(command: &str, input: Value) -> Result<(NamedTempFile, Child)> {
+    let mut file = NamedTempFile::new()?;
+    file.write_all(&serde_json::to_vec(&input)?)?;
+    let child = Command::new(std::env::var_os("RSS_MDM_T2_INSTALLER").context("T2 installer")?)
+        .arg(command)
+        .arg("--config")
+        .arg(file.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    Ok((file, child))
+}
 
 async fn change(installation: &Value, tenant: Uuid, change: Value) -> Result<()> {
-    profiles::configure(serde_json::from_value(
+    let (_input, child) = launch(
+        "configure-material-profile",
         json!({"installation":installation,"tenant":tenant,"change":change}),
-    )?)
-    .await?;
+    )?;
+    let output = child.wait_with_output().await?;
+    ensure!(
+        output.status.success(),
+        "profile command: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }
 async fn submit(
@@ -31,12 +54,48 @@ async fn maintain(
     integration: &str,
     id: Uuid,
 ) -> Result<Value> {
-    let request = serde_json::from_value(
+    let (_input, child) = launch(
+        "maintain-materials",
         json!({"installation":installation,"tenant":tenant,"integration":integration,"operation_id":id}),
     )?;
-    Ok(serde_json::to_value(
-        Box::pin(reconcile::run(&request)).await?,
-    )?)
+    let output = child.wait_with_output().await?;
+    ensure!(
+        output.status.success(),
+        "maintenance command: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+// Kill the real installer while its peer has the entire DATA body but has not acknowledged it.
+async fn restart_smtp(
+    installation: &Value,
+    tenant: Uuid,
+    id: Uuid,
+    listener: &mut crate::provider_http_t2_support::Listener,
+) -> Result<()> {
+    use axum::serve::Listener as _;
+    let request =
+        json!({"installation":installation,"tenant":tenant,"integration":"smtp","operation_id":id});
+    let (_input, mut first) = launch("maintain-materials", request.clone())?;
+    let mail = listener.smtp_data(id).await?;
+    let (_input, concurrent) = launch("maintain-materials", request)?;
+    let busy = concurrent.wait_with_output().await?;
+    let receipt: Value = serde_json::from_slice(&busy.stdout)?;
+    ensure!(
+        !busy.status.success() && receipt["failureReason"] == "busy",
+        "concurrent SMTP: {receipt}"
+    );
+    first.kill().await?;
+    drop(mail);
+    tokio::select! {
+        receipt = maintain(installation,tenant,"smtp",id) => {
+            let receipt = receipt?;
+            ensure!(receipt["state"] == "unknown" && receipt["failureReason"] == "submission_unknown", "restarted SMTP: {receipt}");
+        }
+        _ = listener.accept() => anyhow::bail!("restarted installer opened a second SMTP connection"),
+    }
+    Ok(())
 }
 
 async fn active_storage(business: &mut Browser, path: &str, revision: i64) -> Result<()> {
@@ -420,8 +479,16 @@ impl Coordinates<'_> {
         })
         .await??;
         ensure!(accepted["state"] == "accepted" && accepted["revision"] == 2);
-        let pending = Uuid::new_v4();
+        let interrupted = Uuid::new_v4();
         body["expectedRevision"] = json!(2);
+        submit(business, &smtp, 202, &body, interrupted).await?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            restart_smtp(&self.installation, a, interrupted, second),
+        )
+        .await??;
+        let pending = Uuid::new_v4();
+        body["expectedRevision"] = json!(3);
         submit(business, &smtp, 202, &body, pending).await?;
         change(
             &self.installation,
@@ -443,6 +510,7 @@ impl Coordinates<'_> {
             endpoints
                 == [
                     previous.0.to_string(),
+                    second.address()?.to_string(),
                     second.address()?.to_string(),
                     second.address()?.to_string()
                 ]
