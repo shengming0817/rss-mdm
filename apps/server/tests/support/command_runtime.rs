@@ -550,3 +550,174 @@ pub(crate) async fn admit_credential(
     );
     Ok(())
 }
+
+/// The three durable native-command cut points, reused by both product owners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeCut {
+    Queued,
+    Sent,
+    Applied,
+}
+
+pub(crate) async fn native_facts(
+    c: &Context,
+    software: bool,
+    id: uuid::Uuid,
+) -> Result<serde_json::Value> {
+    let (operations, receipts) = if software {
+        (
+            "mdm_software_deployment.operations",
+            "mdm_software_deployment.requests",
+        )
+    } else {
+        (
+            "mdm_devices.control_operations",
+            "mdm_devices.control_requests",
+        )
+    };
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT jsonb_build_object('operation',to_jsonb(p),'command',to_jsonb(d),'source',to_jsonb(o),
+        'receipt',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.actor) FROM {receipts} r WHERE r.tenant_id=p.tenant_id AND r.operation=p.id),
+        'inbox',(SELECT jsonb_agg(to_jsonb(i) ORDER BY i.consumer_group) FROM rss_transactional_messaging.inbox i WHERE (i.tenant_id,i.message_id)=(o.tenant_id,o.message_id)),
+        'attempts',(SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.ordinal,a.phase),'[]'::jsonb) FROM mdm_windows.attempts a WHERE a.tenant_id=p.tenant_id AND a.operation=p.id))
+        FROM {operations} p JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.id::text)
+        JOIN rss_transactional_messaging.outbox o ON(o.tenant_id,o.message_id)=(p.tenant_id,'dispatch.'||p.id::text)
+        WHERE p.tenant_id=$1::uuid AND p.id=$2")))
+        .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?)
+}
+
+/// Minimal already-authenticated Execute evidence, as in the existing native download fixture.
+pub(crate) async fn native_sent(
+    c: &Context,
+    device: rss_mdm_agent_wire::DeviceId,
+    id: uuid::Uuid,
+) -> Result<()> {
+    let mut tx = seed_transaction(c).await?;
+    let written = sqlx::query("INSERT INTO mdm_windows.attempts(tenant_id,id,operation,device,ordinal,credential,session,message,phase,request,protocol_epoch)
+        SELECT d.tenant_id,$3,$4,d.id,1,k.id,17,1,'execute',$5,s.epoch FROM mdm_access.devices d
+        JOIN mdm_access.credentials k ON(k.tenant_id,k.device)=(d.tenant_id,d.id)
+        JOIN mdm_access.report_sources s ON(s.tenant_id,s.device)=(d.tenant_id,d.id) AND s.source='mdm.windows'
+        WHERE d.tenant_id=$1::uuid AND d.id=$2 AND k.state='active' AND k.purpose='primary'")
+        .bind(c.tenant.to_string()).bind(device.into_uuid()).bind(uuid::Uuid::new_v4()).bind(id).bind(vec![0u8;68]).execute(&mut *tx).await?;
+    assert_eq!(written.rows_affected(), 1);
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn native_applied(
+    c: &Context,
+    runtime: &Arc<rss_transactional_messaging_postgres::PgRuntime>,
+    id: uuid::Uuid,
+) -> Result<()> {
+    use rss_device_command::{
+        BatchLimit, CommandId, DeviceEvent, DeviceId, DeviceReport, ReportSource, Scope, Store,
+    };
+    let facts = native_facts(c, false, id).await?;
+    let scope = Scope::new(
+        c.tenant,
+        DeviceId::parse(facts["command"]["device_id"].as_str().unwrap())?,
+    );
+    let id = CommandId::parse(&id.to_string())?;
+    let owner = runtime.clone();
+    runtime
+        .local_tx(
+            c.execution(),
+            rss_transactional_messaging::policy::OperationDeadline::from_remaining(
+                Duration::from_secs(6),
+            ),
+            move |tx| {
+                Box::pin(async move {
+                    let store = crate::assembly::host_storage::bind_command_in(
+                        owner,
+                        tx,
+                        rss_device_command_postgres::CommandClock::Postgres,
+                        BatchLimit::new(1).unwrap(),
+                        rss_mdm_device_service::control::messaging_domain(),
+                    )
+                    .await?;
+                    let command = store
+                        .load(tx, scope, &id)
+                        .await?
+                        .expect("original native command");
+                    for event in [
+                        DeviceEvent::Received,
+                        DeviceEvent::Reported(command.spec().expected()),
+                    ] {
+                        let outcome = store
+                            .report(
+                                tx,
+                                &DeviceReport {
+                                    source: ReportSource::Outbox,
+                                    scope,
+                                    command_id: id.clone(),
+                                    coordinate: command.spec().coordinate(),
+                                    event,
+                                },
+                            )
+                            .await?;
+                        assert_eq!(outcome.outcome, rss_device_command::Outcome::Advanced);
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .fold(Ok, Err, Err, Err, Err, Err)?;
+    Ok(())
+}
+
+pub(crate) async fn retire_native_owner<S, R>(
+    c: &Context,
+    store: &S,
+    owner: &R,
+    scope: &rss_reconcile::Scope,
+) -> Result<()>
+where
+    S: rss_reconcile::DurableStore<Claim = rss_reconcile_postgres::PgClaim>,
+    R: rss_reconcile::Reconciler<rss_reconcile_postgres::PgClaim, State = bool>,
+{
+    let timer = rss_mdm_device_service::control::recovery::Timer::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let control = rss_reconcile::Control::new(&timer, Duration::from_secs(30), &cancel);
+    let mut retired = 0;
+    for _ in 0..8 {
+        let claims = store
+            .claim_due(scope, 64, 64, Duration::from_secs(30), &control)
+            .await?
+            .claims;
+        if claims.is_empty() {
+            break;
+        }
+        for claim in claims {
+            let rss_reconcile::ReconcileStep::Ready(diff) = owner.observe(&claim, &control).await?
+            else {
+                anyhow::bail!("retired observation deferred");
+            };
+            assert_eq!(diff.drift(), rss_reconcile::DriftKind::Converged);
+            store
+                .finish(&claim, rss_reconcile::Completion::Converged, &control)
+                .await?;
+            retired += 1;
+        }
+    }
+    anyhow::ensure!(
+        retired > 0,
+        "no original scheduler work observed for {}",
+        c.tenant
+    );
+    Ok(())
+}
+
+pub(crate) async fn native_ticket_released(
+    c: &Context,
+    target: &rss_reconcile::Target,
+) -> Result<()> {
+    let released: bool = sqlx::query_scalar("SELECT result='converged' AND next_run IS NULL AND token IS NULL AND queue_ticket IS NULL
+        AND EXISTS(SELECT FROM rss_reconcile.target_resources r WHERE(r.tenant_id,r.reconciler,r.entity)=(t.tenant_id,t.reconciler,t.entity))
+        AND NOT EXISTS(SELECT FROM rss_reconcile.target_resources r WHERE(r.tenant_id,r.reconciler,r.entity)=(t.tenant_id,t.reconciler,t.entity) AND r.waiting_ticket IS NOT NULL)
+        AND NOT EXISTS(SELECT FROM rss_reconcile.resources r WHERE r.tenant_id=t.tenant_id AND r.owner_reconciler=t.reconciler AND r.owner_entity=t.entity)
+        FROM rss_reconcile.targets t WHERE tenant_id=$1::uuid AND reconciler=$2 AND entity=$3")
+        .bind(c.tenant.to_string()).bind(target.scope().reconciler()).bind(target.entity()).fetch_one(&c.operator).await?;
+    assert!(released, "original device resource is still owned");
+    Ok(())
+}
