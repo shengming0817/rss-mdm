@@ -54,7 +54,6 @@ services:
       MDM_GATEWAY_ADDRESS: ${MDM_GATEWAY_ADDRESS:-172.30.86.2}
     volumes:
       - state:/var/lib/rss-mdm
-      - content:/var/lib/rss-mdm-content
       - ${MDM_INPUT_DIRECTORY:?}:/inputs:ro
   maintenance:
     image: ${MDM_INSTALLER_IMAGE:?initializer image required}
@@ -88,7 +87,6 @@ services:
         target: /run/mdm
         read_only: true
         volume: {subpath: runtime/primary/server, nocopy: true}
-      - content:/var/lib/rss-mdm-content
       - temporary:/var/lib/rss-mdm-temporary
     networks:
       default: {aliases: [primary-server]}
@@ -135,6 +133,5 @@ networks:
   frontend: {internal: true}
 volumes:
   state:
-  content:
   temporary:
   pg:

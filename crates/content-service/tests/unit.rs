@@ -4,7 +4,7 @@ fn protection() -> Arc<rss_mdm_native_protection::Protector> {
 }
 fn config(directory: PathBuf) -> Config {
     Config {
-        storage: Storage::Volume { directory },
+        storage: Some(Storage::Volume { directory }),
         imports: std::collections::BTreeMap::new(),
         max_artifact_bytes: 32 * 1024 * 1024,
         max_temporary_bytes: 64 * 1024 * 1024,

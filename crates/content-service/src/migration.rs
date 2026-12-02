@@ -204,7 +204,7 @@ pub(crate) async fn target(
 ) -> Result<Store, Error> {
     let _authority = source.scope_tx(execution).await?;
     let mut config = source.config.clone();
-    config.storage = Storage::S3(Box::new(S3Storage {
+    let storage = Storage::S3(Box::new(S3Storage {
         revision: u64::try_from(operation.target_revision).map_err(|_| Error::Malformed)?,
         max_concurrent: 1,
         connect_seconds: 5,
@@ -219,7 +219,7 @@ pub(crate) async fn target(
     .await?;
     journal::commit(tx).await?;
     let backend = crate::backend::Backend::open(
-        &config.storage,
+        &storage,
         execution.tenant(),
         source.timer.clone(),
         source.config.transfer_seconds,
@@ -228,7 +228,7 @@ pub(crate) async fn target(
     .await?;
     let descriptor = Generation {
         id: operation.target_generation,
-        storage: config.storage.clone(),
+        storage: storage.clone(),
         backend_identity: backend.identity()?,
     };
     let mut tx = source.tx(execution).await?;
@@ -247,6 +247,7 @@ pub(crate) async fn target(
         return Err(Error::Conflict);
     }
     journal::commit(tx).await?;
+    config.storage = Some(storage);
     let target = Store {
         config,
         backend,
@@ -542,7 +543,7 @@ pub(crate) async fn cancel_on(
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
     pub storage_revision: i64,
-    pub active_generation: Uuid,
+    pub active_generation: Option<Uuid>,
     pub maintenance: String,
     pub operation: Option<Receipt>,
     pub history: Vec<Receipt>,
@@ -551,8 +552,11 @@ pub(crate) async fn directory_on(
     c: &mut PgConnection,
     tenant: TenantId,
 ) -> Result<Directory, Error> {
-    let (storage_revision,active_generation,maintenance,operation):(i64,Uuid,String,Option<Uuid>)=sqlx::query_as("SELECT revision,active_generation,maintenance,operation FROM mdm_content.settings WHERE tenant_id=$1::uuid")
-        .bind(tenant.to_string()).fetch_one(&mut *c).await.map_err(|_|storage())?;
+    let current: Option<(i64,Uuid,String,Option<Uuid>)> = sqlx::query_as("SELECT revision,active_generation,maintenance,operation FROM mdm_content.settings WHERE tenant_id=$1::uuid")
+        .bind(tenant.to_string()).fetch_optional(&mut *c).await.map_err(|_|storage())?;
+    let Some((storage_revision, active_generation, maintenance, operation)) = current else {
+        return Ok(Directory { storage_revision: 0, active_generation: None, maintenance: "unbound".into(), operation: None, history: vec![] });
+    };
     let operation = match operation {
         Some(id) => Some(receipt(c, tenant, id).await?),
         None => None,
@@ -572,7 +576,7 @@ pub(crate) async fn directory_on(
     }
     Ok(Directory {
         storage_revision,
-        active_generation,
+        active_generation: Some(active_generation),
         maintenance,
         operation,
         history,

@@ -554,20 +554,9 @@ impl Directory {
             audit: self.audit.clone(),
             content: self.content.clone(),
         };
-        let observed = async {
-            let loaded = match &self.content {
-                Some(store) => store
-                    .active_s3_revision(proof.binding())
-                    .await
-                    .map_err(Error::from)?,
-                None => None,
-            };
-            let directory = authority.read(proof, audit).await.map_err(Error::from)?;
-            Ok::<_, Error>((loaded, directory))
-        }
-        .await;
-        match observed {
-            Ok((loaded, directory)) => {
+        match authority.read(proof, audit).await.map_err(Error::from) {
+            Ok(directory) => {
+                let loaded = directory.applied.as_ref().map(|r| r.revision);
                 projection.revision = Some(directory.revision);
                 projection.desired_revision = directory.active_revision;
                 configured(projection, directory.version_count as usize);

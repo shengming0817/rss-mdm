@@ -41,6 +41,13 @@ impl crate::Store {
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
     ) -> Result<Self, Error> {
+        self.resolve(binding, false).await
+    }
+    pub(crate) async fn resolve(
+        &self,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        allow_initial_volume: bool,
+    ) -> Result<Self, Error> {
         let mut tx = self.scope_tx(binding).await?;
         let active: Option<(Uuid, i64)> = sqlx::query_as(
             "SELECT active_generation,revision FROM mdm_content.settings WHERE tenant_id=$1::uuid",
@@ -67,7 +74,7 @@ impl crate::Store {
                 });
             }
         }
-        let opened = self.load_generation(binding).await?;
+        let opened = self.load_generation(binding, allow_initial_volume).await?;
         if !opened.backend.available() {
             return Err(Error::Storage);
         }
@@ -90,17 +97,12 @@ impl crate::Store {
 }
 
 impl crate::Store {
-    pub async fn active_s3_revision(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-    ) -> Result<Option<i64>, Error> {
-        let current = self.current(binding).await?;
-        let _admission = current.admit(binding, crate::gate::Kind::Read).await?;
-        match current.config.storage {
-            crate::Storage::S3(value) => Ok(Some(
-                i64::try_from(value.revision).map_err(|_| Error::Invariant)?,
-            )),
-            crate::Storage::Volume { .. } => Ok(None),
+    pub(crate) async fn observed_s3_revision(&self, tenant: TenantId) -> Option<i64> {
+        let cache = self.current_cache.lock().await;
+        let cached = cache.as_ref().filter(|c| c.tenant == tenant)?;
+        match cached.config.storage.as_ref()? {
+            Storage::S3(s3) => i64::try_from(s3.revision).ok(),
+            Storage::Volume { .. } => None,
         }
     }
 }

@@ -349,7 +349,7 @@ async fn capture_stopped(frozen: &Frozen, journal: &Journal, progress: &mut Rece
         .installation
         .deployment
         .content_snapshot(&frozen.runtime)?;
-    snapshot_tree::capture(journal, "content-volume", &volume)?;
+    if let Some(volume) = volume { snapshot_tree::capture(journal, "content-volume", volume)?; }
     for tenant in &frozen.tenants {
         storage::capture(&mut c, journal, *tenant, &frozen.runtime).await?;
     }
@@ -489,12 +489,9 @@ async fn restore_contents(
         .map_err(|_| Error::Storage)?;
     connection_fence(&mut c, journal, true).await?;
     no_writers(&mut c).await?;
-    frozen
-        .request
-        .installation
-        .deployment
-        .content_snapshot(&frozen.runtime)?;
-    snapshot_tree::restore(journal, "content-volume")?;
+    if frozen.request.installation.deployment.content_snapshot(&frozen.runtime)?.is_some() {
+        snapshot_tree::restore(journal, "content-volume")?;
+    }
     for tenant in &frozen.tenants {
         storage::restore(&mut c, journal, *tenant, &frozen.runtime).await?;
     }

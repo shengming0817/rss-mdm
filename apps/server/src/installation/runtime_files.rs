@@ -36,28 +36,18 @@ pub struct Config {
     pub content_volume: Option<PathBuf>,
 }
 impl Config {
-    pub(super) fn content_directory(&self) -> PathBuf {
-        self.content_volume
-            .clone()
-            .unwrap_or_else(|| self.directory.join("content"))
-    }
     pub(super) fn prepare_content_storage(&self) -> Result<Value> {
-        let directory = self.content_directory();
-        if !directory.is_absolute() {
-            return Err(Error::Input);
-        }
-        std::fs::create_dir_all(&directory).map_err(|_| Error::Storage)?;
+        let Some(directory) = &self.content_volume else { return Ok(Value::Null); };
+        if !directory.is_absolute() { return Err(Error::Input); }
+        std::fs::create_dir_all(directory).map_err(|_| Error::Storage)?;
         Ok(json!({"kind":"volume","directory":directory}))
     }
-    /// Keep the deployed volume in cold backups even when Content is disabled or uses S3.
-    pub(super) fn content_snapshot(&self, runtime: &Value) -> Result<PathBuf> {
-        let directory = self.content_directory();
-        if runtime["content"]["storage"]["kind"] == "volume"
-            && runtime["content"]["storage"]["directory"] != json!(directory)
-        {
+    pub(super) fn content_snapshot(&self, runtime: &Value) -> Result<Option<&Path>> {
+        if runtime["content"]["storage"]["kind"] == "volume" &&
+            self.content_volume.as_ref().is_none_or(|dir| runtime["content"]["storage"]["directory"] != json!(dir)) {
             return Err(Error::Conflict);
         }
-        Ok(directory)
+        Ok(self.content_volume.as_deref())
     }
 }
 #[derive(Clone, Deserialize, Serialize)]

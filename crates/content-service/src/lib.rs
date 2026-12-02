@@ -36,11 +36,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Separate session-fence pool capacity, included in the host's physical connection budget.
 pub const ADMISSION_CONNECTIONS: u32 = 4;
 pub use upload::{Binding, Purpose, ResourceBinding, Upload};
-/// Trusted host configuration. A storage backend is required; old directory-only input is rejected.
+/// Shared content limits and the optional explicit first-volume selection.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub storage: Storage,
+    pub storage: Option<Storage>,
     pub imports: std::collections::BTreeMap<
         String,
         Vec<rss_mdm_software_service::publication::ArtifactOrigin>,
@@ -160,7 +160,7 @@ impl Store {
             )
             .map_err(|_| Error::Configuration)?;
         }
-        if !matches!(config.storage, Storage::Volume { .. }) {
+        if matches!(config.storage, Some(Storage::S3(_))) {
             return Err(Error::Configuration);
         }
         Ok(Arc::new(Self {
@@ -186,6 +186,7 @@ impl Store {
     async fn load_generation(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
+        allow_initial_volume: bool,
     ) -> Result<Self, Error> {
         let tenant = binding.tenant();
         let protection = self.protection.clone();
@@ -205,14 +206,18 @@ impl Store {
                 generation::Generation::open(&protection, tenant, id, document)
             })
             .transpose()?;
+        if active.is_none() && !allow_initial_volume {
+            return Err(Error::Unbound);
+        }
         let generation = active.as_ref().map_or_else(uuid::Uuid::new_v4, |g| g.id);
         let mut effective = config.clone();
         if let Some(active) = &active {
-            effective.storage = active.storage.clone();
+            effective.storage = Some(active.storage.clone());
         }
         let config = &effective;
         let existing_binding = active.is_some();
-        let connection = if let Storage::S3(s3) = &config.storage {
+        let selected = config.storage.as_ref().ok_or(Error::Unbound)?;
+        let connection = if let Storage::S3(s3) = selected {
             let mut tx = self.scope_tx(binding).await?;
             sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('statement_timeout','3000',true)").bind(tenant.to_string()).execute(&mut *tx).await.map_err(|_|storage())?;
             let value = connections::load(&mut tx, tenant, s3.revision, &protection).await;
@@ -226,7 +231,7 @@ impl Store {
             None
         };
         let backend = backend::Backend::open(
-            &config.storage,
+            selected,
             tenant,
             timer.clone(),
             config.transfer_seconds,
@@ -242,7 +247,7 @@ impl Store {
         };
         let descriptor = generation::Generation {
             id: generation,
-            storage: config.storage.clone(),
+            storage: selected.clone(),
             backend_identity: if backend.available() {
                 backend.identity()?
             } else {
@@ -309,6 +314,8 @@ impl Store {
 #[derive(Clone, Copy, Debug, thiserror::Error, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Error {
+    #[error("tenant content storage is unbound")]
+    Unbound,
     #[error("invalid content configuration")]
     Configuration,
     #[error("malformed content request")]
