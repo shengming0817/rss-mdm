@@ -910,7 +910,8 @@ async fn apply_change(
         Change::Channels { settings } => {
             let tenant = tenant.ok_or(Error::Input)?;
             channels(journal, c, runtime, tenant, settings).await?;
-            super::providers::step_ca::initialize::attach(root, c, runtime, tenant).await?;
+            super::providers::step_ca::initialize::attach(root, journal, c, runtime, tenant)
+                .await?;
         }
         Change::EnrollmentEntries { settings } => {
             settings.validate().map_err(|_| Error::Input)?;
@@ -932,6 +933,7 @@ async fn apply_change(
         Change::StepCa { settings } => {
             super::providers::step_ca::initialize::prepare(
                 root,
+                journal,
                 c,
                 runtime,
                 tenant.ok_or(Error::Input)?,
