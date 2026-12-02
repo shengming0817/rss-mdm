@@ -156,29 +156,8 @@ pub(crate) async fn resume(
         }
         if step.action.needs_content() && !content_available {
             if !management_ready {
-                let blocked = match &state.telemetry {
-                    Some(telemetry) => {
-                        telemetry
-                            .admit_default(
-                                authority.binding()?,
-                                rss_transactional_messaging::policy::OperationDeadline::from_cutoff(
-                                    cutoff,
-                                    &crate::lifecycle::RuntimeTimer,
-                                ),
-                            )
-                            .await
-                            .map_err(|error| match error {
-                                rss_mdm_telemetry_service::Error::Unknown => Error::CommitUnknown,
-                                rss_mdm_telemetry_service::Error::Denied => Error::Forbidden,
-                                _ => Error::Unavailable(crate::Failure::Database),
-                            })?;
-                        false
-                    }
-                    None => true,
-                };
-                sqlx::query("WITH fenced AS MATERIALIZED (SELECT rss_transactional_messaging.check_execution()) UPDATE mdm_initialization.baselines SET management_ready=$2, phase=CASE WHEN $2 THEN 'pending' ELSE 'blocked' END, blocked=CASE WHEN $2 THEN NULL ELSE 'telemetry_backend' END FROM fenced WHERE tenant_id=$1::uuid")
-                    .bind(&tenant).bind(!blocked).execute(&mut *c).await.map_err(|_| Error::CommitUnknown)?;
-                if blocked {
+                let ready = finish_management(state, &mut c, &tenant, execution, cutoff).await?;
+                if !ready {
                     return Ok((None, advanced));
                 }
                 // Let the provisioning owner freeze its receipt before publishing optional assets.
@@ -256,6 +235,37 @@ pub(crate) async fn resume(
     .await
     .map_err(|_| Error::CommitUnknown)?;
     Ok((Some(execution), advanced))
+}
+async fn finish_management(
+    state: &Service,
+    c: &mut sqlx::PgConnection,
+    tenant: &str,
+    execution: rss_transactional_messaging::fence::ExecutionBinding,
+    cutoff: rss_request_context::Deadline,
+) -> Result<bool, Error> {
+    let blocked = match &state.telemetry {
+        Some(telemetry) => {
+            telemetry
+                .admit_default(
+                    execution,
+                    rss_transactional_messaging::policy::OperationDeadline::from_cutoff(
+                        cutoff,
+                        &crate::lifecycle::RuntimeTimer,
+                    ),
+                )
+                .await
+                .map_err(|error| match error {
+                    rss_mdm_telemetry_service::Error::Unknown => Error::CommitUnknown,
+                    rss_mdm_telemetry_service::Error::Denied => Error::Forbidden,
+                    _ => Error::Unavailable(crate::Failure::Database),
+                })?;
+            false
+        }
+        None => true,
+    };
+    sqlx::query("WITH fenced AS MATERIALIZED (SELECT rss_transactional_messaging.check_execution()) UPDATE mdm_initialization.baselines SET management_ready=$2, phase=CASE WHEN $2 THEN 'pending' ELSE 'blocked' END, blocked=CASE WHEN $2 THEN NULL ELSE 'telemetry_backend' END FROM fenced WHERE tenant_id=$1::uuid")
+                    .bind(tenant).bind(!blocked).execute(&mut *c).await.map_err(|_| Error::CommitUnknown)?;
+    Ok(!blocked)
 }
 // Owner wrappers retain the semantic category at this orchestration boundary.
 fn blocked_reason(error: &Error) -> &'static str {

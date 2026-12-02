@@ -206,6 +206,15 @@ async fn wns_tenant(
     Ok(())
 }
 
+fn trusted_origin<'a>(trusts: &'a [Trust], endpoint: &str) -> Result<Option<&'a Trust>> {
+    let mut matching = trusts.iter().filter(|trust| trust.endpoint == endpoint);
+    let selected = matching.next();
+    if matching.next().is_some() {
+        return Err(Error::Input);
+    }
+    Ok(selected)
+}
+
 async fn storage_operation(
     input: &Input,
     c: &mut PgConnection,
@@ -225,17 +234,11 @@ async fn storage_operation(
         .await
         .map_err(connection_error)?;
     let target = &pending.receipt.target;
-    let mut matching = trusts
-        .iter()
-        .filter(|trust| trust.endpoint == target.endpoint);
-    let Some(trust) = matching.next() else {
+    let Some(trust) = trusted_origin(trusts, &target.endpoint)? else {
         sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason='origin_not_admitted' WHERE tenant_id=$1 AND operation_id=$2 AND state='pending'").bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
         tx.commit().await.map_err(|_| Error::Storage)?;
         return Ok(());
     };
-    if matching.next().is_some() {
-        return Err(Error::Input);
-    }
     let metadata = connections::Metadata {
         target: target.clone(),
         private_ca: crate::config::read(&trust.ca_file, 1024 * 1024, false)
