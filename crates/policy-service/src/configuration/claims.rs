@@ -717,18 +717,9 @@ impl Transactions {
                     request: rss_mdm_apple_mdm::native::request::Request::RemoveProfile { uuid, .. },
                 } = &mut request.task
                 {
-                    let tenant = tx.tenant_id();
-                    let device_id = *device;
-                    let channels = self.channels.clone();
-                    let installed = tx
-                        .with_connection(move |c| {
-                            Box::pin(async move {
-                                Ok(channels
-                                    .profile_to_remove(c, tenant, device_id, publication)
-                                    .await)
-                            })
-                        })
-                        .await??;
+                    let installed = self
+                        .owned_profile_in(tx, policy, &op, &previous_links)
+                        .await?;
                     let Some(installed) = installed else {
                         unassign_objects(tx, device, &old.objects, publication).await?;
                         continue;
@@ -758,6 +749,45 @@ impl Transactions {
         let device = device.to_owned();
         tx.with_connection(move|c|Box::pin(async move {sqlx::query("UPDATE mdm_planning.configuration_devices SET observed_revision=$3 WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(tenant).bind(device.into_uuid()).bind(revision).execute(c).await?;Ok(())})).await?;
         Ok(())
+    }
+    async fn owned_profile_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        policy: &Policy,
+        publication: &storage::Operation,
+        claims: &ClaimLinks,
+    ) -> Result<Option<Uuid>> {
+        if let Some((_, uuid, false)) = publication.request.profile_target() {
+            // A successor of an authorized removal keeps its bound native target.
+            return Ok(Some(uuid));
+        }
+        let tenant = tx.tenant_id();
+        let (device, source) = (publication.device, publication.id);
+        let channels = self.channels.clone();
+        let installation = tx
+            .with_connection(move |c| {
+                Box::pin(async move {
+                    Ok(channels
+                        .profile_installation(c, tenant, device, source)
+                        .await)
+                })
+            })
+            .await??;
+        let Some(id) = installation else {
+            return Ok(None);
+        };
+        let install = match storage::load(tx, &self.protection, id).await {
+            Ok(install) => install,
+            Err(Fault::Request(Error::NotFound)) => return Ok(None), // Another product owner.
+            Err(error) => return Err(error),
+        };
+        let owned = matches!(install.authority, authority::Authority::Policy { policy: owner, remove: false, .. } if owner == policy.id)
+            || claims.contains(&(policy.id, policy.version, Some(id)));
+        Ok(install
+            .request
+            .profile_target()
+            .filter(|(_, _, present)| owned && *present)
+            .map(|(_, uuid, _)| uuid))
     }
     // A native publication withdrawal settles logical ownership, while its OS effect
     // and any Legacy Profile guards remain governed by their independent evidence.

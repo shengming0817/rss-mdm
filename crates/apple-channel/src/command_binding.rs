@@ -57,14 +57,14 @@ pub async fn release_unexecuted_profile_on(
 }
 
 /// Resolve the managed installation by the published operation's native identifier and channel.
-pub async fn profile_to_remove_on(
+pub async fn profile_installation_on(
     c: &mut PgConnection,
     tenant: TenantId,
     device: rss_mdm_agent_wire::DeviceId,
     publication: uuid::Uuid,
 ) -> Result<Option<uuid::Uuid>, crate::Error> {
     sqlx::query_scalar(
-        "SELECT installed.profile FROM mdm_apple.profiles published
+        "SELECT installed.operation FROM mdm_apple.profiles published
         LEFT JOIN mdm_apple.profiles installed ON
             (installed.tenant_id,installed.device,installed.user_key,installed.identifier) =
             (published.tenant_id,published.device,published.user_key,published.identifier)
