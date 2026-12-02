@@ -534,14 +534,14 @@ AC-U01-02　设备离线、等待重启、安装失败和没有评估数据时�
 | 需求编号 / 名称 | 产品要求 | 历史基础 / 分级 |
 | --- | --- | --- |
 | WMD-A01<br>本地身份 / 会话 | 本地认证、用户管理、禁用及权威会话由内嵌 Identity 四个公开组件持有；MDM 持有实例/租户、装配、秘密和产品授权，每请求重新权威验证。沿用组件 cookie、刷新和退出接口，本地身份不依赖 AD、中央服务或 IdP。 | 已有<br>一级 |
-| WMD-A02<br>OIDC SSO / 映射 | 可选 IdP 配置、SSO/JIT、显式身份关联与 step-up 由 Identity 公开组件持有，callback 属于产品；MDM 持有产品授权规则与设备范围。用户按 instance/tenant/principal 精确匹配；安全组与完整部门树使用 Identity 验证的 provider/issuer/configurationVersion 来源和独立期限，部门规则显式选择 exact/subtree；外部 subject 不按邮箱或显示名自动关联。 | 已有<br>一级 |
+| WMD-A02<br>OIDC SSO / 映射 | 可选 IdP 配置、SSO/JIT、显式身份关联与 step-up 由 Identity 公开组件持有，callback 属于产品；MDM 持有产品授权规则与设备范围。用户按 instance/tenant/principal 精确匹配；安全组与完整部门树使用 Identity 验证的 provider/issuer/configurationVersion 来源及会话登录快照，部门规则显式选择 exact/subtree；外部 subject 不按邮箱或显示名自动关联。 | 已有<br>一级 |
 | WMD-A03<br>主体授权与危险权限 | 持久化用户、IdP 安全组、部门及本地显式用户组四类规则；每项 grant 绑定 operation/scope。危险动作、凭据与软件发布均显式授权。旧五角色、静态 Binding 和 allow_* API 删除，不提供兼容读写。Identity 账户/provider 管理保留独立配置。 | #2363<br>一级 |
 | WMD-A04<br>管理员 MFA | 为商用管理面确定 MFA 实现与恢复方案，可依托选定 IdP；本地应急账户的使用及审计规则须明确。 | 规划<br>二级 |
 | WMD-A05<br>M2M / 多租户 SSO | 人类会话与 M2M client_credentials 分离；多 IdP 配置不等同 MSP 数据隔离，多租户产品范围须另立项。 | 规划<br>三级 |
 
 ## 关键规则与边界
 
-历史五角色和 RBAC 路由只保留为来源参考，不构成当前 API 承诺或隐式特权。每请求读取当前规则与本地用户组一致快照；组停用、成员移除和规则撤销在新请求生效，来源期限在每次使用时复核，Windows 续接/最终绑定与延迟发布重新授权。初始化只显式执行一次；删除后的 tombstone 和历史回执不会恢复权限。SSO 组/部门变化、账户禁用与会话注销需作为行为验收。
+历史五角色和 RBAC 路由只保留为来源参考，不构成当前 API 承诺或隐式特权。每请求读取当前规则与本地用户组一致快照；组停用、成员移除和规则撤销在新请求生效，在线请求复核请求证明，Windows 续接/最终绑定与延迟发布按既有规则重新授权；组和部门事实以重新登录为更新边界。初始化只显式执行一次；删除后的 tombstone 和历史回执不会恢复权限。SSO 组/部门变化、账户禁用与会话注销需作为行为验收。
 
 多 IdP 配置与组织/租户隔离分别建模和验证；支持多个 IdP 不代表已经具备多租户数据隔离。
 
@@ -549,7 +549,7 @@ AC-U01-02　设备离线、等待重启、安装失败和没有评估数据时�
 
 AC-A01-01　四类主体的操作/范围授权分别影响设备与管理接口；规则并集不交叉扩大权限，未授权及跨来源/跨实例/跨租户请求拒绝且无业务副作用。规则与成员 CAS、组启停、撤销、墓碑及幂等重放行为可解释并有审计；Identity 管理权限独立验证。
 
-AC-A01-02　可信安全组及部门 exact/subtree 影响产品权限；来源缺失、非法或过期只移除对应授权，独立用户/本地组授权继续独立判定。禁用/删除账户、无效 token 与注销会话不能继续通过受保护入口；上游变化按公开快照期限验收，不宣称实时获知撤组。
+AC-A01-02　可信安全组及部门 exact/subtree 影响产品权限；来源缺失或非法只移除对应授权，独立用户/本地组授权继续独立判定。禁用/删除账户、无效 token 与注销会话不能继续通过受保护入口；上游变化以重新登录为边界，新会话采用新的组和部门事实，普通续期保留原事实；已受理任务继续复核原授权规则版本、业务资格与取消状态，不追溯取消。
 
 > 依据：[D02](../reference/historical-sources.md#d02) F-A/认证；[D05](../reference/historical-sources.md#d05)；[D06](../reference/historical-sources.md#d06) 权限增强；[D08](../reference/historical-sources.md#d08) B4；[C01](../reference/historical-sources.md#c01)/C17/C18。
 

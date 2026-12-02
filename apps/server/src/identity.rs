@@ -656,7 +656,6 @@ impl rss_runtime::ManagedResource for KdfResource {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
-    pub group_facts_max_age_seconds: i64,
     pub state_key_file: PathBuf,
     pub active_credential_key: String,
     pub credential_keys: BTreeMap<String, PathBuf>,
@@ -671,17 +670,9 @@ impl OidcConfig {
         origin: &str,
         transport: &policy::Transport,
     ) -> Result<(), Error> {
-        rss_identity_core::groups::GroupFactsMaxAge::new(self.group_facts_max_age_seconds)
-            .map_err(|_| invalid())?;
         self.transport(transport.build()?)?;
         key(&self.state_key_file)?;
-        rss_identity_postgres::FederationConfig {
-            callback: format!("{origin}/api/v1/identity/oidc/callback"),
-            credential_keys: Arc::new(self.credential_keys()?),
-            targets: self.return_targets.clone(),
-        }
-        .validate()
-        .map_err(failure)
+        self.federation_config(origin)?.validate().map_err(failure)
     }
     pub(crate) fn credential_keys(&self) -> Result<rss_identity_postgres::CredentialKeys, Error> {
         let keys = self
@@ -703,6 +694,27 @@ impl OidcConfig {
         )
         .map_err(|_| invalid())
     }
+    fn federation_config(
+        &self,
+        origin: &str,
+    ) -> Result<rss_identity_postgres::FederationConfig, Error> {
+        Ok(rss_identity_postgres::FederationConfig {
+            callback: format!("{origin}/api/v1/identity/oidc/callback"),
+            credential_keys: Arc::new(self.credential_keys()?),
+            targets: {
+                let mut targets = self.return_targets.clone();
+                let bridge = format!("{origin}/api/v1/apple/account-enrollment/authenticate");
+                if targets
+                    .get("apple-account-enrollment")
+                    .is_some_and(|v| *v != bridge)
+                {
+                    return Err(invalid());
+                }
+                targets.insert("apple-account-enrollment".into(), bridge);
+                targets
+            },
+        })
+    }
     fn federation(
         &self,
         authority: Authority,
@@ -710,30 +722,13 @@ impl OidcConfig {
         instance: InstanceId,
     ) -> Result<rss_identity_postgres::Federation, Error> {
         rss_identity_postgres::Federation::new(
-            rss_identity_core::groups::GroupFactsMaxAge::new(self.group_facts_max_age_seconds)
-                .map_err(|_| invalid())?,
             authority,
             rss_identity_postgres::StateSigner::new(
                 *key(&self.state_key_file)?,
                 &instance.to_string(),
             )
             .map_err(|_| invalid())?,
-            rss_identity_postgres::FederationConfig {
-                callback: format!("{origin}/api/v1/identity/oidc/callback"),
-                credential_keys: Arc::new(self.credential_keys()?),
-                targets: {
-                    let mut targets = self.return_targets.clone();
-                    let bridge = format!("{origin}/api/v1/apple/account-enrollment/authenticate");
-                    if targets
-                        .get("apple-account-enrollment")
-                        .is_some_and(|v| *v != bridge)
-                    {
-                        return Err(invalid());
-                    }
-                    targets.insert("apple-account-enrollment".into(), bridge);
-                    targets
-                },
-            },
+            self.federation_config(origin)?,
         )
         .map_err(failure)
     }

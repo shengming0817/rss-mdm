@@ -28,8 +28,8 @@ pub struct DeviceChange<'a> {
     pub input: &'a Value,
 }
 pub struct Keycloak {
-    directory: PathBuf,
-    info: Value,
+    pub directory: PathBuf,
+    pub info: Value,
     origin: String,
     provider: std::sync::OnceLock<Uuid>,
     process: Child,
@@ -58,7 +58,7 @@ impl Keycloak {
             process,
         })
     }
-    pub async fn finish(mut self, test: Result<()>) -> Result<()> {
+    pub async fn finish<T>(mut self, test: Result<T>) -> Result<T> {
         let cleanup = async {
             drop(self.process.stdin.take());
             let exit = tokio::time::timeout(Duration::from_secs(60), self.process.wait()).await??;
@@ -70,7 +70,8 @@ impl Keycloak {
             (Err(test), Err(cleanup)) => {
                 Err(test.context(format!("Keycloak cleanup also failed: {cleanup:#}")))
             }
-            (result, Ok(())) | (Ok(()), result) => result,
+            (result, Ok(())) => result,
+            (Ok(_), Err(cleanup)) => Err(cleanup),
         }
     }
     pub fn configure(&self, config: &mut Value, tenant: &str) {
@@ -90,6 +91,22 @@ impl Keycloak {
         cookie: &str,
         csrf: &str,
     ) -> Result<()> {
+        let id = self
+            .create_provider(client, base, tenant, cookie, csrf, false)
+            .await?;
+        self.provider
+            .set(id)
+            .map_err(|_| anyhow::anyhow!("provider already installed"))
+    }
+    pub async fn create_provider(
+        &self,
+        client: &Client,
+        base: &str,
+        tenant: &str,
+        cookie: &str,
+        csrf: &str,
+        jit: bool,
+    ) -> Result<Uuid> {
         let providers = format!("{base}/api/v1/identity/tenants/{tenant}/providers");
         let post = |url: &str| {
             client
@@ -101,7 +118,7 @@ impl Keycloak {
         };
         let settings = json!({"issuer":self.info["issuer"],"clientId":"host",
             "redirectUri":format!("{}/api/v1/identity/oidc/callback",self.origin),"scopes":["openid"],
-            "claims":{"subject":{"kind":"oidc"},"profile":{"maxAgeSeconds":14400}},"jit":false});
+            "claims":{"subject":{"kind":"oidc"},"profile":{"maxAgeSeconds":14400}},"jit":jit});
         let created: Value = post(&providers)
             .json(
                 &json!({"settings":settings,"clientSecret":self.info["clientSecret"],
@@ -118,9 +135,7 @@ impl Keycloak {
             .send()
             .await?
             .error_for_status()?;
-        self.provider
-            .set(id)
-            .map_err(|_| anyhow::anyhow!("provider already installed"))
+        Ok(id)
     }
     async fn link_employee(&self, pool: &sqlx::PgPool, tenant: &str, person: Uuid) -> Result<()> {
         let mut tx = pool.begin().await?;
@@ -170,6 +185,50 @@ impl Keycloak {
         self.grant(change).await
     }
 
+    pub async fn authorize(&self, url: &str) -> Result<reqwest::Url> {
+        let mut login = Command::new("python3")
+            .arg(SCRIPT)
+            .arg("authorize")
+            .arg(&self.directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        login
+            .stdin
+            .take()
+            .context("Keycloak form input")?
+            .write_all(url.as_bytes())
+            .await?;
+        let result =
+            tokio::time::timeout(Duration::from_secs(70), login.wait_with_output()).await??;
+        ensure!(
+            result.status.success(),
+            "Keycloak password/TOTP login failed"
+        );
+        Ok(reqwest::Url::parse(
+            std::str::from_utf8(&result.stdout)?.trim(),
+        )?)
+    }
+    #[allow(
+        dead_code,
+        reason = "the standalone DA fixture shares this helper but only MDM exercises changing login facts"
+    )]
+    pub async fn clear_facts(&self) -> Result<()> {
+        let result = Command::new("python3")
+            .arg(SCRIPT)
+            .arg("clear-facts")
+            .arg(&self.directory)
+            .output()
+            .await?;
+        ensure!(
+            result.status.success(),
+            "Keycloak fact update failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    }
+
     async fn grant(&self, change: DeviceChange<'_>) -> Result<String> {
         let DeviceChange {
             client,
@@ -199,27 +258,7 @@ impl Keycloak {
         let url = data["authorizationUrl"]
             .as_str()
             .context("missing authorization URL")?;
-        let mut login = Command::new("python3")
-            .arg(SCRIPT)
-            .arg("authorize")
-            .arg(&self.directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        login
-            .stdin
-            .take()
-            .context("Keycloak form input")?
-            .write_all(url.as_bytes())
-            .await?;
-        let result =
-            tokio::time::timeout(Duration::from_secs(70), login.wait_with_output()).await??;
-        ensure!(
-            result.status.success(),
-            "Keycloak password/TOTP login failed"
-        );
-        let callback = reqwest::Url::parse(std::str::from_utf8(&result.stdout)?.trim())?;
+        let callback = self.authorize(url).await?;
         let url = format!(
             "{base}{}?{}",
             callback.path(),
@@ -258,7 +297,7 @@ impl Keycloak {
         cookie(&response, "__Host-identity-operation=")
     }
 }
-fn cookie(response: &Response, prefix: &str) -> Result<String> {
+pub fn cookie(response: &Response, prefix: &str) -> Result<String> {
     response
         .headers()
         .get_all("set-cookie")

@@ -6,9 +6,9 @@ use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "T2: actual Identity and product PostgreSQL authority"]
-async fn same_session_reloads_current_grants_and_durable_authority_expires() -> Result<()> {
+async fn same_session_reloads_current_grants_and_durable_authority_is_revoked() -> Result<()> {
     let other = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
-    let context = Context::open("shared", &[other]).await?;
+    let mut context = Context::open("shared", &[other]).await?;
     let manager = context.account(&[Permission::AuthorizationWrite]).await?;
     let reader = context.account(&[Permission::ResourceRead]).await?;
     let enroller = context.account(&[Permission::Enrollment]).await?;
@@ -70,6 +70,7 @@ async fn same_session_reloads_current_grants_and_durable_authority_expires() -> 
         ),
         "a second legally admitted tenant must reject the first tenant's credential"
     );
+    federation::exercise(&mut context).await?;
     context.close().await;
     Ok(())
 }
@@ -455,3 +456,6 @@ mod identity_capacity;
 
 #[path = "http_scope.rs"]
 mod http_scope;
+
+#[path = "authorization_federation.rs"]
+mod federation;

@@ -1,4 +1,4 @@
-"""Disposable Keycloak for the two real host OIDC step-up tests. All credentials are per run."""
+"""Disposable Keycloak for real host OIDC step-up and login-fact tests. All credentials are per run."""
 import hashlib
 import hmac
 from html.parser import HTMLParser
@@ -85,14 +85,17 @@ def serve(directory, callback):
         issuer = origin + "/realms/product"
         secret, password, otp = (secrets.token_urlsafe(32) for _ in range(3))
         subject = str(uuid.uuid4())
+        admin_password = secrets.token_urlsafe(32)
         config = dict(issuer=issuer, subject=subject, clientSecret=secret, cidr=address + "/32")
-        (directory / "login.json").write_text(json.dumps(dict(password=password, otp=otp, issuer=issuer, callback=callback)))
+        (directory / "login.json").write_text(json.dumps(dict(password=password, otp=otp, issuer=issuer, callback=callback, admin_password=admin_password, subject=subject)))
         realm = json.loads(Path(__file__).with_name("keycloak-totp.json").read_text())
         realm.update(realm="product", enabled=True, sslRequired="all",
                      clients=[dict(clientId="host", secret=secret, publicClient=False, standardFlowEnabled=True,
-                                   redirectUris=[callback], attributes={"pkce.code.challenge.method":"S256"})],
+                                   redirectUris=[callback], attributes={"pkce.code.challenge.method":"S256"},
+                                   protocolMappers=[dict(name=claim, protocol="openid-connect", protocolMapper="oidc-usermodel-attribute-mapper", config={"user.attribute":claim,"claim.name":claim,"jsonType.label":"JSON","id.token.claim":"true","access.token.claim":"false","userinfo.token.claim":"false"}) for claim in ("groups", "organization")])],
                      users=[dict(id=subject, username="employee", enabled=True, firstName="Test", lastName="Employee",
-                                 email="employee@example.test", emailVerified=True, credentials=[
+                                 email="employee@example.test", emailVerified=True,
+                                 attributes={"groups":[json.dumps(["operators"])],"organization":[json.dumps(dict(version=1,sourceRevision="r1",nodes=[dict(id="engineering",displayName="Engineering",parentId=None)],memberships=["engineering"]))]}, credentials=[
                         dict(type="password", value=password, temporary=False),
                         dict(type="otp", userLabel="test", secretData=json.dumps(dict(value=otp)),
                              credentialData=json.dumps(dict(digits=6,counter=0,period=30,algorithm="HmacSHA1",subType="totp")))])])
@@ -112,7 +115,7 @@ def serve(directory, callback):
             for local, remote in [("realm.json","/data/import/product.json"),("tls.crt","/conf/tls.crt"),("tls.key","/conf/tls.key")]:
                 (directory/local).chmod(0o644)
                 mounts.extend(["-v",f"{directory/local}:/opt/keycloak{remote}:ro"])
-            docker("run","-d","--name",name,"-p","127.0.0.1::8443",*mounts,image,"start-dev","--import-realm",
+            docker("run","-d","--name",name,"-p","127.0.0.1::8443","-e","KC_BOOTSTRAP_ADMIN_USERNAME=fixture-admin","-e","KC_BOOTSTRAP_ADMIN_PASSWORD="+admin_password,*mounts,image,"start-dev","--import-realm",
                    "--http-enabled=false","--hostname="+origin,"--https-certificate-file=/opt/keycloak/conf/tls.crt",
                    "--https-certificate-key-file=/opt/keycloak/conf/tls.key")
             relay.port = int(docker("port",name,"8443/tcp").rsplit(":",1)[1])
@@ -131,6 +134,30 @@ def serve(directory, callback):
             sys.stdin.buffer.read()
         finally:
             subprocess.run(["docker","rm","-f",name], stdout=subprocess.DEVNULL,check=True,timeout=60)
+
+
+def clear_facts(directory):
+    data = json.loads((directory / "login.json").read_text())
+    origin = data["issuer"].split("/realms/")[0]
+    client = opener(directory)
+    form = urllib.parse.urlencode(dict(grant_type="password", client_id="admin-cli", username="fixture-admin", password=data["admin_password"])).encode()
+    with client.open(urllib.request.Request(origin + "/realms/master/protocol/openid-connect/token", data=form), timeout=10) as response:
+        token = json.load(response)["access_token"]
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    profile_url = origin + "/admin/realms/product/users/profile"
+    with client.open(urllib.request.Request(profile_url, headers=headers), timeout=10) as response:
+        profile = json.load(response)
+    profile["attributes"].extend(dict(name=name, permissions=dict(view=["admin"], edit=["admin"])) for name in ("groups", "organization"))
+    with client.open(urllib.request.Request(profile_url, data=json.dumps(profile).encode(), headers=headers, method="PUT"), timeout=10):
+        pass
+    url = origin + "/admin/realms/product/users/" + data["subject"]
+    with client.open(urllib.request.Request(url, headers=headers), timeout=10) as response:
+        user = json.load(response)
+    user["attributes"] = {"groups":["[]"],"organization":[json.dumps(dict(version=1,sourceRevision="r2",nodes=[dict(id="engineering",displayName="Engineering",parentId=None)],memberships=[]))]}
+    headers["Content-Type"] = "application/json"
+    with client.open(urllib.request.Request(url, data=json.dumps(user).encode(), headers=headers, method="PUT"), timeout=10) as response:
+        if response.status != 204:
+            raise ValueError("Keycloak user update failed")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -186,7 +213,7 @@ def authorize(directory):
                 page=response.read().decode()
         except urllib.error.HTTPError as response:
             location=response.headers.get("location","")
-            if form=="kc-otp-login-form" and response.code in (302,303) and location.startswith(data["callback"]+"?"):
+            if response.code in (302,303) and location.startswith(data["callback"]+"?"):
                 print(location)
                 return
             raise ValueError("unexpected Keycloak response") from None
@@ -196,5 +223,7 @@ def authorize(directory):
 if __name__ == "__main__":
     if sys.argv[1]=="serve":
         serve(Path(sys.argv[2]),sys.argv[3])
+    elif sys.argv[1]=="clear-facts":
+        clear_facts(Path(sys.argv[2]))
     else:
         authorize(Path(sys.argv[2]))

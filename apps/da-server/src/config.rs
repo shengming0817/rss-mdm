@@ -316,7 +316,6 @@ pub struct Oidc {
     pub active_credential_key: String,
     pub credential_keys: std::collections::BTreeMap<String, PathBuf>,
     pub return_targets: std::collections::BTreeMap<String, String>,
-    pub group_facts_max_age_seconds: i64,
 }
 impl Oidc {
     pub fn federation(
@@ -340,8 +339,6 @@ impl Oidc {
             .collect::<Result<Vec<_>>>()?;
 
         rss_identity_postgres::Federation::new(
-            rss_identity_core::groups::GroupFactsMaxAge::new(self.group_facts_max_age_seconds)
-                .map_err(|_| Error::Configuration)?,
             authority,
             rss_identity_postgres::StateSigner::new(
                 key(&self.state_key_file)?,

@@ -146,6 +146,14 @@ def prepared(root, modules, binary, command, resources, junit):
             prepare(directory)
             resources.append(dict(kind='task-trust-ca', identity=str(material), action='reused' if existed else 'created'))
 
+        if 'foundation.lifecycle' in modules:
+            from pki_fixtures import running as running_ca
+            ca_directory = directory / ('ca-initialization-' + uuid.uuid4().hex)
+            ca_directory.mkdir(mode=0o700)
+            ca = isolated.enter_context(running_ca(ca_directory, os.environ, case=uuid.uuid4().hex))
+            private(directory / 'initialize-ca.json', json.loads((ca_directory / 'initialize-ca.json').read_text()))
+            resources.append(dict(kind='step-ca', identity=ca.owner.project, action='case-owned-initialization'))
+
         def database(name, role):
             return dict(host='localhost', port=environment.port(), name=name, user=role,
                         ca_file=str(environment.root / 'ca.crt'),
@@ -236,8 +244,8 @@ def prepared(root, modules, binary, command, resources, junit):
             manifest = directory / 'inputs.json'
             private(manifest, dict(installation=installation, databases=values, directory=str(directory)))
             inputs = {'RSS_MDM_T2_ENV': str(manifest)}
-            if 'foundation.lifecycle' in modules:
-                inputs['RSS_MDM_T2_INSTALLER'] = str(binary)
+            if binary is not None:
+                inputs['RSS_MDM_T2_BIN'] = str(binary)
             since = str(int(time.time()))
             yield inputs
             if 'residual_reads' in values:

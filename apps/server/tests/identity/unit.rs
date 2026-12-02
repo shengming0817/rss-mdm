@@ -2,7 +2,7 @@ use super::*;
 #[test]
 fn private_provider_permission_is_explicit_and_tenant_bound() {
     let mut value = serde_json::json!({
-        "group_facts_max_age_seconds":300,"state_key_file":"/private/state",
+        "state_key_file":"/private/state",
         "active_credential_key":"one","credential_keys":{},"return_targets":{},
         "assurance_profiles":[]
     });

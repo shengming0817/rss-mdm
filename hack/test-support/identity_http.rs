@@ -216,7 +216,7 @@ pub fn federation_config(
         Ok(path)
     };
     Ok(
-        serde_json::json!({"group_facts_max_age_seconds":300,"assurance_profiles":[],"private_providers":[],
+        serde_json::json!({"assurance_profiles":[],"private_providers":[],
         "state_key_file":key("state",61)?,"active_credential_key":"test","credential_keys":{"test":key("credential",62)?},
         "return_targets":{"security":format!("{origin}/identity-security")}}),
     )

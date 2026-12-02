@@ -8,7 +8,7 @@ use tokio::process::{Child, Command};
 fn launch(command: &str, input: Value) -> Result<(NamedTempFile, Child)> {
     let mut file = NamedTempFile::new()?;
     file.write_all(&serde_json::to_vec(&input)?)?;
-    let child = Command::new(std::env::var_os("RSS_MDM_T2_INSTALLER").context("T2 installer")?)
+    let child = Command::new(std::env::var_os("RSS_MDM_T2_BIN").context("T2 installer")?)
         .arg(command)
         .arg("--config")
         .arg(file.path())
