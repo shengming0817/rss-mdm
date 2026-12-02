@@ -1477,6 +1477,10 @@ async fn current_msi_resumes_an_existing_prepare_node() -> Result<()> {
     msi_promotion(true).await
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "share the real MSI exchange while retaining each promotion cut and its original evidence in chronological order"
+)]
 async fn msi_promotion(after_prepare: bool) -> Result<()> {
     use crate::assembly::software_t2::{self as software, support as sw};
     use rss_mdm_agent_wire::runtime::PolicyEventDecision;
