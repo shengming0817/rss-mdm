@@ -19,6 +19,7 @@ enum AuthorityBasis {
     ApiKey { authority_revision: u64 },
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Basis {
     id: uuid::Uuid,
     revision: u64,

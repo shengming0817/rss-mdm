@@ -28,8 +28,8 @@ pub struct DeviceChange<'a> {
     pub input: &'a Value,
 }
 pub struct Keycloak {
-    directory: PathBuf,
-    info: Value,
+    pub directory: PathBuf,
+    pub info: Value,
     origin: String,
     provider: std::sync::OnceLock<Uuid>,
     process: Child,
@@ -170,6 +170,46 @@ impl Keycloak {
         self.grant(change).await
     }
 
+    pub async fn authorize(&self, url: &str) -> Result<reqwest::Url> {
+        let mut login = Command::new("python3")
+            .arg(SCRIPT)
+            .arg("authorize")
+            .arg(&self.directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        login
+            .stdin
+            .take()
+            .context("Keycloak form input")?
+            .write_all(url.as_bytes())
+            .await?;
+        let result =
+            tokio::time::timeout(Duration::from_secs(70), login.wait_with_output()).await??;
+        ensure!(
+            result.status.success(),
+            "Keycloak password/TOTP login failed"
+        );
+        Ok(reqwest::Url::parse(
+            std::str::from_utf8(&result.stdout)?.trim(),
+        )?)
+    }
+    pub async fn clear_facts(&self) -> Result<()> {
+        let result = Command::new("python3")
+            .arg(SCRIPT)
+            .arg("clear-facts")
+            .arg(&self.directory)
+            .output()
+            .await?;
+        ensure!(
+            result.status.success(),
+            "Keycloak fact update failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    }
+
     async fn grant(&self, change: DeviceChange<'_>) -> Result<String> {
         let DeviceChange {
             client,
@@ -199,27 +239,7 @@ impl Keycloak {
         let url = data["authorizationUrl"]
             .as_str()
             .context("missing authorization URL")?;
-        let mut login = Command::new("python3")
-            .arg(SCRIPT)
-            .arg("authorize")
-            .arg(&self.directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        login
-            .stdin
-            .take()
-            .context("Keycloak form input")?
-            .write_all(url.as_bytes())
-            .await?;
-        let result =
-            tokio::time::timeout(Duration::from_secs(70), login.wait_with_output()).await??;
-        ensure!(
-            result.status.success(),
-            "Keycloak password/TOTP login failed"
-        );
-        let callback = reqwest::Url::parse(std::str::from_utf8(&result.stdout)?.trim())?;
+        let callback = self.authorize(url).await?;
         let url = format!(
             "{base}{}?{}",
             callback.path(),

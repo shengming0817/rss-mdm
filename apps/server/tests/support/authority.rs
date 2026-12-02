@@ -249,15 +249,22 @@ impl Context {
         &self,
         policy: &crate::identity::policy::RuntimePolicy,
     ) -> Result<Authority> {
+        let config = policy
+            .compile(
+                InstanceId::parse(&self.inputs.installation.instance_id)?,
+                self.audit.integrity().clone(),
+            )?
+            .authority;
+        self.authority_with_config(config).await
+    }
+    pub async fn authority_with_config(
+        &self,
+        config: rss_identity_postgres::AuthorityConfig,
+    ) -> Result<Authority> {
         Ok(Authority::connect_runtime(
             self.identity_runtime.clone(),
             self.kdf.clone(),
-            policy
-                .compile(
-                    InstanceId::parse(&self.inputs.installation.instance_id)?,
-                    self.audit.integrity().clone(),
-                )?
-                .authority,
+            config,
             self.execution(),
             Arc::new(access::identity_management::IdentityManagementPolicy::new(
                 rss_mdm_install_support::StorageProfile::Mdm,
