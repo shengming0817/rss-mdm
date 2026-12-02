@@ -256,6 +256,29 @@ impl Coordinates<'_> {
             json!({"kind":"withdraw_s3","id":"primary"}),
         )
         .await?;
+        let denied = maintain(&self.installation, a, "s3", third).await?;
+        ensure!(denied["state"] == "qualified" && denied["failureReason"] == "profile_unavailable");
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_s3","profile":profile}),
+        )
+        .await?;
+        let (_, resumed) = business
+            .call(
+                Method::GET,
+                &format!("{path}/operations/{third}"),
+                None,
+                None,
+            )
+            .await?;
+        ensure!(resumed["failureReason"] == "activation_pending");
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"withdraw_s3","id":"primary"}),
+        )
+        .await?;
         submit(business, &migrations, 409, &migration_body, Uuid::new_v4()).await?;
         let (status, active) = business.call(Method::GET, &path, None, None).await?;
         ensure!(

@@ -86,7 +86,7 @@ class RustFS:
                 id=selected['prefix'],target=selected,ca_file=shared+'ca.crt',boundary_verifier=verifier_files)))
             file='/var/lib/rss-mdm/content-profile.json'
             owner.script("from pathlib import Path; import os; os.umask(0o077); Path("+repr(file)+").write_text("+repr(json.dumps(request))+")")
-            owner.product('configure-material-profile',file)
+            owner.product('configure-material-profile',file,retry_busy=True)
         approve(target)
         route = business.business_path('/storage/connections')
         def submit(credentials, expected, selected=target):

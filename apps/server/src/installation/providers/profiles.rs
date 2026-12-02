@@ -36,6 +36,18 @@ fn ca(path: &std::path::Path) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(Error::Input);
+    }
+    Ok(())
+}
+
 pub async fn configure(request: Request) -> Result<()> {
     let root = Journal::open(&request.installation.directory)?;
     let (_, mut c) = request
@@ -65,15 +77,7 @@ pub async fn configure(request: Request) -> Result<()> {
     }
     let write = match &request.change {
         Change::ApproveS3 { profile } => {
-            if profile.id.is_empty()
-                || profile.id.len() > 64
-                || !profile
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-            {
-                return Err(Error::Input);
-            }
+            validate_id(&profile.id)?;
             let tenant = rss_request_context::TenantId::parse(&request.tenant.to_string())
                 .map_err(|_| Error::Input)?;
             profile.target.validate(tenant).map_err(|_| Error::Input)?;
@@ -82,15 +86,7 @@ pub async fn configure(request: Request) -> Result<()> {
                 .bind(request.tenant).bind(&profile.id).bind(Json(&profile.target)).bind(Json(&profile.boundary_verifier)).bind(roots).execute(&mut *tx).await
         }
         Change::ApproveSmtp { profile } => {
-            if profile.id.is_empty()
-                || profile.id.len() > 128
-                || !profile
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                return Err(Error::Input);
-            }
+            validate_id(&profile.id)?;
             let endpoint = Endpoint {
                 hostname: profile.hostname.clone(),
                 address: profile.address,
@@ -117,5 +113,17 @@ pub async fn configure(request: Request) -> Result<()> {
         }
     };
     write.map_err(|_| Error::Storage)?;
+    if let Change::ApproveS3 { profile } = &request.change {
+        // Re-admission resumes a qualified head that could not activate while approval was absent.
+        sqlx::query("UPDATE mdm_content_connections.versions v SET failure_reason='activation_pending'
+          FROM mdm_content_connections.approved_materials a JOIN mdm_content_connections.heads h USING(tenant_id,revision)
+          WHERE v.tenant_id=$1 AND v.tenant_id=a.tenant_id AND v.revision=a.revision AND v.target=$2
+          AND v.state='qualified' AND NOT v.revoked AND v.failure_reason='profile_unavailable'")
+            .bind(request.tenant).bind(Json(&profile.target)).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
+        sqlx::query("SELECT pg_notify('mdm_work','storage_connections')")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?;
+    }
     tx.commit().await.map_err(|_| Error::Storage)
 }

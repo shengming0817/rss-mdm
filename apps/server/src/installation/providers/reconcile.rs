@@ -119,82 +119,89 @@ pub async fn run(request: &Request) -> Result<Receipt> {
     if request.operation_id.is_nil() {
         return Err(Error::Input);
     }
-    let root = Journal::open_shared(&request.installation.directory)?;
-    let (config, mut c) = request
-        .installation
-        .connect(
-            &root,
-            request.tenant,
-            crate::installation::runtime_files::current,
-        )
-        .await?;
-    let receipt = execute(request, &config, &mut c).await?;
-    c.close().await.map_err(|_| Error::Storage)?;
-    Ok(receipt)
+    tokio::time::timeout(TENANT_TIMEOUT, async {
+        let root = Journal::open_shared(&request.installation.directory)?;
+        let (config, mut c) = request
+            .installation
+            .connect(
+                &root,
+                request.tenant,
+                crate::installation::runtime_files::current,
+            )
+            .await?;
+        let receipt = execute(request, &config, &mut c).await?;
+        c.close().await.map_err(|_| Error::Storage)?;
+        Ok(receipt)
+    })
+    .await
+    .map_err(|_| Error::Storage)?
 }
 
-pub(crate) async fn execute(
-    request: &Request,
-    config: &crate::config::Config,
-    c: &mut PgConnection,
-) -> Result<Receipt> {
-    let tenant = request.tenant;
-    let operation = request.operation_id;
-    let coordinate = serde_json::to_string(&(tenant, request.integration, operation))
-        .map_err(|_| Error::Input)?;
-    // The dedicated connection owns this lock across the external call and final settlement.
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1,3451))")
-        .bind(coordinate)
-        .fetch_one(&mut *c)
-        .await
-        .map_err(|_| Error::Storage)?;
-    if !locked {
-        return Err(Error::Busy);
-    }
-    let query = match request.integration {
-        Integration::S3 => {
-            Box::pin(storage_material(
-                &request.installation,
-                config,
-                c,
-                tenant,
-                operation,
-            ))
-            .await?;
-            "SELECT revision,CASE WHEN revoked THEN 'revoked' ELSE state END,failure_reason FROM mdm_content_connections.versions WHERE tenant_id=$1 AND operation_id=$2"
+pub(crate) fn execute<'a>(
+    request: &'a Request,
+    config: &'a crate::config::Config,
+    c: &'a mut PgConnection,
+) -> futures::future::BoxFuture<'a, Result<Receipt>> {
+    Box::pin(async move {
+        let tenant = request.tenant;
+        let operation = request.operation_id;
+        let coordinate = serde_json::to_string(&(tenant, request.integration, operation))
+            .map_err(|_| Error::Input)?;
+        // The dedicated connection owns this lock across the external call and final settlement.
+        let locked: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1,3451))")
+                .bind(coordinate)
+                .fetch_one(&mut *c)
+                .await
+                .map_err(|_| Error::Storage)?;
+        if !locked {
+            return Err(Error::Busy);
         }
-        Integration::Smtp => {
-            super::mail::qualify(config, c, tenant, operation).await?;
-            "SELECT v.revision,CASE WHEN v.state IN('pending','failed') AND v.revision<h.revision THEN 'superseded' ELSE v.state END,v.failure_reason
+        let query = match request.integration {
+            Integration::S3 => {
+                Box::pin(storage_material(
+                    &request.installation,
+                    config,
+                    c,
+                    tenant,
+                    operation,
+                ))
+                .await?;
+                "SELECT revision,CASE WHEN revoked THEN 'revoked' ELSE state END,failure_reason FROM mdm_content_connections.versions WHERE tenant_id=$1 AND operation_id=$2"
+            }
+            Integration::Smtp => {
+                super::mail::qualify(config, c, tenant, operation).await?;
+                "SELECT v.revision,CASE WHEN v.state IN('pending','failed') AND v.revision<h.revision THEN 'superseded' ELSE v.state END,v.failure_reason
              FROM mdm_mail.versions v JOIN mdm_mail.heads h USING(tenant_id) WHERE v.tenant_id=$1 AND v.operation_id=$2"
-        }
-        Integration::Wns => {
-            wns(config, c, tenant, operation).await?;
-            "SELECT v.revision,CASE WHEN revoked THEN 'revoked' WHEN qualified_at IS NOT NULL THEN 'qualified' WHEN v.revision<h.revision THEN 'superseded' ELSE 'pending' END,failure_reason
+            }
+            Integration::Wns => {
+                wns(config, c, tenant, operation).await?;
+                "SELECT v.revision,CASE WHEN revoked THEN 'revoked' WHEN qualified_at IS NOT NULL THEN 'qualified' WHEN v.revision<h.revision THEN 'superseded' ELSE 'pending' END,failure_reason
              FROM mdm_wns.versions v JOIN mdm_wns.heads h USING(tenant_id) WHERE v.tenant_id=$1 AND v.operation_id=$2"
-        }
-        Integration::Webhook => {
-            super::webhook::qualify(config, c, tenant, operation).await?;
-            "SELECT revision,CASE WHEN revoked THEN 'revoked' WHEN confirmed THEN 'confirmed' ELSE 'pending' END,failure_reason FROM mdm_webhook.key_materials WHERE tenant_id=$1 AND operation_id=$2"
-        }
-    };
-    let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
-    scope(&mut tx, tenant).await?;
-    let (revision, state, failure_reason) = sqlx::query_as(query)
-        .bind(tenant)
-        .bind(operation)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| Error::Storage)?
-        .ok_or(Error::Input)?;
-    tx.commit().await.map_err(|_| Error::Storage)?;
-    Ok(Receipt {
-        tenant,
-        integration: request.integration,
-        operation_id: operation,
-        revision,
-        state,
-        failure_reason,
+            }
+            Integration::Webhook => {
+                super::webhook::qualify(config, c, tenant, operation).await?;
+                "SELECT revision,CASE WHEN revoked THEN 'revoked' WHEN confirmed THEN 'confirmed' ELSE 'pending' END,failure_reason FROM mdm_webhook.key_materials WHERE tenant_id=$1 AND operation_id=$2"
+            }
+        };
+        let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
+        scope(&mut tx, tenant).await?;
+        let (revision, state, failure_reason) = sqlx::query_as(query)
+            .bind(tenant)
+            .bind(operation)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?
+            .ok_or(Error::Input)?;
+        tx.commit().await.map_err(|_| Error::Storage)?;
+        Ok(Receipt {
+            tenant,
+            integration: request.integration,
+            operation_id: operation,
+            revision,
+            state,
+            failure_reason,
+        })
     })
 }
 
@@ -273,14 +280,11 @@ pub async fn storage_connections(input: Input) -> Result<()> {
         .map_err(|_| Error::Storage)?;
     wake.listen("mdm_work").await.map_err(|_| Error::Storage)?;
     let mut c = pool.acquire().await.map_err(|_| Error::Storage)?;
-    {
+    let snapshot = {
         let root = Journal::open_shared(&installation.directory)?;
-        verify_installation(
-            &mut c,
-            &configuration(&root, crate::installation::runtime_files::requested)?,
-        )
-        .await?;
-    }
+        configuration(&root, crate::installation::runtime_files::requested)?
+    };
+    verify_installation(&mut c, &snapshot).await?;
     let operations = pending_storage_operations(&mut c).await?;
     drop(c);
     let deadline =
@@ -355,9 +359,12 @@ async fn storage_material(
 ) -> Result<()> {
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    sqlx::query("UPDATE mdm_content_connections.versions SET attempted_at=clock_timestamp(),state='rejected',failure_reason='credentials_expired'
-      WHERE tenant_id=$1 AND operation_id=$2 AND state IN('pending','qualified') AND failure_reason IS NOT NULL AND expires_at<=extract(epoch FROM clock_timestamp())")
-      .bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
+    sqlx::query("UPDATE mdm_content_connections.versions v SET attempted_at=clock_timestamp(),
+        state=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'rejected' ELSE state END,
+        failure_reason=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'credentials_expired' ELSE failure_reason END
+        FROM mdm_content_connections.heads h WHERE h.tenant_id=v.tenant_id AND h.revision=v.revision
+        AND v.tenant_id=$1 AND v.operation_id=$2 AND v.state='qualified' AND v.failure_reason IS NOT NULL")
+        .bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
     let approved: Option<(sqlx::types::Json<storage::Verifier>,Vec<u8>)>=sqlx::query_as("SELECT verifier,private_ca FROM mdm_content_connections.approved_materials WHERE tenant_id=$1 AND operation_id=$2")
     .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_| Error::Storage)?;
     let Some((sqlx::types::Json(verifier), ca)) = approved else {
