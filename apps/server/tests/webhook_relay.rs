@@ -627,7 +627,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     )
     .await?;
     assert_eq!(final_head.retiring_revision, Some(next.revision));
-    transition(
+    let revoked_head = transition(
         &first,
         &resources,
         final_head.revision,
@@ -640,6 +640,45 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     emit(&first, revoked).await?;
     settled(&first, revoked, false).await?;
     assert!(receipts.try_recv().is_err());
+    let mut tx = seed_transaction(&first).await?;
+    let (failed, subscription): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT id,subscription FROM mdm_webhook.deliveries WHERE tenant_id=$1 AND event_id=$2",
+    )
+    .bind(first_id)
+    .bind(revoked)
+    .fetch_one(&mut *tx)
+    .await?;
+    let current = storage::get(&mut tx, first_id, subscription).await?;
+    storage::mutate(
+        &mut tx,
+        first_id,
+        subscription,
+        &storage::Mutation {
+            operation_id: Uuid::new_v4(),
+            expected_revision: current.revision,
+            change: storage::Change::Enabled(false),
+        },
+        &resources.config.webhooks.compile()?,
+        &resources.protection,
+    )
+    .await?;
+    tx.commit().await?;
+    let mut tx = seed_transaction(&first).await?;
+    let denied =
+        rss_mdm_webhook_service::fanout::replay(&mut tx, first_id, failed, Uuid::new_v4()).await;
+    assert!(matches!(
+        denied,
+        Err(rss_mdm_webhook_service::Error::Denied)
+    ));
+    tx.rollback().await?;
+    let exited = transition(
+        &first,
+        &resources,
+        revoked_head.revision,
+        materials::Action::RetirePrevious,
+    )
+    .await?;
+    assert_eq!(exited.retiring_revision, None);
     token.cancel();
     runner.await??;
     service.close_recovery().await;
