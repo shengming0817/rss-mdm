@@ -308,7 +308,40 @@ impl Channels for ConfigurationChannels {
                 .map_err(apple_error)
         })
     }
-    fn execute_was_sent<'a>(
+    fn release_unexecuted_profile<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        device: rss_mdm_agent_wire::DeviceId,
+        operation: Uuid,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            rss_mdm_apple_channel::command_binding::release_unexecuted_profile_on(
+                c, tenant, device, operation,
+            )
+            .await
+            .map_err(apple_error)
+        })
+    }
+    fn profile_installation<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        device: rss_mdm_agent_wire::DeviceId,
+        publication: Uuid,
+    ) -> Pending<'a, Option<Uuid>> {
+        Box::pin(async move {
+            rss_mdm_apple_channel::command_binding::profile_installation_on(
+                c,
+                tenant,
+                device,
+                publication,
+            )
+            .await
+            .map_err(apple_error)
+        })
+    }
+    fn execute_may_have_run<'a>(
         &'a self,
         c: &'a mut PgConnection,
         tenant: TenantId,
@@ -319,11 +352,14 @@ impl Channels for ConfigurationChannels {
                 rss_mdm_windows_channel::command_binding::execute_was_sent_on(c, tenant, operation)
                     .await
                     .map_err(windows_error)?;
-            let apple =
-                rss_mdm_apple_channel::command_binding::execute_was_sent_on(c, tenant, operation)
-                    .await
-                    .map_err(apple_error)?;
-            Ok(windows || apple)
+            let apple = rss_mdm_apple_channel::command_binding::execute_may_have_run_on(
+                c,
+                &tenant.to_string(),
+                operation,
+            )
+            .await
+            .map_err(apple_error)?;
+            Ok(windows || apple == Some(true))
         })
     }
     fn withdrawal_published<'a>(

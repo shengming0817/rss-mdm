@@ -1,6 +1,9 @@
 -- Policy configuration relations and least-privilege participants.
 BEGIN;
 GRANT USAGE ON SCHEMA mdm_planning TO mdm_access,mdm_command_runtime,mdm_policy_runtime,mdm_resource_runtime;
+GRANT SELECT,INSERT ON mdm_planning.policy_profile_identifiers TO mdm_policy_runtime;
+ALTER TABLE mdm_planning.policy_profile_identifiers ADD FOREIGN KEY (tenant_id,policy)
+    REFERENCES mdm_policy.policies(tenant_id,id) DEFERRABLE INITIALLY DEFERRED;
 ALTER TABLE ONLY mdm_planning.configuration_claims
     ADD CONSTRAINT configuration_claims_tenant_id_policy_fkey FOREIGN KEY (tenant_id, policy) REFERENCES mdm_policy.policies(tenant_id, id);
 ALTER TABLE ONLY mdm_planning.configuration_claims

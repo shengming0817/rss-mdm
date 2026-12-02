@@ -1,11 +1,26 @@
 //! Configuration work shares the Policy runner budget and preserves owner-local command decoding.
 use super::*;
 use rss_mdm_audit_integration::{Fact, activity::*};
+use rss_transactional_messaging::fence::Epoch;
+
+fn device_target(entity: &str) -> Option<(&str, Epoch)> {
+    let (key, raw_epoch) = entity.strip_prefix("configuration:")?.split_once(':')?;
+    let epoch = Epoch::new(raw_epoch.parse().ok()?).ok()?;
+    (key.len() == 64
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && raw_epoch == epoch.get().to_string())
+    .then_some((key, epoch))
+}
+
+pub(crate) fn target_epoch(entity: &str) -> Option<Epoch> {
+    crate::worker::epoch::input(entity, "configuration-inputs")
+        .or_else(|| device_target(entity).map(|(_, epoch)| epoch))
+}
+
 pub(crate) fn owns_entity(entity: &str) -> bool {
-    entity == "configuration-inputs"
-        || entity
-            .strip_prefix("configuration:")
-            .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    target_epoch(entity).is_some()
 }
 impl Transactions {
     pub(crate) async fn device_in(
@@ -13,13 +28,11 @@ impl Transactions {
         tx: &mut PgTransaction<'_>,
         entity: &str,
     ) -> Result<Option<rss_mdm_agent_wire::DeviceId>> {
-        let digest = entity
-            .strip_prefix("configuration:")
-            .ok_or(Error::Malformed)?
-            .to_owned();
+        let (digest, epoch) = device_target(entity).ok_or(Error::Malformed)?;
+        let digest = digest.to_owned();
         let tenant = tx.tenant_id().to_string();
         Ok(tx.with_connection(move|c|Box::pin(async move{
-            sqlx::query_scalar("SELECT device FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND mdm_planning.configuration_device_key(device)=$2").bind(tenant).bind(digest).fetch_optional(c).await.and_then(|id|id.map(crate::configuration::device_id).transpose())
+            sqlx::query_scalar("SELECT device FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND mdm_planning.configuration_device_key(device)=$2 AND expected_epoch=$3").bind(tenant).bind(digest).bind(epoch.get()).fetch_optional(c).await.and_then(|id|id.map(crate::configuration::device_id).transpose())
         })).await?)
     }
     pub(crate) async fn work_pending_in(
@@ -27,15 +40,16 @@ impl Transactions {
         tx: &mut PgTransaction<'_>,
         entity: &str,
     ) -> Result<bool> {
-        if entity == "configuration-inputs" {
+        if crate::worker::epoch::input(entity, "configuration-inputs").is_some() {
             return source_changes::pending_in(tx, self.source.clone()).await;
         }
         let Some(device) = self.device_in(tx, entity).await? else {
             return Ok(false);
         };
         let tenant = tx.tenant_id().to_string();
+        let epoch = tx.expected_epoch().get();
         Ok(tx.with_connection(move|c|Box::pin(async move{
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2 AND input_revision>observed_revision) OR EXISTS(SELECT 1 FROM mdm_planning.configuration_operations o LEFT JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text) WHERE o.tenant_id=$1::uuid AND o.device=$2 AND(c.terminal_at IS NULL OR (c.command_id IS NULL OR c.version<>o.observed_command_version OR c.outbox_domain IS DISTINCT FROM $3 OR c.device_id IS DISTINCT FROM (SELECT a.command_device FROM mdm_access.command_authorities a WHERE a.tenant_id=o.tenant_id AND a.device=o.device)))) OR EXISTS(SELECT 1 FROM mdm_planning.configuration_recovery WHERE tenant_id=$1::uuid AND device=$2 AND recovery_after IS NOT NULL) OR EXISTS(SELECT FROM rss_device_command.commands c JOIN mdm_access.command_authorities a ON(a.tenant_id,a.command_device)=(c.tenant_id,c.device_id) LEFT JOIN mdm_planning.configuration_operations o ON(o.tenant_id,o.id::text,o.device)=(c.tenant_id,c.command_id,a.device) WHERE c.tenant_id=$1::uuid AND a.device=$2 AND c.outbox_domain=$3 AND o.id IS NULL)").bind(tenant).bind(device.into_uuid()).bind(messaging_domain().as_str().to_owned()).fetch_one(c).await
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=$4 AND input_revision>observed_revision) OR EXISTS(SELECT 1 FROM mdm_planning.configuration_operations o LEFT JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text) WHERE o.tenant_id=$1::uuid AND o.device=$2 AND o.expected_epoch=$4 AND(c.terminal_at IS NULL OR (c.command_id IS NULL OR c.version<>o.observed_command_version OR c.outbox_domain IS DISTINCT FROM $3 OR c.device_id IS DISTINCT FROM (SELECT a.command_device FROM mdm_access.command_authorities a WHERE a.tenant_id=o.tenant_id AND a.device=o.device)))) OR EXISTS(SELECT 1 FROM mdm_planning.configuration_recovery WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=$4 AND recovery_after IS NOT NULL) OR EXISTS(SELECT FROM rss_device_command.commands c JOIN mdm_access.command_authorities a ON(a.tenant_id,a.command_device)=(c.tenant_id,c.device_id) LEFT JOIN mdm_planning.configuration_operations o ON(o.tenant_id,o.id::text,o.device)=(c.tenant_id,c.command_id,a.device) WHERE c.tenant_id=$1::uuid AND a.device=$2 AND c.outbox_domain=$3 AND o.id IS NULL)").bind(tenant).bind(device.into_uuid()).bind(messaging_domain().as_str().to_owned()).bind(epoch).fetch_one(c).await
         })).await?)
     }
     pub(crate) async fn prepare_work_in(
@@ -53,8 +67,9 @@ impl Transactions {
                     ));
                 }
                 let tenant = tx.tenant_id().to_string();
+                let epoch = tx.expected_epoch().get();
                 let name = *device;
-                tx.with_connection(move|c|Box::pin(async move{sqlx::query("SELECT input_revision FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2 FOR UPDATE").bind(tenant).bind(name.into_uuid()).fetch_one(c).await?;Ok(())})).await?;
+                tx.with_connection(move|c|Box::pin(async move{sqlx::query("SELECT input_revision FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=$3 FOR UPDATE").bind(tenant).bind(name.into_uuid()).bind(epoch).fetch_one(c).await?;Ok(())})).await?;
             }
             device
         } else {
@@ -71,7 +86,7 @@ impl Transactions {
         cut: Option<&rss_mdm_inventory::AssetCut>,
         audit: &RequestAudit,
     ) -> Result<()> {
-        if entity == "configuration-inputs" {
+        if crate::worker::epoch::input(entity, "configuration-inputs").is_some() {
             source_changes::advance_in(tx, self, self.source.clone(), cut.ok_or(Error::Malformed)?)
                 .await?;
             return source_changes::clear_failure_in(tx).await;
@@ -109,9 +124,10 @@ impl Transactions {
             Err(e) => return Err(e),
         }
         let tenant = tx.tenant_id();
+        let expected_epoch = tx.expected_epoch().get();
         let name = device.to_owned();
         let Some((command_device,_generation,epoch,cursor))=tx.with_connection(move|c|Box::pin(async move{
-            sqlx::query_as::<_,(Uuid,i64,i64,Option<String>)>("SELECT a.command_device, a.generation, a.epoch, CASE WHEN r.authority_epoch = a.epoch THEN r.recovery_after END FROM mdm_access.command_authorities AS a LEFT JOIN mdm_planning.configuration_recovery AS r USING (tenant_id, device) WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 FOR UPDATE OF a").bind(tenant.to_string()).bind(name.into_uuid()).fetch_optional(c).await
+            sqlx::query_as::<_,(Uuid,i64,i64,Option<String>)>("SELECT a.command_device, a.generation, a.epoch, CASE WHEN r.authority_epoch = a.epoch THEN r.recovery_after END FROM mdm_access.command_authorities AS a LEFT JOIN mdm_planning.configuration_recovery AS r ON (a.tenant_id,a.device)=(r.tenant_id,r.device) AND r.expected_epoch=$3 WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 FOR UPDATE OF a").bind(tenant.to_string()).bind(name.into_uuid()).bind(expected_epoch).fetch_optional(c).await
         })).await? else{return Ok(())};
         let scope = dc::Scope::new(
             tenant,
@@ -209,7 +225,7 @@ impl Transactions {
         let cursor = candidates.after;
         let name = device.to_owned();
         tx.with_connection(move|c|Box::pin(async move{
-            sqlx::query("INSERT INTO mdm_planning.configuration_recovery(tenant_id,device,authority_epoch,recovery_after) VALUES($1::uuid,$2,$3,$4) ON CONFLICT(tenant_id,device) DO UPDATE SET authority_epoch=excluded.authority_epoch,recovery_after=excluded.recovery_after").bind(tenant.to_string()).bind(name.into_uuid()).bind(epoch).bind(cursor).execute(c).await?;Ok(())
+            sqlx::query("INSERT INTO mdm_planning.configuration_recovery(tenant_id,device,expected_epoch,authority_epoch,recovery_after) VALUES($1::uuid,$2,$3,$4,$5) ON CONFLICT(tenant_id,device,expected_epoch) DO UPDATE SET authority_epoch=excluded.authority_epoch,recovery_after=excluded.recovery_after").bind(tenant.to_string()).bind(name.into_uuid()).bind(expected_epoch).bind(epoch).bind(cursor).execute(c).await?;Ok(())
         })).await?;
         Ok(())
     }
@@ -291,13 +307,14 @@ async fn command_candidates_in(
     let tenant = tx.tenant_id().to_string();
     let device = device.to_owned();
     let after = after.map(|id| id.as_str().to_owned());
+    let epoch = tx.expected_epoch().get();
     let command_device = scope.device().as_uuid();
     let domain = messaging_domain().as_str().to_owned();
     let mut rows: Vec<(String, Option<Uuid>, Option<i64>)> = tx.with_connection(move |c| Box::pin(async move {
         sqlx::query_as(r#"WITH candidates AS (
           (SELECT o.id::text AS command_id, CASE WHEN c.device_id=$4 AND c.outbox_domain=$5 THEN o.id END AS operation, o.observed_command_version AS observed
            FROM mdm_planning.configuration_operations o LEFT JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text)
-           WHERE o.tenant_id=$1::uuid AND o.device=$2 AND ($3::text IS NULL OR o.id::text COLLATE "C">$3 COLLATE "C")
+           WHERE o.tenant_id=$1::uuid AND o.device=$2 AND o.expected_epoch=$7 AND ($3::text IS NULL OR o.id::text COLLATE "C">$3 COLLATE "C")
              AND (c.terminal_at IS NULL OR c.version<>o.observed_command_version OR c.device_id IS DISTINCT FROM $4 OR c.outbox_domain IS DISTINCT FROM $5)
            ORDER BY o.id::text COLLATE "C" LIMIT $6)
           UNION ALL
@@ -307,7 +324,7 @@ async fn command_candidates_in(
              AND ($3::text IS NULL OR c.command_id COLLATE "C">$3 COLLATE "C")
            ORDER BY c.command_id COLLATE "C" LIMIT $6)
         ) SELECT command_id,operation,observed FROM candidates ORDER BY command_id COLLATE "C" LIMIT $6"#)
-        .bind(tenant).bind(device.into_uuid()).bind(after).bind(command_device).bind(domain).bind((limit + 1) as i64).fetch_all(c).await
+        .bind(tenant).bind(device.into_uuid()).bind(after).bind(command_device).bind(domain).bind((limit + 1) as i64).bind(epoch).fetch_all(c).await
     })).await?;
     let more = rows.len() > limit;
     rows.truncate(limit);

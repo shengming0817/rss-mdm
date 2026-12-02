@@ -49,6 +49,7 @@ REVOKE ALL ON FUNCTION rss_transactional_messaging.archive_purge(p_op uuid, p_to
 REVOKE ALL ON FUNCTION rss_transactional_messaging.archive_record(p_op uuid, p_token uuid, p_digest bytea, p_generation uuid, p_object jsonb) FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION rss_transactional_messaging.check_execution() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution() TO mdm_owner;
 
 GRANT ALL ON FUNCTION rss_transactional_messaging.check_execution() TO mdm_resource_runtime;
 

@@ -47,7 +47,21 @@ pub trait Channels: WindowsEvidence + Send + Sync {
         tenant: TenantId,
         reservation: Reservation,
     ) -> Pending<'a, ()>;
-    fn execute_was_sent<'a>(
+    fn release_unexecuted_profile<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        device: rss_mdm_agent_wire::DeviceId,
+        operation: Uuid,
+    ) -> Pending<'a, ()>;
+    fn profile_installation<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        device: rss_mdm_agent_wire::DeviceId,
+        publication: Uuid,
+    ) -> Pending<'a, Option<Uuid>>;
+    fn execute_may_have_run<'a>(
         &'a self,
         c: &'a mut PgConnection,
         tenant: TenantId,

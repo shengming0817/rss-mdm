@@ -26,15 +26,15 @@ impl Transactions {
   })).await?;
         let mut after = Uuid::nil();
         loop {
-            let rows:Vec<(Uuid,bool,String)>=tx.with_connection(move|c|Box::pin(async move{
-    sqlx::query_as("SELECT o.id, d.terminal_at IS NULL, d.status FROM mdm_planning.configuration_operations AS o INNER JOIN rss_device_command.commands AS d ON (d.tenant_id, d.command_id) = (o.tenant_id, CAST(o.id AS text)) INNER JOIN mdm_devices.retirement_channels AS r ON (r.tenant_id, r.device) = (o.tenant_id, o.device) WHERE o.tenant_id = CAST($1 AS uuid) AND r.operation = $2 AND o.id > $3 ORDER BY o.id LIMIT 64").bind(tenant.to_string()).bind(retirement).bind(after).fetch_all(c).await
+            let rows:Vec<(Uuid,bool,String,i64)>=tx.with_connection(move|c|Box::pin(async move{
+    sqlx::query_as("SELECT o.id, d.terminal_at IS NULL, d.status, o.expected_epoch FROM mdm_planning.configuration_operations AS o INNER JOIN rss_device_command.commands AS d ON (d.tenant_id, d.command_id) = (o.tenant_id, CAST(o.id AS text)) INNER JOIN mdm_devices.retirement_channels AS r ON (r.tenant_id, r.device) = (o.tenant_id, o.device) WHERE o.tenant_id = CAST($1 AS uuid) AND r.operation = $2 AND o.id > $3 ORDER BY o.id LIMIT 64").bind(tenant.to_string()).bind(retirement).bind(after).fetch_all(c).await
    })).await?;
             let count = rows.len();
-            for (id, active, status) in rows {
+            for (id, active, status, original_epoch) in rows {
                 after = id;
-                if active {
+                if active && original_epoch == expected_epoch {
                     pending = true;
-                } else if status != "applied" && self.dispatched_in(tx, id).await? {
+                } else if status != "applied" && self.execution_may_have_run_in(tx, id).await? {
                     pending = true;
                     blocker = blocker
                         .into_iter()

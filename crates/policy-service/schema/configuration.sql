@@ -1,6 +1,18 @@
 -- Configuration storage is owned exclusively by Policy.
 BEGIN;
 CREATE SCHEMA mdm_planning;
+-- A classic Apple Profile has one authoring Policy for its lifetime.
+CREATE TABLE mdm_planning.policy_profile_identifiers (
+    tenant_id uuid NOT NULL, policy uuid NOT NULL, user_key text NOT NULL, identifier text NOT NULL,
+    PRIMARY KEY (tenant_id, policy),
+    UNIQUE (tenant_id, user_key, identifier)
+);
+ALTER TABLE mdm_planning.policy_profile_identifiers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mdm_planning.policy_profile_identifiers FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON mdm_planning.policy_profile_identifiers
+    USING (tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
+    WITH CHECK (tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+
 CREATE TABLE mdm_planning.configuration_claims (
     tenant_id uuid NOT NULL,
     policy uuid NOT NULL,
@@ -40,7 +52,7 @@ ALTER TABLE ONLY mdm_planning.configuration_claims
     ADD CONSTRAINT configuration_claims_pkey PRIMARY KEY (tenant_id, policy, device, user_key, platform, object_kind, object_key);
 
 ALTER TABLE ONLY mdm_planning.configuration_devices
-    ADD CONSTRAINT configuration_devices_pkey PRIMARY KEY (tenant_id, device);
+    ADD CONSTRAINT configuration_devices_pkey PRIMARY KEY (tenant_id, device, expected_epoch);
 
 ALTER TABLE mdm_planning.configuration_claims ENABLE ROW LEVEL SECURITY;
 
@@ -50,7 +62,14 @@ ALTER TABLE mdm_planning.configuration_objects ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY tenant ON mdm_planning.configuration_claims USING ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid));
 
-CREATE POLICY tenant ON mdm_planning.configuration_devices USING ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid));
+CREATE POLICY tenant ON mdm_planning.configuration_devices
+ USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
+ WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+CREATE POLICY current_insert ON mdm_planning.configuration_devices AS RESTRICTIVE FOR INSERT TO mdm_command_runtime,mdm_policy_runtime
+ WITH CHECK(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint);
+CREATE POLICY current_update ON mdm_planning.configuration_devices AS RESTRICTIVE FOR UPDATE TO mdm_command_runtime,mdm_policy_runtime
+ USING(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint)
+ WITH CHECK(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint);
 
 CREATE POLICY tenant ON mdm_planning.configuration_objects USING ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid));
 
@@ -59,7 +78,7 @@ CREATE FUNCTION mdm_planning.configuration_device_key(p_device uuid) RETURNS tex
  AS $$ SELECT encode(sha256(convert_to(p_device::text,'UTF8')),'hex') $$;
 REVOKE ALL ON FUNCTION mdm_planning.configuration_device_key(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_planning.configuration_device_key(uuid) TO mdm_access,mdm_policy_runtime,mdm_command_runtime;
-CREATE INDEX configuration_device_recovery ON mdm_planning.configuration_devices(tenant_id,mdm_planning.configuration_device_key(device));
+CREATE INDEX configuration_device_recovery ON mdm_planning.configuration_devices(tenant_id,expected_epoch,mdm_planning.configuration_device_key(device));
 CREATE TABLE mdm_planning.configuration_operations (
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
     tenant_id uuid NOT NULL
@@ -103,9 +122,10 @@ CREATE TABLE mdm_planning.configuration_receipts (
 CREATE TABLE mdm_planning.configuration_recovery (
     tenant_id uuid NOT NULL
   , device uuid NOT NULL
+  , expected_epoch bigint NOT NULL CHECK (expected_epoch>0)
   , authority_epoch bigint NOT NULL
   , recovery_after text
-  , PRIMARY KEY (tenant_id, device)
+  , PRIMARY KEY (tenant_id, device, expected_epoch)
   , FOREIGN KEY (tenant_id, device) REFERENCES mdm_access.command_authorities (tenant_id, device)
 );
 ALTER TABLE mdm_planning.configuration_operations ENABLE ROW LEVEL SECURITY;
@@ -116,7 +136,14 @@ ALTER TABLE mdm_planning.configuration_receipts FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_planning.configuration_receipts USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 ALTER TABLE mdm_planning.configuration_recovery ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_planning.configuration_recovery FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant ON mdm_planning.configuration_recovery USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+CREATE POLICY tenant ON mdm_planning.configuration_recovery
+ USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
+ WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+CREATE POLICY current_insert ON mdm_planning.configuration_recovery AS RESTRICTIVE FOR INSERT TO mdm_command_runtime,mdm_policy_runtime
+ WITH CHECK(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint);
+CREATE POLICY current_update ON mdm_planning.configuration_recovery AS RESTRICTIVE FOR UPDATE TO mdm_command_runtime,mdm_policy_runtime
+ USING(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint)
+ WITH CHECK(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint);
 CREATE INDEX configuration_operations_device_directory ON mdm_planning.configuration_operations(tenant_id,device,id);
 COMMIT;
 
@@ -127,7 +154,8 @@ CREATE FUNCTION mdm_planning.configuration_windows_command_pending(p_operation u
   SELECT FROM mdm_planning.configuration_operations o
   JOIN rss_device_command.commands d ON d.tenant_id=o.tenant_id AND d.command_id=o.id::text
   WHERE o.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid AND o.id=p_operation
-   AND o.input_context->>'platform'='windows' AND d.status IN ('published','received')
+   AND o.input_context->>'platform'='windows'
+   AND (d.status='received' OR (d.status='published' AND o.expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint))
  );
 $$;
 REVOKE ALL ON FUNCTION mdm_planning.configuration_windows_command_pending(uuid) FROM PUBLIC;

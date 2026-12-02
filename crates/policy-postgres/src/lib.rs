@@ -73,7 +73,7 @@ macro_rules! policy_admission {
     ($assignments:literal, $event_batches:literal, $event_members:literal, $policies:literal, $requests:literal, $schedule_scan:literal, $triggers:literal, $versions:literal, $work:literal, $lock:literal) => {
         Admission {
             required_keys: &[
-                ($schedule_scan, &["tenant_id"]),
+                ($schedule_scan, &["tenant_id", "expected_epoch"]),
                 ($policies, &["tenant_id", "id"]),
                 (
                     $assignments,

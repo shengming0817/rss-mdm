@@ -10,6 +10,7 @@ pub struct Admission {
     pub target: AppleRegistration,
     pub eligible: bool,
     pub dispatch: bool,
+    pub observe_only: bool,
 }
 pub struct ConfigurationArtifact {
     pub artifact: rss_mdm_resource::Artifact,

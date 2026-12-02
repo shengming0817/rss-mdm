@@ -1,5 +1,5 @@
 //! Each command owner rotates bindings independently within the command pool's relay budget.
-use crate::delivery_capacity::{Capacity, Slot};
+use crate::delivery_capacity::Capacity;
 use rss_transactional_messaging::fence::{Epoch, ExecutionBinding, StorageIdentity};
 use std::{
     future::Future,
@@ -57,7 +57,7 @@ impl Relay {
         self: &Arc<Self>,
         name: &'static str,
         page: impl Fn(Option<Key>) -> P,
-        batch: impl Fn(ExecutionBinding, Vec<Slot>) -> B + Send + Sync + 'static,
+        batch: impl Fn(ExecutionBinding) -> B + Send + Sync + 'static,
     ) where
         E: std::error::Error + Send + Sync + 'static,
         P: Future<Output = Result<Vec<Key>, E>>,
@@ -104,9 +104,6 @@ impl Relay {
             |key| {
                 let (relay, batch) = (self.clone(), batch.clone());
                 async move {
-                    let Some(slots) = relay.capacity.acquire(name, key.0, &relay.stop).await else {
-                        return Ok(IDLE);
-                    };
                     let tenant = rss_request_context::TenantId::parse(&key.0.to_string())
                         .expect("UUID tenant");
                     let epoch = Epoch::new(key.1).map_err(|error| {
@@ -117,7 +114,7 @@ impl Relay {
                     if relay.stop.is_cancelled() {
                         return Ok(IDLE);
                     }
-                    batch(binding, slots).await.or_else(|failure| {
+                    batch(binding).await.or_else(|failure| {
                         use rss_transactional_messaging::error::MessagingErrorKind as K;
                         let retry = failure.as_attempt().fold(
                             |_| false,
@@ -149,13 +146,15 @@ macro_rules! owner {
     ($name:ident, $owner:ty) => {
         owner!($name, $owner, |_: &$owner| stringify!($name));
     };
-    ($name:ident, $owner:ty, $identity:expr) => {
+    ($name:ident, $owner:ty, $identity:expr $(, $retired:ident)?) => {
         pub(super) async fn $name(relay: &Arc<Relay>, owner: Arc<$owner>) {
             let source = owner.clone();
             let stop = relay.stop.clone();
+            let capacity = relay.capacity.clone();
+            let name = ($identity)(owner.as_ref());
             relay
                 .run(
-                    ($identity)(owner.as_ref()),
+                    name,
                     |after| {
                         let owner = source.clone();
                         async move {
@@ -163,10 +162,13 @@ macro_rules! owner {
                             owner.relay_page(after).await
                         }
                     },
-                    move |binding, slots| {
+                    move |binding| {
+                        let capacity = capacity.clone();
                         let owner = owner.clone();
                         let stop = stop.clone();
                         async move {
+                            $(if owner.$retired(binding).await {return Ok(IDLE);})?
+                            let Some(slots) = capacity.acquire(name,Uuid::from_bytes(binding.tenant().octets()),&stop).await else { return Ok(IDLE); };
                             if stop.is_cancelled() {
                                 return Ok(IDLE);
                             }
@@ -182,7 +184,12 @@ macro_rules! owner {
     };
 }
 owner!(device, rss_mdm_device_service::control::Service);
-owner!(policy, rss_mdm_policy_service::worker::PolicyWork);
+owner!(
+    policy,
+    rss_mdm_policy_service::worker::PolicyWork,
+    |_| "policy",
+    retired_relay_binding
+);
 owner!(script, rss_mdm_script_service::worker::Worker);
 owner!(
     inventory,
@@ -334,7 +341,7 @@ mod tests {
                     Ok::<_, std::io::Error>(Vec::new())
                 }
             },
-            |_, _| std::future::ready(Ok(IDLE)),
+            |_| std::future::ready(Ok(IDLE)),
         );
         tokio::pin!(work);
         tokio::select! { () = &mut work => panic!("relay exited"), () = scanned.notified() => {} }

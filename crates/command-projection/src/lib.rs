@@ -111,6 +111,11 @@ impl<T: dispatch::Owner> Projection<T> {
         })
     }
 
+    pub fn with_original_binding(mut self) -> Self {
+        self.engine = self.engine.with_original_binding();
+        self
+    }
+
     #[cfg(feature = "integration")]
     pub fn inject(
         &self,
