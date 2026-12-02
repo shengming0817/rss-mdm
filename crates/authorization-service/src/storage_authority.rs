@@ -5,11 +5,9 @@ pub async fn verify_authority(
 ) -> Result<(), sqlx::Error> {
     let sql = crate::storage_profile::sql(profile);
     let mut bodies = sql.authority.split("$$").skip(1).step_by(2);
-    let body_1 = bodies.next().expect("authority kernel");
-    let body_2 = bodies.next().expect("authority predicate");
+    let body = bodies.next().expect("authority predicate");
     let rejected: Option<String> = sqlx::query_scalar(sql.admission)
-        .bind(body_1)
-        .bind(body_2)
+        .bind(body)
         .fetch_optional(connection)
         .await?;
     if let Some(signature) = rejected {

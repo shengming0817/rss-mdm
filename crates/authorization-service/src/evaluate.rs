@@ -32,7 +32,6 @@ pub struct EffectiveGrant {
 pub(super) struct Observation {
     snapshot_id: Uuid,
     observed_at: i64,
-    pub(super) expires_at: i64,
     source_revision: Option<String>,
 }
 impl Snapshot {
@@ -439,18 +438,13 @@ impl Snapshot {
                 ) {
                     return Ok(None);
                 }
-                let values = match groups.values() {
-                    Ok(values) => values,
-                    Err(GroupAccessError::SnapshotExpired) => return Ok(None),
-                    Err(GroupAccessError::ProofExpired) => {
-                        return Err(AuthorizationError::Unauthorized);
-                    }
-                };
+                let values = groups
+                    .values()
+                    .map_err(|_| AuthorizationError::Unauthorized)?;
                 Ok(values.contains(id).then(|| {
                     Some(Observation {
                         snapshot_id: groups.snapshot_id(),
                         observed_at: groups.observed_at(),
-                        expires_at: groups.expires_at(),
                         source_revision: None,
                     })
                 }))
@@ -473,18 +467,13 @@ impl Snapshot {
                 ) {
                     return Ok(None);
                 }
-                let snapshot = match department.snapshot() {
-                    Ok(value) => value,
-                    Err(DepartmentAccessError::SnapshotExpired) => return Ok(None),
-                    Err(DepartmentAccessError::ProofExpired) => {
-                        return Err(AuthorizationError::Unauthorized);
-                    }
-                };
+                let snapshot = department
+                    .snapshot()
+                    .map_err(|_| AuthorizationError::Unauthorized)?;
                 Ok(department_matches(snapshot, id, *matching).then(|| {
                     Some(Observation {
                         snapshot_id: department.snapshot_id(),
                         observed_at: department.observed_at(),
-                        expires_at: department.expires_at(),
                         source_revision: Some(snapshot.source_revision().into()),
                     })
                 }))

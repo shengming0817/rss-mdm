@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "T2: actual Identity and product PostgreSQL authority"]
-async fn same_session_reloads_current_grants_and_durable_authority_expires() -> Result<()> {
+async fn same_session_reloads_current_grants_and_durable_authority_is_revoked() -> Result<()> {
     let other = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
     let context = Context::open("shared", &[other]).await?;
     let manager = context.account(&[Permission::AuthorizationWrite]).await?;
@@ -70,6 +70,80 @@ async fn same_session_reloads_current_grants_and_durable_authority_expires() -> 
         ),
         "a second legally admitted tenant must reject the first tenant's credential"
     );
+    // Start at the existing accepted-operation boundary; Identity owns login fact admission.
+    // These frozen group/department rules have no browser-session or observation deadline.
+    let source = access::Source {
+        provider_id: Uuid::new_v4(),
+        issuer: "https://idp.test".into(),
+        configuration_version: 1,
+    };
+    for subject in [
+        Subject::IdpGroup {
+            source: source.clone(),
+            id: "operators".into(),
+        },
+        Subject::Department {
+            source,
+            id: "engineering".into(),
+            matching: access::DepartmentMatch::Subtree,
+        },
+    ] {
+        let id = Uuid::new_v4();
+        access::store::change_rule(
+            &context.audit,
+            &manager,
+            id,
+            Change {
+                operation_id: Uuid::new_v4(),
+                expected_revision: 0,
+                value: Some(Rule {
+                    subject,
+                    grants: vec![access::Grant {
+                        operation: Permission::ResourceRead,
+                        scope: Scope::Tenant,
+                    }],
+                }),
+            },
+            &context.request(&manager)?,
+        )
+        .await?;
+        let mut persisted = serde_json::to_value(&authority)?;
+        persisted["basis"] = serde_json::json!({"kind":"account","rules":[{"id":id,"revision":1}]});
+        let accepted: access::OperationAuthority = serde_json::from_value(persisted)?;
+        let mut tx = context.database.archive_pool().begin().await?;
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+            .bind(context.tenant.to_string())
+            .execute(&mut *tx)
+            .await?;
+        assert!(
+            accepted
+                .valid(
+                    rss_mdm_install_support::StorageProfile::Mdm,
+                    &mut tx,
+                    Permission::ResourceRead,
+                    4_000_000_000
+                )
+                .await?
+        );
+        tx.rollback().await?;
+        access::store::change_rule(
+            &context.audit,
+            &manager,
+            id,
+            Change::<Rule> {
+                operation_id: Uuid::new_v4(),
+                expected_revision: 1,
+                value: None,
+            },
+            &context.request(&manager)?,
+        )
+        .await?;
+        assert!(
+            !context
+                .authority_valid(&accepted, Permission::ResourceRead)
+                .await?
+        );
+    }
     context.close().await;
     Ok(())
 }

@@ -57,7 +57,7 @@ def enterprise(stack):
         value=secrets.token_hex(32);stack.private_values.append(value)
         path=stack.runtime/name;path.write_text(value);path.chmod(0o600)
     stack.config['identity']['oidc']={
-        'group_facts_max_age_seconds':300,'state_key_file':'/run/mdm/state','active_credential_key':'current',
+        'state_key_file':'/run/mdm/state','active_credential_key':'current',
         'credential_keys':{'current':'/run/mdm/credential'},'return_targets':{'resume':'https://mdm.example.test/auth/resume'},
         'assurance_profiles':[],
         'private_providers':[{'tenant_id':TENANT,'issuer':issuer,'client_id':'mdm','cidrs':[address+'/32']}]}

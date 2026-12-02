@@ -10,15 +10,9 @@ fn vocabulary<T: Serialize>(values: impl IntoIterator<Item = T>) -> Value {
 }
 fn unavailable(_: &mut SchemaGenerator) -> Schema {
     use rss_identity_core::department::DepartmentUnavailableReason::*;
-    vocabulary([
-        LocalIdentity,
-        NotConfigured,
-        ClaimMissing,
-        InvalidClaim,
-        NotYetValid,
-    ])
-    .try_into()
-    .expect("Identity reason schema")
+    vocabulary([LocalIdentity, NotConfigured, ClaimMissing, InvalidClaim])
+        .try_into()
+        .expect("Identity reason schema")
 }
 #[derive(Serialize, schemars::JsonSchema)]
 #[serde(
@@ -31,11 +25,9 @@ pub(crate) enum Departments {
         source: DepartmentSource,
         snapshot_id: Uuid,
         observed_at: i64,
-        expires_at: i64,
         #[schemars(schema_with = "rss_mdm_identity_http::challenge::department_snapshot_schema")]
         snapshot: rss_identity_core::department::DepartmentSnapshot,
     },
-    Expired,
     Unavailable {
         #[schemars(schema_with = "unavailable")]
         reason: rss_identity_core::department::DepartmentUnavailableReason,
@@ -71,7 +63,6 @@ mod tests {
             },
             snapshot_id: Uuid::nil(),
             observed_at: 10,
-            expires_at: 20,
             snapshot,
         };
         let encoded = serde_json::to_value(response).unwrap();
@@ -88,7 +79,6 @@ mod tests {
             rss_identity_core::department::DepartmentUnavailableReason::NotConfigured,
             rss_identity_core::department::DepartmentUnavailableReason::ClaimMissing,
             rss_identity_core::department::DepartmentUnavailableReason::InvalidClaim,
-            rss_identity_core::department::DepartmentUnavailableReason::NotYetValid,
         ] {
             assert!(
                 validator

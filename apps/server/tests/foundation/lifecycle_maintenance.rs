@@ -9,6 +9,9 @@ use tokio_rustls::{
     },
 };
 
+#[path = "lifecycle_maintenance_oidc.rs"]
+mod oidc;
+
 pub(super) struct Gateway {
     pub address: SocketAddr,
     task: tokio::task::JoinHandle<()>,
@@ -297,12 +300,12 @@ pub(super) async fn exercise(
     );
     // Install each optional key owner through the ordinary configuration command.
     for change in [
-        json!({"kind":"oidc","settings":{"group_facts_max_age_seconds":300,"return_targets":{},"assurance_profiles":[],"private_providers":[]}}),
+        json!({"kind":"oidc_host","settings":{"return_targets":{}}}),
         json!({"kind":"recovery","profile":"mdm","recipient":{"kind":"generate"}}),
         json!({"kind":"channels","settings":{"windows":{"entra":null,"enrollment":{"origin":"https://mdm.example.test"},"management":{"origin":"https://mdm.example.test:8443"},"protocol_protection":null,"provider_id":"RSS-MDM","poll":{"interval_for_first_set_of_retries":15,"number_of_first_retries":0,"interval_for_second_set_of_retries":0,"number_of_second_retries":0,"interval_for_remaining_scheduled_retries":0,"number_of_remaining_scheduled_retries":0,"poll_on_login":true,"all_users_poll_on_first_login":false},"additional_management":[]},"apple":null,"agent":{"mode":"disabled"},"providers":[],"apple_material_roots":[]}}),
     ] {
         let runtime = desired(root, first.host_id)?;
-        let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":first.tenant_id,"expected_revision":runtime["runtime_binding"]["revision"],"change":change});
+        let request = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":if change["kind"] == "oidc_host" {None} else {Some(first.tenant_id)},"expected_revision":runtime["runtime_binding"]["revision"],"change":change});
         let pending = configure::run(serde_json::from_value(request.clone())?)
             .await
             .with_context(|| format!("configure {}", request["change"]["kind"]))?;
@@ -320,6 +323,7 @@ pub(super) async fn exercise(
             "material configuration observed"
         );
     }
+    running = oidc::exercise(root, source, first, running).await?;
     for (purpose, path) in [
         (
             protection::Purpose::Native,
