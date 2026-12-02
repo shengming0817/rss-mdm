@@ -229,8 +229,7 @@ async fn cancel_objects(
     tx: &mut PgTransaction<'_>,
     device: &rss_mdm_agent_wire::DeviceId,
     objects: &[Object],
-) -> Result<BTreeSet<Uuid>> {
-    let mut absent_installs = BTreeSet::new();
+) -> Result<()> {
     let ids = object_rows(tx, device, objects)
         .await?
         .into_iter()
@@ -261,21 +260,17 @@ async fn cancel_objects(
         if op.request.profile_target().is_some() {
             let tenant = tx.tenant_id();
             let channels = service.channels.clone();
-            if tx
-                .with_connection(move |c| {
-                    Box::pin(async move {
-                        Ok(channels
-                            .release_unexecuted_profile(c, tenant, op.device, id)
-                            .await)
-                    })
+            tx.with_connection(move |c| {
+                Box::pin(async move {
+                    Ok(channels
+                        .release_unexecuted_profile(c, tenant, op.device, id)
+                        .await)
                 })
-                .await??
-            {
-                absent_installs.insert(id);
-            }
+            })
+            .await??;
         }
     }
-    Ok(absent_installs)
+    Ok(())
 }
 async fn save_objects(
     tx: &mut PgTransaction<'_>,
@@ -304,6 +299,23 @@ async fn save_objects(
         sqlx::query("INSERT INTO mdm_planning.configuration_objects(tenant_id,device,user_key,platform,object_kind,object_key,operation,digest,diagnosis) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(tenant_id,device,user_key,platform,object_kind,object_key) DO UPDATE SET operation=CASE WHEN $10 THEN configuration_objects.operation ELSE excluded.operation END,digest=CASE WHEN $10 THEN configuration_objects.digest ELSE excluded.digest END,diagnosis=excluded.diagnosis").bind(&tenant).bind(device.into_uuid()).bind(o.user).bind(o.platform).bind(o.kind).bind(o.key).bind(operation).bind(digest).bind(diagnosis).bind(preserve).execute(&mut *c).await?;
     }Ok(())})).await?;
     Ok(())
+}
+async fn unassign_objects(
+    tx: &mut PgTransaction<'_>,
+    device: &rss_mdm_agent_wire::DeviceId,
+    objects: &[Object],
+    operation: Uuid,
+) -> Result<()> {
+    replace_claims(tx, device, objects, &[], None).await?;
+    save_objects(
+        tx,
+        device,
+        objects,
+        Some(operation),
+        None,
+        Some(Diagnosis::Unassigned),
+    )
+    .await
 }
 async fn replace_claims(
     tx: &mut PgTransaction<'_>,
@@ -561,12 +573,12 @@ impl Transactions {
             }
             let Frozen::Configuration { exit, .. } = frozen;
             let state = self.publication_in(tx, device, &old).await?;
-            if state.is_none() {
+            let Some(publication) = state else {
                 // A conflicting desired claim never established this native publication.
                 // Withdraw only this owner's expectation, without touching another owner's work.
                 withdraw_claims(tx, device, policy).await?;
                 continue;
-            }
+            };
             let mut removal_contracts = BTreeSet::new();
             let mut retain = !matches!(exit, Exit::Remove);
             for (co_policy, co_frozen) in &prior {
@@ -607,16 +619,7 @@ impl Transactions {
                 continue;
             }
             if retain || old.native.remove.is_none() {
-                replace_claims(tx, device, &unowned, &[], None).await?;
-                save_objects(
-                    tx,
-                    device,
-                    &unowned,
-                    state,
-                    None,
-                    Some(Diagnosis::Unassigned),
-                )
-                .await?;
+                unassign_objects(tx, device, &unowned, publication).await?;
                 continue;
             }
             // A verified replacement of the same native Profile retires its previous
@@ -642,16 +645,7 @@ impl Transactions {
                     }
                 }
                 if let Some(id) = replacement {
-                    replace_claims(tx, device, &unowned, &[], None).await?;
-                    save_objects(
-                        tx,
-                        device,
-                        &unowned,
-                        Some(id),
-                        None,
-                        Some(Diagnosis::Unassigned),
-                    )
-                    .await?;
+                    unassign_objects(tx, device, &unowned, id).await?;
                     continue;
                 }
             }
@@ -669,45 +663,31 @@ impl Transactions {
                 .await?;
                 continue;
             }
-            let mut operation = None;
-            if let Some(id) = state {
-                let op = storage::load(tx, &self.protection, id).await?;
-                let command = self.required_command(tx, &op).await?;
-                let is_remove = matches!(
-                    op.authority,
-                    authority::Authority::Policy { remove: true, .. }
-                        | authority::Authority::Retirement { .. }
-                );
-                let publication_withdrawn = self.configuration_withdrawn_in(tx, &op).await?;
-                if is_remove && (command.status() == dc::Status::Applied || publication_withdrawn) {
-                    replace_claims(tx, device, &old.objects, &[], None).await?;
-                    save_objects(
-                        tx,
-                        device,
-                        &old.objects,
-                        Some(id),
-                        None,
-                        Some(Diagnosis::Unassigned),
-                    )
-                    .await?;
-                    continue;
-                }
-                // Use the same outcome rule for retired owners and removal reuse.
-                if is_remove
-                    && ((op.expected_epoch == tx.expected_epoch().get()
-                        && !command.status().is_terminal())
-                        || (requires_sent_guard(&op.request.task, command.status())
-                            && self.execution_may_have_run_in(tx, id).await?))
-                {
-                    operation = Some(id);
-                }
+            let op = storage::load(tx, &self.protection, publication).await?;
+            let command = self.required_command(tx, &op).await?;
+            let is_remove = matches!(
+                op.authority,
+                authority::Authority::Policy { remove: true, .. }
+                    | authority::Authority::Retirement { .. }
+            );
+            if is_remove
+                && (command.status() == dc::Status::Applied
+                    || self.configuration_withdrawn_in(tx, &op).await?)
+            {
+                unassign_objects(tx, device, &old.objects, publication).await?;
+                continue;
             }
-            let id = operation.unwrap_or_else(Uuid::new_v4);
+            let reuse = is_remove
+                && ((op.expected_epoch == tx.expected_epoch().get()
+                    && !command.status().is_terminal())
+                    || (requires_sent_guard(&op.request.task, command.status())
+                        && self.execution_may_have_run_in(tx, publication).await?));
+            let id = if reuse { publication } else { Uuid::new_v4() };
             let deadline = storage::now(tx)
                 .await?
                 .checked_add(3600)
                 .ok_or(Error::Malformed)?;
-            let request = old
+            let mut request = old
                 .native
                 .request(id, policy.version.to_string(), deadline, true)?;
             let unavailable =
@@ -731,24 +711,29 @@ impl Transactions {
                 .await?;
                 continue;
             }
-            if operation.is_none() {
-                let absent_installs = cancel_objects(self, tx, device, &old.objects).await?;
-                if request
-                    .profile_target()
-                    .is_some_and(|(_, _, present)| !present)
-                    && state.is_some_and(|original| absent_installs.contains(&original))
+            if !reuse {
+                cancel_objects(self, tx, device, &old.objects).await?;
+                if let Task::Macos {
+                    request: rss_mdm_apple_mdm::native::request::Request::RemoveProfile { uuid, .. },
+                } = &mut request.task
                 {
-                    replace_claims(tx, device, &old.objects, &[], None).await?;
-                    save_objects(
-                        tx,
-                        device,
-                        &old.objects,
-                        state,
-                        None,
-                        Some(Diagnosis::Unassigned),
-                    )
-                    .await?;
-                    continue;
+                    let tenant = tx.tenant_id();
+                    let device_id = *device;
+                    let channels = self.channels.clone();
+                    let installed = tx
+                        .with_connection(move |c| {
+                            Box::pin(async move {
+                                Ok(channels
+                                    .profile_to_remove(c, tenant, device_id, publication)
+                                    .await)
+                            })
+                        })
+                        .await??;
+                    let Some(installed) = installed else {
+                        unassign_objects(tx, device, &old.objects, publication).await?;
+                        continue;
+                    };
+                    *uuid = installed;
                 }
                 self.queue_policy_configuration(tx, device, (&old, origin), &request, true, audit)
                     .await?;
@@ -825,6 +810,11 @@ impl Transactions {
             .collect::<BTreeSet<_>>();
         for id in ids {
             let operation = storage::load(tx, &self.protection, id).await?;
+            // The issuing version identifies its own publication, including a withdrawal
+            // of an installed Profile UUID inherited from a previous version.
+            if operation.request.input_version == desired.policy.version.to_string() {
+                return Ok(Some(id));
+            }
             let digest = super::protection::fingerprint(
                 &self.protection,
                 tx.tenant_id(),

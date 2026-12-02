@@ -36,30 +36,46 @@ pub async fn execute_may_have_run_on(
         .bind(tenant).bind(id).fetch_one(c).await.map_err(crate::database::db)
 }
 
-/// Release the exact terminal reservation under the device lock. A true result
-/// proves that this unsent or declined install has no earlier live reservation
-/// for the same Profile that a subsequent withdrawal would need to remove.
+/// Release only the reservation for this cancelled, unexecuted command.
 pub async fn release_unexecuted_profile_on(
     c: &mut PgConnection,
     tenant: TenantId,
     device: rss_mdm_agent_wire::DeviceId,
     operation: uuid::Uuid,
-) -> Result<bool, crate::Error> {
+) -> Result<(), crate::Error> {
     let tenant = tenant.to_string();
     let evidence = execute_may_have_run_on(c, &tenant, operation).await?;
-    if evidence == Some(true) {
-        return Ok(false);
+    if evidence != Some(true) {
+        sqlx::query("UPDATE mdm_apple.profiles p SET retired_at=floor(extract(epoch FROM clock_timestamp()))::bigint
+            FROM rss_device_command.commands d WHERE (d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text)
+              AND d.terminal_at IS NOT NULL AND d.status<>'applied' AND p.tenant_id=$1::uuid AND p.device=$2 AND p.operation=$3
+              AND p.retired_at IS NULL AND p.observed_at IS NULL AND (p.dispatched_at IS NULL OR $4)")
+            .bind(tenant).bind(device.into_uuid()).bind(operation).bind(evidence==Some(false))
+            .execute(c).await.map_err(crate::database::db)?;
     }
-    sqlx::query_scalar("WITH released AS (
-        UPDATE mdm_apple.profiles p SET retired_at=floor(extract(epoch FROM clock_timestamp()))::bigint
-        FROM rss_device_command.commands d WHERE (d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text)
-          AND d.terminal_at IS NOT NULL AND d.status<>'applied' AND p.tenant_id=$1::uuid AND p.device=$2 AND p.operation=$3
-          AND p.retired_at IS NULL AND p.observed_at IS NULL AND (p.dispatched_at IS NULL OR $4)
-        RETURNING p.tenant_id,p.device,p.user_key,p.identifier,p.profile,p.operation,p.present)
-        SELECT EXISTS(SELECT FROM released r WHERE r.present AND NOT EXISTS (
-            SELECT FROM mdm_apple.profiles prior
-            WHERE (prior.tenant_id,prior.device,prior.user_key,prior.identifier,prior.profile) =
-                  (r.tenant_id,r.device,r.user_key,r.identifier,r.profile)
-              AND prior.operation<>r.operation AND prior.present AND prior.retired_at IS NULL))")
-        .bind(tenant).bind(device.into_uuid()).bind(operation).bind(evidence==Some(false)).fetch_one(c).await.map_err(crate::database::db)
+    Ok(())
+}
+
+/// Resolve the managed installation by the published operation's native identifier and channel.
+pub async fn profile_to_remove_on(
+    c: &mut PgConnection,
+    tenant: TenantId,
+    device: rss_mdm_agent_wire::DeviceId,
+    publication: uuid::Uuid,
+) -> Result<Option<uuid::Uuid>, crate::Error> {
+    sqlx::query_scalar(
+        "SELECT installed.profile FROM mdm_apple.profiles published
+        LEFT JOIN mdm_apple.profiles installed ON
+            (installed.tenant_id,installed.device,installed.user_key,installed.identifier) =
+            (published.tenant_id,published.device,published.user_key,published.identifier)
+            AND installed.present AND installed.retired_at IS NULL
+        WHERE published.tenant_id=$1::uuid AND published.device=$2 AND published.operation=$3
+        ORDER BY installed.observed_at DESC NULLS LAST LIMIT 1",
+    )
+    .bind(tenant.to_string())
+    .bind(device.into_uuid())
+    .bind(publication)
+    .fetch_one(c)
+    .await
+    .map_err(crate::database::db)
 }

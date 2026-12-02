@@ -314,10 +314,28 @@ impl Channels for ConfigurationChannels {
         tenant: TenantId,
         device: rss_mdm_agent_wire::DeviceId,
         operation: Uuid,
-    ) -> Pending<'a, bool> {
+    ) -> Pending<'a, ()> {
         Box::pin(async move {
             rss_mdm_apple_channel::command_binding::release_unexecuted_profile_on(
                 c, tenant, device, operation,
+            )
+            .await
+            .map_err(apple_error)
+        })
+    }
+    fn profile_to_remove<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        tenant: TenantId,
+        device: rss_mdm_agent_wire::DeviceId,
+        publication: Uuid,
+    ) -> Pending<'a, Option<Uuid>> {
+        Box::pin(async move {
+            rss_mdm_apple_channel::command_binding::profile_to_remove_on(
+                c,
+                tenant,
+                device,
+                publication,
             )
             .await
             .map_err(apple_error)
