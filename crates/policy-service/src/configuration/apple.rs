@@ -32,14 +32,32 @@ async fn eligible(
     }
     let now = storage::now(tx).await?;
     let command = service.required_command(tx, op).await?;
-    Ok(now < op.request.deadline
-        && matches!(
+    if now >= op.request.deadline
+        || !matches!(
             command.status(),
             dc::Status::Published | dc::Status::Received
         )
-        && storage::authority_decision(&service.source, &service.protection, tx, op, now)
+    {
+        return Ok(false);
+    }
+    apple_authorized(service, tx, op, now).await
+}
+
+async fn apple_authorized(
+    service: &Transactions,
+    tx: &mut PgTransaction<'_>,
+    op: &storage::Operation,
+    now: i64,
+) -> Result<bool> {
+    if op.expected_epoch != tx.expected_epoch().get() && op.request.profile_target().is_some() {
+        return Ok(service.execution_may_have_run_in(tx, op.id).await?
+            && storage::receipt_valid(&service.protection, tx, op).await?);
+    }
+    Ok(
+        storage::authority_decision(&service.source, &service.protection, tx, op, now)
             .await?
-            .is_authorized())
+            .is_authorized(),
+    )
 }
 
 impl Transactions {
@@ -52,17 +70,17 @@ impl Transactions {
         self.runtime.validate_transaction(tx)?;
         let op = storage::load(tx, &self.protection, id).await?;
         let accepted = eligible(self, tx, p, &op).await?;
-        let authority = op.authority.clone();
-        let source = self.source.clone();
-        let dispatch = tx
-            .with_connection(move |c| {
+        let historical = op.expected_epoch != tx.expected_epoch().get();
+        let dispatch = if historical {
+            op.request.profile_target().is_some() && accepted
+        } else {
+            let authority = op.authority.clone();
+            let source = self.source.clone();
+            tx.with_connection(move |c| {
                 Box::pin(async move { Ok(authority.dispatch_ready(source.as_ref(), c).await) })
             })
-            .await??;
-        let historical = op.expected_epoch != tx.expected_epoch().get();
-        let dispatch = dispatch
-            && (!historical
-                || (op.request.profile_target().is_some() && self.dispatched_in(tx, id).await?));
+            .await??
+        };
         admission(op, accepted, dispatch, historical)
     }
     pub async fn apple_candidates_in(
@@ -97,6 +115,16 @@ impl Transactions {
         let op = storage::load(tx, &self.protection, id).await?;
         if op.request.input_version != input_version {
             return Err(Error::Conflict.into());
+        }
+        if op.expected_epoch != tx.expected_epoch().get()
+            && op.request.profile_target().is_some()
+            && matches!(fact, Settlement::Waiting)
+            && op.device == *p.device()
+        {
+            // A newly persisted refusal can release an old reservation under current authority.
+            return self
+                .wake_devices_in(tx, std::slice::from_ref(&op.device))
+                .await;
         }
         if !eligible(self, tx, p, &op).await? {
             return Ok(());
@@ -347,10 +375,8 @@ impl Transactions {
         for id in ids {
             let op = storage::load(tx, &self.protection, id).await?;
             if (op.expected_epoch == tx.expected_epoch().get()
-                || (op.request.profile_target().is_some() && self.dispatched_in(tx, id).await?))
-                && storage::authority_decision(&self.source, &self.protection, tx, &op, now)
-                    .await?
-                    .is_authorized()
+                || op.request.profile_target().is_some())
+                && apple_authorized(self, tx, &op, now).await?
             {
                 commands.push((id, op.request.target.user_key().to_owned()));
             }

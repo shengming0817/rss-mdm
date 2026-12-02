@@ -80,11 +80,17 @@ fn target(
 }
 
 impl Transactions {
-    async fn dispatched_in(&self, tx: &mut PgTransaction<'_>, id: Uuid) -> Result<bool> {
+    async fn execution_may_have_run_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: Uuid,
+    ) -> Result<bool> {
         let tenant = tx.tenant_id();
         Ok(tx
             .with_connection_context(&mut (self, id), move |ctx, c| {
-                Box::pin(async move { Ok(ctx.0.channels.execute_was_sent(c, tenant, ctx.1).await) })
+                Box::pin(
+                    async move { Ok(ctx.0.channels.execute_may_have_run(c, tenant, ctx.1).await) },
+                )
             })
             .await??)
     }

@@ -563,7 +563,7 @@ async fn send_command(
         access_rights: &rights,
     };
     let tenant = p.tenant().to_string();
-    let rows=sqlx::query("SELECT id,phase,ordinal,state,request,next_attempt<=clock_timestamp() AS ready FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase IN('execute','observe') ORDER BY ordinal DESC,phase FOR UPDATE").bind(&tenant).bind(command.operation).fetch_all(&mut *c).await.map_err(db)?;
+    let rows=sqlx::query("SELECT id,phase,ordinal,state,accepted,request,next_attempt<=clock_timestamp() AS ready FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase IN('execute','observe') ORDER BY ordinal DESC,phase FOR UPDATE").bind(&tenant).bind(command.operation).fetch_all(&mut *c).await.map_err(db)?;
     let profile = matches!(
         command.request,
         A::InstallProfile { .. } | A::RemoveProfile { .. }
@@ -579,7 +579,11 @@ async fn send_command(
             && (matches!(
                 r.try_get::<String, _>("state").ok().as_deref(),
                 Some("sent" | "acknowledged")
-            ) || (profile && r.try_get::<String, _>("state").ok().as_deref() == Some("error")))
+            ) || (profile && r.try_get::<String, _>("state").ok().as_deref() == Some("error"))
+                || (observe_only
+                    && profile
+                    && r.try_get::<String, _>("state").ok().as_deref() == Some("not_now")
+                    && r.try_get::<bool, _>("accepted").ok() == Some(false)))
     });
     let declaration_guards = if matches!(command.request, A::Declarations { .. }) && executed {
         crate::ddm::profile_observation_guards(c, &apple.protection, p, command.target.user_key())

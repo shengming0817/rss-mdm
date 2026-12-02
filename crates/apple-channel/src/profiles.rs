@@ -128,20 +128,32 @@ pub(crate) async fn reserve(
         }
     }
 
-    let rows=sqlx::query("SELECT d.terminal_at IS NOT NULL AS terminal, p.dispatched_at IS NOT NULL AS dispatched, p.observed_at IS NOT NULL AS observed, p.present, p.profile FROM mdm_apple.profiles AS p INNER JOIN rss_device_command.commands AS d ON d.tenant_id = p.tenant_id AND d.command_id = CAST(p.operation AS text) WHERE p.tenant_id = CAST($1 AS uuid) AND p.device = $2 AND p.user_key = $3 AND p.device = $4 AND p.identifier = $5 AND p.retired_at IS NULL")
+    let rows=sqlx::query("SELECT p.operation, d.terminal_at IS NOT NULL AS terminal, p.dispatched_at IS NOT NULL AS dispatched, p.observed_at IS NOT NULL AS observed, p.present, p.profile FROM mdm_apple.profiles AS p INNER JOIN rss_device_command.commands AS d ON d.tenant_id = p.tenant_id AND d.command_id = CAST(p.operation AS text) WHERE p.tenant_id = CAST($1 AS uuid) AND p.device = $2 AND p.user_key = $3 AND p.device = $4 AND p.identifier = $5 AND p.retired_at IS NULL")
         .bind(&target.tenant).bind(target.device.into_uuid()).bind(user).bind(target.device.into_uuid()).bind(identifier).fetch_all(&mut *c).await.map_err(db)?;
-    let history = rows
-        .iter()
-        .map(|row| {
-            Ok(rss_mdm_apple_mdm::native::profiles::History {
-                terminal: row.try_get("terminal").map_err(db)?,
-                dispatched: row.try_get("dispatched").map_err(db)?,
-                observed: row.try_get("observed").map_err(db)?,
-                present: row.try_get("present").map_err(db)?,
-                uuid: row.try_get("profile").map_err(db)?,
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    let mut history = Vec::with_capacity(rows.len());
+    for row in rows {
+        let entry = rss_mdm_apple_mdm::native::profiles::History {
+            terminal: row.try_get("terminal").map_err(db)?,
+            dispatched: row.try_get("dispatched").map_err(db)?,
+            observed: row.try_get("observed").map_err(db)?,
+            present: row.try_get("present").map_err(db)?,
+            uuid: row.try_get("profile").map_err(db)?,
+        };
+        let operation: Uuid = row.try_get("operation").map_err(db)?;
+        if entry.terminal
+            && entry.dispatched
+            && !entry.observed
+            && crate::command_binding::execute_may_have_run_on(c, &target.tenant, operation).await?
+                == Some(false)
+        {
+            // The channel lock and terminal command exclude a concurrent resend.
+            // Preserve the original dispatch and authenticated refusal for readback.
+            sqlx::query("UPDATE mdm_apple.profiles SET retired_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE tenant_id=$1::uuid AND operation=$2")
+                .bind(&target.tenant).bind(operation).execute(&mut *c).await.map_err(db)?;
+        } else {
+            history.push(entry);
+        }
+    }
     if (!management_removal
         && !rss_mdm_apple_mdm::native::profiles::can_reserve(&history, uuid, present))
         || collides(c, key, target, user, identifier, &objects, false).await?

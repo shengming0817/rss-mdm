@@ -25,11 +25,13 @@ pub async fn bind_on(
     Ok(())
 }
 
-/// Immutable channel evidence; existence does not grant business ownership or authorization.
-pub async fn execute_was_sent_on(
-    c: &mut sqlx::PgConnection,
-    tenant: rss_request_context::TenantId,
+/// Whether any original execute attempt could have changed the device. Only an
+/// authenticated, accepted NotNow excludes a transmitted attempt.
+pub async fn execute_may_have_run_on(
+    c: &mut PgConnection,
+    tenant: &str,
     id: uuid::Uuid,
-) -> Result<bool, crate::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase='execute' AND state<>'pending')").bind(tenant.to_string()).bind(id).fetch_one(c).await.map_err(crate::database::db)
+) -> Result<Option<bool>, crate::Error> {
+    sqlx::query_scalar("SELECT bool_or(NOT (state='not_now' AND accepted)) FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase='execute' AND state<>'pending'")
+        .bind(tenant).bind(id).fetch_one(c).await.map_err(crate::database::db)
 }

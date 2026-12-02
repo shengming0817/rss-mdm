@@ -240,7 +240,7 @@ async fn cancel_objects(
         if op.expected_epoch != tx.expected_epoch().get()
             && !(op.expected_epoch < tx.expected_epoch().get()
                 && op.request.profile_target().is_some()
-                && !service.dispatched_in(tx, id).await?)
+                && !service.execution_may_have_run_in(tx, id).await?)
         {
             // A never-sent Profile reservation needs a terminal RSS command before
             // the channel can reserve its replacement under the same device lock.
@@ -411,7 +411,7 @@ impl Transactions {
                 let status = self.required_command(tx, &operation).await?.status();
                 requires_sent_guard(&operation.request.task, status)
                     && !self.configuration_withdrawn_in(tx, &operation).await?
-                    && self.dispatched_in(tx, id).await?
+                    && self.execution_may_have_run_in(tx, id).await?
             } else {
                 false
             };
@@ -680,7 +680,7 @@ impl Transactions {
                     && ((op.expected_epoch == tx.expected_epoch().get()
                         && !command.status().is_terminal())
                         || (requires_sent_guard(&op.request.task, command.status())
-                            && self.dispatched_in(tx, id).await?))
+                            && self.execution_may_have_run_in(tx, id).await?))
                 {
                     operation = Some(id);
                 }
@@ -827,7 +827,7 @@ impl Transactions {
         if old.expected_epoch != tx.expected_epoch().get() {
             return Ok(
                 (!foreign && previous == digest && command.status() == dc::Status::Applied)
-                    || (self.dispatched_in(tx, id).await?
+                    || (self.execution_may_have_run_in(tx, id).await?
                         && requires_sent_guard(&old.request.task, command.status())
                         && !self.configuration_withdrawn_in(tx, &old).await?),
             );
@@ -841,7 +841,7 @@ impl Transactions {
                 | dc::Status::Superseded
         ) || (foreign && !command.status().is_terminal())
         {
-            let sent = self.dispatched_in(tx, id).await?;
+            let sent = self.execution_may_have_run_in(tx, id).await?;
             if sent
                 && requires_sent_guard(&old.request.task, command.status())
                 && !self.configuration_withdrawn_in(tx, &old).await?

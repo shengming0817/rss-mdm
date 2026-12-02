@@ -39,10 +39,10 @@ impl Transactions {
         let mut after = Uuid::nil();
         loop {
             let rows = sqlx::query(
-                "SELECT id, device, input_context, request, authority::text
+                "SELECT id, device, input_context, request, authority::text,expected_epoch
                  FROM mdm_planning.configuration_operations
                  WHERE tenant_id=$1::uuid AND device=$2 AND id>$3
-                   AND expected_epoch=$4 AND gateway_accepted AND dispatch_failure IS NULL
+                   AND gateway_accepted AND dispatch_failure IS NULL
                    AND (input_context->>'deadline')::bigint > extract(epoch FROM clock_timestamp())
                    AND mdm_planning.configuration_windows_command_pending(id)
                  ORDER BY id LIMIT 64",
@@ -50,7 +50,6 @@ impl Transactions {
             .bind(&tenant)
             .bind(device.into_uuid())
             .bind(after)
-            .bind(binding.epoch().get())
             .fetch_all(&mut *c)
             .await
             .map_err(db)?;
@@ -76,6 +75,15 @@ impl Transactions {
                 .fetch_one(&mut *c)
                 .await
                 .map_err(db)?;
+                if row.try_get::<i64, _>("expected_epoch").map_err(db)? != binding.epoch().get() {
+                    if authority
+                        .receipt_valid(c, &self.protection, &input.task.permissions()?)
+                        .await?
+                    {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 if authority
                     .valid(
                         self.source.as_ref(),

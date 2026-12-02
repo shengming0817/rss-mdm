@@ -34,7 +34,7 @@ impl Transactions {
                 after = id;
                 if active && original_epoch == expected_epoch {
                     pending = true;
-                } else if status != "applied" && self.dispatched_in(tx, id).await? {
+                } else if status != "applied" && self.execution_may_have_run_in(tx, id).await? {
                     pending = true;
                     blocker = blocker
                         .into_iter()

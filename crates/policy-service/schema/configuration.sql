@@ -142,7 +142,8 @@ CREATE FUNCTION mdm_planning.configuration_windows_command_pending(p_operation u
   SELECT FROM mdm_planning.configuration_operations o
   JOIN rss_device_command.commands d ON d.tenant_id=o.tenant_id AND d.command_id=o.id::text
   WHERE o.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid AND o.id=p_operation
-   AND o.input_context->>'platform'='windows' AND d.status IN ('published','received')
+   AND o.input_context->>'platform'='windows'
+   AND (d.status='received' OR (d.status='published' AND o.expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint))
  );
 $$;
 REVOKE ALL ON FUNCTION mdm_planning.configuration_windows_command_pending(uuid) FROM PUBLIC;

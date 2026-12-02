@@ -499,7 +499,7 @@ pub(crate) async fn send_on(
     }
     let cap=sqlx::query_as::<_,(String,i32)>("SELECT os_version, edition FROM mdm_windows.capabilities WHERE (tenant_id = CAST($1 AS uuid) AND device = $2) AND capabilities.protocol_epoch = $3").bind(&tenant).bind(p.device().into_uuid()).bind(p.epoch()).fetch_optional(&mut *c).await.map_err(db)?;
     for op in source.candidates(c, p).await? {
-        if !op.dispatch || !op.matches || (op.user && !user_available) {
+        if (!op.dispatch && !op.observe) || !op.matches || (op.user && !user_available) {
             continue;
         }
         let request = &op.request;
@@ -793,6 +793,9 @@ pub(crate) async fn send_on(
             }
             _ => continue,
         };
+        if !op.dispatch && phase != AttemptPhase::Observe {
+            continue;
+        }
         if ordinal > 32 {
             source
                 .rejected(
@@ -816,6 +819,12 @@ pub(crate) async fn send_on(
         let software_readback = software_observation
             .as_ref()
             .filter(|_| phase == AttemptPhase::Observe);
+        if !op.dispatch {
+            let verification = software_readback.or_else(|| readback.as_ref().map(|v| &v.request));
+            if !verification.is_some_and(|r| r.read_only() == Ok(true)) {
+                continue;
+            }
+        }
         let count = if let Some(request) = software_readback {
             request.command_count().map_err(|_| protocol())?
         } else {

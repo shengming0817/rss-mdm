@@ -462,6 +462,13 @@ async fn ddm_policy_coowners_share_publication_and_only_last_exit_withdraws() ->
 #[tokio::test]
 #[ignore = "T2: Policy reserves and reads profiles under its real runtime role; signed dispatch and native observation retain ownership"]
 async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
+    for declined in [false, true] {
+        profile_succession(declined).await?;
+    }
+    Ok(())
+}
+
+async fn profile_succession(declined: bool) -> Result<()> {
     use rss_mdm_apple_mdm::native::{
         input::{FieldValue, Fields},
         profiles::{PayloadInput, ProfileInput},
@@ -551,8 +558,16 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
     let signed = child.wait_with_output().await?;
     assert!(signed.status.success());
     let manifest = plist::Value::from_reader(std::io::Cursor::new(signed.stdout))?;
-    // Lose the execute ACK. The same verified certificate on the promoted tenant
-    // may observe this Profile, but cannot send a second native mutation.
+    if declined {
+        let mut reply = plist::Dictionary::new();
+        reply.insert("UDID".into(), n.device.to_string().into());
+        reply.insert("Status".into(), "NotNow".into());
+        reply.insert("CommandUUID".into(), packet["CommandUUID"].clone());
+        plist_send(&d, &apple, &p, &c, reply).await?;
+    } else {
+        sqlx::query("UPDATE mdm_policy.policies SET state='disabled',revision=revision+1 WHERE tenant_id=$1::uuid AND id=$2")
+            .bind(c.tenant.to_string()).bind(policy).execute(&c.operator).await?;
+    }
     let previous = c.execution();
     c.promote_tenant().await?;
     let credential = rss_mdm_registration_service::device::ChannelMount::new(
@@ -565,24 +580,35 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
         .management_principal(&credential)
         .await?;
     let d = delivery(&c, &a).await?;
-    let query = next_command(&d, &apple, &p, &c, "ProfileList").await?;
-    assert_eq!(
-        query["Command"].as_dictionary().unwrap()["RequestType"].as_string(),
-        Some("ProfileList")
-    );
-    let mut report = plist::Dictionary::new();
-    report.insert("UDID".into(), n.device.to_string().into());
-    report.insert("Status".into(), "Acknowledged".into());
-    report.insert("CommandUUID".into(), query["CommandUUID"].clone());
-    report.insert("ProfileList".into(), plist::Value::Array(vec![manifest]));
-    plist_send(&d, &apple, &p, &c, report).await?;
-    crate::policy_configuration_t2::step(&worker, previous, &n.device).await?;
-    reconcile(&c, &owner, cfg, &n.device, &worker).await?;
-    let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
-    assert_eq!(observed, (1, true));
+    if declined {
+        crate::policy_configuration_t2::step(&worker, previous, &n.device).await?;
+        reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+        let replacement = next_command(&d, &apple, &p, &c, "InstallProfile").await?;
+        assert_ne!(replacement["CommandUUID"], packet["CommandUUID"]);
+        let retired:bool=sqlx::query_scalar("SELECT p.retired_at IS NOT NULL AND a.state='not_now' AND a.accepted AND d.status='cancelled'
+            FROM mdm_apple.attempts a JOIN mdm_apple.profiles p USING(tenant_id,operation) JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text)
+            WHERE a.tenant_id=$1::uuid AND a.id=$2").bind(c.tenant.to_string()).bind(Uuid::parse_str(packet["CommandUUID"].as_string().unwrap())?).fetch_one(&c.operator).await?;
+        assert!(retired);
+    } else {
+        let query = next_command(&d, &apple, &p, &c, "ProfileList").await?;
+        assert_eq!(
+            query["Command"].as_dictionary().unwrap()["RequestType"].as_string(),
+            Some("ProfileList")
+        );
+        let mut report = plist::Dictionary::new();
+        report.insert("UDID".into(), n.device.to_string().into());
+        report.insert("Status".into(), "Acknowledged".into());
+        report.insert("CommandUUID".into(), query["CommandUUID"].clone());
+        report.insert("ProfileList".into(), plist::Value::Array(vec![manifest]));
+        plist_send(&d, &apple, &p, &c, report).await?;
+        crate::policy_configuration_t2::step(&worker, previous, &n.device).await?;
+        reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+        let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
+        assert_eq!(observed, (1, true));
+    }
     let pool = c.inputs.pool("shared", "mdm_policy_runtime").await?;
     for (tenant, expected) in [
-        (c.tenant.to_string(), 1_i64),
+        (c.tenant.to_string(), if declined { 2_i64 } else { 1_i64 }),
         (Uuid::new_v4().to_string(), 0_i64),
     ] {
         let mut tx = pool.begin().await?;

@@ -308,7 +308,7 @@ impl Channels for ConfigurationChannels {
                 .map_err(apple_error)
         })
     }
-    fn execute_was_sent<'a>(
+    fn execute_may_have_run<'a>(
         &'a self,
         c: &'a mut PgConnection,
         tenant: TenantId,
@@ -319,11 +319,14 @@ impl Channels for ConfigurationChannels {
                 rss_mdm_windows_channel::command_binding::execute_was_sent_on(c, tenant, operation)
                     .await
                     .map_err(windows_error)?;
-            let apple =
-                rss_mdm_apple_channel::command_binding::execute_was_sent_on(c, tenant, operation)
-                    .await
-                    .map_err(apple_error)?;
-            Ok(windows || apple)
+            let apple = rss_mdm_apple_channel::command_binding::execute_may_have_run_on(
+                c,
+                &tenant.to_string(),
+                operation,
+            )
+            .await
+            .map_err(apple_error)?;
+            Ok(windows || apple == Some(true))
         })
     }
     fn withdrawal_published<'a>(

@@ -164,9 +164,41 @@ async fn configuration_removal_survives_tenant_promotion() -> Result<()> {
         let applied = facts(&c, apply).await?;
         assert_eq!(applied["inbox"]["disposition"], "succeeded");
         let previous = c.execution();
+        if cut == Cut::Queued {
+            sqlx::query("INSERT INTO mdm_planning.configuration_source_dispatch(tenant_id,expected_epoch,failure) VALUES($1::uuid,$2,'automation_suspended') ON CONFLICT(tenant_id) DO UPDATE SET failure=excluded.failure")
+                .bind(c.tenant.to_string()).bind(previous.epoch().get()).execute(&c.operator).await?;
+        }
         drop((app, worker));
         c.promote_tenant().await?;
         let (app, worker) = f.runtime(&c).await?;
+        if cut == Cut::Queued {
+            let cutoff = std::time::Instant::now() + Duration::from_secs(6);
+            assert!(
+                app.configuration_input_suspended(c.execution(), cutoff)
+                    .await?
+            );
+            transaction::inspect(
+                &app.runtime,
+                c.execution(),
+                &app.reconcile_messaging,
+                |store, tx| {
+                    Box::pin(async move {
+                        rss_mdm_policy_service::configuration::wake::inputs_in(
+                            rss_mdm_install_support::StorageProfile::Mdm,
+                            store,
+                            tx,
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                },
+            )
+            .await?;
+            assert!(
+                !app.configuration_input_suspended(c.execution(), cutoff)
+                    .await?
+            );
+        }
         step(&worker, previous, &f.device).await?;
         check_released(&c, f.device, previous.epoch().get()).await?;
         step(&worker, c.execution(), &f.device).await?;

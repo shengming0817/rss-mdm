@@ -47,7 +47,7 @@ pub trait Channels: WindowsEvidence + Send + Sync {
         tenant: TenantId,
         reservation: Reservation,
     ) -> Pending<'a, ()>;
-    fn execute_was_sent<'a>(
+    fn execute_may_have_run<'a>(
         &'a self,
         c: &'a mut PgConnection,
         tenant: TenantId,

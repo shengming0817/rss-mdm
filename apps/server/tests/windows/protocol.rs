@@ -1208,3 +1208,95 @@ async fn declared_context_isolates_sessions_and_survives_exact_credential_replac
     c.close().await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "T2: promoted Windows registration accepts a late Delete receipt and reads back the original effect"]
+async fn promoted_policy_receives_delete_then_verifies_with_get() -> Result<()> {
+    let mut c = Context::open("shared", &[]).await?;
+    let n = identity::seed(&c, "windows").await?;
+    let windows = windows(&c, &n).await?;
+    let h = host(&c, &n, windows.clone()).await?;
+    let id = uuid::Uuid::new_v4();
+    identity_cases::seed_group(
+        &c,
+        &n,
+        &h.assembly.resources.protection,
+        &identity_cases::request(false, false)?,
+        &[id],
+    )
+    .await?;
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query("INSERT INTO mdm_windows.capabilities(tenant_id,device,protocol_epoch,os_version,edition,session,observed_at) VALUES($1::uuid,$2,$3,'10.0.22631.0',48,17,1)")
+        .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(n.epoch).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let http = client(&n)?;
+    let limits = CodecLimits::default();
+    send(
+        &http,
+        &h,
+        &first_package(&n, "/ManagementServer/MDM.svc", "client-secret", 17)?,
+    )
+    .await?;
+    let request = s::encode(&next(&n, 2, 212, true), &limits)?;
+    let sent = send(&http, &h, &request).await?;
+    let sent = s::decode(&sent, &limits)?;
+    let (delete, uri) = sent
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            s::Command::Delete { id, items, .. } => Some((*id, items.first()?.target.clone()?)),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("expected original Delete"))?;
+    h.close().await?;
+    c.promote_tenant().await?;
+    let h = host(&c, &n, windows).await?;
+    assert!(
+        send(&http, &h, &request).await.is_err(),
+        "cached mutation must be fenced"
+    );
+    let ack = |message: u32, cmd: u32, name, code| {
+        let mut input = next(&n, message, 212, true);
+        input.commands.push(s::Command::Status(s::Status {
+            id: 2,
+            message_ref: message - 1,
+            command_ref: cmd,
+            command: name,
+            target_refs: vec![uri.clone()],
+            source_refs: vec![],
+            code,
+            items: vec![],
+            challenge: None,
+            credential: None,
+        }));
+        s::encode(&input, &limits)
+    };
+    let response = send(&http, &h, &ack(3, delete, s::CommandName::Delete, 200)?).await?;
+    let reply = s::decode(&response, &limits)?;
+    assert!(reply.commands.iter().all(|c| !matches!(
+        c,
+        s::Command::Delete { .. }
+            | s::Command::Replace { .. }
+            | s::Command::Exec { .. }
+            | s::Command::Add { .. }
+    )));
+    let get = reply
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            s::Command::Get { id, items, .. }
+                if items.iter().any(|i| i.target.as_deref() == Some(&uri)) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("expected readback of original Delete"))?;
+    send(&http, &h, &ack(4, get, s::CommandName::Get, 404)?).await?;
+    let (status,mutations):(String,i64)=sqlx::query_as("SELECT c.status,(SELECT count(*) FROM mdm_windows.attempts a WHERE a.tenant_id=c.tenant_id AND a.operation=$2 AND a.phase='execute') FROM rss_device_command.commands c WHERE tenant_id=$1::uuid AND command_id=$2::uuid::text")
+        .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+    assert_eq!((status.as_str(), mutations), ("applied", 1));
+    h.close().await?;
+    c.close().await;
+    Ok(())
+}
