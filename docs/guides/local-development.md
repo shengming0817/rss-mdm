@@ -10,21 +10,9 @@ make t2
 make ci-plan CI_BASE=origin/develop
 ```
 
-`make ci` 运行当前影响范围的快速检查并编译/发现测试，不启动真实依赖。`make t2 MODULE=affected` 按直接输入执行已登记的 owner 证明，`MODULE=all` 执行全部活跃登记，`MODULE=foundation.tenants`、`MODULE=task_trust` 等选择专项。`make ci-full` 在同一构建租约中组合快速检查与活跃 T2。入口直接检查当前工作区，无需预先提交源码。
-
-当前证明由 `hack/t2_registry.py` 登记载体、直接输入和资源需求，Rust 函数由 nextest 实际发现。每例在 owner 内建立最小合法前态，测试之间没有运行顺序或输出依赖。普通授权/租户/Task Trust 案例共享兼容的可写库，以独立主体和租户隔离；权限故障、空库恢复和宿主连接观察使用专属库。执行复用现有 Compose PG/TLS、生产角色及迁移，不调用完整产品初始化。Task Trust 的签名证明复用环境级真实 CA/CRL，并验证材料有效期；案例只签发所需隔离设备证书。环境位于 `artifacts/dev-environment/foundation-t2`，`make dev ACTION=reset DEV_ARGS='--group foundation-t2'` 显式清理不兼容或不再需要的环境；包含 Inventory 混合负载的运行使用独立的 `foundation-capacity-t2` 组，其重置命令为 `make dev ACTION=reset DEV_ARGS='--group foundation-capacity-t2'`。
-
-Resource 的常规目录 T2 复用现有 50,000 行 keyset 夹具，检查子串语义、租户边界和前两页。`RSS_MDM_RESOURCE_INDEX_TRIAL=1 make t2 MODULE=directory.query` 额外遍历全部子串结果，并在可回滚事务中对照正式角色的执行计划、GIN 大小与写入 WAL。JUnit 分别记录 HTTP 和计划／写入对照耗时。
-
-`RSS_MDM_FROZEN_INPUT_TRIAL=1 make t2 MODULE=planning.owners` 在独立 PostgreSQL 数据库运行冻结输入实验。热租户有 40,000 条历史事件和 8 组规则，冷租户有 64 条和 1 组规则。任务复用实验以真实启动请求生成冻结来源，保留 2,048 条已发布或已取代的历史。JUnit 的 `frozen_plan` 保存业务角色的原始执行计划，`frozen_reuse` 保存单次查询的 TOAST 访问和单独重放的解码字节，`frozen_lock` 记录持锁区间。覆盖检查在持锁事务内计时；任务复用从另一连接采样，`observed=false` 表示采样未捕获目标锁。实际 Group 发布与 Compliance 捕获各在无变化和单条相关变化下运行。另一连接连续观察同一目标的事务锁，输出从取得到释放的上下界，并核验新成员集或捕获的 ready 状态。常规 T2 以较小数据量验证相同决策。
-
-发现、执行日志、JUnit、资源动作和当前源码状态写入 `artifacts/local-t2`，CI 组合执行写入其自有 `t2` 子目录。显式模块零发现、漏跑、业务失败和清理失败均阻断；合法 affected 空选择记录 `skipped/no-modules-selected`。共享环境按数据库实际代际、schema 清单、角色输入和有效 TLS 材料核对后复用，专属库在 finally 中清理。
-
-当前 `all` 仅表示全部活跃登记的证明：当前授权、授权/Audit 原事务、敏感 HTTP 响应审计门、租户使用屏障、恢复 reservation/资产 epoch 幂等、宿主启停，以及 Task Trust 滚动激活、逐设备当前世代 ACK/CAS、真实签名绑定、原操作回放与待用签名退役屏障，以及 Agent 真实认证领取、Windows TLS 会话重启续传和逐字节重放、Apple CommandUUID/UserID 回执与 DDM 同步提交。协议测试不证明真实操作系统效果；Windows 测试直接使用 TLS listener，不覆盖生产网关部署。恢复例不验证 pg_dump/pg_restore、文件/密钥恢复或恢复后启用。完整安装、整包备份恢复、API key 轮换、网络策略、first-use、用户资料和 baseline 恢复尚未重建；其它领域和 T3 独立，不能由该集合宣称产品全覆盖。`script.delivery`、`inventory.collection`、`task.composition`、`task.locking`、`task.recovery` 与 `device.retirement` 分别验证 Script 的 Offer/Start 资格变化、持久 Unknown 与原 attempt 迟到回执、跨 owner 容量和自助回执，以及 Inventory 报告预留／封存与投影分离。`software.deployment` 验证关联端点跨渠道／别名防重、持久 Unknown 屏障和 rollout 同快照计数；`registration.installation` 验证真实 Bootstrap 证书绑定原安装及注册身份后的唯一 grant 准入与回放。纯模型沿用 owner T1；settings 聚合与纯 HTTP 错误适配没有独立持久动作，不新增重复 T2。
+`make ci` 运行受影响的快速检查和 Cargo 测试发现。业务 T2 尚未重建，`make t2`、`MODULE=affected` 和 `MODULE=all` 均以非零状态退出，并将 `reason=not-built`、`executedCases=0` 及当前源码信息写入 `artifacts/local-t2/result.json`。快速 CI 单独报告检查结果，`make ci-full` 因业务验证缺口以非零状态退出。
 
 构建需要 libxml2 开发头文件、pkg-config 和 libclang；Linux 使用 `libxml2-dev clang pkg-config`，macOS 使用 `brew install libxml2 pkg-config llvm`。WSTEP 证书签名验证使用 libxml2 的原始 DOM 规范化，运行镜像需提供 libxml2；[Dockerfile](../../deployment/Dockerfile) 持有镜像依赖。
-
-遥测查询（`telemetry.query`）和独立 DA（`device_access.foundation`）的 T2 使用宿主 PATH 中带 HTTP SSL 模块的 nginx，结果记录实际版本。运行 DA 模块前，确保 IPv4 和 IPv6 loopback 均可用，两个客户端分别从 `127.0.0.1` 和 `::1` 连接网关。
 
 ## 后台运行预算
 
@@ -221,7 +209,5 @@ ListParts 的 SHA-256 是可选的分片提示；缺省明确为未知，不能�
 动态分组、资产查询与合规任务共用元数据快照和分块数组校验。对象展开后的总大小不再受旧 64 MiB 快照限制；字段合法性、规则复杂度与响应大小约束保持有效。任务仅保留冻结对象的扫描进度和规则相关值，不复制数组载荷。
 
 扫描未完成时，外部对象游标和结果不前移；重启从已提交块恢复，终态与结果提交清理进度。规则证据使用 `inventory-manifest-v1` 来源清单摘要，绑定完整数组内容摘要及来源／lastKnown，摘要字符串不兼容旧完整 JSON 算法。查询和展示仍通过列表摘要及条目游标消费数组。
-
-`device_access.foundation` 在独立 `rss_da` 数据库安装共享 owners，通过真实 PostgreSQL、TLS listener 和本地 step-ca 协议签发边界验证 DA 注册、配置导出、逐设备 ACK、滚动激活及凭据更新，并验证完成 TLS 后的匿名连接容量、未完整发送 HTTP 头的超时回收和正常请求恢复；不装配 Agent/native runtime。这是服务端 T2 接缝证明，不替代终端客户端或完整 DA 产品 T3。
 
 该证明同时执行独立 DA 的冷备份与恢复。本机 PATH 需提供与服务端一致的 PostgreSQL 17 `pg_dump`、`pg_restore`；这些客户端属于维护入口的真实依赖。

@@ -372,9 +372,10 @@ class ExternalGatewayTests(unittest.TestCase):
         generated={'ui.json':dict(canonicalOrigin='https://mdm.example.test',oidcEnabled=False),
                    'mdm.json':dict(serviceId='33333333-3333-4333-8333-333333333333',canonicalOrigin='https://mdm.example.test',tenant='11111111-1111-4111-8111-111111111111',managementTenant='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')}
         def compose(*args):
+            if '--describe' in args:return 'migration manifest'
             if 'public-host-config' in args:return json.dumps(generated)
             return '0.0.0.0:443' if args[0]=='port' else ''
-        with patch('dev_environment.Ingress.allocate',return_value={'MDM_INGRESS_SUBNET':'172.29.0.0/24','MDM_GATEWAY_ADDRESS':'172.29.0.2','MDM_BACKEND_ADDRESS':'172.29.0.3'}),patch.object(self.env,'gateway_settings',return_value=tls),patch.object(self.env,'up'),patch.object(self.env,'roles'),patch.object(self.env,'sql',return_value='1'), \
+        with patch('dev_environment.Ingress.allocate',return_value={'MDM_INGRESS_SUBNET':'172.29.0.0/24','MDM_GATEWAY_ADDRESS':'172.29.0.2','MDM_BACKEND_ADDRESS':'172.29.0.3'}),patch.object(self.env,'gateway_settings',return_value=tls),patch.object(self.env,'up'),patch.object(self.env,'roles'),patch.object(self.env,'sql',side_effect=lambda statement,*args: '0' if 'FROM pg_database WHERE datname=' in statement and not args else '1'), \
              patch.object(self.env,'compose',side_effect=compose), \
              patch('dev_environment.run',return_value=SimpleNamespace(stdout='[{"Id":"sha256:reviewed"}]')):
             self.env.initialize('container','server','web')
