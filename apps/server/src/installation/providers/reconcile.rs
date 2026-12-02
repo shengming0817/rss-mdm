@@ -259,14 +259,35 @@ async fn storage_operation(
         &pending.credentials,
     )
     .await;
+    finish_qualification(
+        c,
+        id,
+        tenant,
+        operation,
+        pending.receipt.revision,
+        &metadata,
+        result,
+    )
+    .await
+}
+
+async fn finish_qualification(
+    c: &mut PgConnection,
+    id: TenantId,
+    tenant: Uuid,
+    operation: Uuid,
+    revision: i64,
+    metadata: &connections::Metadata,
+    result: Result<i64>,
+) -> Result<()> {
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    connections::lock_candidate(&mut tx, id, pending.receipt.revision, "pending")
+    connections::lock_candidate(&mut tx, id, revision, "pending")
         .await
         .map_err(connection_error)?;
     match result {
         Ok(observed_at) => {
-            connections::qualify(&mut tx, id, operation, &metadata, observed_at)
+            connections::qualify(&mut tx, id, operation, metadata, observed_at)
                 .await
                 .map_err(connection_error)?;
         }
