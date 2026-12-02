@@ -229,7 +229,8 @@ async fn cancel_objects(
     tx: &mut PgTransaction<'_>,
     device: &rss_mdm_agent_wire::DeviceId,
     objects: &[Object],
-) -> Result<()> {
+) -> Result<BTreeSet<Uuid>> {
+    let mut absent_installs = BTreeSet::new();
     let ids = object_rows(tx, device, objects)
         .await?
         .into_iter()
@@ -260,17 +261,21 @@ async fn cancel_objects(
         if op.request.profile_target().is_some() {
             let tenant = tx.tenant_id();
             let channels = service.channels.clone();
-            tx.with_connection(move |c| {
-                Box::pin(async move {
-                    Ok(channels
-                        .release_unexecuted_profile(c, tenant, op.device, id)
-                        .await)
+            if tx
+                .with_connection(move |c| {
+                    Box::pin(async move {
+                        Ok(channels
+                            .release_unexecuted_profile(c, tenant, op.device, id)
+                            .await)
+                    })
                 })
-            })
-            .await??;
+                .await??
+            {
+                absent_installs.insert(id);
+            }
         }
     }
-    Ok(())
+    Ok(absent_installs)
 }
 async fn save_objects(
     tx: &mut PgTransaction<'_>,
@@ -727,7 +732,24 @@ impl Transactions {
                 continue;
             }
             if operation.is_none() {
-                cancel_objects(self, tx, device, &old.objects).await?;
+                let absent_installs = cancel_objects(self, tx, device, &old.objects).await?;
+                if request
+                    .profile_target()
+                    .is_some_and(|(_, _, present)| !present)
+                    && state.is_some_and(|original| absent_installs.contains(&original))
+                {
+                    replace_claims(tx, device, &old.objects, &[], None).await?;
+                    save_objects(
+                        tx,
+                        device,
+                        &old.objects,
+                        state,
+                        None,
+                        Some(Diagnosis::Unassigned),
+                    )
+                    .await?;
+                    continue;
+                }
                 self.queue_policy_configuration(tx, device, (&old, origin), &request, true, audit)
                     .await?;
             }

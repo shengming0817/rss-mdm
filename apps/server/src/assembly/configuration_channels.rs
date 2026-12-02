@@ -314,7 +314,7 @@ impl Channels for ConfigurationChannels {
         tenant: TenantId,
         device: rss_mdm_agent_wire::DeviceId,
         operation: Uuid,
-    ) -> Pending<'a, ()> {
+    ) -> Pending<'a, bool> {
         Box::pin(async move {
             rss_mdm_apple_channel::command_binding::release_unexecuted_profile_on(
                 c, tenant, device, operation,

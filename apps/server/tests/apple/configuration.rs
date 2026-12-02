@@ -468,11 +468,22 @@ async fn ddm_policy_coowners_share_publication_and_only_last_exit_withdraws() ->
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ProfileCut {
+    Unsent,
+    LostAck,
+    Declined,
+}
+
 #[tokio::test]
 #[ignore = "T2: Policy reserves and reads profiles under its real runtime role; signed dispatch and native observation retain ownership"]
 async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
-    for declined in [false, true] {
-        profile_succession(declined).await?;
+    for cut in [
+        ProfileCut::Unsent,
+        ProfileCut::LostAck,
+        ProfileCut::Declined,
+    ] {
+        profile_succession(cut).await?;
     }
     Ok(())
 }
@@ -481,7 +492,7 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
     clippy::cognitive_complexity,
     reason = "one real protocol fixture checks ordered receipt, promotion, observation and reservation outcomes"
 )]
-async fn profile_succession(declined: bool) -> Result<()> {
+async fn profile_succession(cut: ProfileCut) -> Result<()> {
     use rss_mdm_apple_mdm::native::{
         input::{FieldValue, Fields},
         profiles::{PayloadInput, ProfileInput},
@@ -511,12 +522,24 @@ async fn profile_succession(declined: bool) -> Result<()> {
             )])),
         }],
     };
+    let declined = cut == ProfileCut::Declined;
+    let exit = if declined {
+        rss_mdm_policy::Exit::Retain
+    } else {
+        rss_mdm_policy::Exit::Remove
+    };
+    let remove = (!declined).then(|| Task::Macos {
+        request: rss_mdm_apple_mdm::native::request::Request::RemoveProfile {
+            identifier: profile.identifier.clone(),
+            uuid: profile.uuid,
+        },
+    });
     let native = Configuration {
         target: NativeTarget::Device,
         apply: Task::Macos {
             request: rss_mdm_apple_mdm::native::request::Request::InstallProfile { profile },
         },
-        remove: None,
+        remove,
     };
     native.validate()?;
     let policy = published.policy;
@@ -524,10 +547,10 @@ async fn profile_succession(declined: bool) -> Result<()> {
     let frozen = Frozen::Configuration {
         native: Protected::seal(&key, c.tenant, Owner::Policy { policy, version }, &native)?,
         platform: rss_mdm_policy::Platform::Macos,
-        exit: rss_mdm_policy::Exit::Retain,
+        exit,
         resource_digest: [2; 32],
     };
-    let definition = json!({"scope":scope,"action":{"resource":{"id":"policy-apple-test","version":"1","platform":"macos","architecture":"aarch64","variant":"default"},"kind":"configuration","exit":"retain"}});
+    let definition = json!({"scope":scope,"action":{"resource":{"id":"policy-apple-test","version":"1","platform":"macos","architecture":"aarch64","variant":"default"},"kind":"configuration","exit":exit}});
     persist_policy(
         &c,
         policy,
@@ -563,6 +586,23 @@ async fn profile_succession(declined: bool) -> Result<()> {
     let d = delivery(&c, &a).await?;
     let worker = policy_worker(&c, &a, app.clone()).await?;
     reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+    if cut == ProfileCut::Unsent {
+        let original:Uuid=sqlx::query_scalar("SELECT operation FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND identifier='org.example.policy.firewall' AND dispatched_at IS NULL AND retired_at IS NULL")
+            .bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_one(&c.operator).await?;
+        sqlx::query("UPDATE mdm_policy.policies SET state='disabled',revision=revision+1 WHERE tenant_id=$1::uuid AND id=$2").bind(c.tenant.to_string()).bind(policy).execute(&c.operator).await?;
+        reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+        let settled:bool=sqlx::query_scalar("SELECT d.status='cancelled' AND p.dispatched_at IS NULL AND p.retired_at IS NOT NULL
+            AND NOT EXISTS(SELECT FROM mdm_planning.configuration_claims WHERE tenant_id=p.tenant_id AND device=p.device)
+            AND EXISTS(SELECT FROM mdm_planning.configuration_objects WHERE tenant_id=p.tenant_id AND device=p.device AND operation=p.operation AND diagnosis='unassigned')
+            AND NOT EXISTS(SELECT FROM mdm_planning.configuration_operations WHERE tenant_id=p.tenant_id AND device=p.device AND id<>p.operation)
+            FROM mdm_apple.profiles p JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text)
+            WHERE p.tenant_id=$1::uuid AND p.operation=$2").bind(c.tenant.to_string()).bind(original).fetch_one(&c.operator).await?;
+        assert!(settled);
+        drop((worker, d, app, owner));
+        Fixture::close(a).await?;
+        c.close().await;
+        return Ok(());
+    }
     let packet = next_command(&d, &apple, &p, &c, "InstallProfile").await?;
     let manifest = signed_profile(&packet).await?;
     if declined {
@@ -647,12 +687,17 @@ async fn profile_succession(declined: bool) -> Result<()> {
         plist_send(&d, &apple, &p, &c, report).await?;
         crate::policy_configuration_t2::step(&worker, previous, &n.device).await?;
         reconcile(&c, &owner, cfg, &n.device, &worker).await?;
-        let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
+        let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall' AND present").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
         assert_eq!(observed, (1, true));
+        let remove = next_command(&d, &apple, &p, &c, "RemoveProfile").await?;
+        assert_eq!(
+            remove["Command"].as_dictionary().unwrap()["Identifier"].as_string(),
+            Some("org.example.policy.firewall")
+        );
     }
     let pool = c.inputs.pool("shared", "mdm_policy_runtime").await?;
     for (tenant, expected) in [
-        (c.tenant.to_string(), if declined { 2_i64 } else { 1_i64 }),
+        (c.tenant.to_string(), 2_i64),
         (Uuid::new_v4().to_string(), 0_i64),
     ] {
         let mut tx = pool.begin().await?;
