@@ -1,0 +1,12 @@
+# Opt in to a persistent volume for the first content binding of new tenants.
+services:
+  init:
+    environment:
+      MDM_CONTENT_STORAGE: volume
+    volumes:
+      - content:/var/lib/rss-mdm-content
+  server:
+    volumes:
+      - content:/var/lib/rss-mdm-content
+volumes:
+  content:

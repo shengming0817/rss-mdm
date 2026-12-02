@@ -83,6 +83,33 @@ struct Coordinates<'a> {
 }
 
 impl Coordinates<'_> {
+    async fn storage_request(&self, tenant: Uuid, profile: &Value, expected: i64) -> Result<Value> {
+        let locator = Path::new(
+            self.source["deployment"]["trust_file"]
+                .as_str()
+                .context("CA path")?,
+        )
+        .with_file_name("material-profile.json");
+        let prefix = profile["target"]["prefix"].as_str().context("S3 prefix")?;
+        let output = tokio::process::Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../hack/t2_material_storage.py"
+            ))
+            .arg(locator)
+            .arg(tenant.to_string())
+            .arg(prefix)
+            .output()
+            .await?;
+        ensure!(
+            output.status.success(),
+            "could not provision scoped test workload"
+        );
+        let credentials: Value = serde_json::from_slice(&output.stdout)?;
+        Ok(
+            json!({"expectedRevision":expected,"target":profile["target"],"credentials":credentials}),
+        )
+    }
     async fn storage_candidates(
         &self,
         business: &mut Browser,
@@ -102,16 +129,15 @@ impl Coordinates<'_> {
             json!({"kind":"approve_s3","profile":profile}),
         )
         .await?;
-        let mut body =
-            json!({"expectedRevision":0,"profile":"primary","source":{"kind":"generate"}});
+        let original = self.storage_request(a, &profile, 0).await?;
         let path = format!("/api/v1/tenants/{a}/storage/connections");
-        let receipt = submit(business, &path, 202, &body, old).await?;
+        let receipt = submit(business, &path, 202, &original, old).await?;
         ensure!(receipt["revision"] == 1);
         let (denied, _) = peer
             .call(
                 Method::POST,
                 &format!("/api/v1/tenants/{b}/storage/connections"),
-                Some(body.clone()),
+                Some(original.clone()),
                 Some(old),
             )
             .await?;
@@ -119,21 +145,21 @@ impl Coordinates<'_> {
             denied == 409,
             "peer used unapproved storage profile: {denied}"
         );
-        profile["namespace"] = json!("second");
+        profile["target"]["prefix"] = json!("second");
         change(
             &self.installation,
             a,
             json!({"kind":"approve_s3","profile":profile}),
         )
         .await?;
-        ensure!(submit(business, &path, 202, &body, old).await? == receipt);
+        ensure!(submit(business, &path, 202, &original, old).await? == receipt);
         ensure!(
             maintain(&self.installation, a, "s3", old).await?["failureReason"]
                 == "profile_unavailable"
         );
-        body["expectedRevision"] = json!(1);
+        let body = self.storage_request(a, &profile, 1).await?;
         submit(business, &path, 202, &body, current).await?;
-        let bound:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT namespace,private_ca FROM mdm_content_connections.versions WHERE tenant_id=$1 ORDER BY revision")
+        let bound:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT target->>'prefix',private_ca FROM mdm_content_connections.versions WHERE tenant_id=$1 ORDER BY revision")
         .bind(a).fetch_all(operator).await?;
         let ca_bytes = std::fs::read(ca.as_str().context("CA path")?)?;
         ensure!(
@@ -151,9 +177,9 @@ impl Coordinates<'_> {
         Ok(profile)
     }
     async fn peer_storage(&self, peer: &mut Browser, profile: &Value) -> Result<()> {
-        let (a, b, current) = (self.a, self.b, self.current);
+        let (b, current) = (self.b, self.current);
         let mut peer_profile = profile.clone();
-        peer_profile["namespace"] = json!(format!("second/{a}/nested"));
+        peer_profile["target"]["prefix"] = json!("second/nested");
         change(
             &self.installation,
             b,
@@ -164,7 +190,7 @@ impl Coordinates<'_> {
             peer,
             &format!("/api/v1/tenants/{b}/storage/connections"),
             202,
-            &json!({"expectedRevision":0,"profile":"primary","source":{"kind":"generate"}}),
+            &self.storage_request(b, &peer_profile, 0).await?,
             current,
         )
         .await?;
@@ -173,13 +199,6 @@ impl Coordinates<'_> {
             peer_result["state"] == "qualified",
             "peer qualification with same operation ID: {peer_result}"
         );
-        for (tenant, scope) in [(a, "second".to_owned()), (b, format!("second/{a}/nested"))] {
-            let evidence: Value = serde_json::from_slice(&std::fs::read(
-                self.directory
-                    .join(format!("storage-{tenant}-{current}/qualified.json")),
-            )?)?;
-            ensure!(evidence["namespace"] == format!("{tenant}/{scope}"));
-        }
         Ok(())
     }
     async fn storage_migration(&self, business: &mut Browser, mut profile: Value) -> Result<()> {
@@ -208,7 +227,7 @@ impl Coordinates<'_> {
             phase = committed.phase,
             reason = committed.blocked_reason
         );
-        profile["namespace"] = json!("third");
+        profile["target"]["prefix"] = json!("third");
         change(
             &self.installation,
             a,
@@ -221,7 +240,7 @@ impl Coordinates<'_> {
             "active S3: {active}"
         );
         let third = Uuid::new_v4();
-        let body = json!({"expectedRevision":2,"profile":"primary","source":{"kind":"generate"}});
+        let body = self.storage_request(a, &profile, 2).await?;
         submit(business, &path, 202, &body, third).await?;
         let qualified = maintain(&self.installation, a, "s3", third).await?;
         ensure!(
@@ -293,7 +312,7 @@ impl Coordinates<'_> {
                 let mut mail = first.smtp_data(old).await?;
                 let other = maintain(&self.installation, a, "s3", old).await?;
                 ensure!(
-                    other["failureReason"] == "profile_unavailable",
+                    other["failureReason"] == "superseded",
                     "another material could not acquire the shared installation"
                 );
                 mail.write_all(b"250 accepted\r\n").await?;

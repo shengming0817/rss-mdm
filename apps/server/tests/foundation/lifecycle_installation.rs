@@ -142,7 +142,16 @@ impl Browser {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
-    async fn defaults(&mut self, tenant: &str) -> Result<()> {
+    async fn defaults(&mut self, tenant: &str, operator: &sqlx::PgPool) -> Result<()> {
+        // This installation selected a volume. Its optional assets publish after management opens.
+        tokio::time::timeout(Duration::from_secs(180), async {
+            loop {
+                let published: bool = sqlx::query_scalar("SELECT phase='configured' FROM mdm_initialization.baselines WHERE tenant_id=$1::uuid")
+                    .bind(tenant).fetch_one(operator).await?;
+                if published { return Ok::<(), sqlx::Error>(()); }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }).await.context("volume-backed default publication")??;
         for path in ["authorization", "resources", "asset-fields"] {
             let (status, value) = self
                 .call(
@@ -503,7 +512,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         platform.configured(first.operation_id).await?;
         let mut business = Browser::new(address)?;
         business.login(&first.tenant_id.to_string(), "administrator", FIRST_PASSWORD).await?;
-        business.defaults(&first.tenant_id.to_string()).await?;
+        business.defaults(&first.tenant_id.to_string(), &operator).await?;
         deployment_logins::exercise(&mut business, first.tenant_id, &operator, None).await?;
         deployment_logins::verify_command(&serde_json::from_slice(&runtime_before)?, first.tenant_id).await?;
         let (status, before) = business.call(Method::GET, "/readyz", None, None).await?;
@@ -516,7 +525,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         let tenant = receipt["result"]["tenantId"].as_str().context("new tenant")?;
         let mut peer = Browser::new(address)?;
         peer.login(tenant, "administrator", "Installation-second-admin!42").await?;
-        peer.defaults(tenant).await?;
+        peer.defaults(tenant, &operator).await?;
         ensure!(matches!(business.call(Method::GET, &format!("/api/v1/tenants/{tenant}/resources"), None, None).await?.0, 401 | 403), "first session crossed tenants");
         let (status, replay) = platform.call(Method::POST, "/api/v1/tenant-administration/provisionings", Some(request), Some(operation)).await?;
         ensure!(status == 200 && replay == receipt, "original operation replay changed: {status}: {replay}");

@@ -21,23 +21,6 @@ pub(super) struct Client {
 }
 pub(super) struct Response {
     pub status: StatusCode,
-    pub body: Zeroizing<Vec<u8>>,
-}
-pub(super) fn endpoint_url(endpoint: &str, region: &str) -> Result<url::Url> {
-    let url = url::Url::parse(endpoint).map_err(|_| Error::Input)?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || region.is_empty()
-        || region.len() > 64
-    {
-        return Err(Error::Input);
-    }
-    Ok(url)
 }
 impl Client {
     pub fn new(
@@ -48,7 +31,19 @@ impl Client {
         secret: Zeroizing<String>,
         token: Option<Zeroizing<String>>,
     ) -> Result<Self> {
-        let url = endpoint_url(endpoint, region)?;
+        let url = url::Url::parse(endpoint).map_err(|_| Error::Input)?;
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || region.is_empty()
+            || region.len() > 64
+        {
+            return Err(Error::Input);
+        }
         let roots = reqwest::Certificate::from_pem_bundle(ca).map_err(|_| Error::Input)?;
         if roots.is_empty() || roots.len() > 16 {
             return Err(Error::Input);
@@ -146,21 +141,9 @@ impl Client {
         for (name, value) in instructions.headers() {
             request = request.header(name, value);
         }
-        let mut response = request.send().await.map_err(|_| Error::Storage)?;
-        if response.content_length().is_some_and(|n| n > 1024 * 1024) {
-            return Err(Error::Input);
-        }
-        let status = response.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Storage)? {
-            if chunk.len() > 1024 * 1024 - bytes.len() {
-                return Err(Error::Input);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let response = request.send().await.map_err(|_| Error::Storage)?;
         Ok(Response {
-            status,
-            body: Zeroizing::new(bytes),
+            status: response.status(),
         })
     }
 }

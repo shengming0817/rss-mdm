@@ -4,7 +4,7 @@ pub async fn execute() -> Result<(), ProcessError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "rss-mdm install|observe-installation|configure-material-profile|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-database-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
+            "rss-mdm install|observe-installation|configure-material-profile|maintain-storage-connections|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-database-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
         );
         return Ok(());
     }
@@ -136,6 +136,12 @@ async fn installation(command: &str, path: &std::path::Path) -> Result<(), Proce
             crate::installation::install::verify_database_access(&config::load(path)?)
                 .await
                 .map_err(|error| setup_failure("installation.database_access", error))
+        }
+        #[cfg(unix)]
+        "maintain-storage-connections" => {
+            crate::installation::providers::reconcile::storage_connections(config::load(path)?)
+                .await
+                .map_err(|e| setup_failure("storage.connections", e))
         }
         #[cfg(unix)]
         "configure-material-profile" => {

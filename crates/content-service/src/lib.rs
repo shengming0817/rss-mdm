@@ -36,11 +36,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Separate session-fence pool capacity, included in the host's physical connection budget.
 pub const ADMISSION_CONNECTIONS: u32 = 4;
 pub use upload::{Binding, Purpose, ResourceBinding, Upload};
-/// Trusted host configuration. A storage backend is required; old directory-only input is rejected.
+/// Shared content limits and the optional explicit first-volume selection.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub storage: Storage,
+    pub storage: Option<Storage>,
     pub imports: std::collections::BTreeMap<
         String,
         Vec<rss_mdm_software_service::publication::ArtifactOrigin>,
@@ -96,6 +96,11 @@ pub struct Store {
     backend: backend::Backend,
     generation: uuid::Uuid,
     storage_revision: i64,
+    observations: Arc<
+        tokio::sync::Mutex<
+            std::collections::VecDeque<(rss_transactional_messaging::fence::ExecutionBinding, i64)>,
+        >,
+    >,
     current_cache: Arc<tokio::sync::Mutex<Option<generation::CachedGeneration>>>,
     pool: sqlx::PgPool,
     cleanup_tasks: tokio_util::task::TaskTracker,
@@ -160,7 +165,7 @@ impl Store {
             )
             .map_err(|_| Error::Configuration)?;
         }
-        if !matches!(config.storage, Storage::Volume { .. }) {
+        if matches!(config.storage, Some(Storage::S3(_))) {
             return Err(Error::Configuration);
         }
         Ok(Arc::new(Self {
@@ -178,6 +183,7 @@ impl Store {
             timer,
             generation: uuid::Uuid::nil(),
             storage_revision: 0,
+            observations: Default::default(),
             current_cache: Arc::new(tokio::sync::Mutex::new(None)),
             pool,
             cleanup_tasks: tokio_util::task::TaskTracker::new(),
@@ -186,6 +192,7 @@ impl Store {
     async fn load_generation(
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
+        allow_initial_volume: bool,
     ) -> Result<Self, Error> {
         let tenant = binding.tenant();
         let protection = self.protection.clone();
@@ -205,14 +212,24 @@ impl Store {
                 generation::Generation::open(&protection, tenant, id, document)
             })
             .transpose()?;
-        let generation = active.as_ref().map_or_else(uuid::Uuid::new_v4, |g| g.id);
+        if active.is_none() && !allow_initial_volume {
+            return Err(Error::Unbound);
+        }
+        let generation = active.as_ref().map_or_else(
+            || {
+                let digest = Sha256::digest(format!("rss-mdm:first-volume:{tenant}"));
+                uuid::Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix"))
+            },
+            |g| g.id,
+        );
         let mut effective = config.clone();
         if let Some(active) = &active {
-            effective.storage = active.storage.clone();
+            effective.storage = Some(active.storage.clone());
         }
         let config = &effective;
         let existing_binding = active.is_some();
-        let connection = if let Storage::S3(s3) = &config.storage {
+        let selected = config.storage.as_ref().ok_or(Error::Unbound)?;
+        let connection = if let Storage::S3(s3) = selected {
             let mut tx = self.scope_tx(binding).await?;
             sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('statement_timeout','3000',true)").bind(tenant.to_string()).execute(&mut *tx).await.map_err(|_|storage())?;
             let value = connections::load(&mut tx, tenant, s3.revision, &protection).await;
@@ -226,11 +243,12 @@ impl Store {
             None
         };
         let backend = backend::Backend::open(
-            &config.storage,
+            selected,
             tenant,
             timer.clone(),
             config.transfer_seconds,
             connection,
+            !existing_binding,
         )
         .await;
         let backend = match backend {
@@ -242,7 +260,7 @@ impl Store {
         };
         let descriptor = generation::Generation {
             id: generation,
-            storage: config.storage.clone(),
+            storage: selected.clone(),
             backend_identity: if backend.available() {
                 backend.identity()?
             } else {
@@ -270,7 +288,15 @@ impl Store {
             if exists {
                 return Err(Error::Conflict);
             }
-            sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor) VALUES($1::uuid,$2,$3)").bind(tenant.to_string()).bind(generation).bind(descriptor.seal(&protection, tenant)?).execute(&mut *tx).await.map_err(|_| storage())?;
+            let marker = generation::prepare_marker(
+                &backend,
+                &protection,
+                tenant,
+                generation,
+                self.deadline()?,
+            )
+            .await?;
+            sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor,marker) VALUES($1::uuid,$2,$3,$4)").bind(tenant.to_string()).bind(generation).bind(descriptor.seal(&protection, tenant)?).bind(marker).execute(&mut *tx).await.map_err(|_| storage())?;
             sqlx::query("INSERT INTO mdm_content.settings(tenant_id,protection,active_generation) VALUES($1::uuid,$2,$3)").bind(tenant.to_string()).bind(protection.fingerprint_id()).bind(generation).execute(&mut *tx).await.map_err(|_| storage())?;
             journal::commit(tx).await?;
         }
@@ -309,6 +335,8 @@ impl Store {
 #[derive(Clone, Copy, Debug, thiserror::Error, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Error {
+    #[error("tenant content storage is unbound")]
+    Unbound,
     #[error("invalid content configuration")]
     Configuration,
     #[error("malformed content request")]

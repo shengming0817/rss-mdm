@@ -56,7 +56,6 @@ services:
       MDM_GATEWAY_ADDRESS: ${MDM_GATEWAY_ADDRESS:-172.30.86.2}
     volumes:
       - state:/var/lib/rss-mdm
-      - content:/var/lib/rss-mdm-content
       - ${MDM_INPUT_DIRECTORY:?}:/inputs:ro
   maintenance:
     image: ${MDM_INSTALLER_IMAGE:?initializer image required}
@@ -66,7 +65,18 @@ services:
     depends_on:
       init: {condition: service_completed_successfully}
     entrypoint: [sh, -ec]
-    command: ['while true; do if /usr/local/bin/rss-mdm-installer maintain-default-telemetry --config /var/lib/rss-mdm/installation-input.json; then sleep 3600; else sleep 60; fi; done']
+    command:
+      - |
+        (
+          while true; do
+            if /usr/local/bin/rss-mdm-installer maintain-default-telemetry --config /var/lib/rss-mdm/installation-input.json; then sleep 3600; else sleep 60; fi
+          done
+        ) &
+        telemetry_pid=$$!
+        trap 'kill "$$telemetry_pid" 2>/dev/null || true; exit 0' TERM INT
+        while true; do
+          /usr/local/bin/rss-mdm-installer maintain-storage-connections --config /var/lib/rss-mdm/installation-input.json || sleep 10
+        done
     volumes:
       - state:/var/lib/rss-mdm
       - temporary:/var/lib/rss-mdm-temporary
@@ -90,7 +100,6 @@ services:
         target: /run/mdm
         read_only: true
         volume: {subpath: runtime/primary/server, nocopy: true}
-      - content:/var/lib/rss-mdm-content
       - temporary:/var/lib/rss-mdm-temporary
     networks:
       default: {aliases: [primary-server]}
@@ -137,6 +146,5 @@ networks:
   frontend: {internal: true}
 volumes:
   state:
-  content:
   temporary:
   pg:

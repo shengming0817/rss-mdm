@@ -75,9 +75,9 @@ def build(out, header, web_image=None, target_platform=None, product="mdm"):
         staged.rename(out)
     print("candidate: " + str(out / "candidate.json"))
 
-RUNTIME_TOOLS = ("ingress_network.py", "gateway_fixture.py", "release.py", "candidate_runtime.py", "candidate_fixture.py",  "candidate_installation.py", "candidate_installation_driver.py")
+RUNTIME_TOOLS = ("ingress_network.py", "gateway_fixture.py", "release.py", "candidate_runtime.py", "candidate_fixture.py",  "candidate_installation.py", "candidate_installation_driver.py","candidate_content.py")
 ROLE_NAMES = ("business", "software-publication", "identity", "commands", "audit", "webhook", "device-access")
-DEPLOYMENT_FILES = ('deployment/production.compose.yaml', 'deployment/sit.compose.yaml', 'deployment/initialize.py', 'deployment/compose.yaml', 'deployment/providers.lock.json', 'fixtures/pki-tools.lock.json', 'deployment/agent-leaf.tpl', 'deployment/windows-leaf.tpl', "mdm-config.example.json", "deployment/render_gateway.py", "deployment/body_limits.json", *(
+DEPLOYMENT_FILES = ('deployment/production.compose.yaml', 'deployment/content-volume.compose.yaml', 'deployment/sit.compose.yaml', 'deployment/initialize.py', 'deployment/compose.yaml', 'deployment/providers.lock.json', 'fixtures/pki-tools.lock.json', 'deployment/agent-leaf.tpl', 'deployment/windows-leaf.tpl', "mdm-config.example.json", "deployment/render_gateway.py", "deployment/body_limits.json", *(
     f"deployment/{name}-roles.sql" for name in ROLE_NAMES))
 
 DA_DEPLOYMENT_FILES=("deployment/da.compose.yaml","deployment/da-browser-upstream.conf","deployment/initialize_da.py","deployment/providers.lock.json","deployment/device-access-roles.sql","deployment/da-config.example.json")

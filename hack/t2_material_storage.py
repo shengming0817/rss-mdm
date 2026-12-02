@@ -1,6 +1,12 @@
 """One isolated, versioned HTTPS object store for the installed material workflow."""
 from contextlib import contextmanager
+import json
 import os
+import sys
+import uuid
+from pathlib import Path
+
+from candidate_content import grant_identity
 import secrets
 import shutil
 
@@ -15,8 +21,8 @@ def provider(installation):
     shutil.copyfile(area / 'server.key', area / 'rustfs_key.pem')
     access = secrets.token_hex(12)
     secret = secrets.token_hex(24)
-    access_file = private(area / 'access', access)
-    secret_file = private(area / 'secret', secret)
+    private(area / 'access', access)
+    private(area / 'secret', secret)
     ca = installation.root / 'ca.crt'
     container = run([
         'docker', 'run', '-d', '--rm', '--user', f'{os.getuid()}:{os.getgid()}', '--cap-drop', 'ALL',
@@ -39,8 +45,28 @@ def provider(installation):
         run([*signed, bucket], **auth)
         versioning = '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
         run([*signed, '--header', 'Content-Type: application/xml', '--data-binary', versioning, bucket+'?versioning'], **auth)
-        yield dict(id='primary', endpoint=endpoint, region='us-east-1', bucket='managed-content',
-                   namespace='first', ca_file=str(ca), rustfs_administrator=dict(
-                       access_key_file=str(access_file), secret_key_file=str(secret_file)))
+        profile = dict(id='primary',target=dict(endpoint=endpoint,region='us-east-1',bucket='managed-content',prefix='first'),
+                       ca_file=str(ca))
+        verifier = identity(profile, '*/.rss-qualification')
+        profile['boundary_verifier'] = dict(access_key_file=str(private(area/'verifier-access',verifier['accessKey'])),
+                                            secret_key_file=str(private(area/'verifier-secret',verifier['secretKey'])))
+        yield profile
     finally:
         run(['docker', 'rm', '-fv', container], capture_output=True)
+
+def identity(profile, prefix):
+    ca = Path(profile['ca_file'])
+    area = ca.parent/'material-storage'
+    user = (area/'access').read_text()
+    password = (area/'secret').read_text()
+    def admin(method, path, body=b'', mime='application/json'):
+        run(['curl','--silent','--show-error','--fail','--cacert',ca,'--noproxy','*','--max-time','15',
+             '--aws-sigv4','aws:amz:us-east-1:s3','--config','-','--request',method,'--header','Content-Type: '+mime,
+             '--data-binary','@'+str(private(area/'admin-request',body.decode())),profile['target']['endpoint']+path],
+            input=f'user = "{user}:{password}"\n',capture_output=True)
+    return grant_identity(admin,prefix,profile['target']['bucket'])
+
+
+if __name__ == '__main__':
+    profile = json.loads(Path(sys.argv[1]).read_text())
+    print(json.dumps(identity(profile,str(uuid.UUID(sys.argv[2]))+'/'+sys.argv[3])))

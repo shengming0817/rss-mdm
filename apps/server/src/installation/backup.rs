@@ -349,9 +349,11 @@ async fn capture_stopped(frozen: &Frozen, journal: &Journal, progress: &mut Rece
         .installation
         .deployment
         .content_snapshot(&frozen.runtime)?;
-    snapshot_tree::capture(journal, "content-volume", &volume)?;
+    if let Some(volume) = volume {
+        snapshot_tree::capture(journal, "content-volume", volume)?;
+    }
     for tenant in &frozen.tenants {
-        storage::capture(&mut c, journal, *tenant, &frozen.runtime).await?;
+        Box::pin(storage::capture(&mut c, journal, *tenant, &frozen.runtime)).await?;
     }
     no_writers(&mut c).await?;
     // Forced RLS must not filter a whole-installation archive. The deployment
@@ -489,14 +491,17 @@ async fn restore_contents(
         .map_err(|_| Error::Storage)?;
     connection_fence(&mut c, journal, true).await?;
     no_writers(&mut c).await?;
-    frozen
+    if frozen
         .request
         .installation
         .deployment
-        .content_snapshot(&frozen.runtime)?;
-    snapshot_tree::restore(journal, "content-volume")?;
+        .content_snapshot(&frozen.runtime)?
+        .is_some()
+    {
+        snapshot_tree::restore(journal, "content-volume")?;
+    }
     for tenant in &frozen.tenants {
-        storage::restore(&mut c, journal, *tenant, &frozen.runtime).await?;
+        Box::pin(storage::restore(&mut c, journal, *tenant, &frozen.runtime)).await?;
     }
     let expected: Vec<ledger::Head> = journal
         .load("ledger-checkpoints.json")?

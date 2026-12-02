@@ -2,7 +2,7 @@
 use super::{
     mail,
     reconcile::{Installation, scope},
-    signed_http, storage,
+    storage,
 };
 use crate::installation::{Error, Result, local::Journal};
 use rss_mdm_mail_service::transport::Endpoint;
@@ -38,7 +38,14 @@ fn ca(path: &std::path::Path) -> Result<Vec<u8>> {
 
 pub async fn configure(request: Request) -> Result<()> {
     let root = Journal::open(&request.installation.directory)?;
-    let (_, mut c) = request.installation.connect(&root, request.tenant).await?;
+    let (_, mut c) = request
+        .installation
+        .connect(
+            &root,
+            request.tenant,
+            crate::installation::runtime_files::requested,
+        )
+        .await?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, request.tenant).await?;
     // A target cannot lose approval midway through physical migration or its final cutover.
@@ -67,11 +74,12 @@ pub async fn configure(request: Request) -> Result<()> {
             {
                 return Err(Error::Input);
             }
-            storage::namespace(profile, request.tenant)?;
-            signed_http::endpoint_url(&profile.endpoint, &profile.region)?;
+            let tenant = rss_request_context::TenantId::parse(&request.tenant.to_string())
+                .map_err(|_| Error::Input)?;
+            profile.target.validate(tenant).map_err(|_| Error::Input)?;
             let roots = ca(&profile.ca_file)?;
-            sqlx::query("INSERT INTO mdm_content_connections.profiles(tenant_id,id,definition,private_ca) VALUES($1,$2,$3,$4) ON CONFLICT(tenant_id,id) DO UPDATE SET definition=excluded.definition, private_ca=excluded.private_ca")
-                .bind(request.tenant).bind(&profile.id).bind(Json(profile)).bind(roots).execute(&mut *tx).await
+            sqlx::query("INSERT INTO mdm_content_connections.profiles(tenant_id,id,target,verifier,private_ca) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,id) DO UPDATE SET target=excluded.target, verifier=excluded.verifier, private_ca=excluded.private_ca")
+                .bind(request.tenant).bind(&profile.id).bind(Json(&profile.target)).bind(Json(&profile.boundary_verifier)).bind(roots).execute(&mut *tx).await
         }
         Change::ApproveSmtp { profile } => {
             if profile.id.is_empty()

@@ -57,7 +57,7 @@ CREATE TABLE mdm_content.settings (
  operation uuid, PRIMARY KEY(tenant_id)
 );
 CREATE TABLE mdm_content.generations (
- tenant_id uuid NOT NULL, id uuid NOT NULL, descriptor jsonb NOT NULL, marker jsonb,
+ tenant_id uuid NOT NULL, id uuid NOT NULL, descriptor jsonb NOT NULL, marker jsonb NOT NULL CHECK(pg_column_size(marker)<=32768),
  PRIMARY KEY(tenant_id,id)
 );
 ALTER TABLE mdm_content.generations ENABLE ROW LEVEL SECURITY;
