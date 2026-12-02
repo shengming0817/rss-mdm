@@ -1,5 +1,6 @@
 {
   "tables": [
+    {"schema":"mdm_mail","table":"profiles","delete_policy":null},
     {
       "schema": "mdm_mail",
       "table": "heads",
@@ -10,7 +11,7 @@
       "schema": "mdm_mail",
       "table": "versions",
       "delete_policy": null,
-      "insert_policy": "current_user::text='mdm_owner'::textorstate='pending'::textandendpoint_digestisnullandhostnameisnullandaddressisnullandtls_modeisnullandtls_rootsisnullandattempted_atisnullandaccepted_atisnullandfailure_reasonisnull"
+      "insert_policy": "current_user::text='mdm_owner'::textorstate='pending'::textandattempted_atisnullandaccepted_atisnullandfailure_reasonisnull"
     }
   ],
   "functions": [],

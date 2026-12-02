@@ -574,15 +574,15 @@ impl Service {
             Command::Materials => {
                 serde_json::to_value(webhooks::materials::directory(c, t).await?)?
             }
-            Command::MaterialOperation(id) => sqlx::query_scalar::<_, Value>(
-                "SELECT response FROM mdm_webhook.operations WHERE tenant_id=$1 AND id=$2",
-            )
-            .bind(t)
-            .bind(id)
-            .fetch_optional(&mut *c)
-            .await
-            .map_err(|_| unavailable())?
-            .ok_or(Error::NotFound)?,
+            Command::MaterialOperation(id) => {
+                if let Some(material) = webhooks::materials::by_operation(c, t, *id).await? {
+                    serde_json::to_value(material)?
+                } else {
+                    // Transitions have an immutable receipt; other Webhook operation kinds are private to their route.
+                    sqlx::query_scalar::<_,Value>("SELECT response FROM mdm_webhook.operations WHERE tenant_id=$1 AND id=$2 AND response ? 'activeRevision'")
+                        .bind(t).bind(id).fetch_optional(&mut *c).await.map_err(|_|unavailable())?.ok_or(Error::NotFound)?
+                }
+            }
             Command::PrepareMaterial(id, input) => {
                 let fingerprint = self.material_fingerprint(p, command)?;
                 let request = ("material", fingerprint);

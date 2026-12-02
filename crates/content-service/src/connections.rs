@@ -227,53 +227,11 @@ pub struct Metadata {
     pub namespace: String,
     pub private_ca: Vec<u8>,
 }
-/// 在外部副作用前固定目标；重试必须使用同一端点、命名空间和信任材料。
-pub async fn bind_metadata(
-    c: &mut PgConnection,
-    tenant: TenantId,
-    operation: Uuid,
-    metadata: &Metadata,
-) -> Result<(), Error> {
-    let operator: bool =
-        sqlx::query_scalar("SELECT current_user='mdm_owner' AND session_user='mdm_owner'")
-            .fetch_one(&mut *c)
-            .await
-            .map_err(db)?;
-    if !operator {
-        return Err(Error::Configuration);
-    }
-    sqlx::query(
-        "SELECT revision FROM mdm_content_connections.heads WHERE tenant_id=$1::uuid FOR UPDATE",
-    )
-    .bind(tenant.to_string())
-    .fetch_one(&mut *c)
-    .await
-    .map_err(db)?;
-    let row=sqlx::query("SELECT endpoint,region,bucket,namespace,private_ca FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND operation_id=$2 FOR UPDATE").bind(tenant.to_string()).bind(operation).fetch_optional(&mut *c).await.map_err(db)?.ok_or(Error::Conflict)?;
-    if let Some(endpoint) = row.try_get::<Option<String>, _>("endpoint").map_err(db)? {
-        let original = Metadata {
-            endpoint,
-            region: row.try_get("region").map_err(db)?,
-            bucket: row.try_get("bucket").map_err(db)?,
-            namespace: row.try_get("namespace").map_err(db)?,
-            private_ca: row.try_get("private_ca").map_err(db)?,
-        };
-        return if original == *metadata {
-            Ok(())
-        } else {
-            Err(Error::Conflict)
-        };
-    }
-    sqlx::query("UPDATE mdm_content_connections.versions SET endpoint=$3,region=$4,bucket=$5,namespace=$6,private_ca=$7 WHERE tenant_id=$1::uuid AND operation_id=$2")
-        .bind(tenant.to_string()).bind(operation).bind(&metadata.endpoint).bind(&metadata.region).bind(&metadata.bucket).bind(&metadata.namespace).bind(&metadata.private_ca).execute(c).await.map_err(db)?;
-    Ok(())
-}
 /// Deployment-only completion; API roles cannot write qualification, selection or revocation columns.
 pub async fn qualify(
     c: &mut PgConnection,
     tenant: TenantId,
     operation: Uuid,
-    metadata: &Metadata,
     observed_at: i64,
 ) -> Result<Receipt, Error> {
     let operator: bool =
@@ -289,17 +247,12 @@ pub async fn qualify(
     if !operator || observed_at <= 0 || observed_at > now {
         return Err(Error::Configuration);
     }
-    bind_metadata(c, tenant, operation, metadata).await?;
-    let current = operation_receipt(c, tenant, operation).await?;
-    if current.state == "qualified" {
-        return Ok(current);
-    }
-    if current.state != "pending" || current.revoked || current.expires_at.is_some_and(|t| t <= now)
-    {
+    let updated=sqlx::query("UPDATE mdm_content_connections.versions SET qualified_at=coalesce(qualified_at,$3),state='qualified',failure_reason=NULL
+        WHERE tenant_id=$1::uuid AND operation_id=$2 AND state IN('pending','qualified') AND NOT revoked AND (expires_at IS NULL OR expires_at>$4)")
+        .bind(tenant.to_string()).bind(operation).bind(observed_at).bind(now).execute(&mut *c).await.map_err(db)?;
+    if updated.rows_affected() != 1 {
         return Err(Error::Conflict);
     }
-    sqlx::query("UPDATE mdm_content_connections.versions SET endpoint=$3,region=$4,bucket=$5,namespace=$6,private_ca=$7,qualified_at=$8,state='qualified',failure_reason=NULL WHERE tenant_id=$1::uuid AND operation_id=$2 AND state='pending'")
-        .bind(tenant.to_string()).bind(operation).bind(&metadata.endpoint).bind(&metadata.region).bind(&metadata.bucket).bind(&metadata.namespace).bind(&metadata.private_ca).bind(observed_at).execute(&mut *c).await.map_err(db)?;
     operation_receipt(c, tenant, operation).await
 }
 pub async fn require_live(
@@ -473,6 +426,17 @@ pub async fn activate_rotation(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let head: i64 = sqlx::query_scalar(
+        "SELECT revision FROM mdm_content_connections.heads WHERE tenant_id=$1::uuid FOR UPDATE",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if u64::try_from(head).ok() != Some(revision) {
+        return Err(Error::Conflict);
+    }
+    require_live(&mut tx, tenant, revision).await?;
     let changed=sqlx::query("UPDATE mdm_content.settings SET revision=revision+1 WHERE tenant_id=$1::uuid AND active_generation=$2 AND revision=$3 AND maintenance='normal' AND NOT EXISTS(SELECT 1 FROM mdm_content.migrations WHERE tenant_id=$1::uuid AND phase NOT IN ('committed','cancelled'))")
         .bind(tenant.to_string()).bind(generation).bind(expected).execute(&mut *tx).await.map_err(db)?.rows_affected();
     if changed != 1 {

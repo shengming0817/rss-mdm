@@ -23,6 +23,22 @@ pub(super) struct Response {
     pub status: StatusCode,
     pub body: Zeroizing<Vec<u8>>,
 }
+pub(super) fn endpoint_url(endpoint: &str, region: &str) -> Result<url::Url> {
+    let url = url::Url::parse(endpoint).map_err(|_| Error::Input)?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || region.is_empty()
+        || region.len() > 64
+    {
+        return Err(Error::Input);
+    }
+    Ok(url)
+}
 impl Client {
     pub fn new(
         endpoint: &str,
@@ -32,19 +48,7 @@ impl Client {
         secret: Zeroizing<String>,
         token: Option<Zeroizing<String>>,
     ) -> Result<Self> {
-        let url = url::Url::parse(endpoint).map_err(|_| Error::Input)?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || region.is_empty()
-            || region.len() > 64
-        {
-            return Err(Error::Input);
-        }
+        let url = endpoint_url(endpoint, region)?;
         let roots = reqwest::Certificate::from_pem_bundle(ca).map_err(|_| Error::Input)?;
         if roots.is_empty() || roots.len() > 16 {
             return Err(Error::Input);

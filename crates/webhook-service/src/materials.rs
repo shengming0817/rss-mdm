@@ -350,6 +350,21 @@ pub async fn transition(
     sqlx::query("UPDATE mdm_webhook.key_heads SET revision=$3,active_revision=$4,retiring_revision=$5 WHERE tenant_id=$1 AND reference=$2").bind(tenant).bind(&input.reference).bind(result.revision).bind(result.active_revision).bind(result.retiring_revision).execute(c).await?;
     Ok(result)
 }
+/// Current qualification of the original candidate, projected without its encrypted key.
+pub async fn by_operation(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    operation: Uuid,
+) -> Result<Option<Material>, Error> {
+    sqlx::query("SELECT * FROM mdm_webhook.key_materials WHERE tenant_id=$1 AND operation_id=$2")
+        .bind(tenant)
+        .bind(operation)
+        .fetch_optional(c)
+        .await?
+        .as_ref()
+        .map(material)
+        .transpose()
+}
 pub async fn directory(c: &mut PgConnection, tenant: Uuid) -> Result<Directory, Error> {
     let heads = sqlx::query(
         "SELECT * FROM mdm_webhook.key_heads WHERE tenant_id=$1 ORDER BY reference LIMIT 129",

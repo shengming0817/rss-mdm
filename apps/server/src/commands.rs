@@ -4,7 +4,7 @@ pub async fn execute() -> Result<(), ProcessError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "rss-mdm install|observe-installation|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-database-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
+            "rss-mdm install|observe-installation|configure-material-profile|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-database-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
         );
         return Ok(());
     }
@@ -138,9 +138,25 @@ async fn installation(command: &str, path: &std::path::Path) -> Result<(), Proce
                 .map_err(|error| setup_failure("installation.database_access", error))
         }
         #[cfg(unix)]
-        "maintain-materials" => crate::installation::providers::reconcile::run(config::load(path)?)
-            .await
-            .map_err(|e| setup_failure("installation.materials", e)),
+        "configure-material-profile" => {
+            crate::installation::providers::profiles::configure(config::load(path)?)
+                .await
+                .map_err(|e| setup_failure("installation.material_profile", e))
+        }
+        #[cfg(unix)]
+        "maintain-materials" => {
+            use crate::installation::providers::reconcile;
+            let request: reconcile::Request = config::load(path)?;
+            let receipt = reconcile::run(&request).await.map_err(|e|{
+                eprintln!("{}",serde_json::json!({"tenant":request.tenant,"integration":request.integration,"operationId":request.operation_id,"failureReason":e.to_string()}));
+                setup_failure("installation.materials",e)
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string(&receipt).expect("public material receipt")
+            );
+            Ok(())
+        }
         #[cfg(unix)]
         "maintain-content-storage" => {
             let receipt = crate::installation::content_storage::maintain(config::load(path)?)

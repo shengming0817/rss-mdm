@@ -47,7 +47,7 @@ pub struct Evidence {
     pub qualified: bool,
     pub qualified_at: i64,
 }
-fn namespace(profile: &Profile, tenant: uuid::Uuid) -> Result<String> {
+pub(super) fn namespace(profile: &Profile, tenant: uuid::Uuid) -> Result<String> {
     if tenant.is_nil()
         || profile.bucket.len() < 3
         || profile.bucket.len() > 63
@@ -157,7 +157,9 @@ async fn prepare_identity(
             .map(|p| crate::config::secret(p).map_err(|_| Error::Input))
             .transpose()?,
     )?;
-    let name = format!("rss-mdm-{}", tenant.simple());
+    use sha2::{Digest, Sha256};
+    let target = Sha256::digest(serde_json::to_vec(expected).map_err(|_| Error::Input)?);
+    let name = format!("rss-mdm-{}-{target:x}", tenant.simple());
     let response = client
         .request(
             Method::GET,
@@ -391,6 +393,7 @@ async fn probe(
 pub async fn prepare(
     directory: &std::path::Path,
     profile: &Profile,
+    ca: &[u8],
     tenant: uuid::Uuid,
     operation: uuid::Uuid,
     material: &Workload,
@@ -400,8 +403,7 @@ pub async fn prepare(
         return Err(Error::Input);
     }
     let namespace = namespace(profile, tenant)?;
-    let ca = crate::config::read(&profile.ca_file, 1024 * 1024, false).map_err(|_| Error::Input)?;
-    let journal = Journal::open(&directory.join(format!("storage-{operation}")))?;
+    let journal = Journal::open(&directory.join(format!("storage-{tenant}-{operation}")))?;
     journal.secret(
         "input.json",
         &serde_json::to_vec(&(
@@ -410,7 +412,7 @@ pub async fn prepare(
             &profile.region,
             &profile.bucket,
             &namespace,
-            format!("{:x}", Sha256::digest(&ca)),
+            format!("{:x}", Sha256::digest(ca)),
             material.access.as_str(),
             material.create_identity,
         ))
@@ -435,9 +437,9 @@ pub async fn prepare(
     }
     let expected = policy(&profile.bucket, &namespace);
     if material.create_identity {
-        prepare_identity(profile, material, &ca, tenant, &expected).await?;
+        prepare_identity(profile, material, ca, tenant, &expected).await?;
     }
-    let workload = store(profile, namespace.clone(), &ca, material).await?;
+    let workload = store(profile, namespace.clone(), ca, material).await?;
     let verifier = profile
         .boundary_verifier
         .as_ref()
@@ -453,14 +455,14 @@ pub async fn prepare(
             .map(|p| crate::config::secret(p).map_err(|_| Error::Input))
             .transpose()?,
     };
-    let foreign_namespace = format!("{}/.rss-qualification", profile.namespace);
-    let boundary = store(profile, foreign_namespace.clone(), &ca, &verifier).await?;
+    let foreign_namespace = format!("{}/.rss-qualification/{tenant}", profile.namespace);
+    let boundary = store(profile, foreign_namespace.clone(), ca, &verifier).await?;
     let body = format!("rss-mdm-storage:{tenant}:{operation}");
     let foreign = probe(&boundary, &journal, "boundary", operation, body.as_bytes()).await?;
     let client = Client::new(
         &profile.endpoint,
         &profile.region,
-        &ca,
+        ca,
         material.access.clone(),
         material.secret.clone(),
         material.token.clone(),
