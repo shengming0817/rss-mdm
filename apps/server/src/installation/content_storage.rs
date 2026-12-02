@@ -169,19 +169,22 @@ pub(super) async fn publish(
                                 )?;
                                 store.append(tx, &fact).await?;
                             }
+                            audit.mark_commit_started();
                             Ok::<_, rss_mdm_content_service::service::Error>(receipt)
                         })
                     },
                 )
                 .await;
-            result.fold(
-                Ok,
+            let settled = result.fold(
+                |receipt| { audit.mark_committed(); Ok(receipt) },
                 |_| Err(Error::Storage),
-                |_| Err(Error::Conflict),
+                |_| { audit.mark_rolled_back(); Err(Error::Conflict) },
+                |_| { audit.mark_rollback_failed(); Err(Error::Storage) },
                 |_| Err(Error::Storage),
                 |_| Err(Error::Storage),
-                |_| Err(Error::Storage),
-            )
+            );
+            audit.finalize(settled.as_ref().err().map(|_| rss_mdm_audit_integration::FailureReason::Transaction));
+            settled
         }
         .await;
     audit_pool.close().await;

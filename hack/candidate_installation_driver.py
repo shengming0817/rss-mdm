@@ -316,6 +316,7 @@ def qualify(owner,origin,port, *, volume=False, storage_provider=None):
     check(second['tenantId']!=first['tenantId'] and second['administratorId']!=first['administratorId'],'distinct tenant and administrator')
     check(second['entryPath']=='/tenants/'+second['tenantId'] and second['blocked'] is None,'configured tenant entry')
     check(resources()==before and owner.read(runtime_path)==original_runtime,'shared containers, listeners, database roles and deployment')
+    until(business.ready)
     check(observe_runtime(business,json.loads(original_runtime))==prior,'same running process serves new tenant')
     peer=Browser(origin,ca,port)
     status,_=peer.call('POST','/api/v1/identity/tenants/'+second['tenantId']+'/login',dict(login='administrator',password=password))
