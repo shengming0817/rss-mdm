@@ -227,7 +227,7 @@ fn content_error(error: rss_mdm_content_service::Error) -> Error {
         C::Configuration | C::Invariant | C::Metadata => {
             Error::Unavailable(crate::Failure::Database)
         }
-        C::Storage | C::Cleanup => Error::Unavailable(crate::Failure::Runtime),
+        C::Unbound | C::Storage | C::Cleanup => Error::Unavailable(crate::Failure::Runtime),
         C::Deadline => Error::Unavailable(crate::Failure::RequestDeadline),
     }
 }

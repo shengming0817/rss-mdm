@@ -183,6 +183,7 @@ impl From<rss_mdm_content_service::Error> for Error {
             Content::Configuration => Self::Configuration(ConfigIssue::Content),
             Content::Malformed => Self::Malformed,
             Content::Conflict => Self::Conflict,
+            Content::Unbound => Self::Unavailable(Failure::ContentUnbound),
             Content::Storage => Self::Unavailable(Failure::ContentStorage),
             Content::Invariant => Self::Unavailable(Failure::ContentInvariant),
             Content::Metadata => Self::Unavailable(Failure::ContentMetadata),

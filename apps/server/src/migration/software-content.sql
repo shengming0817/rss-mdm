@@ -9,12 +9,13 @@ WITH required(schema_name, table_names) AS (VALUES
     ('mdm_software_release', ARRAY['aggregates','immutable','requests'])
 ), tables AS (
     SELECT schema_name, t.name, to_regclass(format('%I.%I',schema_name,t.name)) AS oid,
-           schema_name='mdm_software_composition' AND t.name IN ('targets','withdrawals','subjects','projections') AS discovery
+           CASE WHEN schema_name='mdm_software_composition' AND t.name IN ('targets','withdrawals','subjects','projections') THEN 'mdm_owner'
+                WHEN schema_name='mdm_content' AND t.name='settings' THEN 'mdm_tenant_registry' END AS discovery_role
     FROM required CROSS JOIN LATERAL unnest(table_names) t(name)
 ), invalid_policy AS (
     SELECT t.* FROM tables t LEFT JOIN pg_class c ON c.oid=t.oid
     WHERE c.oid IS NULL OR c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
-       OR (SELECT count(*) FROM pg_policy WHERE polrelid=t.oid) <> 1 + t.discovery::int
+       OR (SELECT count(*) FROM pg_policy WHERE polrelid=t.oid) <> 1 + (t.discovery_role IS NOT NULL)::int
        OR NOT EXISTS (
            SELECT FROM pg_policy p WHERE p.polrelid=t.oid AND p.polname='tenant' AND p.polcmd='*'
              AND p.polpermissive AND p.polroles=ARRAY[0::oid]
@@ -22,9 +23,9 @@ WITH required(schema_name, table_names) AS (VALUES
              AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))
                  = 'tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'
        )
-       OR (t.discovery AND NOT EXISTS (
-           SELECT FROM pg_policy p WHERE p.polrelid=t.oid AND p.polname='work_discovery'
-             AND p.polcmd='r' AND p.polpermissive AND p.polroles=ARRAY['mdm_owner'::regrole::oid]
+       OR (t.discovery_role IS NOT NULL AND NOT EXISTS (
+           SELECT FROM pg_policy p WHERE p.polrelid=t.oid AND p.polname=CASE t.discovery_role WHEN 'mdm_owner' THEN 'work_discovery' ELSE 'registry_bound_tenants' END
+             AND p.polcmd='r' AND p.polpermissive AND p.polroles=ARRAY[t.discovery_role::regrole::oid]
              AND pg_get_expr(p.polqual,p.polrelid)='true' AND p.polwithcheck IS NULL
        ))
 ), keys(schema_name,name,columns) AS (
@@ -59,6 +60,7 @@ WITH required(schema_name, table_names) AS (VALUES
 ), column_grants AS (
     SELECT schema_name,name,capability,action,unnest(columns) AS col
     FROM (VALUES
+        ('mdm_content','settings','mdm_tenant_registry','SELECT',ARRAY['tenant_id']),
         ('mdm_resource','artifact_refs','mdm_content_runtime','SELECT',ARRAY['tenant_id','sha256','archived']),
         ('mdm_software','versions','mdm_software_driver','UPDATE',ARRAY['lifecycle']),
         ('mdm_software_release','aggregates','mdm_software_driver','UPDATE',ARRAY['revision','document','digest','directory']),

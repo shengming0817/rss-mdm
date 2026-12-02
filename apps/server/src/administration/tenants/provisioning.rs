@@ -264,7 +264,7 @@ impl Service {
         &self,
         after: Option<Uuid>,
     ) -> std::result::Result<Vec<Uuid>, Error> {
-        sqlx::query_scalar("SELECT b.tenant_id FROM mdm_initialization.baselines b JOIN public.mdm_tenants t USING(tenant_id) WHERE NOT t.deleted AND ($1::uuid IS NULL OR b.tenant_id>$1) AND (b.phase<>'configured' OR EXISTS(SELECT FROM public.mdm_tenant_operations o WHERE o.tenant_id=b.tenant_id AND o.action='provision' AND o.receipt->'result'->>'phase'<>'configured')) ORDER BY b.tenant_id LIMIT 32")
+        sqlx::query_scalar("SELECT b.tenant_id FROM mdm_initialization.baselines b JOIN public.mdm_tenants t USING(tenant_id) WHERE NOT t.deleted AND ($1::uuid IS NULL OR b.tenant_id>$1) AND ((b.phase<>'configured' AND (b.blocked IS DISTINCT FROM 'content_unbound' OR EXISTS(SELECT FROM mdm_content.settings s WHERE s.tenant_id=b.tenant_id))) OR EXISTS(SELECT FROM public.mdm_tenant_operations o WHERE o.tenant_id=b.tenant_id AND o.action='provision' AND o.receipt->'result'->>'phase'<>'configured')) ORDER BY b.tenant_id LIMIT 32")
             .bind(after).fetch_all(&self.pool).await.map_err(|_|Error::Unavailable(Failure::Database))
     }
 }
@@ -274,8 +274,8 @@ pub(super) const RECEIPTS: &str = "SELECT o.operation_id, CASE
  WHEN o.receipt->'result'->>'phase'='configured' THEN o.receipt
  ELSE jsonb_set(o.receipt,'{result}',o.receipt->'result' || jsonb_build_object(
    'administratorId',COALESCE(a.receipt->'result'->'principalId',o.receipt->'result'->'administratorId'),
-   'phase',CASE WHEN COALESCE(a.receipt->'result'->>'principalId',o.receipt->'result'->>'administratorId') IS NULL THEN 'pending' ELSE COALESCE(b.phase,'pending') END,
-   'blocked',CASE WHEN COALESCE(a.receipt->'result'->>'principalId',o.receipt->'result'->>'administratorId') IS NULL THEN NULL ELSE b.blocked END)) END AS receipt
+   'phase',CASE WHEN COALESCE(a.receipt->'result'->>'principalId',o.receipt->'result'->>'administratorId') IS NULL THEN 'pending' WHEN b.management_ready THEN 'configured' ELSE COALESCE(b.phase,'pending') END,
+   'blocked',CASE WHEN COALESCE(a.receipt->'result'->>'principalId',o.receipt->'result'->>'administratorId') IS NULL OR b.management_ready THEN NULL ELSE b.blocked END)) END AS receipt
  FROM public.mdm_tenant_operations o
  LEFT JOIN public.mdm_tenant_operations a ON a.operation_id=(o.request->>'administratorOperationId')::uuid AND a.action='administrator_create' AND a.tenant_id=o.tenant_id
  LEFT JOIN mdm_initialization.baselines b ON b.tenant_id=o.tenant_id

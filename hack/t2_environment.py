@@ -171,6 +171,10 @@ def prepared(root, modules, binary, command, resources, junit):
                     if fresh.root.exists():
                         fresh.reset()
                     isolated.callback(fresh.reset)
+                    if profile == 'shared_telemetry':
+                        # This proof mounts several optional stores together. Keep the four S3
+                        # maintenance connections outside the runtime capacity used by those stores.
+                        fresh.extra = {'MDM_PG_MAX_CONNECTIONS': str(max(204, int(os.environ.get('MDM_PG_MAX_CONNECTIONS', '200'))))}
                     fresh.up()
                     if profile == 'shared_telemetry':
                         from t2_telemetry import providers as telemetry_providers

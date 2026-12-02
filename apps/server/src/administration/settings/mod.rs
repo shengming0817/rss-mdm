@@ -554,20 +554,9 @@ impl Directory {
             audit: self.audit.clone(),
             content: self.content.clone(),
         };
-        let observed = async {
-            let loaded = match &self.content {
-                Some(store) => store
-                    .active_s3_revision(proof.binding())
-                    .await
-                    .map_err(Error::from)?,
-                None => None,
-            };
-            let directory = authority.read(proof, audit).await.map_err(Error::from)?;
-            Ok::<_, Error>((loaded, directory))
-        }
-        .await;
-        match observed {
-            Ok((loaded, directory)) => {
+        match authority.read(proof, audit).await.map_err(Error::from) {
+            Ok(directory) => {
+                let loaded = directory.applied.as_ref().map(|r| r.revision);
                 projection.revision = Some(directory.revision);
                 projection.desired_revision = directory.active_revision;
                 configured(projection, directory.version_count as usize);
@@ -596,6 +585,29 @@ impl Directory {
                 } else if directory.active_revision.is_some() {
                     projection.status = Status::Pending;
                     projection.reason = Some("host_application_observation_required");
+                } else if let Some(latest) = directory.latest {
+                    let (status, reason) = match latest.failure_reason.as_deref() {
+                        None => (Status::Pending, "awaiting_qualification"),
+                        Some("activation_pending") => (Status::Pending, "awaiting_activation"),
+                        Some("activation_waiting_for_maintenance") => {
+                            (Status::Pending, "activation_waiting_for_maintenance")
+                        }
+                        Some("migration_required") => (Status::Pending, "migration_required"),
+                        Some("origin_not_admitted") => (Status::Unavailable, "origin_not_admitted"),
+                        Some("qualification_rejected") => {
+                            (Status::Unavailable, "qualification_rejected")
+                        }
+                        Some("credentials_expired") => (Status::Unavailable, "credentials_expired"),
+                        Some("activation_unconfirmed") => {
+                            (Status::Unavailable, "activation_unconfirmed")
+                        }
+                        Some("credential_material_unavailable") => {
+                            (Status::Unavailable, "credential_material_unavailable")
+                        }
+                        Some(_) => (Status::Unavailable, "provider_qualification_failed"),
+                    };
+                    projection.status = status;
+                    projection.reason = Some(reason);
                 }
             }
             Err(error) => unavailable(projection, error)?,

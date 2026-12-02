@@ -109,19 +109,6 @@ impl Store {
     ) -> Result<Upload, Error> {
         let admission = self.admit(execution, crate::gate::Kind::Mutation).await?;
         budget.work(async {
-        if id.is_nil()
-            || now < 0
-            || binding.actor.is_empty()
-            || binding.actor.len() > 1024
-            || binding.length == 0
-            || binding.length > self.config.max_artifact_bytes
-            || serde_json::to_vec(&binding)
-                .map_err(|_| Error::Metadata)?
-                .len()
-                > 16384
-        {
-            return Err(Error::Malformed);
-        }
         budget.work(self.clean_orphans(execution, now, admission.clone())).await?;
         binding.artifact()?;
         let expires = match &binding.purpose {
@@ -574,7 +561,21 @@ impl Store {
         now: i64,
         budget: UploadBudget,
     ) -> Result<Upload, Error> {
-        self.current(execution)
+        if id.is_nil()
+            || now < 0
+            || binding.actor.is_empty()
+            || binding.actor.len() > 1024
+            || binding.length == 0
+            || binding.length > self.config.max_artifact_bytes
+            || serde_json::to_vec(&binding)
+                .map_err(|_| Error::Metadata)?
+                .len()
+                > 16384
+        {
+            return Err(Error::Malformed);
+        }
+        budget
+            .work(self.resolve(execution, true))
             .await?
             .begin_in(execution, id, binding, now, budget)
             .await

@@ -131,11 +131,11 @@ Compose 中 PostgreSQL 启动期每秒检查，稳定运行后每十秒检查。
 
 内容仓的 PostgreSQL journal 持有上传进度、对象版本、清单、额度和读 pin；服务端卷与 S3 都不能通过扫描目录或 bucket 重建业务状态。旧目录配置、上传 Saved JSON 和 checkpoint 不接受，也不自动迁移。全新安装须使用匹配 schema 和空内容 namespace；恢复旧部署时恢复匹配数据库、内容、密钥与二进制。
 
-备份须保存数据库、`native_protection` 及清单引用的全部物理对象：卷模式保存完整租户目录，S3 模式保存确切对象版本及版本控制状态。停写后制作一致备份并联合恢复；只恢复当前 S3 key 的内容不足以恢复清单。保护密钥身份保持固定；物理位置由租户活动存储代次持有。不能通过修改 endpoint/bucket/namespace/卷目录、删除 settings 或改写安装账本完成迁移。
+备份或同址恢复停写时须停止 server 和 maintenance。备份须保存数据库、`native_protection` 及清单引用的全部物理对象：卷模式保存完整租户目录，S3 模式保存确切对象版本及版本控制状态。停写后制作一致备份并联合恢复；只恢复当前 S3 key 的内容不足以恢复清单。保护密钥身份保持固定；物理位置由租户活动存储代次持有。不能通过修改 endpoint/bucket/namespace/卷目录、删除 settings 或改写安装账本完成迁移。
 
 ### 内容存储迁移
 
-当前格式支持卷（包括空卷）迁往 S3、S3 更换 endpoint/bucket/namespace；不提供历史候选数据库升级或 S3 → 卷。先通过已有存储连接接口登记候选，并运行供应方资格验证。`qualified` 仅表示候选合格，不表示已经启用；当前连接查询的 `activeRevision` 从活动存储代次派生。
+当前格式支持卷（包括空卷）迁往 S3、S3 更换 endpoint/bucket/namespace；不提供历史候选数据库升级或 S3 → 卷。先通过已有存储连接接口登记候选，并观察后台供应方资格验证结果。`qualified` 仅表示候选合格，不表示已经启用；当前连接查询的 `activeRevision` 从活动存储代次派生。
 
 管理员以 `GET /api/v1/tenants/{tenant}/storage/migrations` 读取 `storageRevision`，再以稳定 `Idempotency-Key` 向同一路径 POST `{expectedStorageRevision,targetRevision}`。该请求只登记操作，不开始维护。使用 `GET /api/v1/tenants/{tenant}/storage/migrations/operations/{id}` 查询阶段、对象/字节进度、阻塞原因和下一步；普通查询不追加管理审计。
 
@@ -155,7 +155,7 @@ docker compose --env-file /absolute/sit/compose.env run --rm --no-deps --user 10
 
 源代次、凭据引用及未决目标默认保留，普通 GC 只处理活动代次。备份枚举保留和进行中的代次及确切身份标记；恢复仍须提供原数据库、密钥及全部受保护物理版本。源保留会占用物理容量，不构成切换后回退承诺，不提供自动源清理。
 
-S3 凭据由内容连接领域加密持久化；按[安装指南](installation.md)提交新材料版本，部署侧验证真实供应方身份、权限、TLS、版本化和租户前缀后，通过活动存储绑定应用确切 revision；同目标轮换使用原代次，异目标执行上述迁移。旧版本在新候选失败时继续使用，但过期或撤销后不可用。保留历史操作与备份所需的旧材料；不能通过替换挂载文件轮换运行凭据。私有 CA 文件有界读取且不接受符号链接；不提供关闭 TLS 校验的选项。Compose 的只读 runtime 挂载用于部署输入、信任根和保护材料；S3 access/secret/session token 从持久化连接版本加载。Compose 持续挂载首装内容卷。迁往 S3 后，当前代次的对象读写使用 S3，原卷按源代次保留。
+S3 凭据由内容连接领域加密持久化；按[安装指南](installation.md)提交新材料版本，部署侧验证真实供应方身份、权限、TLS、版本化和租户前缀后，通过活动存储绑定应用确切 revision；同目标轮换使用原代次，异目标执行上述迁移。旧版本在新候选失败时继续使用，但过期或撤销后不可用。保留历史操作与备份所需的旧材料；不能通过替换挂载文件轮换运行凭据。私有 CA 文件有界读取且不接受符号链接；不提供关闭 TLS 校验的选项。Compose 的只读 runtime 挂载用于部署输入、信任根和保护材料；S3 access/secret/session token 从持久化连接版本加载。显式选卷的 Compose 安装持续挂载该卷。迁往 S3 后，当前代次的对象读写使用 S3，原卷按源代次保留。
 
 清理先在短事务内核对业务引用与读 pin，提交“删除中”屏障后，再逐个删除确切物理版本；已删除部分持久登记，下轮继续。结果未知保留原对象意图和额度，不把未知当作不存在。不能用外部 lifecycle 规则、删除 bucket 版本或直接删除卷文件代替产品清理。原生配置保护域仍为 `content.native-configuration`，诊断使用独立保护域。
 
@@ -275,7 +275,7 @@ Apple 的 `identity_seed` 永久保留原 challenge/notify ID，实际凭据放�
 
 ### 当前安装联合冷备
 
-首装启动并就绪后，在停写前执行 `rss-mdm observe-installation --config /absolute/private-installation-input.json`。
+首装启动并就绪后，停写前先执行 `rss-mdm observe-installation --config /absolute/private-installation-input.json`。
 标准 Compose 安装可执行：
 
 ```bash
@@ -294,10 +294,10 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
 
 已预留但尚未提交管理员账户的租户仍完整归档，恢复不要求不存在的账户；管理员已提交而默认配置仍 pending/blocked 的租户仍须核验原账户。恢复后用原 provisioning 操作和原输入继续完成待办，不创建替代租户或重置密码。
 
-CA 的镜像、网络、卷、启停与恢复由原运维 Compose/Kubernetes 声明负责。产品命令只校验所提供的在线/离线材料、恢复数据和身份，不读取 Docker inspect，不重建容器。`restore-installation` 完成后，先用交付的部署 renderer 重新生成网关配置。安装工具仅恢复 `deployment.json`、TLS 材料和公开配置，不生成 Nginx 语法。按原部署环境先恢复 CA，再运行以下命令。这里使用标准安装卷路径；自定义安装须替换为原 `deployment.gateway_directory`：
+CA 的镜像、网络、卷、启停与恢复由原运维 Compose/Kubernetes 声明负责。产品命令只校验所提供的在线/离线材料、恢复数据和身份，不读取 Docker inspect，不重建容器。`restore-installation` 完成后，先用交付的部署 renderer 重新生成网关配置。安装工具仅恢复 `deployment.json`、TLS 材料和公开配置，不生成 Nginx 语法。按原部署环境先恢复 CA，再运行以下命令。这里使用标准安装卷路径。选择持久内容卷的部署须在以下每条 Compose 命令中加入 `-f deployment/content-volume.compose.yaml`；自定义安装须替换为原 `deployment.gateway_directory`。
 
 ```bash
-docker compose -f deployment/production.compose.yaml up -d --no-deps server web
+docker compose -f deployment/production.compose.yaml up -d --no-deps server web maintenance
 docker compose -f deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 --entrypoint python3 init /usr/local/lib/rss-mdm/render_gateway.py --root /var/lib/rss-mdm/runtime/gateway
 docker compose -f deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 --entrypoint cat init /var/lib/rss-mdm/runtime/gateway/gateway-ports.compose.yaml > ./gateway-ports.compose.yaml
 docker compose -f deployment/production.compose.yaml -f gateway-ports.compose.yaml run --rm --no-deps --entrypoint nginx gateway -t -c /run/gateway/nginx.conf

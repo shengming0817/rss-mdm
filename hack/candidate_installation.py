@@ -20,7 +20,7 @@ def tls(directory):
         subprocess.run(['openssl',*args],cwd=directory,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     openssl('req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN=Compose qualification CA',
         '-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign','-addext','subjectKeyIdentifier=hash','-keyout','ca.key','-out','ca.crt')
-    for name,hostname in [('postgres','postgres'),('gateway','mdm.example.test')]:
+    for name,hostname in [('postgres','postgres'),('gateway','mdm.example.test'),('rustfs','rustfs')]:
         (directory/'leaf.ext').write_text('subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:'+hostname+'\n')
         openssl('req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+hostname,'-keyout',name+'.key','-out',name+'.csr')
         openssl('x509','-req','-in',name+'.csr','-CA','ca.crt','-CAkey','ca.key','-CAcreateserial','-days','2',
@@ -31,8 +31,8 @@ def tls(directory):
     for path in directory.iterdir():path.chmod(0o600)
 
 
-def qualify_candidate(candidate):
-    marker=candidate/'installation-result.json';marker.unlink(missing_ok=True)
+def qualify_candidate(candidate, storage):
+    marker=candidate/('installation-result.json' if storage=='none' else f'installation-{storage}-result.json');marker.unlink(missing_ok=True)
     manifest=verify_candidate(candidate)
     daemon=json.loads(subprocess.check_output(['docker','info','--format','{{json .}}'],text=True,timeout=15))
     architecture={'aarch64':'arm64','x86_64':'amd64'}.get(daemon['Architecture'],daemon['Architecture'])
@@ -60,12 +60,24 @@ def qualify_candidate(candidate):
         for name in ('production.compose.yaml','render_gateway.py'):shutil.copy(candidate/'deployment'/name,root/name)
         owner=Installation(root,root/'production.compose.yaml',project)
         try:
-            result=qualify(owner,origin,port)
+            provider = None
+            if storage == 'volume':
+                owner.prefix.extend(['-f',str(candidate/'deployment/content-volume.compose.yaml')])
+            elif storage == 's3':
+                from candidate_content import RustFS
+                fixture = RustFS(owner, inputs, manifest['providers']['rustfs'])
+                provider = fixture.verify
+            result=qualify(owner,origin,port,volume=storage=='volume',storage_provider=provider)
             result['candidate_sha256']=sha(candidate/'candidate.json')
             result['environment']=environment
-        finally:owner.cleanup()
+        finally:
+            try:
+                if storage == 's3' and provider: fixture.close()
+            finally: owner.cleanup()
     marker.write_text(json.dumps(result,indent=2)+'\n')
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('candidate',type=Path)
-    qualify_candidate(parser.parse_args().candidate.resolve())
+    parser.add_argument('--storage', choices=('none','volume','s3'), default='none')
+    args=parser.parse_args()
+    qualify_candidate(args.candidate.resolve(), args.storage)
