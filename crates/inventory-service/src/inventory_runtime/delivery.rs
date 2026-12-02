@@ -304,13 +304,13 @@ impl InventoryRuntime {
         let verified =
             VerifiedBatch::verify(&authority, report.scope().clone(), report.batch().clone())
                 .map_err(|_| Attempt::Failed(WorkerFailure::ReportAuthority))?;
+        let retry_seconds = 86_400;
+        let safety_seconds = 3_600;
+        let baseline_seconds = 3_600;
+        let policy = rss_observation::Policy::new(retry_seconds, safety_seconds, baseline_seconds)
+            .expect("fixed inventory observation policy");
         self.observation
-            .activate(
-                &lifecycle,
-                None,
-                &rss_observation::Policy::new(86400, 3600, 3600).expect("fixed policy"),
-                deadline,
-            )
+            .activate(&lifecycle, None, &policy, deadline)
             .await
             .map_err(|e| observation_error(e, WorkerFailure::ObservationActivate))?;
         match self.observation.receive(&verified, deadline).await {

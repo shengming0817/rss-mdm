@@ -155,12 +155,19 @@ pub async fn verify(
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }).await??;
-    let received: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM rss_observation.batches WHERE tenant_id=$1::uuid")
-            .bind(c.tenant.to_string())
-            .fetch_one(&c.operator)
-            .await?;
-    assert_eq!(received, 3);
+    let receipts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT policy, (decision::jsonb #>> '{after,baseline,expiresAt}')::bigint - received_at
+         FROM rss_observation.batches WHERE tenant_id=$1::uuid",
+    )
+    .bind(c.tenant.to_string())
+    .fetch_all(&c.operator)
+    .await?;
+    assert_eq!(receipts.len(), 3);
+    let expected = rss_observation::Policy::new(86_400, 3_600, 3_600)?;
+    for (policy, baseline_seconds) in receipts {
+        assert_eq!(rss_observation::Policy::decode(&policy)?, expected);
+        assert_eq!(baseline_seconds, 3_600);
+    }
     for sequence in 3..=4 {
         report.sequence = sequence;
         material::success::<serde_json::Value>(peer.post(&url).json(&report).send().await?).await?;

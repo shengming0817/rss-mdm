@@ -598,10 +598,22 @@ async fn recover_original_ack() -> Result<()> {
             "original ACK and receipt after lost reply: {state:?}"
         );
         let receipt = || {
-            sqlx::query_as::<_,(Vec<u8>,i64,i64)>("SELECT fingerprint,log_position,received_at FROM rss_observation.batches WHERE tenant_id=$1::uuid AND batch_id=$2")
-            .bind(&tenant).bind(id.to_string()).fetch_one(&h.c.operator)
+            sqlx::query_as::<_, (Vec<u8>, i64, i64, String, i64)>(
+                "SELECT fingerprint, log_position, received_at, policy,
+                        (decision::jsonb #>> '{after,baseline,expiresAt}')::bigint - received_at
+                 FROM rss_observation.batches WHERE tenant_id=$1::uuid AND batch_id=$2",
+            )
+            .bind(&tenant)
+            .bind(id.to_string())
+            .fetch_one(&h.c.operator)
         };
         let before = receipt().await?;
+        let (_, _, _, stored_policy, baseline_seconds) = &before;
+        assert_eq!(
+            rss_observation::Policy::decode(stored_policy)?,
+            rss_observation::Policy::new(86_400, 3_600, 3_600)?
+        );
+        assert_eq!(*baseline_seconds, 3_600);
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP TRIGGER {name} ON mdm_access.collection_runs; DROP FUNCTION public.{name}()"
         )))

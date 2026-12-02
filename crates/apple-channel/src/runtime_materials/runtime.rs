@@ -35,6 +35,7 @@ pub struct Loaded {
     pub apns_certificate: Vec<u8>,
     pub apns_private_key: Zeroizing<Vec<u8>>,
     pub apns_topic: String,
+    pub apns_expires: u64,
     pub accounts: BTreeMap<String, rss_mdm_certificate::apple::ManagedAccountTokenSigner>,
 }
 #[allow(clippy::too_many_arguments)]
@@ -151,6 +152,7 @@ pub async fn load(
                     .map_err(|_| Error::CertificateRequest)?,
             ),
             apns_topic: apns.2.topic.ok_or(Error::CertificateRequest)?,
+            apns_expires: u64::try_from(apns.2.expires).map_err(|_| Error::CertificateRequest)?,
             accounts,
         })
     }
@@ -349,6 +351,7 @@ impl Runtime {
             let mut transports = self.push.lock().await;
             if let Some((old, push)) = transports.get(&execution.tenant().to_string())
                 && *old == digest
+                && push.expires == materials.apns_expires
             {
                 push.clone()
             } else {
@@ -359,6 +362,7 @@ impl Runtime {
                         &materials.apns_private_key,
                         app.clock.clone(),
                         builder,
+                        Some(materials.apns_expires),
                     )
                 };
                 let builder = reqwest::Client::builder();

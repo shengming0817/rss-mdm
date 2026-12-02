@@ -51,21 +51,37 @@ class Connection(socketserver.BaseRequestHandler):
                     peers[1 - peers.index(source)].sendall(data)
 
 
+def host_addresses():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect(("192.0.2.1", 9))
+            preferred = route.getsockname()[0]
+    except OSError:
+        pass
+    else:
+        yield preferred
+    # A VPN can own the default route while the LAN address is still reachable locally.
+    for *_, endpoint in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM):
+        yield endpoint[0]
+
+
+def bind_private_relay():
+    networks = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+    last_error = None
+    for address in host_addresses():
+        if any(ipaddress.ip_address(address) in network for network in networks):
+            try:
+                return Relay((address, 0), Connection)
+            except OSError as error:
+                last_error = error
+    raise ValueError("the native T2 host requires a bindable RFC1918 address for the private issuer") from last_error
+
+
 def serve(directory, callback):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
-        route.connect(("192.0.2.1", 9))
-        address = route.getsockname()[0]
-    private = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
-    if not any(ipaddress.ip_address(address) in network for network in private):
-        # A VPN may own the default route while the host still has a private LAN address.
-        candidates = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM)
-        address = next((host[0] for *_, host in candidates
-                        if any(ipaddress.ip_address(host[0]) in network for network in private)), None)
-        if address is None:
-            raise ValueError("the native T2 host requires an RFC1918 address for the private issuer")
-    directory.mkdir(mode=0o700)
-    with Relay((address, 0), Connection) as relay:
-        origin = f"https://{address}:{relay.server_address[1]}"
+    with bind_private_relay() as relay:
+        address, port = relay.server_address
+        directory.mkdir(mode=0o700)
+        origin = f"https://{address}:{port}"
         issuer = origin + "/realms/product"
         secret, password, otp = (secrets.token_urlsafe(32) for _ in range(3))
         subject = str(uuid.uuid4())
