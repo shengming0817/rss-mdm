@@ -76,11 +76,13 @@ pub async fn scan_due_in(
     now: i64,
 ) -> Result<bool, PgError> {
     let tenant = tx.tenant_id().to_string();
+    let epoch = tx.expected_epoch().get();
     tx.with_connection(move |c| {
         Box::pin(async move {
             sqlx::query_scalar(crate::storage_profile::sql(profile).schedules_scan_due_in_1)
                 .bind(tenant)
                 .bind(now)
+                .bind(epoch)
                 .fetch_one(c)
                 .await
         })
@@ -93,10 +95,12 @@ pub async fn scan_cursor_in(
     tx: &mut PgTransaction<'_>,
 ) -> Result<Option<Uuid>, PgError> {
     let tenant = tx.tenant_id().to_string();
+    let epoch = tx.expected_epoch().get();
     tx.with_connection(move |c| {
         Box::pin(async move {
             sqlx::query_scalar(crate::storage_profile::sql(profile).schedules_scan_cursor_in_2)
                 .bind(tenant)
+                .bind(epoch)
                 .fetch_one(c)
                 .await
         })
@@ -111,12 +115,14 @@ pub async fn complete_scan_in(
     next: i64,
 ) -> Result<(), PgError> {
     let tenant = tx.tenant_id().to_string();
+    let epoch = tx.expected_epoch().get();
     tx.with_connection(move |c| {
         Box::pin(async move {
             sqlx::query(crate::storage_profile::sql(profile).schedules_complete_scan_in_1)
                 .bind(tenant)
                 .bind(after)
                 .bind(next)
+                .bind(epoch)
                 .execute(c)
                 .await?;
             Ok(())

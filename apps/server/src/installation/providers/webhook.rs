@@ -13,10 +13,8 @@ async fn scope(c: &mut PgConnection, tenant: Uuid) -> Result<()> {
         .map_err(|_| Error::Storage)?;
     Ok(())
 }
-async fn probe(
-    network: &crate::config::webhooks::Network,
-    attempt: &materials::ConfirmationAttempt,
-) -> Result<Vec<u8>> {
+async fn probe(attempt: &materials::ConfirmationAttempt<'_>) -> Result<Vec<u8>> {
+    let network = attempt.network();
     let mut http = reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
@@ -25,14 +23,9 @@ async fn probe(
         .resolve_to_addrs(&network.hostname, &network.addresses)
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10));
-    for file in &network.ca_files {
-        let roots = reqwest::Certificate::from_pem_bundle(
-            &crate::config::read(file, 1024 * 1024, false).map_err(|_| Error::Input)?,
-        )
-        .map_err(|_| Error::Input)?;
-        for root in roots {
-            http = http.add_root_certificate(root);
-        }
+    for der in &network.roots {
+        http = http
+            .add_root_certificate(reqwest::Certificate::from_der(der).map_err(|_| Error::Input)?);
     }
     let http = http.build().map_err(|_| Error::Input)?;
     let mut response = http
@@ -166,16 +159,13 @@ pub async fn export(input: Export) -> Result<ExportReceipt> {
     })
 }
 
-pub(super) async fn qualify_tenant(
+pub(crate) async fn qualify_tenant(
     config: &crate::config::Config,
     c: &mut PgConnection,
     tenant: Uuid,
 ) -> Result<()> {
     let protection = config.native_protector().map_err(|_| Error::Corrupt)?;
-    let configuration = config
-        .webhooks
-        .material_configuration()
-        .map_err(|_| Error::Corrupt)?;
+    let policies = config.webhooks.compile().map_err(|_| Error::Corrupt)?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
     let directory = materials::directory(&mut tx, tenant)
@@ -183,15 +173,7 @@ pub(super) async fn qualify_tenant(
         .map_err(|_| Error::Storage)?;
     tx.rollback().await.map_err(|_| Error::Storage)?;
     for material in directory.materials {
-        qualify_material(
-            c,
-            tenant,
-            &config.webhooks,
-            protection.as_ref(),
-            &configuration,
-            material,
-        )
-        .await?;
+        qualify_material(c, tenant, &policies, protection.as_ref(), material).await?;
     }
 
     Ok(())
@@ -200,17 +182,12 @@ pub(super) async fn qualify_tenant(
 async fn qualify_material(
     c: &mut PgConnection,
     tenant: Uuid,
-    config: &crate::config::webhooks::Config,
+    policies: &rss_mdm_webhook_service::network::Policies,
     protection: &rss_mdm_native_protection::Protector,
-    configuration: &str,
     material: materials::Material,
 ) -> Result<()> {
     let now = crate::clock::Clock::unix_seconds(&crate::clock::SystemClock)
         .map_err(|_| Error::Storage)?;
-    let policies = config.compile().map_err(|_| Error::Input)?;
-    if policies.digest() != configuration {
-        return Err(Error::Conflict);
-    }
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
     let attempt = materials::begin_confirmation(
@@ -218,25 +195,17 @@ async fn qualify_material(
         tenant,
         &material.reference,
         material.revision,
-        &policies,
+        policies,
         now,
         protection,
     )
     .await
     .map_err(|_| Error::Storage)?;
+    tx.commit().await.map_err(|_| Error::Storage)?;
     let Some(attempt) = attempt else {
-        tx.rollback().await.map_err(|_| Error::Storage)?;
         return Ok(());
     };
-    tx.commit().await.map_err(|_| Error::Storage)?;
-    let network = config
-        .networks
-        .iter()
-        .find(|network| {
-            network.tenant == tenant && network.reference == attempt.network_reference()
-        })
-        .ok_or(Error::Conflict)?;
-    let response = probe(network, &attempt).await;
+    let response = probe(&attempt).await;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
     materials::finish_confirmation(

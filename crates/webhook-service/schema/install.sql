@@ -40,6 +40,7 @@ CREATE TABLE mdm_webhook.deliveries (
  FOREIGN KEY(tenant_id,source_delivery) REFERENCES mdm_webhook.deliveries(tenant_id,id),
  UNIQUE(tenant_id,event_id,subscription,target_version,operation_id)
 );
+CREATE INDEX webhook_replay_source ON mdm_webhook.deliveries(tenant_id,source_delivery) WHERE source_delivery IS NOT NULL;
 CREATE UNIQUE INDEX webhook_automatic_delivery ON mdm_webhook.deliveries(tenant_id,event_id,subscription,target_version) WHERE operation_id IS NULL;
 CREATE TABLE mdm_webhook.operations (
  tenant_id uuid NOT NULL, id uuid NOT NULL, fingerprint bytea NOT NULL, response jsonb NOT NULL,

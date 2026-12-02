@@ -24,9 +24,6 @@ pub struct Network {
 }
 
 impl Config {
-    pub(crate) fn material_configuration(&self) -> Result<String, Error> {
-        Ok(self.compile()?.digest().to_owned())
-    }
     pub(crate) fn compile(&self) -> Result<Policies, Error> {
         use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
         let mut networks = Vec::new();

@@ -96,6 +96,8 @@ Apple 采集通过普通 Resource 的 `native_collection` 模板发布、由 Pol
 
 设备控制使用 `POST /api/v1/tenants/{tenant}/devices/{id}/operations`，只接受固定 `restart`、`lock`、`wipe`；请求形状、确认与平台条件见[设备操作](device-operations.md)。此入口不接受 `inputVersion`、`target`、`task` 或任意 Apple 命令。资产采集由 CollectionRun 持有；Profile 与 DDM 配置通过 Resource 的 NativeConfiguration 内容和 Policy 持有。
 
+经典 Apple Profile 的根 `PayloadIdentifier` 归属于同一租户、同一用户或设备通道的一条 Policy。发布该 Policy 的新版本时沿用原标识，设备收到 `InstallProfile` 后直接替换已装版本。另一条 Policy 重复使用同一标识会在发布时收到冲突，即使两条 Policy 的目标设备暂时没有重叠。配置为移除的 Policy 禁用后，设备按 `Identifier` 卸载实际安装的 Profile。
+
 原生字段显式保留 plist 类型：`string`、`boolean`、十进制字符串 `integer`、`unsigned`、`real`、`date`、Base64 `data`、`array` 和 `dictionary`。`RunScript` 返回 Unsupported；原生操作不会转成 Agent 脚本。平台合同来自固定 Apple release 和 macOS 15 起的必要历史定义，实际 OS、硬件、监督、注册方式、通道及安装的 AccessRights 由认证设备证据判定。设备先回答原生前提查询，服务端不会采用浏览器提交的可信平台事实。
 
 既有历史操作保留查询、应用/PKG、安全、账户、控制、设置和 OS 更新的原生结果；历史可读不表示设备控制入口仍能创建这些命令。查询完成可结束共同命令，但报告的 Unknown、安装中或拒绝仍是设备数据；ACK 仅证明接收。待重启、用户延后、错误及 Unknown 单独呈现，不能据此宣布安装、更新或合规成功。详细原生结果读取同时要求 operation_read 和原操作权限；目录只显示摘要。PKG 原生命令不建立固定 Agent 准入，后者继续由既有安装策略与软件 owner 负责。

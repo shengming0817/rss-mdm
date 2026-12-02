@@ -28,16 +28,31 @@ pub(crate) async fn seed(
     object: &rss_mdm_inventory_service::objects::DeviceObject,
     key: &rss_mdm_native_protection::Protector,
 ) -> Result<Uuid> {
+    seed_exit(c, scope, object, key, rss_mdm_policy::Exit::Retain).await
+}
+
+async fn seed_exit(
+    c: &Context,
+    scope: Uuid,
+    object: &rss_mdm_inventory_service::objects::DeviceObject,
+    key: &rss_mdm_native_protection::Protector,
+    exit: rss_mdm_policy::Exit,
+) -> Result<Uuid> {
     let policy = Uuid::new_v4();
     let version = Uuid::new_v4();
-    let native: Configuration = serde_json::from_value(
-        json!({"target":{"kind":"device"},"apply":{"platform":"windows","request":{"kind":"sync_ml","request":{"kind":"node","node":"./Device/Vendor/MSFT/Policy/Config/Experience/AllowCortana","instance":[],"operation":"delete","value":null}}},"remove":null}),
-    )?;
+    let mut definition = json!({"target":{"kind":"device"},"apply":{"platform":"windows","request":{"kind":"sync_ml","request":{"kind":"node","node":"./Device/Vendor/MSFT/Policy/Config/Experience/AllowCortana","instance":[],"operation":"delete","value":null}}},"remove":null});
+    if matches!(exit, rss_mdm_policy::Exit::Remove) {
+        definition["remove"] = definition["apply"].clone();
+        let apply = &mut definition["apply"]["request"]["request"];
+        apply["operation"] = json!("replace");
+        apply["value"] = json!({"type":"integer","value":"1"});
+    }
+    let native: Configuration = serde_json::from_value(definition)?;
     native.validate()?;
     let frozen = serde_json::to_value(Frozen::Configuration {
         native: Protected::seal(key, c.tenant, Owner::Policy { policy, version }, &native)?,
         platform: rss_mdm_policy::Platform::Windows,
-        exit: rss_mdm_policy::Exit::Retain,
+        exit,
         resource_digest: [3; 32],
     })?;
     let definition: rss_mdm_policy::Definition = serde_json::from_value(
@@ -91,16 +106,17 @@ async fn wake(
 }
 pub(crate) async fn step(
     worker: &rss_mdm_policy_service::worker::PolicyWork,
-    tenant: rss_request_context::TenantId,
+    binding: rss_transactional_messaging::fence::ExecutionBinding,
     device: &rss_mdm_agent_wire::DeviceId,
 ) -> Result<()> {
     let timer = rss_mdm_policy_service::clock::Timer::new();
     let cancel = tokio_util::sync::CancellationToken::new();
     let control = rss_reconcile::Control::new(&timer, Duration::from_secs(10), &cancel);
-    let scope = rss_reconcile::Scope::new(tenant, "mdm.policy")?;
+    let scope = rss_reconcile::Scope::new(binding.tenant(), "mdm.policy")?;
     let expected = format!(
-        "configuration:{:x}",
-        Sha256::digest(device.to_string().as_bytes())
+        "configuration:{:x}:{}",
+        Sha256::digest(device.to_string().as_bytes()),
+        binding.epoch().get()
     );
     let batch = worker
         .claim_due(&scope, 16, 64, Duration::from_secs(30), &control)
@@ -111,9 +127,15 @@ pub(crate) async fn step(
             let ReconcileStep::Ready(diff) = worker.observe(&claim, &control).await? else {
                 anyhow::bail!("configuration observation deferred")
             };
-            let result = worker.apply(&claim, diff, &control).await;
-            worker.release(&claim, &control).await?;
-            anyhow::ensure!(matches!(result?, ReconcileStep::Ready(())));
+            if diff.drift() == rss_reconcile::DriftKind::Converged {
+                worker
+                    .finish(&claim, rss_reconcile::Completion::Converged, &control)
+                    .await?;
+            } else {
+                let result = worker.apply(&claim, diff, &control).await;
+                worker.release(&claim, &control).await?;
+                anyhow::ensure!(matches!(result?, ReconcileStep::Ready(())));
+            }
             applied = true;
         } else {
             worker.release(&claim, &control).await?;
@@ -134,10 +156,13 @@ struct Projection {
 
 impl Projection {
     async fn open(c: &Context) -> Result<Self> {
+        Self::with_exit(c, rss_mdm_policy::Exit::Retain).await
+    }
+    async fn with_exit(c: &Context, exit: rss_mdm_policy::Exit) -> Result<Self> {
         let object = planning::endpoint(c).await?;
         let published = planning::published(c, &object).await?;
         let key = crate::device_material_support::protection(c)?;
-        let policy = seed(c, published.scope, &object, &key).await?;
+        let policy = seed_exit(c, published.scope, &object, &key, exit).await?;
         let command = Fixture::open(c).await?;
         let mut scheduler_resource = None;
         let scheduler = crate::scheduler::SchedulerStorage::open(
@@ -191,7 +216,7 @@ impl Projection {
 
     async fn reconcile(&self, c: &Context, app: &Application, worker: &PolicyWork) -> Result<()> {
         wake(c.execution(), app, &self.device).await?;
-        step(worker, c.tenant, &self.device).await
+        step(worker, c.execution(), &self.device).await
     }
 
     async fn queued(&self, c: &Context, app: &Application, worker: &PolicyWork) -> Result<Uuid> {
@@ -366,7 +391,7 @@ async fn configuration_claims_and_commands_share_commit_and_replay_identity() ->
     .await?;
     tx.commit().await?;
     wake(c.execution(), &app, device).await?;
-    assert!(step(&worker, c.tenant, device).await.is_err());
+    assert!(step(&worker, c.execution(), device).await.is_err());
     let mut tx = crate::command_runtime_t2_support::seed_transaction(&c).await?;
     sqlx::query("INSERT INTO rss_device_command.commands SELECT * FROM jsonb_populate_record(NULL::rss_device_command.commands,$1)").bind(&original).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -497,5 +522,8 @@ async fn registered_configuration_projects_and_recovers_originals() -> Result<()
     absent.close().await;
     Ok(())
 }
+
+#[path = "configuration_succession.rs"]
+mod succession;
 
 mod owned_scopes;

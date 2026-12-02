@@ -6,6 +6,7 @@ use crate::{
     transport::{AuthorizedTarget, NetworkAccess, SigningKey, SigningKeys, TrustRoots},
 };
 use rss_request_context::TenantId;
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use std::{collections::BTreeMap, net::SocketAddr};
 use uuid::Uuid;
@@ -18,17 +19,18 @@ pub struct Network {
     pub cidrs: Vec<ipnet::IpNet>,
     pub roots: Vec<Vec<u8>>,
 }
+pub(crate) struct Policy {
+    pub network: Network,
+    pub digest: String,
+    trust: TrustRoots,
+}
 pub struct Policies {
-    configuration: String,
-    networks: BTreeMap<(Uuid, String), Network>,
-    roots: BTreeMap<(Uuid, String), TrustRoots>,
+    networks: BTreeMap<(Uuid, String), Policy>,
 }
 impl Policies {
     pub fn compile(inputs: Vec<Network>) -> Result<Self, Error> {
-        let mut identities = BTreeMap::new();
         let mut networks = BTreeMap::new();
-        let mut roots = BTreeMap::new();
-        for network in inputs {
+        for mut network in inputs {
             if network.tenant.is_nil()
                 || network.reference.is_empty()
                 || network.hostname.is_empty()
@@ -38,64 +40,65 @@ impl Policies {
             {
                 return Err(Error::Invalid);
             }
+            for address in &mut network.addresses {
+                *address = SocketAddr::new(address.ip().to_canonical(), address.port());
+            }
+            network.addresses.sort_unstable();
+            network.addresses.dedup();
+            for cidr in &mut network.cidrs {
+                *cidr = cidr.trunc();
+            }
+            network.cidrs.sort_unstable();
+            network.cidrs.dedup();
+            network.roots.sort_unstable();
+            network.roots.dedup();
             NetworkAccess::new(network.addresses.clone(), network.cidrs.clone())
                 .map_err(|_| Error::Invalid)?;
-            let certificates = network.roots.clone();
-            use sha2::{Digest, Sha256};
-            let mut fingerprints = certificates
+            let trust = TrustRoots::from_der(network.roots.clone()).map_err(|_| Error::Invalid)?;
+            let fingerprints: Vec<_> = network
+                .roots
                 .iter()
-                .map(|c| format!("{:x}", Sha256::digest(c)))
-                .collect::<Vec<_>>();
-            fingerprints.sort();
-            fingerprints.dedup();
-            let mut addresses = network.addresses.clone();
-            addresses.sort();
-            addresses.dedup();
-            let mut cidrs = network
-                .cidrs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            cidrs.sort();
-            cidrs.dedup();
-            identities.insert((network.tenant,network.reference.clone()),serde_json::json!({"hostname":network.hostname,"port":network.port,"addresses":addresses,"cidrs":cidrs,"roots":fingerprints}));
-            let trust = TrustRoots::from_der(certificates).map_err(|_| Error::Invalid)?;
+                .map(|cert| format!("{:x}", Sha256::digest(cert)))
+                .collect();
+            let identity = serde_json::to_vec(&(
+                network.tenant,
+                &network.reference,
+                &network.hostname,
+                network.port,
+                &network.addresses,
+                &network.cidrs,
+                fingerprints,
+            ))?;
+            let digest = format!("{:x}", Sha256::digest(identity));
             let key = (network.tenant, network.reference.clone());
-            if roots.insert(key.clone(), trust).is_some() || networks.insert(key, network).is_some()
+            if networks
+                .insert(
+                    key,
+                    Policy {
+                        network,
+                        digest,
+                        trust,
+                    },
+                )
+                .is_some()
             {
                 return Err(Error::Invalid);
             }
         }
-        use sha2::{Digest, Sha256};
-        let configuration = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&identities.into_iter().collect::<Vec<_>>())
-                    .map_err(|_| Error::Invalid)?
-            )
-        );
-        Ok(Policies {
-            configuration,
-            networks,
-            roots,
-        })
-    }
-}
-impl Policies {
-    pub fn digest(&self) -> &str {
-        &self.configuration
+        Ok(Self { networks })
     }
 
-    pub fn check_material(
+    pub(crate) fn resolve(
         &self,
         tenant: Uuid,
         reference: &str,
         endpoint: &str,
-    ) -> Result<(), Error> {
-        let network = self
+    ) -> Result<&Policy, Error> {
+        let policy = self
             .networks
             .get(&(tenant, reference.to_owned()))
             .ok_or(Error::Denied)?;
+        let network = &policy.network;
         let url = url::Url::parse(endpoint).map_err(|_| Error::Invalid)?;
         if url.scheme() != "https"
             || url.host_str() != Some(network.hostname.as_str())
@@ -107,20 +110,20 @@ impl Policies {
         {
             return Err(Error::Denied);
         }
-        Ok(())
-    }
-    pub(crate) fn check(&self, t: Uuid, settings: &Settings) -> Result<(), Error> {
-        let network = self
-            .networks
-            .get(&(t, settings.network_reference.clone()))
-            .ok_or(Error::Denied)?;
-        let url = url::Url::parse(&settings.endpoint).map_err(|_| Error::Invalid)?;
-        if url.host_str() != Some(network.hostname.as_str())
-            || url.port_or_known_default() != Some(network.port)
-        {
+        // HTTPS clients can connect to a literal without invoking the hostname resolver.
+        let literal = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip).to_canonical()),
+            _ => None,
+        };
+        if literal.is_some_and(|ip| {
+            !network
+                .addresses
+                .contains(&SocketAddr::new(ip, network.port))
+        }) {
             return Err(Error::Denied);
         }
-        settings.validate()
+        Ok(policy)
     }
     pub(crate) async fn target(
         &self,
@@ -130,15 +133,18 @@ impl Policies {
         subscription: &Subscription,
         now: i64,
     ) -> Result<AuthorizedTarget, webhooks::Error> {
-        self.check(t, &subscription.settings)
-            .map_err(|_| webhooks::Error::Denied)?;
-        let netkey = (t, subscription.settings.network_reference.clone());
-        let network = self.networks.get(&netkey).ok_or(webhooks::Error::Denied)?;
+        subscription.settings.validate()?;
+        let policy = self.resolve(
+            t,
+            &subscription.settings.network_reference,
+            &subscription.settings.endpoint,
+        )?;
+        let network = &policy.network;
         let material = webhooks::materials::load(
             c,
             t,
             &subscription.settings.key_reference,
-            &self.configuration,
+            policy,
             protection,
         )
         .await?;
@@ -167,10 +173,7 @@ impl Policies {
             &subscription.settings.endpoint,
             NetworkAccess::new(network.addresses.clone(), network.cidrs.clone())
                 .map_err(|_| webhooks::Error::Storage)?,
-            self.roots
-                .get(&netkey)
-                .ok_or(webhooks::Error::Storage)?
-                .clone(),
+            policy.trust.clone(),
             SigningKeys::new(current, retiring),
         )
         .map_err(|_| webhooks::Error::Storage)

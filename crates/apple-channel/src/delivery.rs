@@ -126,6 +126,9 @@ impl Delivery {
                     continue;
                 }
                 let prerequisites = admission.command.target.user_key() != user;
+                if prerequisites && admission.observe_only {
+                    continue;
+                }
                 if prerequisites
                     && (!user.is_empty() || admission.command.target.user_key().is_empty())
                 {
@@ -193,7 +196,14 @@ impl Delivery {
                             Ok(if prerequisites {
                                 owner.prerequisites(c, &principal, &admission.command).await
                             } else {
-                                owner.command(c, &principal, &admission.command).await
+                                owner
+                                    .command(
+                                        c,
+                                        &principal,
+                                        &admission.command,
+                                        admission.observe_only,
+                                    )
+                                    .await
                             })
                         })
                     })

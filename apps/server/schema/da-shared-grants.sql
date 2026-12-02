@@ -9,6 +9,7 @@ GRANT SELECT ON rss_audit.records TO da_access;
 GRANT EXECUTE ON FUNCTION rss_audit.append_batch(uuid,text[],text[],bigint[],bytea[],bigint[]) TO da_access;
 GRANT USAGE ON SCHEMA rss_transactional_messaging TO da_access;
 GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO da_access;
+GRANT SELECT(epoch,tenant_id) ON rss_transactional_messaging.tenant_epoch TO da_access;
 GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution(),rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO da_access;
 -- Agent fact verification on the shared Identity transaction never authenticates a DA registration as Agent.
 GRANT USAGE ON SCHEMA mdm_access,mdm_agent TO mdm_identity_runtime;

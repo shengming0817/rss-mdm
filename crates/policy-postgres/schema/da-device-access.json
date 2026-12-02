@@ -22,7 +22,7 @@
       "search_path": "search_path=pg_catalog, pg_temp"
     },
     {
-      "name": "rss_da.policy_work_epoch",
+      "name": "rss_da.policy_work_binding",
       "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],

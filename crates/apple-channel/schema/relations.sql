@@ -128,4 +128,4 @@ GRANT INSERT(tenant_id,operation,device,user_key,identifier,profile,version,pres
 GRANT UPDATE(retired_at) ON mdm_apple.profiles TO mdm_policy_runtime;
 
 -- Configuration withdrawal must distinguish a queued command from an actual dispatch.
-GRANT SELECT(tenant_id,operation,phase,state) ON mdm_apple.attempts TO mdm_policy_runtime;
+GRANT SELECT(tenant_id,operation,phase,state,accepted) ON mdm_apple.attempts TO mdm_policy_runtime;

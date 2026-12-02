@@ -314,7 +314,7 @@ Compose 仍需原部署环境及秘密文件。网关默认绑定 `0.0.0.0`；�
 
 运行配置只保留受限 `networks` 和原恢复数据库配置，删除 `keys/current_file/retiring` loader。签名材料由 webhook owner 加密持久化，投递授权在事务中读取当前 active/retiring 选择；这是直接生效的领域设置，失败候选不会替换仍有效的 active 密钥。网络配置仍由部署边界限定，可通过 `configure-host` 的 `webhook_networks` 变更受控应用。
 
-`GET /api/v1/tenants/{tenant}/webhooks/materials` 返回网络配置摘要及公开版本状态。`POST` 同一路径接受 `reference`、`expectedRevision`、`configurationSha256`、`endpoint`、`networkReference` 和 `source`（`generate` 或 `import` 的 Standard Webhooks `whsec_` secret），要求近期真实会话、WebhookWrite 和 `Idempotency-Key`。响应和操作查询不返回秘密。`export-webhook-key` 由一次性维护命令 将指定版本交付到私有 `webhook-delivery-<operation>/delivery.json`；标准输出仅含公开回执。
+`GET /api/v1/tenants/{tenant}/webhooks/materials` 直接返回本租户的 `heads` 和 `materials`。`POST` 同一路径接受 `reference`、`expectedRevision`、`endpoint`、`networkReference` 和 `source`（`generate` 或 `import` 的 Standard Webhooks `whsec_` secret），要求近期真实会话、WebhookWrite 和 `Idempotency-Key`。准备成功时，服务端将本租户所选网络引用的主机、端口、固定地址、获准 CIDR 和信任根绑定为材料的 `configurationSha256`。其它网络变更不影响该材料；本网络策略变更后，准备新版本，完成接收方确认并激活。响应和操作查询不返回秘密。`export-webhook-key` 由一次性维护命令 将指定版本交付到私有 `webhook-delivery-<operation>/delivery.json`；标准输出仅含公开回执。
 
 接收方安全安装该 secret 后，一次性维护命令向已批准的精确 HTTPS endpoint 发出 `rss-mdm.webhook-key-confirmation/v1` 请求，使用该候选的 Standard Webhooks 签名。接收方验证签名，再以相同密钥对下面的 UTF-8 字节计算 HMAC-SHA256，返回 `{"confirmationProof":"<standard-base64>"}`。行间为单个 LF，结尾没有 LF：
 
@@ -329,7 +329,7 @@ rss-mdm.webhook-key/v1
 
 该响应与请求签名使用不同消息，不能通过回显请求签名伪造确认。TLS 地址固定、无代理、无重定向，证书名字/根和网络边界均校验；失败保留原候选并至少一分钟后重试。普通运行角色无权写入 `confirmed`，也不能在 INSERT 时伪造确认。确认仅证明指定接收端在核验时持有确切候选，不代表业务事件已投递。
 
-`POST /api/v1/tenants/{tenant}/webhooks/materials/transitions` 接受 reference、expectedRevision 和 action（`activate`/`revoke` 的 materialRevision，或 `retire_previous`），同样要求 Idempotency-Key。激活须有真实 receiver confirmation；当前被撤销时失败关闭，不退回旧钥。旧双签仍有未决投递或恢复时拒绝退出，已退出材料继续加密保留供历史及联合备份。公开 DTO 和接收合同见 [Webhook Materials schema](../../crates/webhook-service/schema/Materials.json)。
+`POST /api/v1/tenants/{tenant}/webhooks/materials/transitions` 接受 reference、expectedRevision 和 action（`activate`/`revoke` 的 materialRevision，或 `retire_previous`），同样要求 Idempotency-Key。激活须有真实 receiver confirmation；当前被撤销时失败关闭，不退回旧钥。策略切换后，待确认候选如显示 `network_policy_changed`，需要准备绑定新策略的版本。同一策略内轮换时保留旧钥双签；切换策略时失效的旧钥直接退出签名。切换到新策略与新材料激活之间的投递可因 `notSent / admission / provider_rejected` 进入死信；原订阅仍启用且 TargetVersion 仍有效时，新材料激活后可按[投递恢复流程](../guides/device-operations.md#webhook-对外事件)在原窗口内 redrive，或 replay 为独立投递。变更事件端点、网络引用或停用订阅会退休原 TargetVersion，原投递仅保留供核对，无法转送到新目标。同一策略下的旧双签仍有未决投递或恢复时拒绝退出，已退出材料继续加密保留供历史及联合备份。公开 DTO 和接收合同见 [Webhook Materials schema](../../crates/webhook-service/schema/Materials.json)。
 
 ## 单机部署的重启与恢复边界
 

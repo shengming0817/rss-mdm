@@ -188,6 +188,7 @@ async fn original_summary(
                 v.version_id,
                 &format!("explicit:{id}"),
                 None,
+                None,
             )?;
             if let Some(row) =
                 rss_mdm_policy_postgres::work::read_in(service.profile(), tx, root).await?

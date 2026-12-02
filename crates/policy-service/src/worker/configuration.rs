@@ -4,10 +4,10 @@ impl PolicyWork {
     pub(super) async fn observe_configuration<T: rss_reconcile::Timer>(
         &self,
         claim: &rss_reconcile_postgres::PgClaim,
+        binding: ExecutionBinding,
         control: &rss_reconcile::Control<'_, T>,
     ) -> std::result::Result<ReconcileStep<ReconcileDiff<bool>>, rss_reconcile::Error> {
         control.check()?;
-        let binding = self.binding_for(claim, control).await?;
         let service = self
             .service
             .configuration
@@ -32,16 +32,18 @@ impl PolicyWork {
     pub(super) async fn apply_configuration<T: rss_reconcile::Timer>(
         &self,
         claim: &rss_reconcile_postgres::PgClaim,
+        binding: ExecutionBinding,
         control: &rss_reconcile::Control<'_, T>,
     ) -> std::result::Result<ReconcileStep<()>, rss_reconcile::Error> {
         control.check()?;
-        let binding = self.binding_for(claim, control).await?;
         let service = self
             .service
             .configuration
             .as_ref()
             .ok_or_else(|| reconcile_error(Error::Unsupported))?;
-        let cut = if claim.target().entity() == "configuration-inputs" {
+        let cut = if crate::worker::epoch::input(claim.target().entity(), "configuration-inputs")
+            .is_some()
+        {
             let budget = rss_mdm_audit_integration::budget::AuditBudget::new(control.remaining());
             Some(
                 rss_mdm_inventory_service::assets::cut::capture(
