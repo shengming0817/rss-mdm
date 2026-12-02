@@ -22,7 +22,6 @@ pub enum Source {
 pub struct Prepare {
     pub reference: String,
     pub expected_revision: i64,
-    pub configuration_sha256: String,
     pub endpoint: String,
     pub network_reference: String,
     pub source: Source,
@@ -57,8 +56,8 @@ pub struct Material {
     pub challenge: String,
     pub confirmed: bool,
     pub revoked: bool,
-    pub endpoint: Option<String>,
-    pub network_reference: Option<String>,
+    pub endpoint: String,
+    pub network_reference: String,
     pub attempted_at: Option<i64>,
     pub confirmed_at: Option<i64>,
     pub failure_reason: Option<String>,
@@ -163,31 +162,15 @@ pub async fn prepare(
     tenant: Uuid,
     id: Uuid,
     input: &Prepare,
+    policies: &crate::network::Policies,
     protection: &Protector,
 ) -> Result<Material, Error> {
     reference(&input.reference)?;
     reference(&input.network_reference)?;
-    let endpoint = url::Url::parse(&input.endpoint).map_err(|_| Error::Invalid)?;
-    if endpoint.scheme() != "https"
-        || endpoint.host_str().is_none()
-        || !endpoint.username().is_empty()
-        || endpoint.password().is_some()
-        || endpoint.fragment().is_some()
-        || endpoint.query().is_some()
-        || input.endpoint.len() > 2048
-    {
+    if id.is_nil() || input.expected_revision < 0 || input.endpoint.len() > 2048 {
         return Err(Error::Invalid);
     }
-    if id.is_nil()
-        || input.expected_revision < 0
-        || input.configuration_sha256.len() != 64
-        || !input
-            .configuration_sha256
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(Error::Invalid);
-    }
+    let policy = policies.resolve(tenant, &input.network_reference, &input.endpoint)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,28232))")
         .bind(tenant.to_string())
         .execute(&mut *c)
@@ -239,7 +222,7 @@ pub async fn prepare(
         )
         .map_err(|_| Error::Storage)?;
     let row=sqlx::query("INSERT INTO mdm_webhook.key_materials(tenant_id,reference,revision,operation_id,configuration,key_digest,material,nonce,confirmation_endpoint,network_reference) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *")
-        .bind(tenant).bind(&input.reference).bind(revision).bind(id).bind(&input.configuration_sha256).bind(digest).bind(encrypted).bind(random()?.as_slice()).bind(&input.endpoint).bind(&input.network_reference).fetch_one(&mut *c).await?;
+        .bind(tenant).bind(&input.reference).bind(revision).bind(id).bind(&policy.digest).bind(digest).bind(encrypted).bind(random()?.as_slice()).bind(&input.endpoint).bind(&input.network_reference).fetch_one(&mut *c).await?;
     sqlx::query("UPDATE mdm_webhook.key_heads SET revision=$3 WHERE tenant_id=$1 AND reference=$2")
         .bind(tenant)
         .bind(&input.reference)
@@ -618,12 +601,6 @@ pub async fn finish_confirmation(
         .execute(c).await?;
     Ok(false)
 }
-#[derive(Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicDirectory {
-    pub configuration_sha256: String,
-    pub keys: Directory,
-}
 #[derive(schemars::JsonSchema)]
 #[allow(dead_code, reason = "published material contract alternatives")]
 pub enum Contract {
@@ -631,7 +608,7 @@ pub enum Contract {
     Transition(Transition),
     Material(Material),
     Receipt(Receipt),
-    Directory(PublicDirectory),
+    Directory(Directory),
     ConfirmationRequest(ConfirmationRequest),
     ConfirmationResponse(ConfirmationResponse),
 }

@@ -570,7 +570,7 @@ impl Service {
         let t = Uuid::parse_str(p.tenant_id()).map_err(|_| Error::Invalid)?;
         let value = match command {
             Command::Materials => {
-                serde_json::json!({"configurationSha256":self.host.policies.digest(),"keys":webhooks::materials::directory(c,t).await?})
+                serde_json::to_value(webhooks::materials::directory(c,t).await?)?
             }
             Command::MaterialOperation(id) => sqlx::query_scalar::<_, Value>(
                 "SELECT response FROM mdm_webhook.operations WHERE tenant_id=$1 AND id=$2",
@@ -587,14 +587,7 @@ impl Service {
                 if let Some(old) = storage::replay_operation(c, t, *id, &request).await? {
                     return Ok((old, true));
                 }
-                if input.configuration_sha256 != self.host.policies.digest() {
-                    return Err(Error::Conflict);
-                }
-                self.host
-                    .policies
-                    .check_material(t, &input.network_reference, &input.endpoint)?;
-                let material =
-                    webhooks::materials::prepare(c, t, *id, input, &self.host.protection).await?;
+                let material = webhooks::materials::prepare(c, t, *id, input, &self.host.policies, &self.host.protection).await?;
                 let response = serde_json::to_value(material).map_err(|_| Error::Invalid)?;
                 storage::record_operation(c, t, *id, &request, &response).await?;
                 response

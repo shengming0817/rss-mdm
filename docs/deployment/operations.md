@@ -314,7 +314,7 @@ Compose 仍需原部署环境及秘密文件。网关默认绑定 `0.0.0.0`；�
 
 运行配置只保留受限 `networks` 和原恢复数据库配置，删除 `keys/current_file/retiring` loader。签名材料由 webhook owner 加密持久化，投递授权在事务中读取当前 active/retiring 选择；这是直接生效的领域设置，失败候选不会替换仍有效的 active 密钥。网络配置仍由部署边界限定，可通过 `configure-host` 的 `webhook_networks` 变更受控应用。
 
-`GET /api/v1/tenants/{tenant}/webhooks/materials` 返回网络配置摘要及公开版本状态。`POST` 同一路径接受 `reference`、`expectedRevision`、`configurationSha256`、`endpoint`、`networkReference` 和 `source`（`generate` 或 `import` 的 Standard Webhooks `whsec_` secret），要求近期真实会话、WebhookWrite 和 `Idempotency-Key`。响应和操作查询不返回秘密。`export-webhook-key` 由一次性维护命令 将指定版本交付到私有 `webhook-delivery-<operation>/delivery.json`；标准输出仅含公开回执。
+`GET /api/v1/tenants/{tenant}/webhooks/materials` 直接返回本租户的 `heads` 和 `materials`。`POST` 同一路径接受 `reference`、`expectedRevision`、`endpoint`、`networkReference` 和 `source`（`generate` 或 `import` 的 Standard Webhooks `whsec_` secret），要求近期真实会话、WebhookWrite 和 `Idempotency-Key`。准备成功时，服务端将本租户所选网络引用的主机、端口、固定地址、获准 CIDR 和信任根绑定为材料的 `configurationSha256`。其它网络变更不影响该材料；本网络策略变更后，准备新版本，完成接收方确认并激活。响应和操作查询不返回秘密。`export-webhook-key` 由一次性维护命令 将指定版本交付到私有 `webhook-delivery-<operation>/delivery.json`；标准输出仅含公开回执。
 
 接收方安全安装该 secret 后，一次性维护命令向已批准的精确 HTTPS endpoint 发出 `rss-mdm.webhook-key-confirmation/v1` 请求，使用该候选的 Standard Webhooks 签名。接收方验证签名，再以相同密钥对下面的 UTF-8 字节计算 HMAC-SHA256，返回 `{"confirmationProof":"<standard-base64>"}`。行间为单个 LF，结尾没有 LF：
 
