@@ -188,14 +188,22 @@ async fn device_event(
 async fn verify_history_admission(inputs: &Inputs, operator: &sqlx::PgPool) -> Result<()> {
     let pool = inputs.pool("recovery", "mdm_inventory_runtime").await?;
     let mut connection = pool.acquire().await?;
-    rss_mdm_group_postgres::verify_deployment(&mut connection).await?;
+    rss_mdm_group_postgres::verify_deployment(&mut connection, true).await?;
+    sqlx::query("REVOKE UPDATE(revision) ON mdm_group.graph_clock FROM mdm_group_runtime")
+        .execute(operator)
+        .await?;
+    let missing_write = rss_mdm_group_postgres::verify_deployment(&mut connection, true).await;
+    sqlx::query("GRANT UPDATE(revision) ON mdm_group.graph_clock TO mdm_group_runtime")
+        .execute(operator)
+        .await?;
+    assert!(missing_write.is_err());
     sqlx::query(
         "REVOKE EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) FROM mdm_scope_runtime",
     )
     .execute(operator)
     .await?;
     assert!(
-        rss_mdm_group_postgres::verify_deployment(&mut connection)
+        rss_mdm_group_postgres::verify_deployment(&mut connection, true)
             .await
             .is_err()
     );
@@ -204,19 +212,19 @@ async fn verify_history_admission(inputs: &Inputs, operator: &sqlx::PgPool) -> R
     )
     .execute(operator)
     .await?;
-    rss_mdm_group_postgres::verify_deployment(&mut connection).await?;
+    rss_mdm_group_postgres::verify_deployment(&mut connection, true).await?;
     sqlx::query("ALTER FUNCTION mdm_group.decision_history(uuid,uuid) STRICT")
         .execute(operator)
         .await?;
     assert!(
-        rss_mdm_group_postgres::verify_deployment(&mut connection)
+        rss_mdm_group_postgres::verify_deployment(&mut connection, true)
             .await
             .is_err()
     );
     sqlx::query("ALTER FUNCTION mdm_group.decision_history(uuid,uuid) CALLED ON NULL INPUT")
         .execute(operator)
         .await?;
-    rss_mdm_group_postgres::verify_deployment(&mut connection).await?;
+    rss_mdm_group_postgres::verify_deployment(&mut connection, true).await?;
     drop(connection);
     pool.close().await;
     verify_range_admission(inputs, operator).await

@@ -841,7 +841,7 @@ fn deployment_error(stage: &'static str) -> impl Fn(sqlx::Error) -> Error {
         let code = error.as_database_error().and_then(|db| db.code());
         tracing::error!(target: "rss_mdm_app::storage_diagnostic", stage, sqlstate=code.as_deref(),
             "deployment database verification failed");
-        Error::Storage
+        Error::DatabaseAccess(stage)
     }
 }
 
@@ -850,9 +850,7 @@ async fn verify_da_ingress(
     da_config: &crate::assembly::device_access::config::Config,
 ) -> Result<()> {
     use rss_mdm_device_access_runtime::installation::{TaskAccess, verify_task_access};
-    let mut da = sqlx::PgConnection::connect_with(&da_config.database.options().map_err(invalid)?)
-        .await
-        .map_err(deployment_error("DA device login"))?;
+    let mut da = deployment_connection(&da_config.database, "DA device login").await?;
     crate::migration::device_access::verify_access(&mut da, &config.audit)
         .await
         .map_err(deployment_error("DA device configuration"))?;
@@ -862,10 +860,7 @@ async fn verify_da_ingress(
     da.close()
         .await
         .map_err(deployment_error("DA device close"))?;
-    let mut identity =
-        sqlx::PgConnection::connect_with(&config.identity.database.options().map_err(invalid)?)
-            .await
-            .map_err(deployment_error("management login"))?;
+    let mut identity = deployment_connection(&config.identity.database, "management login").await?;
     verify_task_access(&mut identity, TaskAccess::Management)
         .await
         .map_err(deployment_error("management task grants"))?;
@@ -883,31 +878,42 @@ async fn deployment_connection(
     database: &crate::config::Database,
     stage: &'static str,
 ) -> Result<sqlx::PgConnection> {
-    sqlx::PgConnection::connect_with(&database.options().map_err(invalid)?)
-        .await
-        .map_err(deployment_error(stage))
+    let options = database
+        .options()
+        .map_err(|_| Error::DatabaseAccess(stage))?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sqlx::PgConnection::connect_with(&options),
+    )
+    .await
+    .map_err(|_| Error::DatabaseAccess(stage))?
+    .map_err(deployment_error(stage))
 }
 
 async fn verify_business_access(config: &crate::config::Config) -> Result<()> {
     use rss_mdm_install_support::StorageProfile::Mdm;
     use rss_mdm_scope_postgres::DeploymentAccess;
 
-    for (database, access, stage) in [
+    for (database, access, login, group_reads, stage) in [
         (
             &config.business_databases.scope,
             DeploymentAccess::Calculation,
+            "Scope login",
+            "Scope Group sources",
             "Scope calculation",
         ),
         (
             &config.business_databases.policy,
             DeploymentAccess::Configuration,
+            "Policy login",
+            "Policy Group sources",
             "Policy Scope configuration",
         ),
     ] {
-        let mut connection = deployment_connection(database, stage).await?;
-        rss_mdm_group_postgres::verify_deployment(&mut connection)
+        let mut connection = deployment_connection(database, login).await?;
+        rss_mdm_group_postgres::verify_deployment(&mut connection, false)
             .await
-            .map_err(deployment_error(stage))?;
+            .map_err(deployment_error(group_reads))?;
         rss_mdm_scope_postgres::verify_deployment(Mdm, &mut connection, access)
             .await
             .map_err(deployment_error(stage))?;
@@ -923,7 +929,7 @@ async fn verify_business_access(config: &crate::config::Config) -> Result<()> {
     rss_mdm_inventory_service::verify_deployment(Mdm, &mut inventory)
         .await
         .map_err(deployment_error("Inventory facts"))?;
-    rss_mdm_group_postgres::verify_deployment(&mut inventory)
+    rss_mdm_group_postgres::verify_deployment(&mut inventory, true)
         .await
         .map_err(deployment_error("Inventory Group facts"))?;
     let groups: bool = sqlx::query_scalar(rss_mdm_group_service::DEPLOYMENT_SQL)
@@ -945,9 +951,19 @@ async fn verify_business_access(config: &crate::config::Config) -> Result<()> {
     rss_mdm_inventory_postgres::verify_asset_history(&mut resource)
         .await
         .map_err(deployment_error("Resource asset history"))?;
+    rss_mdm_resource_postgres::verify_field_reference_access(&mut resource)
+        .await
+        .map_err(deployment_error("Resource field references"))?;
     rss_mdm_install_support::access_admission::verify_task_tables(
         &mut resource,
-        &["mdm_resource.field_refs", "mdm_resource.aggregates"],
+        &[
+            "mdm_resource.field_refs",
+            "mdm_resource.aggregates",
+            "mdm_resource.immutable",
+            "mdm_resource.requests",
+            "mdm_resource.profile_refs",
+            "mdm_resource.artifact_refs",
+        ],
     )
     .await
     .map_err(deployment_error("Resource tenant policies"))?;
@@ -965,16 +981,22 @@ async fn verify_business_access(config: &crate::config::Config) -> Result<()> {
 
 /// Inspect the installed grants using the same ordinary logins as the configured consumers.
 pub(crate) async fn verify_database_access(config: &crate::config::Config) -> Result<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        verify_connections(config),
+    )
+    .await
+    .map_err(|_| Error::DatabaseAccess("database access verification deadline"))?
+}
+
+async fn verify_connections(config: &crate::config::Config) -> Result<()> {
     use rss_mdm_device_access_runtime::installation::{TaskAccess, verify_task_access};
     use rss_mdm_install_support::StorageProfile;
     verify_business_access(config).await?;
     if let Some(da) = &config.device_access {
         verify_da_ingress(config, da).await?;
     }
-    let mut command =
-        sqlx::PgConnection::connect_with(&config.command_database.options().map_err(invalid)?)
-            .await
-            .map_err(deployment_error("command login"))?;
+    let mut command = deployment_connection(&config.command_database, "command login").await?;
     rss_mdm_scope_postgres::verify_authority(StorageProfile::Mdm, &mut command)
         .await
         .map_err(deployment_error("command Scope authority"))?;
@@ -996,10 +1018,7 @@ pub(crate) async fn verify_database_access(config: &crate::config::Config) -> Re
         .close()
         .await
         .map_err(deployment_error("command close"))?;
-    let mut reader =
-        sqlx::PgConnection::connect_with(&config.access_database.options().map_err(invalid)?)
-            .await
-            .map_err(deployment_error("timeline login"))?;
+    let mut reader = deployment_connection(&config.access_database, "timeline login").await?;
     rss_mdm_scope_postgres::verify_deployment(
         StorageProfile::Mdm,
         &mut reader,

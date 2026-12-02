@@ -224,7 +224,7 @@ async fn storage_failure(
     error: Error,
 ) -> Result<()> {
     let (rejected, reason) = match error {
-        Error::Storage => return Err(Error::Storage),
+        Error::Storage | Error::DatabaseAccess(_) => return Err(error),
         Error::Conflict => (true, "qualification_rejected"),
         Error::Corrupt => (true, "invalid_candidate_material"),
         Error::Input | Error::Capacity(_) | Error::MinimumCapacity { .. } => {

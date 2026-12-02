@@ -9,6 +9,8 @@ pub enum Error {
     Capacity(&'static str),
     #[error("{field} must be at least {minimum}")]
     MinimumCapacity { field: &'static str, minimum: u32 },
+    #[error("database access verification failed at {0}")]
+    DatabaseAccess(&'static str),
     #[error("installation input rejected")]
     Input,
     #[error("installation journal is busy")]

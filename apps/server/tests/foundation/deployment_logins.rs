@@ -75,17 +75,9 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
                 rejected,
                 Err(crate::ProcessError::Stage {
                     stage: "installation.database_access",
-                    ..
+                    kind: "Resource writes",
                 })
             ));
-            let logged = std::fs::read_to_string(diagnostics.path())?
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .any(|event| event["fields"]["stage"] == "Resource writes");
-            ensure!(
-                logged,
-                "missing Resource INSERT must identify the failing deployment connection"
-            );
         }
         sqlx::raw_sql("CREATE SCHEMA deployment_reports; CREATE TABLE deployment_reports.totals(day date, total bigint);
             GRANT USAGE ON SCHEMA deployment_reports TO deployment_writer;

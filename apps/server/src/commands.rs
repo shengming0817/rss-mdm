@@ -332,6 +332,7 @@ fn setup_failure(stage: &'static str, error: crate::installation::Error) -> Proc
             };
         }
         Error::Capacity(field) => field,
+        Error::DatabaseAccess(connection) => connection,
         Error::Input => "input_rejected: correct deployment inputs before retrying",
         Error::Busy => {
             "busy: preserve the operation and retry after the active maintenance finishes"

@@ -50,13 +50,3 @@ SELECT
  SELECT 1 FROM pg_attribute a WHERE a.attrelid=to_regclass(required.relation)
  AND a.attname=required.column_name AND NOT a.attisdropped
  AND a.atttypid=to_regtype(required.type_name) AND (NOT required.not_null OR a.attnotnull)))
-
- -- Resource mappings and their current headers are read through the Inventory connection.
- AND has_schema_privilege(current_user,'mdm_resource','USAGE')
- AND has_table_privilege(current_user,'mdm_resource.aggregates','SELECT')
- AND EXISTS(SELECT 1 FROM pg_class c WHERE c.oid='mdm_resource.field_refs'::regclass
-  AND c.relrowsecurity AND c.relforcerowsecurity AND c.relowner NOT IN(SELECT oid FROM reachable)
-  AND has_table_privilege(current_user,c.oid,'SELECT'))
- AND NOT EXISTS(SELECT 1 FROM reachable r WHERE
-  has_table_privilege(r.oid,'mdm_resource.field_refs','UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-  OR has_any_column_privilege(r.oid,'mdm_resource.field_refs','REFERENCES'))

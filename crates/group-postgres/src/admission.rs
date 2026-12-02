@@ -2,8 +2,9 @@
 use sqlx::PgConnection;
 
 /// Check the installed Group facts using the configured consumer connection.
-pub async fn verify_deployment(c: &mut PgConnection) -> Result<(), sqlx::Error> {
+pub async fn verify_deployment(c: &mut PgConnection, writer: bool) -> Result<(), sqlx::Error> {
     let accepted = sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
+        .bind(writer)
         .fetch_one(&mut *c)
         .await?;
     let rejected = sqlx::query_scalar::<_, String>(include_str!("authority-admission.sql"))
