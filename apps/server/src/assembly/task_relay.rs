@@ -53,14 +53,16 @@ impl Relay {
             owner.notify_one();
         }
     }
-    async fn run<E, P, B>(
+    async fn run<E, P, B, F>(
         self: &Arc<Self>,
         name: &'static str,
         page: impl Fn(Option<Key>) -> P,
+        retired: impl Fn(ExecutionBinding) -> F + Send + Sync + 'static,
         batch: impl Fn(ExecutionBinding, Vec<Slot>) -> B + Send + Sync + 'static,
     ) where
         E: std::error::Error + Send + Sync + 'static,
         P: Future<Output = Result<Vec<Key>, E>>,
+        F: Future<Output = bool> + Send,
         B: Future<
                 Output = Result<
                     Duration,
@@ -79,6 +81,7 @@ impl Relay {
             .expect("owner notifications")
             .push(notify.clone());
         let batch = Arc::new(batch);
+        let retired = Arc::new(retired);
         let result: Result<(), rss_runtime::ShutdownError> = rss_mdm_work_page::run_partitioned(
             (self.capacity.total(), self.capacity.batches_per_binding()),
             IDLE,
@@ -102,11 +105,8 @@ impl Relay {
                 },
             ),
             |key| {
-                let (relay, batch) = (self.clone(), batch.clone());
+                let (relay, batch, retired) = (self.clone(), batch.clone(), retired.clone());
                 async move {
-                    let Some(slots) = relay.capacity.acquire(name, key.0, &relay.stop).await else {
-                        return Ok(IDLE);
-                    };
                     let tenant = rss_request_context::TenantId::parse(&key.0.to_string())
                         .expect("UUID tenant");
                     let epoch = Epoch::new(key.1).map_err(|error| {
@@ -114,6 +114,12 @@ impl Relay {
                         rss_mdm_work_page::Failure::Retry
                     })?;
                     let binding = ExecutionBinding::new(relay.storage, tenant, epoch);
+                    if relay.stop.is_cancelled() || retired(binding).await {
+                        return Ok(IDLE);
+                    }
+                    let Some(slots) = relay.capacity.acquire(name, key.0, &relay.stop).await else {
+                        return Ok(IDLE);
+                    };
                     if relay.stop.is_cancelled() {
                         return Ok(IDLE);
                     }
@@ -150,8 +156,14 @@ macro_rules! owner {
         owner!($name, $owner, |_: &$owner| stringify!($name));
     };
     ($name:ident, $owner:ty, $identity:expr) => {
+        owner!($name, $owner, $identity, |_: Arc<$owner>, _| {
+            std::future::ready(false)
+        });
+    };
+    ($name:ident, $owner:ty, $identity:expr, $retired:expr) => {
         pub(super) async fn $name(relay: &Arc<Relay>, owner: Arc<$owner>) {
             let source = owner.clone();
+            let retirement = owner.clone();
             let stop = relay.stop.clone();
             relay
                 .run(
@@ -163,6 +175,7 @@ macro_rules! owner {
                             owner.relay_page(after).await
                         }
                     },
+                    move |binding| ($retired)(retirement.clone(), binding),
                     move |binding, slots| {
                         let owner = owner.clone();
                         let stop = stop.clone();
@@ -182,7 +195,14 @@ macro_rules! owner {
     };
 }
 owner!(device, rss_mdm_device_service::control::Service);
-owner!(policy, rss_mdm_policy_service::worker::PolicyWork);
+owner!(
+    policy,
+    rss_mdm_policy_service::worker::PolicyWork,
+    |_| "policy",
+    |owner: Arc<rss_mdm_policy_service::worker::PolicyWork>, binding| async move {
+        owner.retired_relay_binding(binding).await
+    }
+);
 owner!(script, rss_mdm_script_service::worker::Worker);
 owner!(
     inventory,
@@ -334,6 +354,7 @@ mod tests {
                     Ok::<_, std::io::Error>(Vec::new())
                 }
             },
+            |_| std::future::ready(false),
             |_, _| std::future::ready(Ok(IDLE)),
         );
         tokio::pin!(work);

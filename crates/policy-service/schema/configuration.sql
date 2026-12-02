@@ -40,7 +40,7 @@ ALTER TABLE ONLY mdm_planning.configuration_claims
     ADD CONSTRAINT configuration_claims_pkey PRIMARY KEY (tenant_id, policy, device, user_key, platform, object_kind, object_key);
 
 ALTER TABLE ONLY mdm_planning.configuration_devices
-    ADD CONSTRAINT configuration_devices_pkey PRIMARY KEY (tenant_id, device);
+    ADD CONSTRAINT configuration_devices_pkey PRIMARY KEY (tenant_id, device, expected_epoch);
 
 ALTER TABLE mdm_planning.configuration_claims ENABLE ROW LEVEL SECURITY;
 
@@ -50,7 +50,14 @@ ALTER TABLE mdm_planning.configuration_objects ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY tenant ON mdm_planning.configuration_claims USING ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid));
 
-CREATE POLICY tenant ON mdm_planning.configuration_devices USING ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid));
+CREATE POLICY tenant ON mdm_planning.configuration_devices
+ USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
+ WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+CREATE POLICY current_insert ON mdm_planning.configuration_devices AS RESTRICTIVE FOR INSERT TO mdm_command_runtime,mdm_policy_runtime
+ WITH CHECK(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint);
+CREATE POLICY current_update ON mdm_planning.configuration_devices AS RESTRICTIVE FOR UPDATE TO mdm_command_runtime,mdm_policy_runtime
+ USING(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint)
+ WITH CHECK(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint);
 
 CREATE POLICY tenant ON mdm_planning.configuration_objects USING ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid));
 
@@ -59,7 +66,7 @@ CREATE FUNCTION mdm_planning.configuration_device_key(p_device uuid) RETURNS tex
  AS $$ SELECT encode(sha256(convert_to(p_device::text,'UTF8')),'hex') $$;
 REVOKE ALL ON FUNCTION mdm_planning.configuration_device_key(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_planning.configuration_device_key(uuid) TO mdm_access,mdm_policy_runtime,mdm_command_runtime;
-CREATE INDEX configuration_device_recovery ON mdm_planning.configuration_devices(tenant_id,mdm_planning.configuration_device_key(device));
+CREATE INDEX configuration_device_recovery ON mdm_planning.configuration_devices(tenant_id,expected_epoch,mdm_planning.configuration_device_key(device));
 CREATE TABLE mdm_planning.configuration_operations (
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
     tenant_id uuid NOT NULL
@@ -103,9 +110,10 @@ CREATE TABLE mdm_planning.configuration_receipts (
 CREATE TABLE mdm_planning.configuration_recovery (
     tenant_id uuid NOT NULL
   , device uuid NOT NULL
+  , expected_epoch bigint NOT NULL CHECK (expected_epoch>0)
   , authority_epoch bigint NOT NULL
   , recovery_after text
-  , PRIMARY KEY (tenant_id, device)
+  , PRIMARY KEY (tenant_id, device, expected_epoch)
   , FOREIGN KEY (tenant_id, device) REFERENCES mdm_access.command_authorities (tenant_id, device)
 );
 ALTER TABLE mdm_planning.configuration_operations ENABLE ROW LEVEL SECURITY;
@@ -116,7 +124,14 @@ ALTER TABLE mdm_planning.configuration_receipts FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_planning.configuration_receipts USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 ALTER TABLE mdm_planning.configuration_recovery ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_planning.configuration_recovery FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant ON mdm_planning.configuration_recovery USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+CREATE POLICY tenant ON mdm_planning.configuration_recovery
+ USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
+ WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+CREATE POLICY current_insert ON mdm_planning.configuration_recovery AS RESTRICTIVE FOR INSERT TO mdm_command_runtime,mdm_policy_runtime
+ WITH CHECK(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint);
+CREATE POLICY current_update ON mdm_planning.configuration_recovery AS RESTRICTIVE FOR UPDATE TO mdm_command_runtime,mdm_policy_runtime
+ USING(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint)
+ WITH CHECK(expected_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint);
 CREATE INDEX configuration_operations_device_directory ON mdm_planning.configuration_operations(tenant_id,device,id);
 COMMIT;
 

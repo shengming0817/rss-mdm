@@ -88,13 +88,34 @@ impl DurableStore for PolicyWork {
             // Never turn an unbounded process lifetime into PostgreSQL statement_timeout.
             let settlement = control.child(Duration::from_secs(6));
             let control = &settlement;
-            let input = matches!(
-                claim.target().entity(),
-                "schedules" | "configuration-inputs"
-            );
+            let calendar = jobs::calendar_epoch(claim.target().entity()).is_some();
+            if let Some(current) = control
+                .run(rss_mdm_work_page::epoch::successor(&self.read_pool, binding))
+                .await?
+            {
+                // Register the successor before releasing the last recurring wake.
+                if calendar {
+                    crate::transaction::inspect_budget(
+                        &self.service.runtime,
+                        current,
+                        rss_transactional_messaging::policy::OperationDeadline::from_remaining(control.remaining()),
+                        &self.service.reconcile_messaging,
+                        |reconcile, tx| Box::pin(async move {
+                            jobs::wake_calendar_in(profile, reconcile, tx).await
+                        }),
+                    ).await.map_err(reconcile_error)?;
+                }
+                self.store.finish(claim, Completion::Converged, control).await?;
+                self.service.record_settled(claim.target(), Completion::Converged);
+                return Ok(());
+            }
+            let input = calendar
+                || rss_mdm_work_page::epoch::input(claim.target().entity(), "configuration-inputs")
+                    .is_some();
             let configuration =
                 crate::configuration::recovery::owns_entity(claim.target().entity());
-            if claim.target().entity() == "configuration-inputs"
+            if rss_mdm_work_page::epoch::input(claim.target().entity(), "configuration-inputs")
+                .is_some()
                 && matches!(completion, Completion::Suspended { .. })
             {
                 let result = self
@@ -210,9 +231,7 @@ impl DurableStore for PolicyWork {
                     return Err(ReconcileError::new(ErrorKind::BindingChanged));
                 }
             }
-            let scheduled = if matches!(claim.target().entity(), "schedules")
-                && completion == Completion::Converged
-            {
+            let scheduled = if calendar && completion == Completion::Converged {
                 Completion::Reobserve(crate::worker_wake::RECOVERY)
             } else {
                 completion

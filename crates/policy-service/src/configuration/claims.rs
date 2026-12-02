@@ -37,7 +37,7 @@ pub async fn pending(
 ) -> Result<bool> {
     let tenant = tx.tenant_id().to_string();
     let device = device.to_owned();
-    Ok(tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar("SELECT coalesce((SELECT input_revision>observed_revision FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2),false)").bind(tenant).bind(device.into_uuid()).fetch_one(c).await})).await?)
+    Ok(tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar("SELECT coalesce((SELECT input_revision>observed_revision FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint),false)").bind(tenant).bind(device.into_uuid()).fetch_one(c).await})).await?)
 }
 pub(crate) struct Desired<'a> {
     policy: &'a Policy,
@@ -237,6 +237,9 @@ async fn cancel_objects(
         .collect::<BTreeSet<_>>();
     for id in ids {
         let op = storage::load(tx, &service.protection, id).await?;
+        if op.expected_epoch != tx.expected_epoch().get() {
+            continue;
+        }
         let command = service.required_command(tx, &op).await?;
         if !command.status().is_terminal()
             && service
@@ -371,7 +374,7 @@ impl Transactions {
         })).await?;
         let tenant = tx.tenant_id().to_string();
         let name = device.to_owned();
-        let revision=tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar::<_,i64>("SELECT input_revision FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2 FOR UPDATE").bind(tenant).bind(name.into_uuid()).fetch_one(c).await})).await?;
+        let revision=tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar::<_,i64>("SELECT input_revision FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint FOR UPDATE").bind(tenant).bind(name.into_uuid()).fetch_one(c).await})).await?;
         let (wanted, waiting) = if retirement.is_some() {
             (Vec::new(), Vec::new())
         } else {
@@ -727,7 +730,7 @@ impl Transactions {
         }
         let tenant = tx.tenant_id().to_string();
         let device = device.to_owned();
-        tx.with_connection(move|c|Box::pin(async move {sqlx::query("UPDATE mdm_planning.configuration_devices SET observed_revision=$3 WHERE tenant_id=$1::uuid AND device=$2").bind(tenant).bind(device.into_uuid()).bind(revision).execute(c).await?;Ok(())})).await?;
+        tx.with_connection(move|c|Box::pin(async move {sqlx::query("UPDATE mdm_planning.configuration_devices SET observed_revision=$3 WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(tenant).bind(device.into_uuid()).bind(revision).execute(c).await?;Ok(())})).await?;
         Ok(())
     }
     // A native publication withdrawal settles logical ownership, while its OS effect
@@ -814,6 +817,14 @@ impl Transactions {
             &(&old.request.target, &old.request.task),
         )?;
         let command = self.required_command(tx, &old).await?;
+        if old.expected_epoch != tx.expected_epoch().get() {
+            return Ok(
+                (!foreign && previous == digest && command.status() == dc::Status::Applied)
+                    || (self.dispatched_in(tx, id).await?
+                        && requires_sent_guard(&old.request.task, command.status())
+                        && !self.configuration_withdrawn_in(tx, &old).await?),
+            );
+        }
         let now = storage::now(tx).await?;
         if matches!(
             command.status(),
@@ -973,7 +984,7 @@ impl Transactions {
                 .map(|_| rss_mdm_audit_integration::FailureReason::Transaction),
         );
         result?;
-        let target = super::target(tx.tenant_id(), device);
+        let target = super::target(tx.tenant_id(), device, tx.expected_epoch().get());
         self.reconcile_messaging
             .wake_in(
                 tx,

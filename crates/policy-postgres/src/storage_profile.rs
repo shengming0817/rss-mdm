@@ -109,7 +109,8 @@ CREATE TABLE "###, $triggers, r###" (
 "###, $index_26, " ON ", $triggers, r###"(tenant_id,version,deadline,admitted) INCLUDE(id,created_at);
 
 CREATE TABLE "###, $schedule_scan, r###" (
- tenant_id uuid PRIMARY KEY, expected_epoch bigint NOT NULL CHECK(expected_epoch>0), after_policy uuid, next_scan_at bigint NOT NULL DEFAULT 0 CHECK(next_scan_at>=0)
+ tenant_id uuid NOT NULL, expected_epoch bigint NOT NULL CHECK(expected_epoch>0), after_policy uuid, next_scan_at bigint NOT NULL DEFAULT 0 CHECK(next_scan_at>=0),
+ PRIMARY KEY(tenant_id,expected_epoch)
 );
 CREATE TABLE "###, $requests, r###" (
  tenant_id uuid NOT NULL,id uuid NOT NULL,fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32),receipt jsonb NOT NULL CHECK(octet_length(receipt::text)<=16777216),PRIMARY KEY(tenant_id,id)
@@ -246,7 +247,6 @@ $$;
 CREATE FUNCTION "###, $policy_schema, r###"policy_work_epoch(t uuid, entity text) RETURNS bigint
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
  SELECT expected_epoch FROM "###, $work, r###" WHERE tenant_id=t AND (entity='job:'||id::text OR entity='event:'||id::text)
- UNION ALL SELECT expected_epoch FROM "###, $schedule_scan, r###" WHERE tenant_id=t AND entity='schedules'
 $$;
 ALTER FUNCTION "###, $policy_schema, "policy_work_scopes(uuid) OWNER TO ", $owner, r###";
 ALTER FUNCTION "###, $policy_schema, "policy_work_epoch(uuid,text) OWNER TO ", $owner, r###";
@@ -376,10 +376,10 @@ FROM "###, $policies, r###" WHERE tenant_id=$1::uuid
                 trigger_scan_bound: concat!("SELECT (SELECT admitted FROM ", $triggers, " WHERE tenant_id=$1::uuid AND version=$2 ORDER BY admitted DESC LIMIT 1),deadline FROM ", $triggers, " WHERE tenant_id=$1::uuid AND version=$2 AND deadline>$3 ORDER BY deadline DESC LIMIT 1"),
                 trigger_page: concat!("SELECT id,created_at,deadline,admitted FROM ", $triggers, " WHERE tenant_id=$1::uuid AND version=$2 AND deadline>$3 AND admitted<=$4 AND (deadline,admitted)>($5,$6) AND deadline<=$7 ORDER BY deadline,admitted LIMIT $8"),
                 schedules_retirement_in_1: concat!("SELECT p.id,v.id,v.frozen FROM ", $policies, " p JOIN ", $versions, " v ON(v.tenant_id,v.id)=(p.tenant_id,p.current_version) WHERE p.tenant_id=$1::uuid AND p.state='enabled' AND v.action_kind='unmanage_device' AND ($2::uuid IS NULL OR p.id>$2) ORDER BY p.id LIMIT 64"),
-                schedules_scan_due_in_1: concat!("SELECT coalesce((SELECT next_scan_at FROM ", $schedule_scan, " WHERE tenant_id=$1::uuid),0)<=$2"),
+                schedules_scan_due_in_1: concat!("SELECT next_scan_at<=$2 FROM ", $schedule_scan, " WHERE tenant_id=$1::uuid AND expected_epoch=$3"),
                 schedules_scan_cursor_in_1: concat!("INSERT INTO ", $schedule_scan, "(tenant_id,expected_epoch) VALUES($1::uuid,$2) ON CONFLICT DO NOTHING"),
-                schedules_scan_cursor_in_2: concat!("SELECT after_policy FROM ", $schedule_scan, " WHERE tenant_id=$1::uuid FOR UPDATE"),
-                schedules_complete_scan_in_1: concat!("UPDATE ", $schedule_scan, " SET after_policy=$2,next_scan_at=$3 WHERE tenant_id=$1::uuid"),
+                schedules_scan_cursor_in_2: concat!("SELECT after_policy FROM ", $schedule_scan, " WHERE tenant_id=$1::uuid AND expected_epoch=$2 FOR UPDATE"),
+                schedules_complete_scan_in_1: concat!("UPDATE ", $schedule_scan, " SET after_policy=$2,next_scan_at=$3 WHERE tenant_id=$1::uuid AND expected_epoch=$4"),
                 directory_policies_in_1: concat!("SELECT jsonb_build_object('id',id,'toolName','policy_' || replace(id::text,'-',''),'alias',definition->>'alias','customEvent',definition->>'customEvent','revision',revision,'version',version_number,'versionId',current_version,'state',state,'definition',definition,'action',definition->'action'->>'kind','scope',definition->>'scope','resource',definition->'action'->'resource'->>'id','category',definition->'selfService'->'presentation'->>'category') FROM ", $policies, " WHERE tenant_id="),
                 directory_events_in_1: concat!("SELECT jsonb_build_object('id',m.id,'policyId',m.policy,'versionId',m.version,'revision',m.revision,'state',m.decision->>'state','decision',m.decision) AS row FROM ", $event_members, " m JOIN ", $event_batches, " b ON(b.tenant_id,b.id)=(m.tenant_id,m.batch) WHERE b.tenant_id="),
                 directory_batch_exists_in_1: concat!("SELECT EXISTS(SELECT 1 FROM ", $event_batches, " WHERE tenant_id=$1::uuid AND id=$2 AND device=$3)"),

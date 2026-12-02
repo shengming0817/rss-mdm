@@ -15,10 +15,6 @@
       "search_path": "search_path=pg_catalog, pg_temp"
     },
     {
-      "name": "mdm_planning.configuration_work_epoch",
-      "search_path": "search_path=pg_catalog, pg_temp"
-    },
-    {
       "name": "mdm_planning.configuration_relay_scopes",
       "search_path": "search_path=pg_catalog, pg_temp"
     }

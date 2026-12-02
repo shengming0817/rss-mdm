@@ -66,7 +66,8 @@ impl Application {
                     probe.storage(),
                 )
                 .await
-                .map_err(|_| Error::Unavailable(Failure::PolicyAdmission))?,
+                .map_err(|_| Error::Unavailable(Failure::PolicyAdmission))?
+                .with_original_binding(),
             ),
             None => None,
         };

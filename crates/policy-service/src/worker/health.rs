@@ -45,7 +45,7 @@ pub async fn configuration_input_suspended(
                 Box::pin(async move {
                     let tenant = tx.tenant_id().to_string();
                     tx.with_connection(move |c| Box::pin(async move {
-                        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_planning.configuration_source_dispatch WHERE tenant_id=$1::uuid AND failure IS NOT NULL)")
+                        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_planning.configuration_source_dispatch WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND failure IS NOT NULL)")
                             .bind(tenant).fetch_one(c).await
                     })).await
                 })
@@ -74,7 +74,7 @@ pub async fn queue_health(
                     if !configured { return Ok(counts); }
                     let tenant=tx.tenant_id().to_string();
                     let (pending,failed):(i64,bool)=tx.with_connection(move|c|Box::pin(async move{
-                        sqlx::query_as("SELECT (SELECT count(*) FROM(SELECT FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND input_revision>observed_revision LIMIT 1001) p),EXISTS(SELECT FROM mdm_planning.configuration_source_dispatch WHERE tenant_id=$1::uuid AND failure IS NOT NULL)").bind(tenant).fetch_one(c).await
+                        sqlx::query_as("SELECT (SELECT count(*) FROM(SELECT FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND input_revision>observed_revision LIMIT 1001) p),EXISTS(SELECT FROM mdm_planning.configuration_source_dispatch WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND failure IS NOT NULL)").bind(tenant).fetch_one(c).await
                     })).await?;
                     counts[0]=counts[0].saturating_add(pending as u64);counts[3]=counts[3].saturating_add(u64::from(failed));Ok(counts)
                 })

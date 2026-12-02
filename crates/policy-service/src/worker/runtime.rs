@@ -84,7 +84,7 @@ impl PolicyWork {
         claim: &rss_reconcile_postgres::PgClaim,
     ) -> std::result::Result<(), rss_reconcile::Error> {
         self.check_scope(claim.target().scope())?;
-        if (claim.target().entity() == "schedules"
+        if (jobs::calendar_epoch(claim.target().entity()).is_some()
             || (self.service.configuration.is_some()
                 && crate::configuration::recovery::owns_entity(claim.target().entity())))
             && claim.target().scope().reconciler() == jobs::domain(self.profile())
@@ -229,10 +229,22 @@ impl PolicyWork {
             let binding = self.binding_for(claim, control).await?;
             self.check_claim(claim)?;
             control.check()?;
+            if control
+                .run(rss_mdm_work_page::epoch::superseded(
+                    &self.read_pool,
+                    binding,
+                ))
+                .await?
+            {
+                return Ok(ReconcileStep::Ready(ReconcileDiff::between(
+                    DesiredState::present(false),
+                    ActualState::present(false),
+                )));
+            }
             if crate::configuration::recovery::owns_entity(claim.target().entity()) {
                 return self.observe_configuration(claim, control).await;
             }
-            if claim.target().entity() == "schedules" {
+            if jobs::calendar_epoch(claim.target().entity()).is_some() {
                 return self.observe_schedules(claim, control).await;
             }
             let failure = Mutex::new(None);
@@ -313,7 +325,7 @@ impl PolicyWork {
             if crate::configuration::recovery::owns_entity(claim.target().entity()) {
                 return self.apply_configuration(claim, control).await;
             }
-            if claim.target().entity() == "schedules" {
+            if jobs::calendar_epoch(claim.target().entity()).is_some() {
                 return self.apply_schedules(claim, control).await;
             }
             let failure = Mutex::new(None);
@@ -680,22 +692,28 @@ impl PolicyWork {
         rss_reconcile::Error,
     > {
         control.check()?;
-        let query = if crate::configuration::recovery::owns_entity(claim.target().entity()) {
-            "SELECT mdm_planning.configuration_work_epoch($1::uuid,$2)"
-        } else {
-            match self.profile() {
-                rss_mdm_install_support::StorageProfile::Mdm => {
-                    "SELECT mdm_policy.policy_work_epoch($1::uuid,$2)"
-                }
-                rss_mdm_install_support::StorageProfile::Da => {
-                    "SELECT rss_da.policy_work_epoch($1::uuid,$2)"
-                }
+        let tenant = claim.target().scope().tenant();
+        let entity = claim.target().entity();
+        if let Some(epoch) = crate::configuration::recovery::target_epoch(entity)
+            .or_else(|| jobs::calendar_epoch(entity))
+        {
+            return Ok(rss_transactional_messaging::fence::ExecutionBinding::new(
+                self.storage,
+                tenant,
+                epoch,
+            ));
+        }
+        let query = match self.profile() {
+            rss_mdm_install_support::StorageProfile::Mdm => {
+                "SELECT mdm_policy.policy_work_epoch($1::uuid,$2)"
+            }
+            rss_mdm_install_support::StorageProfile::Da => {
+                "SELECT rss_da.policy_work_epoch($1::uuid,$2)"
             }
         };
-        let tenant = claim.target().scope().tenant();
         let epoch: i64 = sqlx::query_scalar(query)
             .bind(tenant.to_string())
-            .bind(claim.target().entity())
+            .bind(entity)
             .fetch_one(&self.read_pool)
             .await
             .map_err(|_| reconcile_error(Error::Unavailable(Failure::PolicyStorage)))?;
@@ -786,10 +804,12 @@ impl PolicyWork {
             return Ok(Vec::new());
         }
         let result = sqlx::query_as(
-            "SELECT tenant_id,expected_epoch FROM mdm_planning.configuration_relay_scopes($1,$2)",
+            "SELECT tenant_id,expected_epoch FROM mdm_planning.configuration_relay_scopes($1,$2,$3,$4)",
         )
         .bind(after.map(|x| x.0))
         .bind(after.map(|x| x.1))
+        .bind(self.storage.target().as_slice())
+        .bind(self.storage.lineage().as_slice())
         .fetch_all(&self.read_pool)
         .await
         .map_err(|_| Error::Unavailable(Failure::PolicyStorage));
@@ -807,6 +827,26 @@ impl PolicyWork {
                 self.service.clock.unix_seconds().ok(),
             );
         result
+    }
+    pub async fn retired_relay_binding(
+        &self,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+    ) -> bool {
+        let started = self.service.automation_observation.relay_mark();
+        if matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                rss_mdm_work_page::epoch::superseded(&self.read_pool, binding),
+            )
+            .await,
+            Ok(Ok(true))
+        ) {
+            self.service
+                .automation_observation
+                .relay_claim(binding, started, Ok(()));
+            return true;
+        }
+        false
     }
     pub async fn project_batch<S: Send>(
         &self,

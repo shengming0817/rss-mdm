@@ -11,6 +11,27 @@ pub const fn event_domain(profile: rss_mdm_install_support::StorageProfile) -> &
         rss_mdm_install_support::StorageProfile::Da => "da.policy-events",
     }
 }
+pub(crate) fn calendar_epoch(entity: &str) -> Option<rss_transactional_messaging::fence::Epoch> {
+    rss_mdm_work_page::epoch::input(entity, "schedules")
+}
+
+pub(crate) async fn wake_calendar_in(
+    profile: rss_mdm_install_support::StorageProfile,
+    reconcile: &rss_reconcile_postgres::PgMessagingStore,
+    tx: &mut PgTransaction<'_>,
+) -> Result<()> {
+    let tenant = tx.tenant_id();
+    let target = rss_reconcile::Target::new(
+        rss_reconcile::Scope::new(tenant, domain(profile)).expect("constant domain"),
+        format!("schedules:{}", tx.expected_epoch().get()),
+    ).expect("calendar cursor target");
+    reconcile.wake_in(tx, &target, &rss_reconcile::ResourceSet::empty(tenant), (), |_,tx| Box::pin(async move {
+        rss_mdm_policy_postgres::schedules::accept_scan_in(profile, tx).await?;
+        crate::worker_wake::notify_in(tx, crate::worker_wake::Work::Automation).await
+    })).await?;
+    Ok(())
+}
+
 pub fn job_target(
     profile: rss_mdm_install_support::StorageProfile,
     tenant: TenantId,

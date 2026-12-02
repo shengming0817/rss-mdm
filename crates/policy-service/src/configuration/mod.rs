@@ -63,12 +63,16 @@ fn db(_: sqlx::Error) -> Error {
 pub fn recovery_scope(tenant: TenantId) -> rss_reconcile::Scope {
     rss_reconcile::Scope::new(tenant, "mdm.policy").expect("configuration scope")
 }
-fn target(tenant: TenantId, device: &rss_mdm_agent_wire::DeviceId) -> rss_reconcile::Target {
+fn target(
+    tenant: TenantId,
+    device: &rss_mdm_agent_wire::DeviceId,
+    epoch: i64,
+) -> rss_reconcile::Target {
     use sha2::{Digest, Sha256};
     rss_reconcile::Target::new(
         recovery_scope(tenant),
         format!(
-            "configuration:{:x}",
+            "configuration:{:x}:{epoch}",
             Sha256::digest(device.to_string().as_bytes())
         ),
     )
