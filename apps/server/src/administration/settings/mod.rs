@@ -914,8 +914,8 @@ impl Directory {
         {
             Ok(value) => {
                 let value = value.materials().map_err(Error::from)?;
-                let heads = &value.keys.heads;
-                let materials = &value.keys.materials;
+                let heads = &value.heads;
+                let materials = &value.materials;
                 configured(projection, heads.len());
                 if heads.iter().any(|head| head.active_revision.is_none()) {
                     projection.status = Status::Pending;
