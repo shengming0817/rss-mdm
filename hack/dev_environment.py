@@ -379,13 +379,13 @@ class Environment:
         if marker.is_file() and json.loads(marker.read_text()) != identity:
             raise RuntimeError('installed database identity or migration inputs changed; reset this environment')
 
-        receipt = self.root / (mode + '-initialized.json')
-        receipt.unlink(missing_ok=True)
         with self.phase('roles', reused=self.sql("SELECT count(*) FROM pg_roles WHERE rolname='mdm_owner'") == '1'):
             self.roles()
         if not oid:
             self.sql('CREATE DATABASE mdm_dev OWNER mdm_owner')
             identity['oid'] = self.sql(oid_query)
+        receipt = self.root / (mode + '-initialized.json')
+        receipt.unlink(missing_ok=True)
         if mode == 'container':
             private(self.root/'images.json',images)
             self.compose('--profile','product','stop','server','gateway')

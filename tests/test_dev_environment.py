@@ -397,6 +397,13 @@ class ExternalGatewayTests(unittest.TestCase):
             self.assertEqual(json.loads(marker.read_text())['oid'], '42')
             saved_inputs = {name:(self.env.root/name).read_bytes() for name in
                             ('images.json', 'container-initialized.json', 'container-gateway.json', 'container/runtime/runtime.json')}
+            product_calls.clear()
+            with (patch.object(self.env, 'roles', side_effect=RuntimeError('roles temporarily unavailable')),
+                  self.assertRaisesRegex(RuntimeError, 'roles temporarily unavailable')):
+                self.env.initialize('container','server','web')
+            self.assertFalse(product_calls)
+            for name, data in saved_inputs.items():
+                self.assertEqual((self.env.root/name).read_bytes(), data)
             candidate_manifest = 'B'
             product_calls.clear()
             with self.assertRaisesRegex(RuntimeError, 'reset'):
