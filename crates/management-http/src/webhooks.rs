@@ -164,7 +164,7 @@ async fn materials(
     State(s): State<Arc<Service>>,
     Extension(a): Extension<RequestAuth>,
     Extension(audit): Extension<RequestAudit>,
-) -> Result<Json<rss_mdm_webhook_service::materials::PublicDirectory>, Error> {
+) -> Result<Json<rss_mdm_webhook_service::materials::Directory>, Error> {
     call(s, a, audit, Command::Materials)
         .await
         .and_then(|reply| reply.materials().map_err(Error::from))

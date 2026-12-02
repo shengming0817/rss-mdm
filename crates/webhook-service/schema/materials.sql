@@ -7,7 +7,7 @@ CREATE TABLE mdm_webhook.key_heads (
 CREATE TABLE mdm_webhook.key_materials (
  tenant_id uuid NOT NULL,reference text NOT NULL,revision bigint NOT NULL CHECK(revision>0),
  operation_id uuid NOT NULL,configuration text NOT NULL CHECK(configuration ~ '^[0-9a-f]{64}$'),
- confirmation_endpoint text CHECK(confirmation_endpoint IS NULL OR length(confirmation_endpoint)<=2048),network_reference text CHECK(network_reference IS NULL OR length(network_reference) BETWEEN 1 AND 128),attempted_at bigint,confirmed_at bigint,failure_reason text,
+ confirmation_endpoint text NOT NULL CHECK(length(confirmation_endpoint)<=2048),network_reference text NOT NULL CHECK(length(network_reference) BETWEEN 1 AND 128),attempted_at bigint,confirmed_at bigint,failure_reason text,
  key_digest bytea NOT NULL CHECK(octet_length(key_digest)=32),material bytea NOT NULL CHECK(octet_length(material) BETWEEN 1 AND 4096),
  nonce bytea NOT NULL CHECK(octet_length(nonce)=32),confirmed boolean NOT NULL DEFAULT false,
  revoked boolean NOT NULL DEFAULT false,

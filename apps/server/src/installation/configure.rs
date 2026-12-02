@@ -904,7 +904,7 @@ async fn apply_change(
             runtime["webhooks"]["networks"] = json!(selected);
             serde_json::from_value::<crate::config::webhooks::Config>(runtime["webhooks"].clone())
                 .map_err(|_| Error::Input)?
-                .material_configuration()
+                .compile()
                 .map_err(|_| Error::Input)?;
         }
         Change::Channels { settings } => {

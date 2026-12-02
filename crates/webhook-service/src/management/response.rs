@@ -99,7 +99,7 @@ pub enum TransportObservation {
 #[serde(untagged)]
 pub enum Reply {
     OperationReceipt(rss_mdm_audit_integration::operation::ReceiptSummary),
-    Materials(materials::PublicDirectory),
+    Materials(materials::Directory),
     MaterialOperation(MaterialOperation),
     Material(materials::Material),
     MaterialReceipt(materials::Receipt),
@@ -143,7 +143,7 @@ impl Reply {
     }
 }
 impl Reply {
-    pub fn materials(self) -> Result<materials::PublicDirectory, Error> {
+    pub fn materials(self) -> Result<materials::Directory, Error> {
         if let Self::Materials(v) = self {
             Ok(v)
         } else {

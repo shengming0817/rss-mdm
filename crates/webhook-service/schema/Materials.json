@@ -54,7 +54,7 @@
       "type": "object",
       "properties": {
         "Directory": {
-          "$ref": "#/$defs/PublicDirectory"
+          "$ref": "#/$defs/Directory"
         }
       },
       "additionalProperties": false,
@@ -276,10 +276,7 @@
           "format": "int64"
         },
         "endpoint": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "failureReason": {
           "type": [
@@ -291,10 +288,7 @@
           "type": "string"
         },
         "networkReference": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "operationId": {
           "type": "string",
@@ -320,15 +314,14 @@
         "keyDigest",
         "challenge",
         "confirmed",
-        "revoked"
+        "revoked",
+        "endpoint",
+        "networkReference"
       ]
     },
     "Prepare": {
       "type": "object",
       "properties": {
-        "configurationSha256": {
-          "type": "string"
-        },
         "endpoint": {
           "type": "string"
         },
@@ -350,25 +343,9 @@
       "required": [
         "reference",
         "expectedRevision",
-        "configurationSha256",
         "endpoint",
         "networkReference",
         "source"
-      ]
-    },
-    "PublicDirectory": {
-      "type": "object",
-      "properties": {
-        "configurationSha256": {
-          "type": "string"
-        },
-        "keys": {
-          "$ref": "#/$defs/Directory"
-        }
-      },
-      "required": [
-        "configurationSha256",
-        "keys"
       ]
     },
     "Receipt": {

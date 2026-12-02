@@ -91,6 +91,12 @@ impl Publications {
         let (native, version) = self
             .validate_in(tx, input.binding, input.exit, verified, proof, snapshot)
             .await?;
+        let tenant = tx.tenant_id();
+        let policy = input.policy;
+        tx.with_connection_context(&mut (&native,), move |ctx, c| {
+            Box::pin(async move { Ok(ctx.0.bind_profile_identifier_on(c, tenant, policy).await) })
+        })
+        .await??;
         Ok(frozen::Frozen::Configuration {
             native: Protected::seal(
                 &self.protection,
@@ -154,5 +160,44 @@ impl Publications {
             }
         }
         Ok((native, version))
+    }
+}
+
+impl Configuration {
+    /// Reserve this authored identifier in the same transaction that writes the Policy version.
+    pub async fn bind_profile_identifier_on(
+        &self,
+        c: &mut sqlx::PgConnection,
+        tenant: TenantId,
+        policy: Uuid,
+    ) -> std::result::Result<(), Error> {
+        let Task::Macos {
+            request: rss_mdm_apple_mdm::native::request::Request::InstallProfile { profile },
+        } = &self.apply
+        else {
+            return Ok(());
+        };
+        let tenant = tenant.to_string();
+        let user = self.target.user_key();
+        let inserted = sqlx::query("INSERT INTO mdm_planning.policy_profile_identifiers (tenant_id,policy,user_key,identifier)
+            VALUES($1::uuid,$2,$3,$4) ON CONFLICT DO NOTHING")
+            .bind(&tenant).bind(policy).bind(user).bind(&profile.identifier).execute(&mut *c).await.map_err(db)?;
+        if inserted.rows_affected() == 0 {
+            let same: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM mdm_planning.policy_profile_identifiers
+                WHERE tenant_id=$1::uuid AND policy=$2 AND user_key=$3 AND identifier=$4)",
+            )
+            .bind(tenant)
+            .bind(policy)
+            .bind(user)
+            .bind(&profile.identifier)
+            .fetch_one(c)
+            .await
+            .map_err(db)?;
+            if !same {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
     }
 }

@@ -17,6 +17,7 @@ pub struct Operation {
     pub receipt: bool,
     pub observe: bool,
     pub replay: bool,
+    pub historical_observation: bool,
     pub software: bool,
     pub agent_minimum_os: Option<[u16; 4]>,
     pub minimum_os: Option<[u16; 4]>,

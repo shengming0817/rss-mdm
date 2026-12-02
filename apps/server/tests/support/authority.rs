@@ -80,6 +80,7 @@ impl Inputs {
 }
 
 pub struct Context {
+    binding: rss_transactional_messaging::fence::ExecutionBinding,
     pub installed_protection: Option<Arc<rss_mdm_native_protection::Protector>>,
     pub inputs: Inputs,
     pub profile: String,
@@ -112,16 +113,24 @@ pub fn telemetry_intake(
 }
 impl Context {
     pub fn execution(&self) -> rss_transactional_messaging::fence::ExecutionBinding {
-        use rss_transactional_messaging::fence::{Epoch, ExecutionBinding, StorageIdentity};
-        ExecutionBinding::new(
-            StorageIdentity::new(
-                self.inputs.installation.target,
-                self.inputs.installation.lineage,
-            )
-            .unwrap(),
+        self.binding
+    }
+
+    pub async fn promote_tenant(&mut self) -> Result<()> {
+        let next = self.binding.epoch().next()?;
+        let changed = sqlx::query("UPDATE rss_transactional_messaging.tenant_epoch SET epoch=$2 WHERE tenant_id=$1::uuid AND epoch=$3")
+            .bind(self.tenant.to_string()).bind(next.get()).bind(self.binding.epoch().get())
+            .execute(&self.operator).await?;
+        anyhow::ensure!(
+            changed.rows_affected() == 1,
+            "expected original tenant epoch"
+        );
+        self.binding = rss_transactional_messaging::fence::ExecutionBinding::new(
+            self.binding.storage(),
             self.tenant,
-            Epoch::new(1).unwrap(),
-        )
+            next,
+        );
+        Ok(())
     }
 
     pub async fn open(profile: &str, additional_tenants: &[TenantId]) -> Result<Self> {
@@ -222,6 +231,7 @@ impl Context {
         )
         .await?;
         Ok(Self {
+            binding,
             installed_protection: None,
             inputs,
             profile: profile.to_owned(),

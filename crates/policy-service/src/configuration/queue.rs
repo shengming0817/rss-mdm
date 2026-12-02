@@ -179,7 +179,7 @@ impl Transactions {
             sqlx::query("INSERT INTO mdm_planning.configuration_receipts(tenant_id,id,actor,fingerprint) VALUES($1::uuid,$2,$3,$4)").bind(tenant.to_string()).bind(id).bind(actor).bind(fingerprint).execute(c).await?;
             Ok(())
         })).await?;
-        let target = target(tenant, device);
+        let target = target(tenant, device, tx.expected_epoch().get());
         self.reconcile_messaging
             .wake_in(
                 tx,

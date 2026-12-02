@@ -63,12 +63,16 @@ fn db(_: sqlx::Error) -> Error {
 pub fn recovery_scope(tenant: TenantId) -> rss_reconcile::Scope {
     rss_reconcile::Scope::new(tenant, "mdm.policy").expect("configuration scope")
 }
-fn target(tenant: TenantId, device: &rss_mdm_agent_wire::DeviceId) -> rss_reconcile::Target {
+fn target(
+    tenant: TenantId,
+    device: &rss_mdm_agent_wire::DeviceId,
+    epoch: i64,
+) -> rss_reconcile::Target {
     use sha2::{Digest, Sha256};
     rss_reconcile::Target::new(
         recovery_scope(tenant),
         format!(
-            "configuration:{:x}",
+            "configuration:{:x}:{epoch}",
             Sha256::digest(device.to_string().as_bytes())
         ),
     )
@@ -76,11 +80,17 @@ fn target(tenant: TenantId, device: &rss_mdm_agent_wire::DeviceId) -> rss_reconc
 }
 
 impl Transactions {
-    async fn dispatched_in(&self, tx: &mut PgTransaction<'_>, id: Uuid) -> Result<bool> {
+    async fn execution_may_have_run_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: Uuid,
+    ) -> Result<bool> {
         let tenant = tx.tenant_id();
         Ok(tx
             .with_connection_context(&mut (self, id), move |ctx, c| {
-                Box::pin(async move { Ok(ctx.0.channels.execute_was_sent(c, tenant, ctx.1).await) })
+                Box::pin(
+                    async move { Ok(ctx.0.channels.execute_may_have_run(c, tenant, ctx.1).await) },
+                )
             })
             .await??)
     }

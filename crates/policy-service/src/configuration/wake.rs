@@ -24,7 +24,7 @@ impl Transactions {
         let tenant = tx.tenant_id();
         let names = devices.clone();
         let known:Vec<rss_mdm_agent_wire::DeviceId>=tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query_scalar("SELECT device FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=ANY($2)").bind(tenant.to_string()).bind(names.iter().map(|id|id.into_uuid()).collect::<Vec<_>>()).fetch_all(c).await.and_then(crate::configuration::device_ids)
+            sqlx::query_scalar("SELECT DISTINCT device FROM mdm_planning.configuration_devices WHERE tenant_id=$1::uuid AND device=ANY($2)").bind(tenant.to_string()).bind(names.iter().map(|id|id.into_uuid()).collect::<Vec<_>>()).fetch_all(c).await.and_then(crate::configuration::device_ids)
         })).await?;
         let mut interested = known.into_iter().collect::<std::collections::BTreeSet<_>>();
         let missing = devices
@@ -50,13 +50,13 @@ impl Transactions {
         }
         let names = interested.into_iter().collect::<Vec<_>>();
         let updated:Vec<rss_mdm_agent_wire::DeviceId>=tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query_scalar("INSERT INTO mdm_planning.configuration_devices(tenant_id,device,expected_epoch) SELECT $1::uuid,device,$3 FROM unnest($2::uuid[]) wanted(device) ORDER BY device ON CONFLICT(tenant_id,device) DO UPDATE SET input_revision=mdm_planning.configuration_devices.input_revision+1 RETURNING device").bind(tenant.to_string()).bind(names.iter().map(|id|id.into_uuid()).collect::<Vec<_>>()).bind(epoch).fetch_all(c).await.and_then(crate::configuration::device_ids)
+            sqlx::query_scalar("INSERT INTO mdm_planning.configuration_devices(tenant_id,device,expected_epoch) SELECT $1::uuid,device,$3 FROM unnest($2::uuid[]) wanted(device) ORDER BY device ON CONFLICT(tenant_id,device,expected_epoch) DO UPDATE SET input_revision=mdm_planning.configuration_devices.input_revision+1 RETURNING device").bind(tenant.to_string()).bind(names.iter().map(|id|id.into_uuid()).collect::<Vec<_>>()).bind(epoch).fetch_all(c).await.and_then(crate::configuration::device_ids)
         })).await?;
         for device in updated {
             self.reconcile_messaging
                 .wake_in(
                     tx,
-                    &target(tenant, &device),
+                    &target(tenant, &device, epoch),
                     &rss_mdm_registration_service::lifecycle::resources::device(
                         tenant,
                         &device,
@@ -84,11 +84,12 @@ impl Transactions {
         if !current {
             return Err(Error::Conflict);
         }
-        sqlx::query("INSERT INTO mdm_planning.configuration_devices(tenant_id,device,expected_epoch) VALUES($1::uuid,$2,$3) ON CONFLICT(tenant_id,device) DO UPDATE SET input_revision=configuration_devices.input_revision+1").bind(&tenant).bind(p.device().into_uuid()).bind(p.binding().epoch().get()).execute(&mut *c).await.map_err(db)?;
+        let epoch = p.binding().epoch().get();
+        sqlx::query("INSERT INTO mdm_planning.configuration_devices(tenant_id,device,expected_epoch) VALUES($1::uuid,$2,$3) ON CONFLICT(tenant_id,device,expected_epoch) DO UPDATE SET input_revision=configuration_devices.input_revision+1").bind(&tenant).bind(p.device().into_uuid()).bind(epoch).execute(&mut *c).await.map_err(db)?;
         sqlx::query("SELECT rss_reconcile.wake($1::uuid,$2,$3,$4)")
             .bind(tenant)
             .bind("mdm.policy")
-            .bind(target(p.tenant(), p.device()).entity())
+            .bind(target(p.tenant(), p.device(), epoch).entity())
             .bind(
                 rss_mdm_registration_service::lifecycle::resources::device(
                     p.tenant(),
@@ -116,17 +117,10 @@ pub async fn inputs_in(
     let epoch = tx.expected_epoch().get();
 
     let tenant = tx.tenant_id();
-    let t = tenant.to_string();
-    tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query("INSERT INTO mdm_planning.configuration_source_dispatch(tenant_id,expected_epoch) VALUES($1::uuid,$2) ON CONFLICT DO NOTHING").bind(&t).bind(epoch).execute(&mut *c).await?;
-        let expected: i64=sqlx::query_scalar("SELECT expected_epoch FROM mdm_planning.configuration_source_dispatch WHERE tenant_id=$1::uuid").bind(t).fetch_one(c).await?;
-        if expected!=epoch {return Err(sqlx::Error::Protocol("configuration input epoch mismatch".into()))}
-        Ok(())
-    })).await?;
     let target = rss_reconcile::Target::new(
         rss_reconcile::Scope::new(tenant, crate::worker::jobs::domain(profile))
             .expect("constant scope"),
-        "configuration-inputs",
+        format!("configuration-inputs:{epoch}"),
     )
     .expect("constant target");
     store
@@ -139,7 +133,7 @@ pub async fn inputs_in(
                 Box::pin(async move {
                     tx.with_connection(|c| {
                         Box::pin(async move {
-                            sqlx::query("SELECT pg_notify('mdm_work','policy')")
+                            sqlx::query("SELECT mdm_planning.accept_configuration_inputs(), pg_notify('mdm_work','policy')")
                                 .execute(c)
                                 .await?;
                             Ok(())

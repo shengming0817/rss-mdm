@@ -436,8 +436,9 @@ impl channels::Apple for super::Apple {
         c: &'a mut PgConnection,
         p: &'a DevicePrincipal,
         command: &'a AppleCommand,
+        observe_only: bool,
     ) -> Pending<'a, AppleDispatch> {
-        Box::pin(async move { send_command(c, self, p, command).await })
+        Box::pin(async move { send_command(c, self, p, command, observe_only).await })
     }
     fn prerequisites<'a>(
         &'a self,
@@ -528,9 +529,13 @@ async fn send_command(
     apple: &super::Apple,
     p: &DevicePrincipal,
     command: &AppleCommand,
+    observe_only: bool,
 ) -> Result<AppleDispatch, Error> {
     use rss_mdm_apple_mdm::native::{self, request::Request as A};
     let Some(context) = super::native::context(c, &apple.protection, p, command).await? else {
+        if observe_only {
+            return Ok(AppleDispatch::Waiting);
+        }
         if !command.target.user_key().is_empty() {
             crate::notify(c, "apple").await.map_err(db)?;
             return Ok(AppleDispatch::Waiting);
@@ -558,7 +563,7 @@ async fn send_command(
         access_rights: &rights,
     };
     let tenant = p.tenant().to_string();
-    let rows=sqlx::query("SELECT id,phase,ordinal,state,request,next_attempt<=clock_timestamp() AS ready FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase IN('execute','observe') ORDER BY ordinal DESC,phase FOR UPDATE").bind(&tenant).bind(command.operation).fetch_all(&mut *c).await.map_err(db)?;
+    let rows=sqlx::query("SELECT id,phase,ordinal,state,accepted,request,next_attempt<=clock_timestamp() AS ready FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase IN('execute','observe') ORDER BY ordinal DESC,phase FOR UPDATE").bind(&tenant).bind(command.operation).fetch_all(&mut *c).await.map_err(db)?;
     let profile = matches!(
         command.request,
         A::InstallProfile { .. } | A::RemoveProfile { .. }
@@ -574,7 +579,11 @@ async fn send_command(
             && (matches!(
                 r.try_get::<String, _>("state").ok().as_deref(),
                 Some("sent" | "acknowledged")
-            ) || (profile && r.try_get::<String, _>("state").ok().as_deref() == Some("error")))
+            ) || (profile && r.try_get::<String, _>("state").ok().as_deref() == Some("error"))
+                || (observe_only
+                    && profile
+                    && r.try_get::<String, _>("state").ok().as_deref() == Some("not_now")
+                    && r.try_get::<bool, _>("accepted").ok() == Some(false)))
     });
     let declaration_guards = if matches!(command.request, A::Declarations { .. }) && executed {
         crate::ddm::profile_observation_guards(c, &apple.protection, p, command.target.user_key())
@@ -588,6 +597,9 @@ async fn send_command(
     } else {
         "execute"
     };
+    if observe_only && phase != "observe" {
+        return Ok(AppleDispatch::Waiting);
+    }
     let id = Uuid::new_v4();
     let now = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
         .fetch_one(&mut *c)

@@ -96,6 +96,7 @@ fn admission(
     Ok(Admission {
         eligible: a.eligible,
         dispatch: a.dispatch,
+        observe_only: false,
         command: command(a.command)?,
         target: AppleRegistration {
             tenant: a.target.tenant,
@@ -701,6 +702,7 @@ fn configuration_admission(
     Ok(Admission {
         eligible: a.eligible,
         dispatch: a.dispatch,
+        observe_only: a.observe_only,
         target: AppleRegistration {
             tenant: a.target.tenant,
             device: a.target.device,
@@ -801,6 +803,7 @@ fn software_admission(
     Ok(Admission {
         eligible: a.eligible,
         dispatch: a.dispatch,
+        observe_only: false,
         command: software_command(a.command)?,
         target: AppleRegistration {
             tenant: a.target.tenant,
@@ -899,6 +902,7 @@ fn registration_admission(
     Ok(Admission {
         eligible: a.eligible,
         dispatch: a.dispatch,
+        observe_only: false,
         command: registration_command(a.command)?,
         target: AppleRegistration {
             tenant: a.target.tenant,
@@ -1006,6 +1010,7 @@ fn recovery_admission(
     Admission {
         eligible: a.eligible,
         dispatch: a.dispatch,
+        observe_only: false,
         command: recovery_command(a.command),
         target: AppleRegistration {
             tenant: a.target.tenant,

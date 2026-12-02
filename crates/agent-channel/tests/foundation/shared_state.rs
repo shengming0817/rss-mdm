@@ -78,9 +78,9 @@ async fn reconcile(c: &Context) -> Result<()> {
             (
                 Target::new(
                     Scope::new(c.tenant, jobs::domain(StorageProfile::Mdm))?,
-                    "schedules",
+                    "schedules:1",
                 )?,
-                Target::new(Scope::new(c.tenant, jobs::domain(DA))?, "schedules")?,
+                Target::new(Scope::new(c.tenant, jobs::domain(DA))?, "schedules:1")?,
             ),
             (
                 input(tasks::domain(StorageProfile::Mdm)),

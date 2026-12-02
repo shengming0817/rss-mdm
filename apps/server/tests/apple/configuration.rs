@@ -53,6 +53,22 @@ async fn manifest(
     assert_eq!(reply.status, 200);
     Ok(serde_json::from_slice(&reply.bytes)?)
 }
+async fn report_profiles(
+    d: &rss_mdm_apple_channel::delivery::Delivery,
+    apple: &Arc<rss_mdm_apple_channel::Apple>,
+    p: &rss_mdm_registration_service::DevicePrincipal,
+    c: &Context,
+    profiles: Vec<plist::Value>,
+) -> Result<()> {
+    let query = next_command(d, apple, p, c, "ProfileList").await?;
+    let mut report = plist::Dictionary::new();
+    report.insert("UDID".into(), p.device().to_string().into());
+    report.insert("Status".into(), "Acknowledged".into());
+    report.insert("CommandUUID".into(), query["CommandUUID"].clone());
+    report.insert("ProfileList".into(), plist::Value::Array(profiles));
+    plist_send(d, apple, p, c, report).await?;
+    Ok(())
+}
 fn object(
     device: &rss_mdm_agent_wire::DeviceId,
 ) -> Result<rss_mdm_inventory_service::objects::DeviceObject> {
@@ -72,9 +88,32 @@ async fn persist_policy(
     };
     let kind = definition["action"]["kind"].as_str().unwrap().to_owned();
     let mut tx = command::seed_transaction(c).await?;
-    sqlx::query("INSERT INTO mdm_policy.policies(tenant_id,id,revision,current_version,version_number,state,definition,author,updated_at) VALUES($1::uuid,$2,1,$3,1,'enabled',$4,$5,$6)").bind(c.tenant.to_string()).bind(id).bind(version).bind(definition).bind(serde_json::to_value(actor)?).bind(now()).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,resource,resource_version,frozen,fingerprint) VALUES($1::uuid,$2,$3,1,$4,'policy-apple-test','1',$5,$6)").bind(c.tenant.to_string()).bind(version).bind(id).bind(kind).bind(&frozen).bind(Sha256::digest(serde_json::to_vec(&frozen)?).to_vec()).execute(&mut *tx).await?;
+    use rss_mdm_policy_service::configuration::{Owner, frozen::Frozen};
+    let Frozen::Configuration { native, .. } = serde_json::from_value(frozen.clone())?;
+    let protected = crate::device_material_support::protection(c)?;
+    let native = native.open(
+        &protected,
+        c.tenant,
+        Owner::Policy {
+            policy: id,
+            version,
+        },
+    )?;
+    sqlx::query("SET LOCAL ROLE mdm_policy_runtime")
+        .execute(&mut *tx)
+        .await?;
+    native
+        .bind_profile_identifier_on(&mut tx, c.tenant, id)
+        .await?;
+    sqlx::query("RESET ROLE").execute(&mut *tx).await?;
+    let number: i64 = sqlx::query_scalar("INSERT INTO mdm_policy.policies AS p (tenant_id,id,revision,current_version,version_number,state,definition,author,updated_at) VALUES($1::uuid,$2,1,$3,1,'enabled',$4,$5,$6) ON CONFLICT(tenant_id,id) DO UPDATE SET revision=p.revision+1,version_number=p.version_number+1,current_version=excluded.current_version,definition=excluded.definition RETURNING version_number").bind(c.tenant.to_string()).bind(id).bind(version).bind(definition).bind(serde_json::to_value(actor)?).bind(now()).fetch_one(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,resource,resource_version,frozen,fingerprint) VALUES($1::uuid,$2,$3,$7,$4,'policy-apple-test','1',$5,$6)").bind(c.tenant.to_string()).bind(version).bind(id).bind(kind).bind(&frozen).bind(Sha256::digest(serde_json::to_vec(&frozen)?).to_vec()).bind(number).execute(&mut *tx).await?;
     tx.commit().await?;
+    Ok(())
+}
+async fn disable_policy(c: &Context, policy: Uuid) -> Result<()> {
+    sqlx::query("UPDATE mdm_policy.policies SET state='disabled',revision=revision+1 WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(policy).execute(&c.operator).await?;
     Ok(())
 }
 async fn seed_catalog(c: &Context) -> Result<()> {
@@ -85,6 +124,25 @@ async fn seed_catalog(c: &Context) -> Result<()> {
         .await?;
     tx.commit().await?;
     Ok(())
+}
+async fn signed_profile(packet: &plist::Dictionary) -> Result<plist::Value> {
+    let payload = packet["Command"].as_dictionary().unwrap()["Payload"]
+        .as_data()
+        .unwrap();
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("openssl")
+        .args(["cms", "-verify", "-noverify", "-inform", "DER"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    child.stdin.as_mut().unwrap().write_all(payload).await?;
+    drop(child.stdin.take());
+    let signed = child.wait_with_output().await?;
+    assert!(signed.status.success());
+    Ok(plist::Value::from_reader(std::io::Cursor::new(
+        signed.stdout,
+    ))?)
 }
 pub(super) async fn next_command(
     d: &rss_mdm_apple_channel::delivery::Delivery,
@@ -139,28 +197,18 @@ pub(super) async fn next_command(
                 response.insert("QueryResponses".into(), values.into());
             }
             "InstallProfile" => {
-                use tokio::io::AsyncWriteExt;
-                let payload = command
-                    .get("Payload")
-                    .and_then(plist::Value::as_data)
-                    .unwrap();
-                let mut child = tokio::process::Command::new("openssl")
-                    .args(["cms", "-verify", "-noverify", "-inform", "DER"])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()?;
-                child.stdin.as_mut().unwrap().write_all(payload).await?;
-                drop(child.stdin.take());
-                let result = child.wait_with_output().await?;
-                assert!(result.status.success());
-                let profile = plist::Value::from_reader(std::io::Cursor::new(result.stdout))?;
+                let profile = signed_profile(&packet).await?;
                 if wanted == "InstallProfile"
                     && profile
                         .as_dictionary()
                         .and_then(|v| v.get("PayloadIdentifier"))
                         .and_then(plist::Value::as_string)
-                        == Some("org.example.policy.firewall")
+                        .is_some_and(|root| {
+                            matches!(
+                                root,
+                                "org.example.policy.firewall" | "org.example.policy.replacement"
+                            )
+                        })
                 {
                     return Ok(packet);
                 }
@@ -244,7 +292,7 @@ async fn reconcile(
         .await
         .map_err(|e| anyhow::anyhow!("configuration reconcile pass {pass}: {e:?}"))?;
         audit.finalize(None);
-        crate::policy_configuration_t2::step(worker, c.tenant, device).await?;
+        crate::policy_configuration_t2::step(worker, c.execution(), device).await?;
         loop {
             let progress = worker.project_batch(c.execution(), vec![(), ()]).await?;
             if progress.completed == 0
@@ -459,17 +507,69 @@ async fn ddm_policy_coowners_share_publication_and_only_last_exit_withdraws() ->
     Ok(())
 }
 
+async fn publish_profile(
+    c: &Context,
+    key: &rss_mdm_native_protection::Protector,
+    scope: Uuid,
+    policy: Uuid,
+    native: &rss_mdm_policy_service::configuration::Configuration,
+    exit: rss_mdm_policy::Exit,
+) -> Result<()> {
+    use rss_mdm_policy_service::configuration::{Owner, Protected, frozen::Frozen};
+    native.validate()?;
+    let version = Uuid::new_v4();
+    let frozen = Frozen::Configuration {
+        native: Protected::seal(key, c.tenant, Owner::Policy { policy, version }, native)?,
+        platform: rss_mdm_policy::Platform::Macos,
+        exit,
+        resource_digest: Sha256::digest(serde_json::to_vec(native)?).into(),
+    };
+    let definition = json!({"scope":scope,"action":{"resource":{"id":"policy-apple-test","version":"1","platform":"macos","architecture":"aarch64","variant":"default"},"kind":"configuration","exit":exit}});
+    persist_policy(
+        c,
+        policy,
+        version,
+        definition,
+        serde_json::to_value(frozen)?,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ProfileCut {
+    Unsent,
+    LostAck,
+    ReplacementUnsent,
+    ReplacementInstalled,
+    Declined,
+}
+
 #[tokio::test]
 #[ignore = "T2: Policy reserves and reads profiles under its real runtime role; signed dispatch and native observation retain ownership"]
 async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
+    for cut in [
+        ProfileCut::Unsent,
+        ProfileCut::LostAck,
+        ProfileCut::ReplacementUnsent,
+        ProfileCut::ReplacementInstalled,
+        ProfileCut::Declined,
+    ] {
+        profile_succession(cut).await?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one real protocol fixture checks ordered receipt, promotion, observation and reservation outcomes"
+)]
+async fn profile_succession(cut: ProfileCut) -> Result<()> {
     use rss_mdm_apple_mdm::native::{
         input::{FieldValue, Fields},
         profiles::{PayloadInput, ProfileInput},
     };
-    use rss_mdm_policy_service::configuration::{
-        Configuration, NativeTarget, Owner, Protected, Task, frozen::Frozen,
-    };
-    let c = Context::open("shared", &[]).await?;
+    use rss_mdm_policy_service::configuration::{Configuration, NativeTarget, Task};
+    let mut c = Context::open("shared", &[]).await?;
     seed_catalog(&c).await?;
     let n = identity::seed(&c, "apple").await?;
     let key = crate::device_material_support::protection(&c)?;
@@ -491,23 +591,32 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
             )])),
         }],
     };
+    let mut installed_uuid = profile.uuid;
+    let declined = cut == ProfileCut::Declined;
+    let replacing = matches!(
+        cut,
+        ProfileCut::ReplacementUnsent | ProfileCut::ReplacementInstalled
+    );
+    let exit = if declined {
+        rss_mdm_policy::Exit::Retain
+    } else {
+        rss_mdm_policy::Exit::Remove
+    };
+    let remove = (!declined).then(|| Task::Macos {
+        request: rss_mdm_apple_mdm::native::request::Request::RemoveProfile {
+            identifier: profile.identifier.clone(),
+            uuid: profile.uuid,
+        },
+    });
     let native = Configuration {
         target: NativeTarget::Device,
         apply: Task::Macos {
             request: rss_mdm_apple_mdm::native::request::Request::InstallProfile { profile },
         },
-        remove: None,
+        remove,
     };
-    native.validate()?;
     let policy = published.policy;
-    let version = Uuid::new_v4();
-    let frozen = Frozen::Configuration {
-        native: Protected::seal(&key, c.tenant, Owner::Policy { policy, version }, &native)?,
-        platform: rss_mdm_policy::Platform::Macos,
-        exit: rss_mdm_policy::Exit::Retain,
-        resource_digest: [2; 32],
-    };
-    persist_policy(&c, policy, version, json!({"scope":scope,"action":{"resource":{"id":"policy-apple-test","version":"1","platform":"macos","architecture":"aarch64","variant":"default"},"kind":"configuration","exit":"retain"}}), serde_json::to_value(frozen)?).await?;
+    publish_profile(&c, &key, scope, policy, &native, exit).await?;
     let owner = planning::owner(&c, "mdm_policy_runtime").await?;
     let app = crate::assembly::policy::application(
         &crate::authority_t2_support::background()?,
@@ -535,52 +644,176 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
     let d = delivery(&c, &a).await?;
     let worker = policy_worker(&c, &a, app.clone()).await?;
     reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+    if cut == ProfileCut::Unsent {
+        let original:Uuid=sqlx::query_scalar("SELECT operation FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND identifier='org.example.policy.firewall' AND dispatched_at IS NULL AND retired_at IS NULL")
+            .bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_one(&c.operator).await?;
+        disable_policy(&c, policy).await?;
+        reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+        let settled:bool=sqlx::query_scalar("SELECT d.status='cancelled' AND p.dispatched_at IS NULL AND p.retired_at IS NOT NULL
+            AND NOT EXISTS(SELECT FROM mdm_planning.configuration_claims WHERE tenant_id=p.tenant_id AND device=p.device)
+            AND EXISTS(SELECT FROM mdm_planning.configuration_objects WHERE tenant_id=p.tenant_id AND device=p.device AND operation=p.operation AND diagnosis='unassigned')
+            AND NOT EXISTS(SELECT FROM mdm_planning.configuration_operations WHERE tenant_id=p.tenant_id AND device=p.device AND id<>p.operation)
+            FROM mdm_apple.profiles p JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text)
+            WHERE p.tenant_id=$1::uuid AND p.operation=$2").bind(c.tenant.to_string()).bind(original).fetch_one(&c.operator).await?;
+        assert!(settled);
+        drop((worker, d, app, owner));
+        Fixture::close(a).await?;
+        c.close().await;
+        return Ok(());
+    }
     let packet = next_command(&d, &apple, &p, &c, "InstallProfile").await?;
-    let payload = packet["Command"].as_dictionary().unwrap()["Payload"]
-        .as_data()
-        .unwrap();
-    use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new("openssl")
-        .args(["cms", "-verify", "-noverify", "-inform", "DER"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child.stdin.as_mut().unwrap().write_all(payload).await?;
-    drop(child.stdin.take());
-    let signed = child.wait_with_output().await?;
-    assert!(signed.status.success());
-    let manifest = plist::Value::from_reader(std::io::Cursor::new(signed.stdout))?;
-    let attempt = Uuid::parse_str(packet["CommandUUID"].as_string().unwrap())?;
-    let response = manage(
-        &d,
-        &apple,
-        &p,
-        &c,
-        receipt(&n.device.to_string(), attempt, None)?,
+    let manifest = signed_profile(&packet).await?;
+    if declined {
+        let mut reply = plist::Dictionary::new();
+        reply.insert("UDID".into(), n.device.to_string().into());
+        reply.insert("Status".into(), "NotNow".into());
+        reply.insert("CommandUUID".into(), packet["CommandUUID"].clone());
+        plist_send(&d, &apple, &p, &c, reply).await?;
+        let next_policy = Uuid::new_v4();
+        let mut replacement = native.clone();
+        let Task::Macos {
+            request: rss_mdm_apple_mdm::native::request::Request::InstallProfile { profile },
+        } = &mut replacement.apply
+        else {
+            unreachable!()
+        };
+        profile.identifier = "org.example.policy.replacement".into();
+        profile.uuid = Uuid::new_v4();
+        publish_profile(
+            &c,
+            &key,
+            scope,
+            next_policy,
+            &replacement,
+            rss_mdm_policy::Exit::Retain,
+        )
+        .await?;
+    }
+    if !replacing {
+        disable_policy(&c, policy).await?;
+    }
+    let previous = c.execution();
+    c.promote_tenant().await?;
+    let credential = rss_mdm_registration_service::device::ChannelMount::new(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        rss_mdm_inventory::ReportSource::MdmApple,
+        rss_mdm_registration_service::Purpose::Primary,
     )
-    .await?;
-    let query = if response.is_empty() {
-        next_command(&d, &apple, &p, &c, "ProfileList").await?
+    .credential(c.execution(), Sha256::digest(&n.certificate).into())?;
+    let p = crate::device::DeviceService::new(c.database.registration(), c.audit.clone())
+        .management_principal(&credential)
+        .await?;
+    let d = delivery(&c, &a).await?;
+    if declined {
+        crate::policy_configuration_t2::step(&worker, previous, &n.device).await?;
+        reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+        let replacement = next_command(&d, &apple, &p, &c, "InstallProfile").await?;
+        assert_ne!(replacement["CommandUUID"], packet["CommandUUID"]);
+        assert_eq!(
+            signed_profile(&replacement).await?.as_dictionary().unwrap()["PayloadIdentifier"]
+                .as_string(),
+            Some("org.example.policy.replacement")
+        );
+        let retired:bool=sqlx::query_scalar("SELECT p.retired_at IS NOT NULL AND a.state='not_now' AND a.accepted AND d.status='cancelled'
+            FROM mdm_apple.attempts a JOIN mdm_apple.profiles p USING(tenant_id,operation) JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text)
+            WHERE a.tenant_id=$1::uuid AND a.id=$2").bind(c.tenant.to_string()).bind(Uuid::parse_str(packet["CommandUUID"].as_string().unwrap())?).fetch_one(&c.operator).await?;
+        assert!(retired);
     } else {
-        rss_mdm_apple_mdm::protocol::decode(&response)?
-    };
-    assert_eq!(
-        query["Command"].as_dictionary().unwrap()["RequestType"].as_string(),
-        Some("ProfileList")
-    );
-    let mut report = plist::Dictionary::new();
-    report.insert("UDID".into(), n.device.to_string().into());
-    report.insert("Status".into(), "Acknowledged".into());
-    report.insert("CommandUUID".into(), query["CommandUUID"].clone());
-    report.insert("ProfileList".into(), plist::Value::Array(vec![manifest]));
-    plist_send(&d, &apple, &p, &c, report).await?;
-    reconcile(&c, &owner, cfg, &n.device, &worker).await?;
-    let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
-    assert_eq!(observed, (1, true));
+        report_profiles(&d, &apple, &p, &c, vec![manifest]).await?;
+        crate::policy_configuration_t2::step(&worker, previous, &n.device).await?;
+        reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+        let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall' AND present").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
+        assert_eq!(observed, (1, true));
+        if replacing {
+            let duplicate = publish_profile(
+                &c,
+                &key,
+                scope,
+                Uuid::new_v4(),
+                &native,
+                rss_mdm_policy::Exit::Remove,
+            )
+            .await;
+            assert!(matches!(
+                duplicate
+                    .unwrap_err()
+                    .downcast_ref::<rss_mdm_policy_service::Error>(),
+                Some(rss_mdm_policy_service::Error::Conflict)
+            ));
+            let next_uuid = Uuid::new_v4();
+            let mut replacement = native.clone();
+            let (
+                Task::Macos {
+                    request: rss_mdm_apple_mdm::native::request::Request::InstallProfile { profile },
+                },
+                Some(Task::Macos {
+                    request: rss_mdm_apple_mdm::native::request::Request::RemoveProfile { uuid, .. },
+                }),
+            ) = (&mut replacement.apply, &mut replacement.remove)
+            else {
+                unreachable!()
+            };
+            profile.uuid = next_uuid;
+            *uuid = next_uuid;
+            publish_profile(
+                &c,
+                &key,
+                scope,
+                policy,
+                &replacement,
+                rss_mdm_policy::Exit::Remove,
+            )
+            .await?;
+            reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+            let original:Uuid=sqlx::query_scalar("SELECT operation FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND profile=$3 AND dispatched_at IS NULL AND retired_at IS NULL")
+                .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(next_uuid).fetch_one(&c.operator).await?;
+            if cut == ProfileCut::ReplacementInstalled {
+                let packet = next_command(&d, &apple, &p, &c, "InstallProfile").await?;
+                let applied = signed_profile(&packet).await?;
+                let body = applied.as_dictionary().unwrap();
+                assert_eq!(
+                    body["PayloadIdentifier"].as_string(),
+                    Some("org.example.policy.firewall")
+                );
+                assert_eq!(
+                    Uuid::parse_str(body["PayloadUUID"].as_string().unwrap())?,
+                    next_uuid
+                );
+                report_profiles(&d, &apple, &p, &c, vec![applied]).await?;
+                reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+                installed_uuid = next_uuid;
+            }
+            disable_policy(&c, policy).await?;
+            reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+            if cut == ProfileCut::ReplacementUnsent {
+                let cancelled: bool=sqlx::query_scalar("SELECT p.retired_at IS NOT NULL AND p.dispatched_at IS NULL AND d.status='cancelled' FROM mdm_apple.profiles p JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text) WHERE p.tenant_id=$1::uuid AND p.operation=$2")
+                .bind(c.tenant.to_string()).bind(original).fetch_one(&c.operator).await?;
+                assert!(cancelled, "the unpublished replacement must be cancelled");
+            }
+        }
+        let remove = next_command(&d, &apple, &p, &c, "RemoveProfile").await?;
+        assert_eq!(
+            remove["Command"].as_dictionary().unwrap()["Identifier"].as_string(),
+            Some("org.example.policy.firewall")
+        );
+        let removing: Vec<Uuid> = sqlx::query_scalar("SELECT p.profile FROM mdm_apple.profiles p WHERE p.tenant_id=$1::uuid AND p.device=$2 AND NOT p.present AND EXISTS(SELECT FROM mdm_planning.configuration_objects o WHERE (o.tenant_id,o.device,o.operation)=(p.tenant_id,p.device,p.operation) AND o.diagnosis='removing')")
+            .bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_all(&c.operator).await?;
+        assert_eq!(removing, vec![installed_uuid]);
+        report_profiles(&d, &apple, &p, &c, vec![]).await?;
+        reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+        let settled:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM mdm_planning.configuration_claims WHERE tenant_id=$1::uuid AND device=$2)
+            AND EXISTS(SELECT FROM mdm_planning.configuration_objects o JOIN mdm_apple.profiles p USING(tenant_id,device,operation)
+                WHERE o.tenant_id=$1::uuid AND o.device=$2 AND o.diagnosis='unassigned' AND NOT p.present AND p.observed_at IS NOT NULL)
+            AND NOT EXISTS(SELECT FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND present AND retired_at IS NULL AND profile=$3)")
+            .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(installed_uuid).fetch_one(&c.operator).await?;
+        assert!(
+            settled,
+            "withdrawal settles after the device reports the Profile absent"
+        );
+    }
     let pool = c.inputs.pool("shared", "mdm_policy_runtime").await?;
     for (tenant, expected) in [
-        (c.tenant.to_string(), 1_i64),
+        (c.tenant.to_string(), if replacing { 3_i64 } else { 2_i64 }),
         (Uuid::new_v4().to_string(), 0_i64),
     ] {
         let mut tx = pool.begin().await?;
@@ -588,7 +821,7 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
             .bind(tenant)
             .execute(&mut *tx)
             .await?;
-        let visible:i64=sqlx::query_scalar("SELECT count(tenant_id) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND identifier='org.example.policy.firewall'").bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_one(&mut *tx).await?;
+        let visible:i64=sqlx::query_scalar("SELECT count(tenant_id) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND identifier IN ('org.example.policy.firewall','org.example.policy.replacement')").bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_one(&mut *tx).await?;
         assert_eq!(visible, expected);
         tx.rollback().await?;
     }
