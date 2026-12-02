@@ -22,7 +22,6 @@ pub enum Source {
 pub struct Prepare {
     pub reference: String,
     pub expected_revision: i64,
-    pub configuration_sha256: String,
     pub endpoint: String,
     pub network_reference: String,
     pub source: Source,
@@ -57,11 +56,19 @@ pub struct Material {
     pub challenge: String,
     pub confirmed: bool,
     pub revoked: bool,
-    pub endpoint: Option<String>,
-    pub network_reference: Option<String>,
+    pub endpoint: String,
+    pub network_reference: String,
     pub attempted_at: Option<i64>,
     pub confirmed_at: Option<i64>,
     pub failure_reason: Option<String>,
+}
+impl Material {
+    pub(crate) fn qualified_for(&self, policy: &crate::network::Policy) -> bool {
+        self.confirmed
+            && self.confirmed_at.is_some()
+            && !self.revoked
+            && self.configuration_sha256 == policy.digest
+    }
 }
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -163,31 +170,15 @@ pub async fn prepare(
     tenant: Uuid,
     id: Uuid,
     input: &Prepare,
+    policies: &crate::network::Policies,
     protection: &Protector,
 ) -> Result<Material, Error> {
     reference(&input.reference)?;
     reference(&input.network_reference)?;
-    let endpoint = url::Url::parse(&input.endpoint).map_err(|_| Error::Invalid)?;
-    if endpoint.scheme() != "https"
-        || endpoint.host_str().is_none()
-        || !endpoint.username().is_empty()
-        || endpoint.password().is_some()
-        || endpoint.fragment().is_some()
-        || endpoint.query().is_some()
-        || input.endpoint.len() > 2048
-    {
+    if id.is_nil() || input.expected_revision < 0 || input.endpoint.len() > 2048 {
         return Err(Error::Invalid);
     }
-    if id.is_nil()
-        || input.expected_revision < 0
-        || input.configuration_sha256.len() != 64
-        || !input
-            .configuration_sha256
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(Error::Invalid);
-    }
+    let policy = policies.resolve(tenant, &input.network_reference, &input.endpoint)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,28232))")
         .bind(tenant.to_string())
         .execute(&mut *c)
@@ -239,7 +230,7 @@ pub async fn prepare(
         )
         .map_err(|_| Error::Storage)?;
     let row=sqlx::query("INSERT INTO mdm_webhook.key_materials(tenant_id,reference,revision,operation_id,configuration,key_digest,material,nonce,confirmation_endpoint,network_reference) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *")
-        .bind(tenant).bind(&input.reference).bind(revision).bind(id).bind(&input.configuration_sha256).bind(digest).bind(encrypted).bind(random()?.as_slice()).bind(&input.endpoint).bind(&input.network_reference).fetch_one(&mut *c).await?;
+        .bind(tenant).bind(&input.reference).bind(revision).bind(id).bind(&policy.digest).bind(digest).bind(encrypted).bind(random()?.as_slice()).bind(&input.endpoint).bind(&input.network_reference).fetch_one(&mut *c).await?;
     sqlx::query("UPDATE mdm_webhook.key_heads SET revision=$3 WHERE tenant_id=$1 AND reference=$2")
         .bind(tenant)
         .bind(&input.reference)
@@ -283,7 +274,7 @@ pub async fn transition(
     tenant: Uuid,
     id: Uuid,
     input: &Transition,
-    configuration: &str,
+    policies: &crate::network::Policies,
     key: &Protector,
 ) -> Result<Receipt, Error> {
     reference(&input.reference)?;
@@ -294,16 +285,26 @@ pub async fn transition(
     match &input.action {
         Action::Activate { material_revision } => {
             let (value, _) = secret(c, tenant, &input.reference, *material_revision, key).await?;
-            if !value.confirmed
-                || value.confirmed_at.is_none()
-                || value.revoked
-                || value.configuration_sha256 != configuration
-                || result.retiring_revision.is_some()
-                || result.active_revision == Some(*material_revision)
+            let policy = policies.resolve(tenant, &value.network_reference, &value.endpoint)?;
+            if !value.qualified_for(policy) || result.active_revision == Some(*material_revision) {
+                return Err(Error::Conflict);
+            }
+            // Only keys qualified for this receiver may participate in its overlap window.
+            let eligible = sqlx::query_scalar::<_, i64>(
+                "SELECT revision FROM mdm_webhook.key_materials
+                 WHERE tenant_id=$1 AND reference=$2 AND configuration=$3
+                 AND confirmed AND confirmed_at IS NOT NULL AND NOT revoked AND revision IN ($4,$5)",
+            )
+            .bind(tenant).bind(&input.reference).bind(&policy.digest)
+            .bind(result.active_revision).bind(result.retiring_revision)
+            .fetch_all(&mut *c).await?;
+            if result
+                .retiring_revision
+                .is_some_and(|rev| eligible.contains(&rev))
             {
                 return Err(Error::Conflict);
             }
-            result.retiring_revision = result.active_revision;
+            result.retiring_revision = result.active_revision.filter(|rev| eligible.contains(rev));
             result.active_revision = Some(*material_revision);
         }
         Action::Revoke { material_revision } => {
@@ -317,10 +318,28 @@ pub async fn transition(
             }
         }
         Action::RetirePrevious => {
-            if result.retiring_revision.is_none() {
-                return Err(Error::Conflict);
-            }
-            let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_webhook.deliveries d JOIN mdm_webhook.versions v ON(v.tenant_id,v.subscription,v.version)=(d.tenant_id,d.subscription,d.target_version) LEFT JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id AND o.message_id=d.id::text AND o.domain='mdm-webhook-delivery' WHERE d.tenant_id=$1 AND v.settings->>'keyReference'=$2 AND ((o.status IS NOT NULL AND o.status<>'published') OR (o.status IS NULL AND d.last_outcome IS DISTINCT FROM 'received')))").bind(tenant).bind(&input.reference).fetch_one(&mut *c).await?;
+            let retiring = result.retiring_revision.ok_or(Error::Conflict)?;
+            // A replay leaves its original dead letter intact. Its child owns the remaining
+            // work, including further retries. An already claimed send may still be in flight.
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                   SELECT FROM mdm_webhook.key_materials k
+                   JOIN mdm_webhook.versions v ON v.tenant_id=k.tenant_id
+                     AND v.settings->>'keyReference'=k.reference
+                     AND v.settings->>'networkReference'=k.network_reference
+                   JOIN mdm_webhook.deliveries d ON (d.tenant_id,d.subscription,d.target_version)
+                       =(v.tenant_id,v.subscription,v.version)
+                   LEFT JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id
+                     AND o.message_id=d.id::text AND o.domain='mdm-webhook-delivery'
+                   WHERE k.tenant_id=$1 AND k.reference=$2 AND k.revision=$3
+                     AND (NOT v.retired OR o.status='publishing')
+                     AND CASE WHEN o.status='published' THEN false
+                              WHEN o.status='dead_letter' OR o.status IS NULL THEN
+                                  (o.status IS NOT NULL OR d.last_outcome IS DISTINCT FROM 'received')
+                                  AND NOT EXISTS (SELECT FROM mdm_webhook.deliveries child
+                                      WHERE child.tenant_id=d.tenant_id AND child.source_delivery=d.id)
+                              ELSE true END)",
+            ).bind(tenant).bind(&input.reference).bind(retiring).fetch_one(&mut *c).await?;
             if pending {
                 return Err(Error::Conflict);
             }
@@ -364,11 +383,11 @@ pub struct Loaded {
     pub retiring: Option<Zeroizing<String>>,
     pub revision: i64,
 }
-pub async fn load(
+pub(crate) async fn load(
     c: &mut PgConnection,
     tenant: Uuid,
     reference: &str,
-    configuration: &str,
+    policy: &crate::network::Policy,
     key: &Protector,
 ) -> Result<Loaded, Error> {
     let row=sqlx::query("SELECT revision,active_revision,retiring_revision FROM mdm_webhook.key_heads WHERE tenant_id=$1 AND reference=$2").bind(tenant).bind(reference).fetch_optional(&mut *c).await?.ok_or(Error::NotFound)?;
@@ -387,12 +406,12 @@ pub async fn load(
         key,
     )
     .await?;
-    if current.revoked || !current.confirmed || current.configuration_sha256 != configuration {
+    if !current.qualified_for(policy) {
         return Err(Error::Denied);
     }
     let retiring = if let Some(revision) = head.retiring_revision {
         let (old, secret) = self::secret(c, tenant, reference, revision, key).await?;
-        if old.revoked || old.configuration_sha256 != configuration {
+        if !old.qualified_for(policy) {
             return Err(Error::Denied);
         }
         Some(secret)
@@ -447,7 +466,7 @@ pub async fn rewrap(c: &mut PgConnection, tenant: Uuid, key: &Protector) -> Resu
 }
 
 /// Only the deployment-side real TLS exchange may establish receiver possession.
-pub async fn confirm(
+async fn confirm(
     c: &mut PgConnection,
     tenant: Uuid,
     reference: &str,
@@ -464,7 +483,10 @@ pub async fn confirm(
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &decode(&secret)?);
     ring::hmac::verify(&key, &confirmation_message(tenant, &value), &supplied)
         .map_err(|_| Error::Denied)?;
-    sqlx::query("UPDATE mdm_webhook.key_materials SET confirmed=true,confirmed_at=floor(extract(epoch FROM clock_timestamp()))::bigint,failure_reason=NULL WHERE tenant_id=$1 AND reference=$2 AND revision=$3 AND NOT revoked").bind(tenant).bind(reference).bind(revision).execute(c).await?;
+    let updated = sqlx::query("UPDATE mdm_webhook.key_materials SET confirmed=true,confirmed_at=floor(extract(epoch FROM clock_timestamp()))::bigint,failure_reason=NULL WHERE tenant_id=$1 AND reference=$2 AND revision=$3 AND NOT revoked").bind(tenant).bind(reference).bind(revision).execute(c).await?;
+    if updated.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
     Ok(())
 }
 
@@ -493,25 +515,20 @@ pub struct ConfirmationResponse {
 
 /// A receiver confirmation prepared by the material owner in the caller's transaction.
 /// The host sends these exact bytes and settles the result in a later transaction.
-pub struct ConfirmationAttempt {
+pub struct ConfirmationAttempt<'a> {
+    network: &'a crate::network::Network,
     tenant: Uuid,
     material: Material,
     body: Vec<u8>,
     timestamp: i64,
     signature: String,
 }
-impl ConfirmationAttempt {
+impl ConfirmationAttempt<'_> {
     pub fn endpoint(&self) -> &str {
-        self.material
-            .endpoint
-            .as_deref()
-            .expect("qualified endpoint")
+        &self.material.endpoint
     }
-    pub fn network_reference(&self) -> &str {
-        self.material
-            .network_reference
-            .as_deref()
-            .expect("qualified network")
+    pub fn network(&self) -> &crate::network::Network {
+        self.network
     }
     pub fn operation_id(&self) -> Uuid {
         self.material.operation_id
@@ -529,37 +546,36 @@ impl ConfirmationAttempt {
 
 /// Preserve the current material identity, qualification interval and configuration binding.
 /// The caller commits the attempt before performing network I/O.
-pub async fn begin_confirmation(
+pub async fn begin_confirmation<'a>(
     c: &mut PgConnection,
     tenant: Uuid,
     reference: &str,
     revision: i64,
-    policies: &crate::network::Policies,
+    policies: &'a crate::network::Policies,
     now: i64,
     protection: &Protector,
-) -> Result<Option<ConfirmationAttempt>, Error> {
+) -> Result<Option<ConfirmationAttempt<'a>>, Error> {
     require_operator(c).await?;
     let (material, secret) = secret(c, tenant, reference, revision, protection).await?;
     if material.confirmed
         || material.revoked
-        || material.configuration_sha256 != policies.digest()
         || material
             .attempted_at
             .is_some_and(|at| now.saturating_sub(at) < 60)
     {
         return Ok(None);
     }
-    let Some(network) = material.network_reference.as_deref() else {
-        return Ok(None);
-    };
-    let Some(endpoint) = material.endpoint.as_deref() else {
-        return Ok(None);
-    };
-    match policies.check_material(tenant, network, endpoint) {
-        Ok(()) => (),
-        Err(Error::Denied) => return Ok(None),
+    let policy = match policies.resolve(tenant, &material.network_reference, &material.endpoint) {
+        Ok(policy) if material.configuration_sha256 == policy.digest => policy,
+        Ok(_) | Err(Error::Denied) => {
+            sqlx::query("UPDATE mdm_webhook.key_materials SET failure_reason='network_policy_changed'
+                WHERE tenant_id=$1 AND reference=$2 AND revision=$3 AND NOT confirmed AND NOT revoked
+                AND failure_reason IS DISTINCT FROM 'network_policy_changed'")
+                .bind(tenant).bind(reference).bind(revision).execute(c).await?;
+            return Ok(None);
+        }
         Err(error) => return Err(error),
-    }
+    };
     let body = serde_json::to_vec(&ConfirmationRequest {
         kind: ConfirmationKind::V1,
         tenant_id: tenant,
@@ -577,6 +593,7 @@ pub async fn begin_confirmation(
     sqlx::query("UPDATE mdm_webhook.key_materials SET attempted_at=$4,failure_reason='confirmation_pending' WHERE tenant_id=$1 AND reference=$2 AND revision=$3 AND NOT confirmed AND NOT revoked")
         .bind(tenant).bind(reference).bind(revision).bind(now).execute(c).await?;
     Ok(Some(ConfirmationAttempt {
+        network: &policy.network,
         tenant,
         material,
         body,
@@ -589,7 +606,7 @@ pub async fn begin_confirmation(
 /// Returns whether possession was confirmed; storage and authority failures remain errors.
 pub async fn finish_confirmation(
     c: &mut PgConnection,
-    attempt: &ConfirmationAttempt,
+    attempt: &ConfirmationAttempt<'_>,
     response: Option<&[u8]>,
     protection: &Protector,
 ) -> Result<bool, Error> {
@@ -618,12 +635,6 @@ pub async fn finish_confirmation(
         .execute(c).await?;
     Ok(false)
 }
-#[derive(Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicDirectory {
-    pub configuration_sha256: String,
-    pub keys: Directory,
-}
 #[derive(schemars::JsonSchema)]
 #[allow(dead_code, reason = "published material contract alternatives")]
 pub enum Contract {
@@ -631,7 +642,7 @@ pub enum Contract {
     Transition(Transition),
     Material(Material),
     Receipt(Receipt),
-    Directory(PublicDirectory),
+    Directory(Directory),
     ConfirmationRequest(ConfirmationRequest),
     ConfirmationResponse(ConfirmationResponse),
 }

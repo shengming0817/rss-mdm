@@ -140,6 +140,13 @@ impl Service {
         check.map_err(|_| Error::Storage)?;
         Ok(result)
     }
+    /// Whether this tenant's material can sign under the currently loaded receiver policy.
+    pub fn material_qualified(&self, tenant: Uuid, material: &crate::materials::Material) -> bool {
+        self.host
+            .policies
+            .resolve(tenant, &material.network_reference, &material.endpoint)
+            .is_ok_and(|policy| material.qualified_for(policy))
+    }
     pub async fn close_recovery(&self) {
         self.recovery.close().await;
     }
@@ -487,27 +494,22 @@ impl Service {
     ) -> Result<Value, Error> {
         let t = Uuid::parse_str(p.tenant_id()).map_err(|_| Error::Invalid)?;
         match &mutation.change {
-            storage::Change::Put(settings) => {
-                self.host.policies.check(t, settings)?;
-                authority::settings(p, settings)?;
-            }
+            storage::Change::Put(settings) => authority::settings(p, settings)?,
             storage::Change::Enabled(true) => {
-                let settings = storage::get(c, t, id).await?.settings;
-                self.host.policies.check(t, &settings)?;
-                authority::settings(p, &settings)?;
-                webhooks::materials::load(
-                    c,
-                    t,
-                    &settings.key_reference,
-                    self.host.policies.digest(),
-                    &self.host.protection,
-                )
-                .await?;
+                authority::settings(p, &storage::get(c, t, id).await?.settings)?;
             }
             // Stopping an integration must work even after its network/key config is removed.
             storage::Change::Enabled(false) | storage::Change::Delete => (),
         }
-        storage::mutate(c, t, id, mutation).await
+        storage::mutate(
+            c,
+            t,
+            id,
+            mutation,
+            &self.host.policies,
+            &self.host.protection,
+        )
+        .await
     }
     async fn lock_operation_on(
         &self,
@@ -570,7 +572,7 @@ impl Service {
         let t = Uuid::parse_str(p.tenant_id()).map_err(|_| Error::Invalid)?;
         let value = match command {
             Command::Materials => {
-                serde_json::json!({"configurationSha256":self.host.policies.digest(),"keys":webhooks::materials::directory(c,t).await?})
+                serde_json::to_value(webhooks::materials::directory(c, t).await?)?
             }
             Command::MaterialOperation(id) => sqlx::query_scalar::<_, Value>(
                 "SELECT response FROM mdm_webhook.operations WHERE tenant_id=$1 AND id=$2",
@@ -587,14 +589,15 @@ impl Service {
                 if let Some(old) = storage::replay_operation(c, t, *id, &request).await? {
                     return Ok((old, true));
                 }
-                if input.configuration_sha256 != self.host.policies.digest() {
-                    return Err(Error::Conflict);
-                }
-                self.host
-                    .policies
-                    .check_material(t, &input.network_reference, &input.endpoint)?;
-                let material =
-                    webhooks::materials::prepare(c, t, *id, input, &self.host.protection).await?;
+                let material = webhooks::materials::prepare(
+                    c,
+                    t,
+                    *id,
+                    input,
+                    &self.host.policies,
+                    &self.host.protection,
+                )
+                .await?;
                 let response = serde_json::to_value(material).map_err(|_| Error::Invalid)?;
                 storage::record_operation(c, t, *id, &request, &response).await?;
                 response
@@ -610,7 +613,7 @@ impl Service {
                     t,
                     *id,
                     input,
-                    self.host.policies.digest(),
+                    &self.host.policies,
                     &self.host.protection,
                 )
                 .await?;
