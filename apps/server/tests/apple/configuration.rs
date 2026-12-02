@@ -53,6 +53,22 @@ async fn manifest(
     assert_eq!(reply.status, 200);
     Ok(serde_json::from_slice(&reply.bytes)?)
 }
+async fn report_profiles(
+    d: &rss_mdm_apple_channel::delivery::Delivery,
+    apple: &Arc<rss_mdm_apple_channel::Apple>,
+    p: &rss_mdm_registration_service::DevicePrincipal,
+    c: &Context,
+    profiles: Vec<plist::Value>,
+) -> Result<()> {
+    let query = next_command(d, apple, p, c, "ProfileList").await?;
+    let mut report = plist::Dictionary::new();
+    report.insert("UDID".into(), p.device().to_string().into());
+    report.insert("Status".into(), "Acknowledged".into());
+    report.insert("CommandUUID".into(), query["CommandUUID"].clone());
+    report.insert("ProfileList".into(), plist::Value::Array(profiles));
+    plist_send(d, apple, p, c, report).await?;
+    Ok(())
+}
 fn object(
     device: &rss_mdm_agent_wire::DeviceId,
 ) -> Result<rss_mdm_inventory_service::objects::DeviceObject> {
@@ -72,6 +88,24 @@ async fn persist_policy(
     };
     let kind = definition["action"]["kind"].as_str().unwrap().to_owned();
     let mut tx = command::seed_transaction(c).await?;
+    use rss_mdm_policy_service::configuration::{Owner, frozen::Frozen};
+    let Frozen::Configuration { native, .. } = serde_json::from_value(frozen.clone())?;
+    let protected = crate::device_material_support::protection(c)?;
+    let native = native.open(
+        &protected,
+        c.tenant,
+        Owner::Policy {
+            policy: id,
+            version,
+        },
+    )?;
+    sqlx::query("SET LOCAL ROLE mdm_policy_runtime")
+        .execute(&mut *tx)
+        .await?;
+    native
+        .bind_profile_identifier_on(&mut tx, c.tenant, id)
+        .await?;
+    sqlx::query("RESET ROLE").execute(&mut *tx).await?;
     let number: i64 = sqlx::query_scalar("INSERT INTO mdm_policy.policies AS p (tenant_id,id,revision,current_version,version_number,state,definition,author,updated_at) VALUES($1::uuid,$2,1,$3,1,'enabled',$4,$5,$6) ON CONFLICT(tenant_id,id) DO UPDATE SET revision=p.revision+1,version_number=p.version_number+1,current_version=excluded.current_version,definition=excluded.definition RETURNING version_number").bind(c.tenant.to_string()).bind(id).bind(version).bind(definition).bind(serde_json::to_value(actor)?).bind(now()).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,resource,resource_version,frozen,fingerprint) VALUES($1::uuid,$2,$3,$7,$4,'policy-apple-test','1',$5,$6)").bind(c.tenant.to_string()).bind(version).bind(id).bind(kind).bind(&frozen).bind(Sha256::digest(serde_json::to_vec(&frozen)?).to_vec()).bind(number).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -506,8 +540,7 @@ enum ProfileCut {
     Unsent,
     LostAck,
     ReplacementUnsent,
-    RetainedByOtherPolicy,
-    SharedReplacementUnsent,
+    ReplacementInstalled,
     Declined,
 }
 
@@ -518,8 +551,7 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
         ProfileCut::Unsent,
         ProfileCut::LostAck,
         ProfileCut::ReplacementUnsent,
-        ProfileCut::RetainedByOtherPolicy,
-        ProfileCut::SharedReplacementUnsent,
+        ProfileCut::ReplacementInstalled,
         ProfileCut::Declined,
     ] {
         profile_succession(cut).await?;
@@ -559,12 +591,13 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
             )])),
         }],
     };
-    let installed_uuid = profile.uuid;
+    let mut installed_uuid = profile.uuid;
     let declined = cut == ProfileCut::Declined;
-    let retained = cut == ProfileCut::RetainedByOtherPolicy;
-    let shared = cut == ProfileCut::SharedReplacementUnsent;
-    let replacing = cut == ProfileCut::ReplacementUnsent || retained || shared;
-    let exit = if declined || retained {
+    let replacing = matches!(
+        cut,
+        ProfileCut::ReplacementUnsent | ProfileCut::ReplacementInstalled
+    );
+    let exit = if declined {
         rss_mdm_policy::Exit::Retain
     } else {
         rss_mdm_policy::Exit::Remove
@@ -686,45 +719,27 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
             WHERE a.tenant_id=$1::uuid AND a.id=$2").bind(c.tenant.to_string()).bind(Uuid::parse_str(packet["CommandUUID"].as_string().unwrap())?).fetch_one(&c.operator).await?;
         assert!(retired);
     } else {
-        let query = next_command(&d, &apple, &p, &c, "ProfileList").await?;
-        assert_eq!(
-            query["Command"].as_dictionary().unwrap()["RequestType"].as_string(),
-            Some("ProfileList")
-        );
-        let mut report = plist::Dictionary::new();
-        report.insert("UDID".into(), n.device.to_string().into());
-        report.insert("Status".into(), "Acknowledged".into());
-        report.insert("CommandUUID".into(), query["CommandUUID"].clone());
-        report.insert("ProfileList".into(), plist::Value::Array(vec![manifest]));
-        plist_send(&d, &apple, &p, &c, report).await?;
+        report_profiles(&d, &apple, &p, &c, vec![manifest]).await?;
         crate::policy_configuration_t2::step(&worker, previous, &n.device).await?;
         reconcile(&c, &owner, cfg, &n.device, &worker).await?;
         let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall' AND present").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
         assert_eq!(observed, (1, true));
         if replacing {
-            let policy = if retained || shared {
-                let next_policy = Uuid::new_v4();
-                if shared {
-                    publish_profile(
-                        &c,
-                        &key,
-                        scope,
-                        next_policy,
-                        &native,
-                        rss_mdm_policy::Exit::Remove,
-                    )
-                    .await?;
-                    reconcile(&c, &owner, cfg, &n.device, &worker).await?;
-                    let owners:i64=sqlx::query_scalar("SELECT count(DISTINCT c.policy) FROM mdm_planning.configuration_claims c JOIN mdm_apple.profiles p USING(tenant_id,device,operation) WHERE c.tenant_id=$1::uuid AND c.device=$2 AND p.profile=$3 AND p.observed_at IS NOT NULL")
-                        .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(installed_uuid).fetch_one(&c.operator).await?;
-                    assert_eq!(owners, 2);
-                }
-                disable_policy(&c, policy).await?;
-                reconcile(&c, &owner, cfg, &n.device, &worker).await?;
-                next_policy
-            } else {
-                policy
-            };
+            let duplicate = publish_profile(
+                &c,
+                &key,
+                scope,
+                Uuid::new_v4(),
+                &native,
+                rss_mdm_policy::Exit::Remove,
+            )
+            .await;
+            assert!(matches!(
+                duplicate
+                    .unwrap_err()
+                    .downcast_ref::<rss_mdm_policy_service::Error>(),
+                Some(rss_mdm_policy_service::Error::Conflict)
+            ));
             let next_uuid = Uuid::new_v4();
             let mut replacement = native.clone();
             let (
@@ -752,55 +767,53 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
             reconcile(&c, &owner, cfg, &n.device, &worker).await?;
             let original:Uuid=sqlx::query_scalar("SELECT operation FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND profile=$3 AND dispatched_at IS NULL AND retired_at IS NULL")
                 .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(next_uuid).fetch_one(&c.operator).await?;
+            if cut == ProfileCut::ReplacementInstalled {
+                let packet = next_command(&d, &apple, &p, &c, "InstallProfile").await?;
+                let applied = signed_profile(&packet).await?;
+                let body = applied.as_dictionary().unwrap();
+                assert_eq!(
+                    body["PayloadIdentifier"].as_string(),
+                    Some("org.example.policy.firewall")
+                );
+                assert_eq!(
+                    Uuid::parse_str(body["PayloadUUID"].as_string().unwrap())?,
+                    next_uuid
+                );
+                report_profiles(&d, &apple, &p, &c, vec![applied]).await?;
+                reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+                installed_uuid = next_uuid;
+            }
             disable_policy(&c, policy).await?;
             reconcile(&c, &owner, cfg, &n.device, &worker).await?;
-            let cancelled: bool=sqlx::query_scalar("SELECT p.retired_at IS NOT NULL AND p.dispatched_at IS NULL AND d.status='cancelled' FROM mdm_apple.profiles p JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text) WHERE p.tenant_id=$1::uuid AND p.operation=$2")
+            if cut == ProfileCut::ReplacementUnsent {
+                let cancelled: bool=sqlx::query_scalar("SELECT p.retired_at IS NOT NULL AND p.dispatched_at IS NULL AND d.status='cancelled' FROM mdm_apple.profiles p JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(p.tenant_id,p.operation::text) WHERE p.tenant_id=$1::uuid AND p.operation=$2")
                 .bind(c.tenant.to_string()).bind(original).fetch_one(&c.operator).await?;
-            assert!(cancelled, "the unpublished replacement must be cancelled");
+                assert!(cancelled, "the unpublished replacement must be cancelled");
+            }
         }
-        if retained {
-            let untouched:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND profile=$3 AND present AND observed_at IS NOT NULL AND retired_at IS NULL)
-                AND NOT EXISTS(SELECT FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND NOT present)
-                AND NOT EXISTS(SELECT FROM mdm_planning.configuration_claims WHERE tenant_id=$1::uuid AND device=$2)")
-                .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(installed_uuid).fetch_one(&c.operator).await?;
-            assert!(
-                untouched,
-                "withdrawing B must leave A's retained installation alone"
-            );
-        } else {
-            let remove = next_command(&d, &apple, &p, &c, "RemoveProfile").await?;
-            assert_eq!(
-                remove["Command"].as_dictionary().unwrap()["Identifier"].as_string(),
-                Some("org.example.policy.firewall")
-            );
-            let removing: Vec<Uuid> = sqlx::query_scalar("SELECT p.profile FROM mdm_apple.profiles p WHERE p.tenant_id=$1::uuid AND p.device=$2 AND NOT p.present AND EXISTS(SELECT FROM mdm_planning.configuration_objects o WHERE (o.tenant_id,o.device,o.operation)=(p.tenant_id,p.device,p.operation) AND o.diagnosis='removing')")
+        let remove = next_command(&d, &apple, &p, &c, "RemoveProfile").await?;
+        assert_eq!(
+            remove["Command"].as_dictionary().unwrap()["Identifier"].as_string(),
+            Some("org.example.policy.firewall")
+        );
+        let removing: Vec<Uuid> = sqlx::query_scalar("SELECT p.profile FROM mdm_apple.profiles p WHERE p.tenant_id=$1::uuid AND p.device=$2 AND NOT p.present AND EXISTS(SELECT FROM mdm_planning.configuration_objects o WHERE (o.tenant_id,o.device,o.operation)=(p.tenant_id,p.device,p.operation) AND o.diagnosis='removing')")
             .bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_all(&c.operator).await?;
-            assert_eq!(removing, vec![installed_uuid]);
-            let query = next_command(&d, &apple, &p, &c, "ProfileList").await?;
-            let mut report = plist::Dictionary::new();
-            report.insert("UDID".into(), n.device.to_string().into());
-            report.insert("Status".into(), "Acknowledged".into());
-            report.insert("CommandUUID".into(), query["CommandUUID"].clone());
-            report.insert("ProfileList".into(), plist::Value::Array(vec![]));
-            plist_send(&d, &apple, &p, &c, report).await?;
-            reconcile(&c, &owner, cfg, &n.device, &worker).await?;
-            let settled:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM mdm_planning.configuration_claims WHERE tenant_id=$1::uuid AND device=$2)
+        assert_eq!(removing, vec![installed_uuid]);
+        report_profiles(&d, &apple, &p, &c, vec![]).await?;
+        reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+        let settled:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM mdm_planning.configuration_claims WHERE tenant_id=$1::uuid AND device=$2)
             AND EXISTS(SELECT FROM mdm_planning.configuration_objects o JOIN mdm_apple.profiles p USING(tenant_id,device,operation)
                 WHERE o.tenant_id=$1::uuid AND o.device=$2 AND o.diagnosis='unassigned' AND NOT p.present AND p.observed_at IS NOT NULL)
             AND NOT EXISTS(SELECT FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND device=$2 AND present AND retired_at IS NULL AND profile=$3)")
             .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(installed_uuid).fetch_one(&c.operator).await?;
-            assert!(
-                settled,
-                "withdrawal settles after the device reports the Profile absent"
-            );
-        }
+        assert!(
+            settled,
+            "withdrawal settles after the device reports the Profile absent"
+        );
     }
     let pool = c.inputs.pool("shared", "mdm_policy_runtime").await?;
     for (tenant, expected) in [
-        (
-            c.tenant.to_string(),
-            if replacing && !retained { 3_i64 } else { 2_i64 },
-        ),
+        (c.tenant.to_string(), if replacing { 3_i64 } else { 2_i64 }),
         (Uuid::new_v4().to_string(), 0_i64),
     ] {
         let mut tx = pool.begin().await?;

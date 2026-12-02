@@ -54,12 +54,12 @@ pub trait Channels: WindowsEvidence + Send + Sync {
         device: rss_mdm_agent_wire::DeviceId,
         operation: Uuid,
     ) -> Pending<'a, ()>;
-    fn profile_to_remove<'a>(
+    fn profile_installation<'a>(
         &'a self,
         c: &'a mut PgConnection,
         tenant: TenantId,
         device: rss_mdm_agent_wire::DeviceId,
-        operations: Vec<Uuid>,
+        publication: Uuid,
     ) -> Pending<'a, Option<Uuid>>;
     fn execute_may_have_run<'a>(
         &'a self,

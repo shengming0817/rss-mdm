@@ -323,16 +323,19 @@ impl Channels for ConfigurationChannels {
             .map_err(apple_error)
         })
     }
-    fn profile_to_remove<'a>(
+    fn profile_installation<'a>(
         &'a self,
         c: &'a mut PgConnection,
         tenant: TenantId,
         device: rss_mdm_agent_wire::DeviceId,
-        operations: Vec<Uuid>,
+        publication: Uuid,
     ) -> Pending<'a, Option<Uuid>> {
         Box::pin(async move {
-            rss_mdm_apple_channel::command_binding::profile_to_remove_on(
-                c, tenant, device, operations,
+            rss_mdm_apple_channel::command_binding::profile_installation_on(
+                c,
+                tenant,
+                device,
+                publication,
             )
             .await
             .map_err(apple_error)

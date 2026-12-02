@@ -1,13 +1,24 @@
 -- Configuration storage is owned exclusively by Policy.
 BEGIN;
 CREATE SCHEMA mdm_planning;
+-- A classic Apple Profile has one authoring Policy for its lifetime.
+CREATE TABLE mdm_planning.policy_profile_identifiers (
+    tenant_id uuid NOT NULL, policy uuid NOT NULL, user_key text NOT NULL, identifier text NOT NULL,
+    PRIMARY KEY (tenant_id, policy),
+    UNIQUE (tenant_id, user_key, identifier)
+);
+ALTER TABLE mdm_planning.policy_profile_identifiers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mdm_planning.policy_profile_identifiers FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON mdm_planning.policy_profile_identifiers
+    USING (tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
+    WITH CHECK (tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+
 CREATE TABLE mdm_planning.configuration_claims (
     tenant_id uuid NOT NULL,
     policy uuid NOT NULL,
     device uuid NOT NULL,
     version uuid NOT NULL,
     operation uuid,
-    installed_profile uuid,
     user_key text NOT NULL, platform text NOT NULL, object_kind text NOT NULL, object_key text NOT NULL
 );
 
