@@ -139,7 +139,7 @@ Compose 中 PostgreSQL 启动期每秒检查，稳定运行后每十秒检查。
 
 管理员以 `GET /api/v1/tenants/{tenant}/storage/migrations` 读取 `storageRevision`，再以稳定 `Idempotency-Key` 向同一路径 POST `{expectedStorageRevision,targetRevision}`。该请求只登记操作，不开始维护。使用 `GET /api/v1/tenants/{tenant}/storage/migrations/operations/{id}` 查询阶段、对象/字节进度、阻塞原因和下一步；普通查询不追加管理审计。
 
-部署 owner 使用 `rss-mdm maintain-content-storage --config /absolute/private-content-maintenance.json` 执行原操作。私有输入包含 `runtime_file`（本租户现有运行配置绝对路径）、`owner_database`（现有 TLS 数据库配置，用户为 `mdm_owner`）和 `operation_id`。不向 HTTP 提供数据库管理员材料或任意存储地址。命令校验当前安装清单、安装身份和原请求，并使用原保护材料。
+部署 owner 使用 `rss-mdm maintain-content-storage --config /absolute/private-content-maintenance.json` 执行原操作。私有输入包含 `runtime_file`（现有运行配置的绝对路径）、`tenant`（登记迁移的业务租户 UUID）、`owner_database`（现有 TLS 数据库配置，用户为 `mdm_owner`）和原 `operation_id`。不向 HTTP 提供数据库管理员材料或任意存储地址。命令校验当前安装清单、安装身份和原请求，并使用原保护材料。
 
 准备阶段冻结内容变更，排空上传、解析和 GC 后复制与验证；源端读取继续。目标准备完成后短暂阻止新读取并排空读句柄；在同一个审计事务中切换活动代次。内容入口重新加载目标并记录观察后恢复准入；其它设备管理不随内容维护停止。`committed` 表示数据库已切换，实际应用观察仍须单独核对，不能仅凭复制数量或 readiness 判断完成。
 
@@ -147,7 +147,7 @@ Compose 中 PostgreSQL 启动期每秒检查，稳定运行后每十秒检查。
 
 源代次、凭据引用及未决目标默认保留，普通 GC 只处理活动代次。备份枚举保留和进行中的代次及确切身份标记；恢复仍须提供原数据库、密钥及全部受保护物理版本。源保留会占用物理容量，不构成切换后回退承诺，不提供自动源清理。
 
-S3 凭据由内容连接领域加密持久化；按[安装指南](installation.md)提交新材料版本，部署侧验证真实供应方身份、权限、TLS、版本化和租户前缀后，通过活动存储绑定应用确切 revision；同目标轮换使用原代次，异目标执行上述迁移。旧版本在新候选失败时继续使用，但过期或撤销后不可用。保留历史操作与备份所需的旧材料；不能通过替换挂载文件轮换运行凭据。私有 CA 文件有界读取且不接受符号链接；不提供关闭 TLS 校验的选项。Compose 的只读 runtime 挂载用于部署输入、信任根和保护材料；S3 access/secret/session token 从持久化连接版本加载。S3 模式不使用 content 卷；卷模式继续挂载持久 content 卷。
+S3 凭据由内容连接领域加密持久化；按[安装指南](installation.md)提交新材料版本，部署侧验证真实供应方身份、权限、TLS、版本化和租户前缀后，通过活动存储绑定应用确切 revision；同目标轮换使用原代次，异目标执行上述迁移。旧版本在新候选失败时继续使用，但过期或撤销后不可用。保留历史操作与备份所需的旧材料；不能通过替换挂载文件轮换运行凭据。私有 CA 文件有界读取且不接受符号链接；不提供关闭 TLS 校验的选项。Compose 的只读 runtime 挂载用于部署输入、信任根和保护材料；S3 access/secret/session token 从持久化连接版本加载。Compose 持续挂载首装内容卷。迁往 S3 后，当前代次的对象读写使用 S3，原卷按源代次保留。
 
 清理先在短事务内核对业务引用与读 pin，提交“删除中”屏障后，再逐个删除确切物理版本；已删除部分持久登记，下轮继续。结果未知保留原对象意图和额度，不把未知当作不存在。不能用外部 lifecycle 规则、删除 bucket 版本或直接删除卷文件代替产品清理。原生配置保护域仍为 `content.native-configuration`，诊断使用独立保护域。
 
@@ -239,13 +239,13 @@ Windows 保护配置现在使用 `protocol_protection`，包含 `active_file`、
 
 ### CA 准备及回调身份
 
-普通部署使用一份 `step-ca.json`，由 Compose 的一次性 `init` 调用 `initialize-ca`；输入及命令见[设备 PKI 配置](installation.md#设备-pki-配置)。只管理内部 CA 地址、公开信任材料和初始化管理身份；用途名称、密钥、模板、SCEP 解密身份及回调自动准备。管理员凭据不会导出到服务或网关。
+SIT 使用一份 `step-ca.json`，由 Compose 的一次性 `ca-init` 为安装回执中的首租户调用 `initialize-ca`。SIT 和外置 step-ca 的命令见[设备 PKI 配置](installation.md#设备-pki-配置)。只管理内部 CA 地址、公开信任材料和初始化管理身份；用途名称、密钥、模板、SCEP 解密身份及回调自动准备。管理员凭据不会导出到服务或网关。
 
 初始化将原操作、生成密钥及远端结果保存在受保护的配置目录，重放复用原操作，并通过认证 CA 接口重新核验 provisioner、模板及 webhook ID/secret。已存在但不同的资源拒绝覆盖，不删除重建。已有租户、设备、签发记录、协议保护材料和信任轮换状态不被初始化重置；新增 CA 代次仍须通过业务 PKI 发布、设备确认和激活流程。
 
-管理证书和私钥续期、根 CRL 续发后，更新输入目录的原文件并重跑 `init`；管理凭据刷新不改变设备 CA 身份，根 CRL 更新作为一次配置导出，保留原信任 revision 和设备历史。根证书替换仍须显式 CA 轮换，不能当普通刷新。
+管理证书和私钥续期、根 CRL 续发后，更新输入目录的原文件并重跑 CA 初始化；管理凭据刷新不改变设备 CA 身份，根 CRL 更新作为一次配置导出，保留原信任 revision 和设备历史。根证书替换仍须显式 CA 轮换，不能当普通刷新。
 
-SCEP 解密证书距到期不足 30 天时，同一 `init` 自动准备新解密身份并更新原 provisioner，保留原 webhook ID/secret、设备信任和设备证书。更新前核验原用途策略，持久保存新材料；结果未知时重放从原材料及认证 readback 恢复。运行服务不持有更新权限；运维按证书健康状态执行一次性 `init`，不新增常驻控制器。
+SCEP 解密证书距到期不足 30 天时，同一 CA 初始化流程自动准备新解密身份并更新原 provisioner，保留原 webhook ID/secret、设备信任和设备证书。更新前核验原用途策略，持久保存新材料；结果未知时重放从原材料及认证 readback 恢复。运行服务不持有更新权限；运维按证书健康状态重跑 CA 初始化。
 
 首次创建 SCEP 解密身份使用 CA 的受限签发凭据，不读取 CA 签发私钥。签发意图先持久化；响应不确定时保留原申请并停止，禁止重新生成密钥或自动重签。运维从原 CA 记录找回匹配原 CSR 的证书，核对签发者及公钥后恢复到原操作的 `scep-encryption/identity.pem`，再重放。该目录及 CA 数据库属于同一冷备恢复集。
 
