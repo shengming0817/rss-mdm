@@ -57,6 +57,10 @@ impl SoftwareService {
         Ok(())
     }
 }
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one borrowed transaction settles the original native receipt, timeline and Run"
+)]
 pub async fn settle_one(
     s: &SoftwareService,
     tx: &mut PgTransaction<'_>,
