@@ -27,7 +27,7 @@ async fn report(c: &Context, app: &Application, id: Uuid) -> Result<()> {
         c.tenant,
         rss_device_command::DeviceId::parse(record["command"]["device_id"].as_str().unwrap())?,
     );
-    let id = CommandId::parse(&id.to_string())?;
+    let command_id = CommandId::parse(&id.to_string())?;
     let runtime = app.runtime.clone();
     app.runtime
         .local_tx(
@@ -47,7 +47,7 @@ async fn report(c: &Context, app: &Application, id: Uuid) -> Result<()> {
                     )
                     .await?;
                     let command = store
-                        .load(tx, scope, &id)
+                        .load(tx, scope, &command_id)
                         .await?
                         .expect("original device command");
                     for event in [
@@ -57,10 +57,10 @@ async fn report(c: &Context, app: &Application, id: Uuid) -> Result<()> {
                         store
                             .report(
                                 tx,
-                                DeviceReport {
+                                &DeviceReport {
                                     source: ReportSource::Outbox,
                                     scope,
-                                    command_id: id.clone(),
+                                    command_id: command_id.clone(),
                                     coordinate: command.spec().coordinate(),
                                     event,
                                 },
@@ -73,14 +73,7 @@ async fn report(c: &Context, app: &Application, id: Uuid) -> Result<()> {
         )
         .await
         .fold(Ok, Err, Err, Err, Err, Err)?;
-    assert_eq!(
-        facts(
-            c,
-            Uuid::parse_str(record["operation"]["id"].as_str().unwrap())?
-        )
-        .await?["command"]["status"],
-        "applied"
-    );
+    assert_eq!(facts(c, id).await?["command"]["status"], "applied");
     Ok(())
 }
 
