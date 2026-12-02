@@ -132,13 +132,13 @@ pub(crate) async fn execute(
     }
     let query = match request.integration {
         Integration::S3 => {
-            storage_material(
+            Box::pin(storage_material(
                 &request.installation.directory,
                 config,
                 c,
                 tenant,
                 operation,
-            )
+            ))
             .await?;
             "SELECT revision,CASE WHEN revoked THEN 'revoked' ELSE state END,failure_reason FROM mdm_content_connections.versions WHERE tenant_id=$1 AND operation_id=$2"
         }
@@ -282,7 +282,10 @@ async fn storage_operation(
         secret: pending.credentials.secret_key,
         token: pending.credentials.session_token,
     };
-    let result = storage::prepare(directory, profile, ca, tenant, operation, &material).await;
+    let result = Box::pin(storage::prepare(
+        directory, profile, ca, tenant, operation, &material,
+    ))
+    .await;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
     match result {

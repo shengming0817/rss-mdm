@@ -428,7 +428,7 @@ pub async fn prepare(
     }
     let expected = policy(&profile.bucket, &namespace);
     if material.create_identity {
-        prepare_identity(profile, material, ca, tenant, &expected).await?;
+        Box::pin(prepare_identity(profile, material, ca, tenant, &expected)).await?;
     }
     let workload = store(profile, namespace.clone(), ca, material).await?;
     let verifier = profile

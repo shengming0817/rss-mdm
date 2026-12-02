@@ -18,7 +18,7 @@ pub(super) async fn run(
         "installation":{"directory":c.inputs.directory,"owner_database":db},
         "tenant":c.tenant.to_string(),"integration":integration,"operation_id":operation
     }))?;
-    let receipt = reconcile::execute(&request, &resources.config, &mut owner).await?;
+    let receipt = Box::pin(reconcile::execute(&request, &resources.config, &mut owner)).await?;
     owner.close().await?;
     Ok(serde_json::to_value(receipt)?)
 }

@@ -34,7 +34,9 @@ async fn maintain(
     let request = serde_json::from_value(
         json!({"installation":installation,"tenant":tenant,"integration":integration,"operation_id":id}),
     )?;
-    Ok(serde_json::to_value(reconcile::run(&request).await?)?)
+    Ok(serde_json::to_value(
+        Box::pin(reconcile::run(&request)).await?,
+    )?)
 }
 
 pub(super) async fn exercise(
@@ -55,240 +57,319 @@ pub(super) async fn exercise(
     owner["user"] = json!("mdm_owner");
     owner["password_file"] = json!(directory.join("database-mdm_owner.password"));
     let installation = json!({"directory":directory,"owner_database":owner});
-    let ca = &source["deployment"]["trust_file"];
-    let provider_dir = Path::new(ca.as_str().context("CA path")?)
-        .parent()
-        .context("provider directory")?;
-    let mut profile: Value =
-        serde_json::from_slice(&std::fs::read(provider_dir.join("material-profile.json"))?)?;
-    let old = Uuid::new_v4();
-    let current = Uuid::new_v4();
-    change(
-        &installation,
+    let coordinates = Coordinates {
+        installation,
+        source,
+        directory,
         a,
-        json!({"kind":"approve_s3","profile":profile}),
-    )
-    .await?;
-    let mut body = json!({"expectedRevision":0,"profile":"primary","source":{"kind":"generate"}});
-    let path = format!("/api/v1/tenants/{a}/storage/connections");
-    let receipt = submit(business, &path, 202, &body, old).await?;
-    ensure!(receipt["revision"] == 1);
-    let (denied, _) = peer
-        .call(
-            Method::POST,
-            &format!("/api/v1/tenants/{b}/storage/connections"),
-            Some(body.clone()),
-            Some(old),
-        )
-        .await?;
-    ensure!(
-        denied == 409,
-        "peer used unapproved storage profile: {denied}"
-    );
-    profile["namespace"] = json!("second");
-    change(
-        &installation,
-        a,
-        json!({"kind":"approve_s3","profile":profile}),
-    )
-    .await?;
-    ensure!(submit(business, &path, 202, &body, old).await? == receipt);
-    ensure!(maintain(&installation, a, "s3", old).await?["failureReason"] == "profile_unavailable");
-    body["expectedRevision"] = json!(1);
-    submit(business, &path, 202, &body, current).await?;
-    let bound:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT namespace,private_ca FROM mdm_content_connections.versions WHERE tenant_id=$1 ORDER BY revision")
-        .bind(a).fetch_all(operator).await?;
-    let ca_bytes = std::fs::read(ca.as_str().context("CA path")?)?;
-    ensure!(
-        bound
-            == [
-                ("first".into(), ca_bytes.clone()),
-                ("second".into(), ca_bytes)
-            ]
-    );
-    let qualified = maintain(&installation, a, "s3", current).await?;
-    ensure!(
-        qualified["state"] == "qualified",
-        "RustFS qualification: {qualified}"
-    );
-    let mut peer_profile = profile.clone();
-    peer_profile["namespace"] = json!(format!("second/{a}/nested"));
-    change(
-        &installation,
         b,
-        json!({"kind":"approve_s3","profile":peer_profile}),
-    )
-    .await?;
-    submit(
-        peer,
-        &format!("/api/v1/tenants/{b}/storage/connections"),
-        202,
-        &json!({"expectedRevision":0,"profile":"primary","source":{"kind":"generate"}}),
-        current,
-    )
-    .await?;
-    let peer_result = maintain(&installation, b, "s3", current).await?;
-    ensure!(
-        peer_result["state"] == "qualified",
-        "peer qualification with same operation ID: {peer_result}"
-    );
-    for (tenant, scope) in [(a, "second".to_owned()), (b, format!("second/{a}/nested"))] {
-        let evidence: Value = serde_json::from_slice(&std::fs::read(
-            directory.join(format!("storage-{tenant}-{current}/qualified.json")),
-        )?)?;
-        ensure!(evidence["namespace"] == format!("{tenant}/{scope}"));
-    }
-    let migrations = format!("/api/v1/tenants/{a}/storage/migrations");
-    business.call(Method::GET, &path, None, None).await?;
-    let (status, history) = business.call(Method::GET, &migrations, None, None).await?;
-    ensure!(status == 200, "migration directory: {history}");
-    let migration = Uuid::new_v4();
-    let migration_body =
-        json!({"expectedStorageRevision":history["storageRevision"],"targetRevision":2});
-    submit(business, &migrations, 202, &migration_body, migration).await?;
-    let storage_input = |op| {
-        serde_json::from_value(
-            json!({"runtime_file":directory.join("runtime.json"),"tenant":a,"owner_database":owner,"operation_id":op}),
-        )
+        old: Uuid::new_v4(),
+        current: Uuid::new_v4(),
     };
-    let committed = Box::pin(crate::installation::content_storage::maintain(
-        storage_input(migration)?,
-    ))
-    .await?;
-    ensure!(
-        committed.phase == rss_mdm_content_service::migration::Phase::Committed,
-        "{phase:?}: {reason:?}",
-        phase = committed.phase,
-        reason = committed.blocked_reason
-    );
-    profile["namespace"] = json!("third");
-    change(
-        &installation,
-        a,
-        json!({"kind":"approve_s3","profile":profile}),
-    )
-    .await?;
-    let (status, active) = business.call(Method::GET, &path, None, None).await?;
-    ensure!(
-        status == 200 && active["activeRevision"] == 2 && active["applied"]["revision"] == 2,
-        "active S3: {active}"
-    );
-    let third = Uuid::new_v4();
-    body["expectedRevision"] = json!(2);
-    submit(business, &path, 202, &body, third).await?;
-    let qualified = maintain(&installation, a, "s3", third).await?;
-    ensure!(
-        qualified["state"] == "qualified",
-        "updated RustFS target: {qualified}"
-    );
-    let (_, history) = business.call(Method::GET, &migrations, None, None).await?;
-    let migration_body =
-        json!({"expectedStorageRevision":history["storageRevision"],"targetRevision":3});
-    change(
-        &installation,
-        a,
-        json!({"kind":"withdraw_s3","id":"primary"}),
-    )
-    .await?;
-    submit(business, &migrations, 409, &migration_body, Uuid::new_v4()).await?;
-    let (status, active) = business.call(Method::GET, &path, None, None).await?;
-    ensure!(status == 200 && active["activeRevision"] == 2 && active["applied"]["revision"] == 2);
+    let profile = Box::pin(coordinates.storage_candidates(business, peer, operator)).await?;
+    Box::pin(coordinates.peer_storage(peer, &profile)).await?;
+    Box::pin(coordinates.storage_migration(business, profile)).await?;
+    Box::pin(coordinates.smtp(business, peer, operator)).await
+}
 
-    let smtp = format!("/api/v1/tenants/{a}/smtp");
-    let cert = Path::new(
-        source["deployment"]["certificate_file"]
-            .as_str()
-            .context("server cert")?,
-    );
-    let key = Path::new(
-        source["deployment"]["private_key_file"]
-            .as_str()
-            .context("server key")?,
-    );
-    let mut first = crate::provider_http_t2_support::Listener::from_files(cert, key).await?;
-    let mut second = crate::provider_http_t2_support::Listener::from_files(cert, key).await?;
-    let mut profile = json!({"id":"mail","hostname":"mdm.example.test","address":first.address()?,"tls":"implicit","ca_file":ca});
-    change(
-        &installation,
-        a,
-        json!({"kind":"approve_smtp","profile":profile}),
-    )
-    .await?;
-    let mut body = json!({"expectedRevision":0,"profile":"mail","sender":"sender@example.org","recipient":"recipient@example.org","username":"local","password":"fixture"});
-    submit(business, &smtp, 202, &body, old).await?;
-    let (denied, _) = peer
-        .call(
-            Method::POST,
-            &format!("/api/v1/tenants/{b}/smtp"),
-            Some(body.clone()),
-            Some(old),
+struct Coordinates<'a> {
+    installation: Value,
+    source: &'a Value,
+    directory: &'a Path,
+    a: Uuid,
+    b: Uuid,
+    old: Uuid,
+    current: Uuid,
+}
+
+impl Coordinates<'_> {
+    async fn storage_candidates(
+        &self,
+        business: &mut Browser,
+        peer: &mut Browser,
+        operator: &sqlx::PgPool,
+    ) -> Result<Value> {
+        let (a, b, old, current) = (self.a, self.b, self.old, self.current);
+        let ca = &self.source["deployment"]["trust_file"];
+        let provider_dir = Path::new(ca.as_str().context("CA path")?)
+            .parent()
+            .context("provider directory")?;
+        let mut profile: Value =
+            serde_json::from_slice(&std::fs::read(provider_dir.join("material-profile.json"))?)?;
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_s3","profile":profile}),
         )
         .await?;
-    ensure!(
-        (400..500).contains(&denied),
-        "peer used unapproved SMTP profile: {denied}"
-    );
-    let (accepted, ()) = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::try_join!(maintain(&installation, a, "smtp", old), async {
-            use tokio::io::AsyncWriteExt;
-            let mut mail = first.smtp_data(old).await?;
-            let other = maintain(&installation, a, "s3", old).await?;
-            ensure!(
-                other["failureReason"] == "profile_unavailable",
-                "another material could not acquire the shared installation"
-            );
-            mail.write_all(b"250 accepted\r\n").await?;
-            Ok(())
-        })
-    })
-    .await??;
-    ensure!(accepted["state"] == "accepted");
-    profile["address"] = json!(second.address()?);
-    change(
-        &installation,
-        a,
-        json!({"kind":"approve_smtp","profile":profile}),
-    )
-    .await?;
-    body["expectedRevision"] = json!(1);
-    submit(business, &smtp, 202, &body, current).await?;
-    let (status, seen) = business.call(Method::GET, &smtp, None, None).await?;
-    ensure!(status == 200 && seen["selectedRevision"] == 1 && seen["latest"]["revision"] == 2);
-    ensure!(maintain(&installation, a, "smtp", old).await? == accepted);
-    let (accepted, ()) = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::try_join!(
-            maintain(&installation, a, "smtp", current),
-            second.accept_message(current)
+        let mut body =
+            json!({"expectedRevision":0,"profile":"primary","source":{"kind":"generate"}});
+        let path = format!("/api/v1/tenants/{a}/storage/connections");
+        let receipt = submit(business, &path, 202, &body, old).await?;
+        ensure!(receipt["revision"] == 1);
+        let (denied, _) = peer
+            .call(
+                Method::POST,
+                &format!("/api/v1/tenants/{b}/storage/connections"),
+                Some(body.clone()),
+                Some(old),
+            )
+            .await?;
+        ensure!(
+            denied == 409,
+            "peer used unapproved storage profile: {denied}"
+        );
+        profile["namespace"] = json!("second");
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_s3","profile":profile}),
         )
-    })
-    .await??;
-    ensure!(accepted["state"] == "accepted" && accepted["revision"] == 2);
-    let pending = Uuid::new_v4();
-    body["expectedRevision"] = json!(2);
-    submit(business, &smtp, 202, &body, pending).await?;
-    change(
-        &installation,
-        a,
-        json!({"kind":"withdraw_smtp","id":"mail"}),
-    )
-    .await?;
-    ensure!(
-        maintain(&installation, a, "smtp", pending).await?["failureReason"]
-            == "profile_unavailable"
-    );
-    let endpoints: Vec<String> = sqlx::query_scalar(
+        .await?;
+        ensure!(submit(business, &path, 202, &body, old).await? == receipt);
+        ensure!(
+            maintain(&self.installation, a, "s3", old).await?["failureReason"]
+                == "profile_unavailable"
+        );
+        body["expectedRevision"] = json!(1);
+        submit(business, &path, 202, &body, current).await?;
+        let bound:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT namespace,private_ca FROM mdm_content_connections.versions WHERE tenant_id=$1 ORDER BY revision")
+        .bind(a).fetch_all(operator).await?;
+        let ca_bytes = std::fs::read(ca.as_str().context("CA path")?)?;
+        ensure!(
+            bound
+                == [
+                    ("first".into(), ca_bytes.clone()),
+                    ("second".into(), ca_bytes)
+                ]
+        );
+        let qualified = maintain(&self.installation, a, "s3", current).await?;
+        ensure!(
+            qualified["state"] == "qualified",
+            "RustFS qualification: {qualified}"
+        );
+        Ok(profile)
+    }
+    async fn peer_storage(&self, peer: &mut Browser, profile: &Value) -> Result<()> {
+        let (a, b, current) = (self.a, self.b, self.current);
+        let mut peer_profile = profile.clone();
+        peer_profile["namespace"] = json!(format!("second/{a}/nested"));
+        change(
+            &self.installation,
+            b,
+            json!({"kind":"approve_s3","profile":peer_profile}),
+        )
+        .await?;
+        submit(
+            peer,
+            &format!("/api/v1/tenants/{b}/storage/connections"),
+            202,
+            &json!({"expectedRevision":0,"profile":"primary","source":{"kind":"generate"}}),
+            current,
+        )
+        .await?;
+        let peer_result = maintain(&self.installation, b, "s3", current).await?;
+        ensure!(
+            peer_result["state"] == "qualified",
+            "peer qualification with same operation ID: {peer_result}"
+        );
+        for (tenant, scope) in [(a, "second".to_owned()), (b, format!("second/{a}/nested"))] {
+            let evidence: Value = serde_json::from_slice(&std::fs::read(
+                self.directory
+                    .join(format!("storage-{tenant}-{current}/qualified.json")),
+            )?)?;
+            ensure!(evidence["namespace"] == format!("{tenant}/{scope}"));
+        }
+        Ok(())
+    }
+    async fn storage_migration(&self, business: &mut Browser, mut profile: Value) -> Result<()> {
+        let a = self.a;
+        let path = format!("/api/v1/tenants/{a}/storage/connections");
+        let migrations = format!("/api/v1/tenants/{a}/storage/migrations");
+        business.call(Method::GET, &path, None, None).await?;
+        let (status, history) = business.call(Method::GET, &migrations, None, None).await?;
+        ensure!(status == 200, "migration directory: {history}");
+        let migration = Uuid::new_v4();
+        let migration_body =
+            json!({"expectedStorageRevision":history["storageRevision"],"targetRevision":2});
+        submit(business, &migrations, 202, &migration_body, migration).await?;
+        let storage_input = |op| {
+            serde_json::from_value(
+                json!({"runtime_file":self.directory.join("runtime.json"),"tenant":a,"owner_database":self.installation["owner_database"],"operation_id":op}),
+            )
+        };
+        let committed = Box::pin(crate::installation::content_storage::maintain(
+            storage_input(migration)?,
+        ))
+        .await?;
+        ensure!(
+            committed.phase == rss_mdm_content_service::migration::Phase::Committed,
+            "{phase:?}: {reason:?}",
+            phase = committed.phase,
+            reason = committed.blocked_reason
+        );
+        profile["namespace"] = json!("third");
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_s3","profile":profile}),
+        )
+        .await?;
+        let (status, active) = business.call(Method::GET, &path, None, None).await?;
+        ensure!(
+            status == 200 && active["activeRevision"] == 2 && active["applied"]["revision"] == 2,
+            "active S3: {active}"
+        );
+        let third = Uuid::new_v4();
+        let body = json!({"expectedRevision":2,"profile":"primary","source":{"kind":"generate"}});
+        submit(business, &path, 202, &body, third).await?;
+        let qualified = maintain(&self.installation, a, "s3", third).await?;
+        ensure!(
+            qualified["state"] == "qualified",
+            "updated RustFS target: {qualified}"
+        );
+        let (_, history) = business.call(Method::GET, &migrations, None, None).await?;
+        let migration_body =
+            json!({"expectedStorageRevision":history["storageRevision"],"targetRevision":3});
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"withdraw_s3","id":"primary"}),
+        )
+        .await?;
+        submit(business, &migrations, 409, &migration_body, Uuid::new_v4()).await?;
+        let (status, active) = business.call(Method::GET, &path, None, None).await?;
+        ensure!(
+            status == 200 && active["activeRevision"] == 2 && active["applied"]["revision"] == 2
+        );
+
+        Ok(())
+    }
+    async fn smtp(
+        &self,
+        business: &mut Browser,
+        peer: &mut Browser,
+        operator: &sqlx::PgPool,
+    ) -> Result<()> {
+        let (a, b, old) = (self.a, self.b, self.old);
+        let ca = &self.source["deployment"]["trust_file"];
+        let smtp = format!("/api/v1/tenants/{a}/smtp");
+        let cert = Path::new(
+            self.source["deployment"]["certificate_file"]
+                .as_str()
+                .context("server cert")?,
+        );
+        let key = Path::new(
+            self.source["deployment"]["private_key_file"]
+                .as_str()
+                .context("server key")?,
+        );
+        let mut first = crate::provider_http_t2_support::Listener::from_files(cert, key).await?;
+        let mut second = crate::provider_http_t2_support::Listener::from_files(cert, key).await?;
+        let profile = json!({"id":"mail","hostname":"mdm.example.test","address":first.address()?,"tls":"implicit","ca_file":ca});
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_smtp","profile":profile}),
+        )
+        .await?;
+        let body = json!({"expectedRevision":0,"profile":"mail","sender":"sender@example.org","recipient":"recipient@example.org","username":"local","password":"fixture"});
+        submit(business, &smtp, 202, &body, old).await?;
+        let (denied, _) = peer
+            .call(
+                Method::POST,
+                &format!("/api/v1/tenants/{b}/smtp"),
+                Some(body.clone()),
+                Some(old),
+            )
+            .await?;
+        ensure!(
+            (400..500).contains(&denied),
+            "peer used unapproved SMTP profile: {denied}"
+        );
+        let (accepted, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::try_join!(maintain(&self.installation, a, "smtp", old), async {
+                use tokio::io::AsyncWriteExt;
+                let mut mail = first.smtp_data(old).await?;
+                let other = maintain(&self.installation, a, "s3", old).await?;
+                ensure!(
+                    other["failureReason"] == "profile_unavailable",
+                    "another material could not acquire the shared installation"
+                );
+                mail.write_all(b"250 accepted\r\n").await?;
+                Ok(())
+            })
+        })
+        .await??;
+        ensure!(accepted["state"] == "accepted");
+        Box::pin(self.rotate_smtp(
+            business,
+            operator,
+            profile,
+            body,
+            &mut second,
+            (first.address()?, accepted),
+        ))
+        .await
+    }
+    async fn rotate_smtp(
+        &self,
+        business: &mut Browser,
+        operator: &sqlx::PgPool,
+        mut profile: Value,
+        mut body: Value,
+        second: &mut crate::provider_http_t2_support::Listener,
+        previous: (SocketAddr, Value),
+    ) -> Result<()> {
+        let (a, old, current) = (self.a, self.old, self.current);
+        let smtp = format!("/api/v1/tenants/{a}/smtp");
+        profile["address"] = json!(second.address()?);
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_smtp","profile":profile}),
+        )
+        .await?;
+        body["expectedRevision"] = json!(1);
+        submit(business, &smtp, 202, &body, current).await?;
+        let (status, seen) = business.call(Method::GET, &smtp, None, None).await?;
+        ensure!(status == 200 && seen["selectedRevision"] == 1 && seen["latest"]["revision"] == 2);
+        ensure!(maintain(&self.installation, a, "smtp", old).await? == previous.1);
+        let (accepted, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::try_join!(
+                maintain(&self.installation, a, "smtp", current),
+                second.accept_message(current)
+            )
+        })
+        .await??;
+        ensure!(accepted["state"] == "accepted" && accepted["revision"] == 2);
+        let pending = Uuid::new_v4();
+        body["expectedRevision"] = json!(2);
+        submit(business, &smtp, 202, &body, pending).await?;
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"withdraw_smtp","id":"mail"}),
+        )
+        .await?;
+        ensure!(
+            maintain(&self.installation, a, "smtp", pending).await?["failureReason"]
+                == "profile_unavailable"
+        );
+        let endpoints: Vec<String> = sqlx::query_scalar(
         "SELECT endpoint->>'address' FROM mdm_mail.versions WHERE tenant_id=$1 ORDER BY revision",
     )
     .bind(a)
     .fetch_all(operator)
     .await?;
-    ensure!(
-        endpoints
-            == [
-                first.address()?.to_string(),
-                second.address()?.to_string(),
-                second.address()?.to_string()
-            ]
-    );
-    Ok(())
+        ensure!(
+            endpoints
+                == [
+                    previous.0.to_string(),
+                    second.address()?.to_string(),
+                    second.address()?.to_string()
+                ]
+        );
+        Ok(())
+    }
 }

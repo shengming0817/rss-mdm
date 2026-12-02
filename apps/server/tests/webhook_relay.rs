@@ -439,16 +439,22 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     );
     let first_key = prepare(&first, &resources, 0, 1).await?;
     let second_key = prepare(&second, &resources, 0, 2).await?;
-    maintenance::smtp_isolation(&first, &resources, dir, &ca, async {
-        for (c, key) in [(&first, &first_key), (&second, &second_key)] {
-            qualify(c, &resources, key.operation_id).await?;
-            assert_eq!(
-                probes.try_recv()?,
-                (c.tenant.to_string().parse::<Uuid>()?, key.revision)
-            );
-        }
-        Ok(())
-    })
+    Box::pin(maintenance::smtp_isolation(
+        &first,
+        &resources,
+        dir,
+        &ca,
+        async {
+            for (c, key) in [(&first, &first_key), (&second, &second_key)] {
+                qualify(c, &resources, key.operation_id).await?;
+                assert_eq!(
+                    probes.try_recv()?,
+                    (c.tenant.to_string().parse::<Uuid>()?, key.revision)
+                );
+            }
+            Ok(())
+        },
+    ))
     .await?;
     for (index, c) in [&first, &second].into_iter().enumerate() {
         let network = &resources.config.webhooks.networks[index];
