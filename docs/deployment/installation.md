@@ -132,7 +132,7 @@ docker compose --env-file /absolute/sit/compose.env up -d step-ca rustfs
 
 首次 `init` 使用持久内容卷，供租户开通及内容服务初始化。使用 S3 时先完成租户开通，再资格验证 S3 连接并执行[内容存储迁移](operations.md#内容存储迁移)。待连接查询显示目标 revision 已应用后，再上传验收制品。
 
-1. **基础初始化**：沿上节启动一次性 `init` 和管理服务，取得原安装回执及首租户身份，使用真实业务管理员登录。后续维护从原 `installation-input.json` 派生独立输入，不修改首次安装输入。
+1. **基础初始化**：沿上节启动一次性 `init` 和管理服务，取得原安装回执及首租户身份，使用真实业务管理员登录。服务就绪后，用原安装输入执行 `observe-installation`，核对宿主已经应用的 revision，再进行存储资格验证。后续维护从原 `installation-input.json` 派生独立输入，不修改首次安装输入。
 2. **内容存储**：确认实际桶存在并开启版本控制，在维护输入的 `storage_profiles` 登记真实 endpoint、region、bucket、namespace、CA 和部署管理员文件引用。业务管理员向 `POST /api/v1/tenants/{tenant}/storage/connections` 提交 `{"expectedRevision":0,"profile":"sit-rustfs","source":{"kind":"generate"}}` 及稳定 `Idempotency-Key`。初始 revision 仅适用于未创建连接的租户；已有连接先读目录。执行明确 tenant 的 `maintain-materials`，完成受限工作负载身份、真实版本化读写/删除及跨租户前缀拒绝检查。回执达到 `qualified` 后，调用原内容存储迁移入口将租户的活动代次切换到 S3，核对 `activeRevision` 和运行端 `applied`。运行端只取得加密持久化的工作负载版本。
 3. **任务签名**：通过 `POST /api/v1/tenants/{tenant}/task-signing/trust` 提交 `{"action":"prepare","expectedRevision":0}` 及稳定 `Idempotency-Key`。无已注册 Agent 的首把密钥由原 owner 生成并加密保存为 active；重放原操作，不再生成另一把钥。已有权威遵循原轮换流程。通过同一租户的任务签名与通道状态核对当前 revision；无需导出启动版本或重启。
 4. **设备 CA**：只准备下方的一份 `step-ca.json`。先通过 channels 保存需要启用的通道及最终公开 origin（缺材料可为空）；随后 SIT 的独立 `ca-init` 调用统一初始化，发现真实签发者、准备所有用途、安装固定模板及回调、生成或复用凭据并导出网关。无需填写 purpose、provisioner、kid、模板、回调或每用途操作 ID。已有管理员、租户、设备、历史信任和签发材料保留。
@@ -447,7 +447,13 @@ Agent 证书由统一 step-ca 初始化准备，默认有效期 365 天；Window
 
 这四份材料分别是公开 CA 根证书、离线根发布的公开 CRL，以及仅供初始化使用的管理证书和私钥。不提供 CA 根或中间签发私钥。管理员证书的主体和 CA 当前内部地址自动发现，不填写容器 IP。管理证书须有该 CA 的 provisioner 管理权限；根 CRL 由根 CA 运维续发。管理身份续期或根 CRL 更新后，用原输入重跑 CA 初始化。SCEP 解密身份在剩余不足 30 天时由该次初始化自动续期，保留原回调和设备身份。
 
-SIT 的 `ca-init` 等待基础安装完成和 step-ca 健康，然后从安装回执取得首个业务租户的 `tenantId`。使用基础 Compose 接入外置 step-ca 时，先完成基础安装和通道配置，再用 `docker compose run --rm -e MDM_INITIALIZE_CA_ONLY=1 -e MDM_STEP_CA_CONFIG=/inputs/step-ca.json init` 执行 CA 初始化。CA 的内部地址需能从初始化和服务容器访问。
+SIT 的 `ca-init` 等待基础安装完成和 step-ca 健康，然后从安装回执取得首个业务租户的 `tenantId`。使用基础 Compose 接入外置 step-ca 时，先完成基础安装和通道配置，再对原项目运行以下命令。示例沿用基础安装一节导出的环境变量、项目名和网关端口文件。CA 的内部地址需能从初始化和服务容器访问。
+
+```sh
+docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml \
+  -f /absolute/gateway-ports.compose.yaml run --rm \
+  -e MDM_INITIALIZE_CA_ONLY=1 -e MDM_STEP_CA_CONFIG=/inputs/step-ca.json init
+```
 
 SIT 保存通道的公开地址后，用原 Compose 项目、卷和输入目录执行以下命令。
 
@@ -458,7 +464,7 @@ docker compose --env-file /absolute/sit/compose.env restart step-ca
 docker compose --env-file /absolute/sit/compose.env up -d --force-recreate server gateway
 ```
 
-重复运行 `ca-init` 复用同一 CA 初始化操作，核验远端 provisioner、模板和原回调身份；不重新生成原密钥或追加配置版本。首次没有运行进程时，配置回执可以处于待观察状态；重放原 `configure-host` 操作读取实际进程观察，不能把初始化成功当成设备注册成功。
+`ca-init` 输出 CA 配置回执。保留 `operationId` 和 `requestedRevision`。如果 `deploymentRequired=true` 且 `applied=null`，在服务和网关应用配置后用相同输入再运行 `ca-init`，核对同一操作的 `applied.revision`。重放会核验远端 provisioner、模板和原回调身份。
 
 统一初始化自动处理 Agent、Windows、Apple 和可选 Agent bootstrap 所需资源。首次为缺失资源生成受限密钥；已有资源从当前部署材料及认证 CA 管理接口核对、复用。产品内部仍保留各通道授权、证书用途和租户隔离。其他租户由维护命令 `initialize-ca` 明确指定 `tenant`，复用安装中按用途与 issuer 管理的 CA 资源和回调凭据；证书 SAN、原注册授权与领域 Trust 绑定租户。原逐用途准备入口已移除，初始化只使用这一套输入；旧维护记录与材料继续保留。
 

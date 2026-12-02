@@ -35,6 +35,7 @@ impl Push {
             private_key,
             clock,
             reqwest::Client::builder(),
+            None,
         )
     }
     #[cfg(feature = "integration")]
@@ -48,6 +49,7 @@ impl Push {
         private_key: &[u8],
         clock: std::sync::Arc<dyn rss_mdm_inventory_service::clock::Clock>,
         client: reqwest::ClientBuilder,
+        verified_until: Option<u64>,
     ) -> Result<Self, Error> {
         if certificate.is_empty()
             || certificate.len() > 128 * 1024
@@ -61,12 +63,13 @@ impl Push {
             .ok_or(Error::Unavailable(Failure::Clock))?;
         let mut pem = zeroize::Zeroizing::new(certificate.to_vec());
         let configured_topic = topic;
-        let leaf = CertificateDer::pem_slice_iter(certificate)
+        let mut certificates = CertificateDer::pem_slice_iter(certificate).map(|cert| {
+            let der = cert.map_err(|_| Error::Configuration(ConfigIssue::AppleApns))?;
+            Certificate::from_der(&der).map_err(|_| Error::Configuration(ConfigIssue::AppleApns))
+        });
+        let leaf = certificates
             .next()
-            .ok_or(Error::Configuration(ConfigIssue::AppleApns))?
-            .map_err(|_| Error::Configuration(ConfigIssue::AppleApns))?;
-        let leaf = Certificate::from_der(&leaf)
-            .map_err(|_| Error::Configuration(ConfigIssue::AppleApns))?;
+            .ok_or(Error::Configuration(ConfigIssue::AppleApns))??;
         let topic = leaf
             .tbs_certificate
             .subject
@@ -76,12 +79,29 @@ impl Push {
             .filter(|a| a.oid.to_string() == "0.9.2342.19200300.100.1.1")
             .map(|a| a.value.value())
             .collect::<Vec<_>>();
-        let expires = leaf
+        let leaf_expires = leaf
             .tbs_certificate
             .validity
             .not_after
             .to_unix_duration()
             .as_secs();
+        // The material owner verifies the path through its trust anchor, which can
+        // be absent from the presented PEM. Direct callers only supply the PEM chain.
+        let expires = match verified_until {
+            Some(until) => leaf_expires.min(until),
+            None => certificates.try_fold(leaf_expires, |until, cert| {
+                Ok::<_, Error>(
+                    until.min(
+                        cert?
+                            .tbs_certificate
+                            .validity
+                            .not_after
+                            .to_unix_duration()
+                            .as_secs(),
+                    ),
+                )
+            })?,
+        };
         if topic != vec![configured_topic.as_bytes()]
             || now <= 0
             || expires <= now as u64

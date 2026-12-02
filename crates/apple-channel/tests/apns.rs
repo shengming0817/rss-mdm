@@ -32,7 +32,7 @@ fn apns_accepts_leaf_and_issuer_pem_chain() {
     let mut subject = X509NameBuilder::new().unwrap();
     subject.append_entry_by_text("UID", TOPIC).unwrap();
     let subject = subject.build();
-    let certificate = |serial, name, public_key| {
+    let certificate = |serial, name, public_key, expires| {
         let mut cert = X509::builder().unwrap();
         cert.set_version(2).unwrap();
         cert.set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
@@ -42,15 +42,29 @@ fn apns_accepts_leaf_and_issuer_pem_chain() {
         cert.set_pubkey(public_key).unwrap();
         cert.set_not_before(&Asn1Time::from_unix(NOW - 3600).unwrap())
             .unwrap();
-        cert.set_not_after(&Asn1Time::from_unix(NOW + 3600).unwrap())
+        cert.set_not_after(&Asn1Time::from_unix(expires).unwrap())
             .unwrap();
         cert.sign(&root_key, MessageDigest::sha256()).unwrap();
         cert.build().to_pem().unwrap()
     };
-    let mut chain = certificate(1, &subject, &leaf_key);
-    chain.extend(certificate(2, &issuer, &root_key));
+    let mut chain = certificate(1, &subject, &leaf_key, NOW + 3600);
+    chain.extend(certificate(2, &issuer, &root_key, NOW + 1800));
     let key = leaf_key.private_key_to_pem_pkcs8().unwrap();
-    Push::from_bytes(TOPIC.into(), &chain, &key, Arc::new(Clock)).expect("APNs TLS client");
+    let push =
+        Push::from_bytes(TOPIC.into(), &chain, &key, Arc::new(Clock)).expect("APNs TLS client");
+    assert_eq!(push.expires, (NOW + 1800) as u64);
+    // The verified path can include a trust anchor that is not in the PEM.
+    let verified_until = (NOW + 900) as u64;
+    let verified = Push::with_client(
+        TOPIC.into(),
+        &chain,
+        &key,
+        Arc::new(Clock),
+        reqwest::Client::builder(),
+        Some(verified_until),
+    )
+    .unwrap();
+    assert_eq!(verified.expires, verified_until);
     assert!(Push::from_bytes("other-topic".into(), &chain, &key, Arc::new(Clock)).is_err());
 }
 

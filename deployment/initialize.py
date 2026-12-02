@@ -111,8 +111,7 @@ def run():
         with tempfile.NamedTemporaryFile(mode='w', dir=root) as request:
             json.dump(dict(installation=config, settings=ca_settings, tenant=tenant), request)
             request.flush()
-            subprocess.run([binary, 'initialize-ca', '--config', request.name],
-                           check=True, stdout=subprocess.DEVNULL)
+            receipt = subprocess.check_output([binary, 'initialize-ca', '--config', request.name])
     from render_gateway import render
     render(Path(config['deployment']['gateway_directory']), os.environ['MDM_GATEWAY_BIND_IP'])
     print(receipt.decode().strip())

@@ -61,7 +61,12 @@ class CandidatePublication(unittest.TestCase):
                 return {"/var/lib/rss-mdm": state, "/var/lib/rss-mdm-content": content,
                         "/inputs": inputs}.get(str(value), Path(value))
 
-            def initialize_ca(command, **kwargs):
+            ca_receipt = {"operationId": str(uuid.uuid4()), "requestedRevision": 2,
+                          "deploymentRequired": True, "applied": None}
+
+            def installer(command):
+                if command[1] == "install":
+                    return json.dumps({"tenantId": tenant}).encode()
                 self.assertEqual(command[1:3], ["initialize-ca", "--config"])
                 request = Path(command[3])
                 self.assertEqual(request.stat().st_mode & 0o777, 0o600)
@@ -69,18 +74,22 @@ class CandidatePublication(unittest.TestCase):
                 self.assertEqual(payload["tenant"], tenant)
                 self.assertEqual(payload["installation"], json.loads((state / "installation-input.json").read_text()))
                 self.assertEqual(payload["settings"]["origin"], ca["origin"])
+                return json.dumps(ca_receipt).encode()
 
             with mock.patch.object(initialize, "Path", side_effect=deployment_path), \
                  mock.patch.dict(os.environ, environment, clear=True), \
                  mock.patch.multiple(initialize.os, chown=mock.DEFAULT, setgroups=mock.DEFAULT,
                                      setgid=mock.DEFAULT, setuid=mock.DEFAULT), \
-                 mock.patch.object(initialize.subprocess, "check_output",
-                                   return_value=json.dumps({"tenantId": tenant}).encode()), \
-                 mock.patch.object(initialize.subprocess, "run", side_effect=initialize_ca) as setup, \
-                 mock.patch("render_gateway.render"), mock.patch("builtins.print"):
+                 mock.patch.object(initialize.subprocess, "check_output", side_effect=installer), \
+                 mock.patch("render_gateway.render"), mock.patch("builtins.print") as output:
                 initialize.run()
+                self.assertEqual(json.loads(output.call_args.args[0]), ca_receipt)
+                ca_receipt["applied"] = {"revision": 2}
                 initialize.run()
-            self.assertEqual(setup.call_count, 2)
+                self.assertEqual(json.loads(output.call_args.args[0]), ca_receipt)
+                del os.environ["MDM_INITIALIZE_CA_ONLY"]
+                initialize.run()
+                self.assertEqual(json.loads(output.call_args.args[0]), {"tenantId": tenant})
 
     def test_candidate_inputs_reject_mutable_image_tags(self):
         for value in ['rss-identity-web:latest','rss-tools:test','sha256:short']:

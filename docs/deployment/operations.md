@@ -141,6 +141,14 @@ Compose 中 PostgreSQL 启动期每秒检查，稳定运行后每十秒检查。
 
 部署 owner 使用 `rss-mdm maintain-content-storage --config /absolute/private-content-maintenance.json` 执行原操作。私有输入包含 `runtime_file`（现有运行配置的绝对路径）、`tenant`（登记迁移的业务租户 UUID）、`owner_database`（现有 TLS 数据库配置，用户为 `mdm_owner`）和原 `operation_id`。不向 HTTP 提供数据库管理员材料或任意存储地址。命令校验当前安装清单、安装身份和原请求，并使用原保护材料。
 
+在正式 Compose 中，先用 `observe-installation` 核对已应用的配置。用安装回执的 `hostId` 去掉连字符，取 `/var/lib/rss-mdm/installation/rss-mdm-<hostId 去掉连字符>/requested-runtime.json` 作为 `runtime_file`。该配置引用安装卷中的原材料路径。`owner_database` 的 host、port、ca_file 取自安装输入的 `database.administrator`，name 取 `database.name`，user 填 `mdm_owner`，password_file 填 `/var/lib/rss-mdm/installation/database-mdm_owner.password`。将请求按[Compose 维护材料](#compose-维护材料与数据库-tls-续期)导入安装卷，再运行：
+
+```sh
+docker compose --env-file /absolute/sit/compose.env run --rm --no-deps --user 10001:10001 \
+  --entrypoint /usr/local/bin/rss-mdm-installer init maintain-content-storage \
+  --config /var/lib/rss-mdm/content-maintenance.json
+```
+
 准备阶段冻结内容变更，排空上传、解析和 GC 后复制与验证；源端读取继续。目标准备完成后短暂阻止新读取并排空读句柄；在同一个审计事务中切换活动代次。内容入口重新加载目标并记录观察后恢复准入；其它设备管理不随内容维护停止。`committed` 表示数据库已切换，实际应用观察仍须单独核对，不能仅凭复制数量或 readiness 判断完成。
 
 失败或提交结果未知时保留原 operation，查询回执后重跑相同维护命令。`content_operations_active` 等待真实操作结束；`source_outcome_unresolved` 表示原写删义务未确认；`target_copy_unconfirmed` 需恢复目标连通性、权限或完整性后重试。过期凭据和超时不能视为未发生写入。切换前可 POST `/api/v1/tenants/{tenant}/storage/migrations/operations/{id}/cancel` 恢复源端写入；正在执行的维护操作需先结束，已提交的切换不能取消或自动回退。
