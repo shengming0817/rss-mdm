@@ -39,7 +39,8 @@ impl Transactions {
             && op.target.matches_windows_context(p.enrolled_user());
         let within_deadline = now < op.deadline;
         let status: String = row.try_get("status").map_err(db)?;
-        let current = row.try_get::<i64, _>("expected_epoch").map_err(db)? == p.binding().epoch().get();
+        let current =
+            row.try_get::<i64, _>("expected_epoch").map_err(db)? == p.binding().epoch().get();
         let active = matches!(status.as_str(), "published" | "received");
         let software = false;
         let source = self.source.as_ref();

@@ -677,7 +677,8 @@ impl Transactions {
                 }
                 // Use the same outcome rule for retired owners and removal reuse.
                 if is_remove
-                    && ((op.expected_epoch == tx.expected_epoch().get() && !command.status().is_terminal())
+                    && ((op.expected_epoch == tx.expected_epoch().get()
+                        && !command.status().is_terminal())
                         || (requires_sent_guard(&op.request.task, command.status())
                             && self.dispatched_in(tx, id).await?))
                 {

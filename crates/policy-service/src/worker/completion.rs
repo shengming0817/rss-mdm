@@ -90,7 +90,10 @@ impl DurableStore for PolicyWork {
             let control = &settlement;
             let calendar = jobs::calendar_epoch(claim.target().entity()).is_some();
             if let Some(current) = control
-                .run(rss_mdm_work_page::epoch::successor(&self.read_pool, binding))
+                .run(rss_mdm_work_page::epoch::successor(
+                    &self.read_pool,
+                    binding,
+                ))
                 .await?
             {
                 // Register the successor before releasing the last recurring wake.
@@ -98,15 +101,24 @@ impl DurableStore for PolicyWork {
                     crate::transaction::inspect_budget(
                         &self.service.runtime,
                         current,
-                        rss_transactional_messaging::policy::OperationDeadline::from_remaining(control.remaining()),
+                        rss_transactional_messaging::policy::OperationDeadline::from_remaining(
+                            control.remaining(),
+                        ),
                         &self.service.reconcile_messaging,
-                        |reconcile, tx| Box::pin(async move {
-                            jobs::wake_calendar_in(profile, reconcile, tx).await
-                        }),
-                    ).await.map_err(reconcile_error)?;
+                        |reconcile, tx| {
+                            Box::pin(
+                                async move { jobs::wake_calendar_in(profile, reconcile, tx).await },
+                            )
+                        },
+                    )
+                    .await
+                    .map_err(reconcile_error)?;
                 }
-                self.store.finish(claim, Completion::Converged, control).await?;
-                self.service.record_settled(claim.target(), Completion::Converged);
+                self.store
+                    .finish(claim, Completion::Converged, control)
+                    .await?;
+                self.service
+                    .record_settled(claim.target(), Completion::Converged);
                 return Ok(());
             }
             let input = calendar

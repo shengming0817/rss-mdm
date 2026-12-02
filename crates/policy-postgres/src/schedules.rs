@@ -142,10 +142,10 @@ pub async fn accept_scan_in(
     tx.with_connection(move |c| {
         Box::pin(async move {
             sqlx::query(crate::storage_profile::sql(profile).schedules_scan_cursor_in_1)
-                    .bind(tenant)
-                    .bind(epoch)
-                    .execute(c)
-                    .await?;
+                .bind(tenant)
+                .bind(epoch)
+                .execute(c)
+                .await?;
             Ok(())
         })
     })

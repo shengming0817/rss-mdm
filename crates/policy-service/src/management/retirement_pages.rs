@@ -50,11 +50,22 @@ pub(super) async fn enqueue_occurrence_in(
 ) -> Result<()> {
     let id = match occurrence {
         RetirementOccurrence::Explicit { .. } => occurrence_job(
-            tx.tenant_id(), policy, version, &occurrence.identity(), publication,
+            tx.tenant_id(),
+            policy,
+            version,
+            &occurrence.identity(),
+            publication,
         )?,
         RetirementOccurrence::Calendar { at } => work_id(
             b"retirement-calendar-page/v1",
-            &(tx.tenant_id().octets(), policy, version, at, publication, tx.expected_epoch().get()),
+            &(
+                tx.tenant_id().octets(),
+                policy,
+                version,
+                at,
+                publication,
+                tx.expected_epoch().get(),
+            ),
         )?,
     };
     jobs::enqueue_job_in(
@@ -313,7 +324,14 @@ impl crate::application::Application {
                 // Device execution deduplicates by the original occurrence and registration.
                 let id = work_id(
                     b"retirement-device/v1",
-                    &(policy.id, version, &occurrence, item.scope_result, &object, calendar.then(|| tx.expected_epoch().get())),
+                    &(
+                        policy.id,
+                        version,
+                        &occurrence,
+                        item.scope_result,
+                        &object,
+                        calendar.then(|| tx.expected_epoch().get()),
+                    ),
                 )?;
                 jobs::enqueue_job_in(
                     profile,

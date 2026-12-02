@@ -24,11 +24,22 @@ pub(crate) async fn wake_calendar_in(
     let target = rss_reconcile::Target::new(
         rss_reconcile::Scope::new(tenant, domain(profile)).expect("constant domain"),
         format!("schedules:{}", tx.expected_epoch().get()),
-    ).expect("calendar cursor target");
-    reconcile.wake_in(tx, &target, &rss_reconcile::ResourceSet::empty(tenant), (), |_,tx| Box::pin(async move {
-        rss_mdm_policy_postgres::schedules::accept_scan_in(profile, tx).await?;
-        crate::worker_wake::notify_in(tx, crate::worker_wake::Work::Automation).await
-    })).await?;
+    )
+    .expect("calendar cursor target");
+    reconcile
+        .wake_in(
+            tx,
+            &target,
+            &rss_reconcile::ResourceSet::empty(tenant),
+            (),
+            |_, tx| {
+                Box::pin(async move {
+                    rss_mdm_policy_postgres::schedules::accept_scan_in(profile, tx).await?;
+                    crate::worker_wake::notify_in(tx, crate::worker_wake::Work::Automation).await
+                })
+            },
+        )
+        .await?;
     Ok(())
 }
 

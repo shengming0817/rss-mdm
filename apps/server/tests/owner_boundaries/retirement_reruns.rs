@@ -594,7 +594,7 @@ async fn calendar_authority(
     let t = now(c).await?;
     let calendar=submit(c,f,account,json!({"scope":scope,"action":{"kind":"unmanage_device","runLifetimeSeconds":300,"schedule":{"trigger":{"kind":"once","at":t},"notBefore":0,"jitterSeconds":0}}})).await?;
     publish(c, &calendar).await?;
-    worker.step(c, ["schedules".to_owned()].into()).await?;
+    worker.step(c, ["schedules:1".to_owned()].into()).await?;
     let page:Uuid=sqlx::query_scalar("SELECT id FROM mdm_policy.work WHERE tenant_id=$1::uuid AND kind='retirement_page' AND input->'occurrence'->>'kind'='calendar' AND (input->'occurrence'->>'at')::bigint=$2")
         .bind(c.tenant.to_string()).bind(t).fetch_one(&c.operator).await?;
     let (old, parent) = rerun(c, f, account, &calendar, t + 600).await?;
@@ -807,7 +807,7 @@ async fn queued_calendar_page_expires_at_original_lateness_cutoff() -> Result<()
         "misfire":{"kind":"skip","maxLatenessSeconds":10}}}});
     let view = submit(&c, &f, &account, definition.clone()).await?;
     let timely = submit(&c, &f, &account, definition).await?;
-    worker.step(&c, ["schedules".to_owned()].into()).await?;
+    worker.step(&c, ["schedules:1".to_owned()].into()).await?;
     let page = calendar_page(&c, view.version_id).await?;
     let timely_page = calendar_page(&c, timely.version_id).await?;
     publish(&c, &view).await?;
@@ -834,4 +834,109 @@ async fn queued_calendar_page_expires_at_original_lateness_cutoff() -> Result<()
 async fn calendar_page(c: &Context, version: Uuid) -> Result<Uuid> {
     Ok(sqlx::query_scalar("SELECT id FROM mdm_policy.work WHERE tenant_id=$1::uuid AND kind='retirement_page' AND input->>'version'=$2 AND input->>'publication' IS NULL")
         .bind(c.tenant.to_string()).bind(version.to_string()).fetch_one(&c.operator).await?)
+}
+
+async fn calendar_job(
+    c: &Context,
+    version: Uuid,
+    kind: &str,
+    epoch: i64,
+    publication: Option<Uuid>,
+) -> Result<Uuid> {
+    Ok(sqlx::query_scalar("SELECT id FROM mdm_policy.work WHERE tenant_id=$1::uuid AND kind=$2 AND input->>'version'=$3
+        AND expected_epoch=$4 AND input->>'publication' IS NOT DISTINCT FROM $5")
+        .bind(c.tenant.to_string()).bind(kind).bind(version.to_string()).bind(epoch)
+        .bind(publication.map(|id|id.to_string())).fetch_one(&c.operator).await?)
+}
+
+async fn wait_calendar(c: &Context, epoch: i64) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(20),async {
+        loop {
+            let due:bool=sqlx::query_scalar("SELECT s.next_scan_at<=extract(epoch FROM clock_timestamp()) AND t.next_run<=clock_timestamp()
+                FROM mdm_policy.schedule_scan s JOIN rss_reconcile.targets t ON t.tenant_id=s.tenant_id AND t.entity='schedules:'||s.expected_epoch::text
+                WHERE s.tenant_id=$1::uuid AND s.expected_epoch=$2 AND t.reconciler='mdm.policy'")
+                .bind(c.tenant.to_string()).bind(epoch).fetch_one(&c.operator).await?;
+            if due {return Ok::<_,sqlx::Error>(());}
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: current calendar executes a pending occurrence and deduplicates the original device effect"]
+async fn open_calendar_succeeds_unexecuted_page_and_device_job() -> Result<()> {
+    let mut c = Context::open("policy_reruns", &[]).await?;
+    let f = Fixture::open(&c).await?;
+    let account = manager(&c).await?;
+    let worker = Worker::open(&c, &f).await?;
+    let device = planning::endpoint(&c).await?.members[0].device;
+    let at = now(&c).await?;
+    let view=submit(&c,&f,&account,json!({"scope":{"targets":[{"kind":"device","id":device}],"exclusions":[],"limitations":null},
+        "action":{"kind":"unmanage_device","runLifetimeSeconds":300,"schedule":{"trigger":{"kind":"once","at":at},"notBefore":0,"jitterSeconds":0}}})).await?;
+    let publication = publish(&c, &view).await?;
+    let scan = |epoch| BTreeSet::from([format!("schedules:{epoch}")]);
+    worker.step(&c, scan(1)).await?;
+    worker.step(&c, jobs([publication])).await?;
+    let old_page = calendar_job(&c, view.version_id, "retirement_page", 1, None).await?;
+    let refresh =
+        calendar_job(&c, view.version_id, "retirement_page", 1, Some(publication)).await?;
+    worker.step(&c, jobs([refresh])).await?;
+    let old_child = calendar_job(&c, view.version_id, "policy_lifecycle", 1, None).await?;
+    let rows = |ids: Vec<Uuid>| {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT to_jsonb(w) FROM mdm_policy.work w WHERE id=ANY($1) ORDER BY id",
+        )
+        .bind(ids)
+    };
+    let frozen = rows(vec![old_page, old_child])
+        .fetch_all(&c.operator)
+        .await?;
+    assert_eq!(frozen.len(), 2);
+    assert!(
+        frozen
+            .iter()
+            .all(|r| r["completed"] == false && r["started"] == false)
+    );
+    c.promote_tenant().await?;
+    wait_calendar(&c, 1).await?;
+    let mut old_tickets = jobs([old_page, old_child]);
+    old_tickets.extend(scan(1));
+    worker.step(&c, old_tickets.clone()).await?;
+    worker.step(&c, scan(2)).await?;
+    let page = calendar_job(&c, view.version_id, "retirement_page", 2, None).await?;
+    assert_ne!(page, old_page);
+    worker.step(&c, jobs([page])).await?;
+    let child = calendar_job(&c, view.version_id, "policy_lifecycle", 2, None).await?;
+    assert_ne!(child, old_child);
+    worker.step(&c, jobs([child])).await?;
+    let accepted = outcome(&c, child).await?;
+    assert_eq!(accepted["state"], "accepted");
+    let original: Uuid = serde_json::from_value(accepted["operation"].clone())?;
+    wait_calendar(&c, 2).await?;
+    worker.step(&c, scan(2)).await?;
+    let effects:Vec<Uuid>=sqlx::query_scalar("SELECT r.id FROM mdm_devices.retirements r
+        JOIN mdm_devices.retirement_channels ch ON (ch.tenant_id,ch.operation)=(r.tenant_id,r.id)
+        JOIN mdm_access.devices d ON (d.tenant_id,d.id,d.retirement)=(ch.tenant_id,ch.device,ch.operation)
+        WHERE r.tenant_id=$1::uuid AND r.version=$2 AND r.object_id=$3 AND r.occurrence=$4 AND ch.device=$3 AND ch.channel='mdm'")
+        .bind(c.tenant.to_string()).bind(view.version_id).bind(device.into_uuid()).bind(format!("calendar:{at}")).fetch_all(&c.operator).await?;
+    assert_eq!(effects, vec![original]);
+    let current_jobs:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_policy.work WHERE tenant_id=$1::uuid AND expected_epoch=2 AND input->>'version'=$2 AND kind IN('retirement_page','policy_lifecycle')")
+        .bind(c.tenant.to_string()).bind(view.version_id.to_string()).fetch_one(&c.operator).await?;
+    assert_eq!(current_jobs, 2);
+    assert_eq!(
+        rows(vec![old_page, old_child])
+            .fetch_all(&c.operator)
+            .await?,
+        frozen
+    );
+    let settled:i64=sqlx::query_scalar("SELECT count(*) FROM rss_reconcile.targets t WHERE tenant_id=$1::uuid AND reconciler='mdm.policy'
+        AND entity=ANY($2) AND result='converged' AND next_run IS NULL AND token IS NULL AND queue_ticket IS NULL
+        AND NOT EXISTS(SELECT FROM rss_reconcile.target_resources r WHERE (r.tenant_id,r.reconciler,r.entity)=(t.tenant_id,t.reconciler,t.entity) AND r.waiting_ticket IS NOT NULL)")
+        .bind(c.tenant.to_string()).bind(old_tickets.into_iter().collect::<Vec<_>>()).fetch_one(&c.operator).await?;
+    assert_eq!(settled, 3);
+    worker.close().await;
+    f.close().await?;
+    c.close().await;
+    Ok(())
 }
