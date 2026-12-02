@@ -269,7 +269,7 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
         serde_json::from_slice::<serde_json::Value>(&first.1)?
     );
     let mut padded = body.clone();
-    padded.resize(w::MAX_REPORT_BYTES, b' ');
+    padded.resize(4 * 1024 * 1024, b' ');
     assert_eq!(send(padded.clone(), true).await?, first);
     padded.push(b' ');
     let (status, error) = send(padded, true).await?;
