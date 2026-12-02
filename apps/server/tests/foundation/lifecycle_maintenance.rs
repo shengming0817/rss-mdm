@@ -1,6 +1,7 @@
 //! The real installation owner observes a running App, rotates, and restores quiesced state.
 use super::*;
 use crate::installation::{backup, configure, install, protection, runtime_files};
+use std::path::PathBuf;
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
@@ -632,12 +633,16 @@ async fn ca_replay(
     let original = desired(root, first.host_id)?;
     initialize_ca(&cli).await?;
     let prepared = desired(root, first.host_id)?;
+    let purpose = prepared["device_pki"][0]["purpose"]
+        .as_str()
+        .context("prepared CA purpose")?
+        .replace('_', "-");
     let bindings_path = root
         .join("installation")
         .join(format!("ca-bindings-{}.json", first.tenant_id));
     let bindings: Value = serde_json::from_slice(&std::fs::read(&bindings_path)?)?;
     let trust_file = PathBuf::from(
-        bindings["agent"]["trust_file"]
+        bindings[&purpose]["trust_file"]
             .as_str()
             .context("original CA admission snapshot")?,
     );
@@ -682,7 +687,7 @@ async fn ca_replay(
         rss_mdm_device_trust::DeviceTrust::new(
             trust.clone(),
             trust.purpose,
-            chrono::Utc::now().timestamp()
+            time::OffsetDateTime::now_utc().unix_timestamp()
         )
         .is_err(),
         "the original CA admission snapshot must have expired"
@@ -692,7 +697,7 @@ async fn ca_replay(
     let resumed = desired(root, first.host_id)?;
     let bindings: Value = serde_json::from_slice(&std::fs::read(&bindings_path)?)?;
     let resumed_trust_file = PathBuf::from(
-        bindings["agent"]["trust_file"]
+        bindings[&purpose]["trust_file"]
             .as_str()
             .context("successor CA admission snapshot")?,
     );
@@ -706,7 +711,7 @@ async fn ca_replay(
     rss_mdm_device_trust::DeviceTrust::new(
         current.clone(),
         current.purpose,
-        chrono::Utc::now().timestamp(),
+        time::OffsetDateTime::now_utc().unix_timestamp(),
     )?;
     ensure!(
         resumed["runtime_binding"]["operation_id"] != prepared["runtime_binding"]["operation_id"]
