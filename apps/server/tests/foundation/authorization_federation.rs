@@ -32,12 +32,22 @@ async fn login(
         .await?;
     let callback = idp.authorize(&begun.url).await?;
     let query: BTreeMap<_, _> = callback.query_pairs().into_owned().collect();
+    ensure!(
+        !query.contains_key("error"),
+        "IdP returned an authorization error"
+    );
+    let required = |field: &str| {
+        query
+            .get(field)
+            .cloned()
+            .context("IdP callback omitted a required parameter")
+    };
     let outcome = service
         .complete(
-            query["state"].clone(),
+            required("state")?,
             BROWSER.into(),
-            zeroize::Zeroizing::new(query["code"].clone()),
-            query["iss"].clone(),
+            zeroize::Zeroizing::new(required("code")?),
+            required("iss")?,
             None,
             identity_cutoff(),
         )

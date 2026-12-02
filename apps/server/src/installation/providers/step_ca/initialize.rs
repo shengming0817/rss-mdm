@@ -43,64 +43,14 @@ pub async fn run(request: Request) -> Result<configure::Receipt> {
     let runtime: Value = owner
         .load("requested-runtime.json")?
         .ok_or(Error::Corrupt)?;
-    let intended: Vec<_> = [
-        Purpose::Agent,
-        Purpose::Windows,
-        Purpose::Apple,
-        Purpose::AgentBootstrap,
-    ]
-    .into_iter()
-    .filter(|purpose| channel(&runtime, *purpose).is_some())
-    .map(|purpose| device_origin(&runtime, purpose).map(|origin| (purpose, origin)))
-    .collect::<Result<_>>()?;
-    // Record no CA configuration operation until an explicit device endpoint exists.
-    if intended.is_empty() {
-        return Err(Error::Input);
-    }
     let current_profile = profile(&request.settings).await?;
     let client = client::Client::new(&current_profile, clock()?)?;
     let renewal = renewal_targets(&client, &runtime).await?;
-    // Public CRL refresh creates one new configuration; administrator renewal does not change device identity.
-    let settings = serde_json::to_vec(&request.settings).map_err(|_| Error::Input)?;
-    let crl = crate::config::read(&request.settings.root_crl_file, 16 * 1024 * 1024, false)
-        .map_err(|_| Error::Input)?;
-    let intent = serde_json::to_vec(&intended).map_err(|_| Error::Input)?;
-    let digest = rss_mdm_device_trust::digest(
-        &[settings.as_slice(), crl.as_slice(), intent.as_slice()].concat(),
-    );
-    let name = format!("step-ca-{}-{}", request.tenant.simple(), &digest[..16]);
-    let journal = Journal::open(&request.installation.directory.join(name))?;
-    journal.secret("settings.json", &settings)?;
-    let mut saved = journal.load::<Operation>("operation.json")?;
-    if let Some(previous) = &saved {
-        let completed = Journal::open(
-            &request
-                .installation
-                .directory
-                .join(format!("configuration-{}", previous.id)),
-        )?
-        .load::<configure::Receipt>("receipt.json")?
-        .is_some_and(|r| !r.deployment_required || r.applied.is_some());
-        if completed && !renewal.is_empty() && previous.renewal != renewal {
-            saved = None;
-        }
-    }
-    let saved = match saved {
-        Some(saved) => saved,
-        None => {
-            let saved = Operation {
-                id: Uuid::new_v4(),
-                revision: runtime["runtime_binding"]["revision"]
-                    .as_u64()
-                    .ok_or(Error::Corrupt)?,
-                renewal,
-            };
-            journal.save("operation.json", &saved)?;
-            saved
-        }
-    };
+    let journal = intent_journal(&root, &runtime, request.tenant, &request.settings)?;
+    let saved = operation(&root, &journal, &runtime, renewal)?;
     let operation = saved.id;
     let revision = saved.revision;
+    drop(journal);
     drop(owner);
     drop(root);
     let directory = request.installation.directory.clone();
@@ -137,6 +87,80 @@ pub async fn run(request: Request) -> Result<configure::Receipt> {
         )?;
     }
     Ok(result)
+}
+
+fn intent_journal(
+    root: &Journal,
+    runtime: &Value,
+    tenant: Uuid,
+    settings: &Settings,
+) -> Result<Journal> {
+    let intended: Vec<_> = [
+        Purpose::Agent,
+        Purpose::Windows,
+        Purpose::Apple,
+        Purpose::AgentBootstrap,
+    ]
+    .into_iter()
+    .filter(|purpose| channel(runtime, *purpose).is_some())
+    .map(|purpose| device_origin(runtime, purpose).map(|origin| (purpose, origin)))
+    .collect::<Result<_>>()?;
+    if intended.is_empty() {
+        return Err(Error::Input);
+    }
+    let crl = crate::config::read(&settings.root_crl_file, 16 * 1024 * 1024, false)
+        .map_err(|_| Error::Input)?;
+    let settings = serde_json::to_vec(settings).map_err(|_| Error::Input)?;
+    let intent = serde_json::to_vec(&intended).map_err(|_| Error::Input)?;
+    let digest = rss_mdm_device_trust::digest(
+        &[settings.as_slice(), crl.as_slice(), intent.as_slice()].concat(),
+    );
+    let journal =
+        Journal::open(&root.path(&format!("step-ca-{}-{}", tenant.simple(), &digest[..16]))?)?;
+    journal.secret("settings.json", &settings)?;
+    Ok(journal)
+}
+fn operation(
+    root: &Journal,
+    journal: &Journal,
+    runtime: &Value,
+    renewal: Vec<String>,
+) -> Result<Operation> {
+    let mut saved = journal.load::<Operation>("operation.json")?;
+    if let Some(previous) = &saved {
+        let receipt = Journal::open(&root.path(&format!("configuration-{}", previous.id))?)?
+            .load::<configure::Receipt>("receipt.json")?;
+        let completed = receipt
+            .as_ref()
+            .is_some_and(|r| !r.deployment_required || r.applied.is_some());
+        let unpublished = receipt.is_none()
+            && runtime["runtime_binding"]["revision"]
+                .as_u64()
+                .ok_or(Error::Corrupt)?
+                > previous.revision
+            && runtime["runtime_binding"]["operation_id"] != json!(previous.id)
+            && root
+                .load::<Option<Uuid>>("configuration-operation.json")?
+                .flatten()
+                .is_none();
+        if unpublished || (completed && !renewal.is_empty() && previous.renewal != renewal) {
+            saved = None;
+        }
+    }
+    Ok(match saved {
+        Some(saved) => saved,
+        None => {
+            let saved = Operation {
+                id: Uuid::new_v4(),
+                revision: runtime["runtime_binding"]["revision"]
+                    .as_u64()
+                    .ok_or(Error::Corrupt)?,
+                renewal,
+            };
+            journal.save("operation.json", &saved)?;
+            saved
+        }
+    })
 }
 
 async fn profile(settings: &Settings) -> Result<Profile> {
@@ -188,12 +212,13 @@ async fn profile(settings: &Settings) -> Result<Profile> {
 )]
 pub(in crate::installation) async fn prepare(
     root: &Journal,
-    journal: &Journal,
     connection: &mut PgConnection,
     runtime: &mut Value,
     tenant: Uuid,
     settings: &Settings,
 ) -> Result<()> {
+    let materials = intent_journal(root, runtime, tenant, settings)?;
+    let journal = &materials;
     let profile = profile(settings).await?;
     let client = client::Client::new(&profile, clock()?)?;
     let issuer_pem = client.intermediates().await?.remove(0);
@@ -567,13 +592,12 @@ pub(super) async fn encryption_identity(
 /// Attach generated CA details when enabling a channel later; callers never enter provider internals.
 pub(in crate::installation) async fn attach(
     root: &Journal,
-    journal: &Journal,
     connection: &mut PgConnection,
     runtime: &mut Value,
     tenant: Uuid,
 ) -> Result<()> {
     if let Some(settings) = root.load::<Settings>(&format!("ca-settings-{tenant}.json"))? {
-        prepare(root, journal, connection, runtime, tenant, &settings).await?;
+        prepare(root, connection, runtime, tenant, &settings).await?;
     }
     Ok(())
 }

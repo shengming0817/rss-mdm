@@ -587,8 +587,114 @@ pub(super) async fn exercise(
             .await?;
         business.defaults(&tenant.to_string()).await?;
     }
+    let running = Box::pin(ca_replay(root, source, first, running)).await?;
     running.close().await?;
     Ok(())
+}
+
+async fn initialize_ca(path: &Path) -> Result<configure::Receipt> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new(std::env::var("RSS_MDM_T2_BIN")?)
+            .arg("initialize-ca")
+            .arg("--config")
+            .arg(path)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    ensure!(
+        output.status.success(),
+        "initialize-ca failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+async fn ca_replay(
+    root: &Path,
+    source: &Value,
+    first: &install::Receipt,
+    mut running: Running,
+) -> Result<Running> {
+    let settings: Value = serde_json::from_slice(&std::fs::read(
+        crate::authority_t2_support::Inputs::load()?
+            .directory
+            .join("initialize-ca.json"),
+    )?)?;
+    let cli = root.join("initialize-ca-input.json");
+    private(
+        &cli,
+        serde_json::to_vec(
+            &json!({"installation":source,"tenant":first.tenant_id,"settings":settings}),
+        )?,
+    )?;
+    let original = desired(root, first.host_id)?;
+    initialize_ca(&cli).await?;
+    let prepared = desired(root, first.host_id)?;
+    let before = &prepared["device_pki"][0];
+    let key = std::fs::read(
+        before["provisioner_key_file"]
+            .as_str()
+            .context("CA provisioner key")?,
+    )?;
+    let kid = before["kid"].clone();
+    let operation = prepared["runtime_binding"]["operation_id"]
+        .as_str()
+        .context("CA operation")?;
+    // Keep the prepared material and candidate, but reproduce interruption before publication.
+    std::fs::remove_file(
+        root.join("installation")
+            .join(format!("configuration-{operation}/receipt.json")),
+    )?;
+    std::fs::write(
+        desired_path(root, first.host_id),
+        serde_json::to_vec(&original)?,
+    )?;
+    let other = json!({"installation":source,"operation_id":Uuid::new_v4(),"tenant":null,
+        "expected_revision":original["runtime_binding"]["revision"],"change":{"kind":"enrollment_entries","settings":{"windows":null,"macos":"https://mdm.example.test/after-ca"}}});
+    Box::pin(configure::run(serde_json::from_value(other)?)).await?;
+    let advanced = desired(root, first.host_id)?;
+    // The caller repeats the exact initialize-ca input: operation and revision are selected by its owner.
+    initialize_ca(&cli).await?;
+    let resumed = desired(root, first.host_id)?;
+    ensure!(
+        resumed["runtime_binding"]["operation_id"] != prepared["runtime_binding"]["operation_id"]
+    );
+    ensure!(
+        resumed["runtime_binding"]["revision"].as_u64()
+            == advanced["runtime_binding"]["revision"]
+                .as_u64()
+                .map(|v| v + 1)
+    );
+    ensure!(
+        resumed["enrollment_entries"] == advanced["enrollment_entries"],
+        "CA recovery overwrote a newer host setting"
+    );
+    let after = &resumed["device_pki"][0];
+    ensure!(
+        after["kid"] == kid
+            && std::fs::read(
+                after["provisioner_key_file"]
+                    .as_str()
+                    .context("resumed CA key")?
+            )? == key
+    );
+    running.close().await?;
+    running = Running::open(&resumed).await?;
+    initialize_ca(&cli).await?;
+    let id = resumed["runtime_binding"]["operation_id"]
+        .as_str()
+        .context("resumed CA operation")?;
+    let receipt: configure::Receipt = serde_json::from_slice(&std::fs::read(
+        root.join("installation")
+            .join(format!("configuration-{id}/receipt.json")),
+    )?)?;
+    ensure!(
+        receipt.applied.is_some(),
+        "resumed CA configuration was not applied"
+    );
+    Ok(running)
 }
 
 /// Called only on the isolated databases created by this installation proof.

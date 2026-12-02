@@ -321,7 +321,7 @@ MODULES = {
                 'hack/task_trust_materials.py','hack/t2_telemetry.py')),
     'foundation.lifecycle': dict(
         prefix='foundation_t2::lifecycle::', profiles=('lifecycle','installation','installation_shared','installation_partial','installation_command_split'),
-        inputs=('crates/work-page/*', 'crates/resource-postgres/src/application-admission.sql', 'crates/scope-postgres/src/storage_profile.rs', 'crates/resource-postgres/src/artifacts.rs', 'apps/server/src/lifecycle.rs', 'apps/server/src/identity.rs',
+        inputs=(*DEVICE_OIDC, 'hack/pki_fixtures.py', 'crates/work-page/*', 'crates/resource-postgres/src/application-admission.sql', 'crates/scope-postgres/src/storage_profile.rs', 'crates/resource-postgres/src/artifacts.rs', 'apps/server/src/lifecycle.rs', 'apps/server/src/identity.rs',
                 'apps/server/src/database.rs', 'apps/server/src/owner_storage.rs',
                 'apps/server/src/worker_wake.rs', 'apps/server/src/scheduler.rs',
                 'apps/server/src/runtime_diagnostics.rs', 'crates/policy-service/src/worker/health.rs',

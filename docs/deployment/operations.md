@@ -247,15 +247,15 @@ Windows 保护配置现在使用 `protocol_protection`，包含 `active_file`、
 
 ### CA 准备及回调身份
 
-SIT 使用一份 `step-ca.json`，由 Compose 的一次性 `ca-init` 为安装回执中的首租户调用 `initialize-ca`。SIT 和外置 step-ca 的命令见[设备 PKI 配置](installation.md#设备-pki-配置)。只管理内部 CA 地址、公开信任材料和初始化管理身份；用途名称、密钥、模板、SCEP 解密身份及回调自动准备。管理员凭据不会导出到服务或网关。
+SIT 使用一份 `step-ca.json`，由 Compose 的一次性 `ca-init` 为安装回执中的首租户调用 `initialize-ca`。SIT 和外置 step-ca 的命令见[设备 PKI 配置](installation.md#设备-pki-配置)。只管理内部 CA 地址、公开信任材料和初始化管理身份；用途名称、密钥、模板、SCEP 解密身份及回调自动准备。管理员凭据不会导出到服务或网关。 CA 材料与签发意图由原 CA 意图目录持有，独立于宿主配置操作。若旧配置候选确定尚未发布且已被较新 revision 取代，重复相同 `initialize-ca` 输入会基于当前 revision 创建后继配置操作，复用原材料并保留较新的宿主设置；未决发布仍按原操作恢复。
 
-初始化将原操作、生成密钥及远端结果保存在受保护的配置目录，重放复用原操作，并通过认证 CA 接口重新核验 provisioner、模板及 webhook ID/secret。已存在但不同的资源拒绝覆盖，不删除重建。已有租户、设备、签发记录、协议保护材料和信任轮换状态不被初始化重置；新增 CA 代次仍须通过业务 PKI 发布、设备确认和激活流程。
+初始化将原签发意图、生成密钥及远端结果保存在受保护的 CA 意图目录，重放复用原签发材料，并通过认证 CA 接口重新核验 provisioner、模板及 webhook ID/secret。已存在但不同的资源拒绝覆盖，不删除重建。已有租户、设备、签发记录、协议保护材料和信任轮换状态不被初始化重置；新增 CA 代次仍须通过业务 PKI 发布、设备确认和激活流程。
 
 管理证书和私钥续期、根 CRL 续发后，更新输入目录的原文件并重跑 CA 初始化；管理凭据刷新不改变设备 CA 身份，根 CRL 更新作为一次配置导出，保留原信任 revision 和设备历史。根证书替换仍须显式 CA 轮换，不能当普通刷新。
 
 SCEP 解密证书距到期不足 30 天时，同一 CA 初始化流程自动准备新解密身份并更新原 provisioner，保留原 webhook ID/secret、设备信任和设备证书。更新前核验原用途策略，持久保存新材料；结果未知时重放从原材料及认证 readback 恢复。运行服务不持有更新权限；运维按证书健康状态重跑 CA 初始化。
 
-首次创建 SCEP 解密身份使用 CA 的受限签发凭据，不读取 CA 签发私钥。签发意图先持久化；响应不确定时保留原申请并停止，禁止重新生成密钥或自动重签。运维从原 CA 记录找回匹配原 CSR 的证书，核对签发者及公钥后恢复到原操作的 `scep-encryption/identity.pem`，再重放。该目录及 CA 数据库属于同一冷备恢复集。
+首次创建 SCEP 解密身份使用 CA 的受限签发凭据，不读取 CA 签发私钥。签发意图先持久化；响应不确定时保留原申请并停止，禁止重新生成密钥或自动重签。运维从原 CA 记录找回匹配原 CSR 的证书，核对签发者及公钥后恢复到原 CA 意图目录的 `scep-encryption/identity.pem`，再重放；`ca-bindings-{tenant}.json` 的 `_directory` 指向该目录。该目录及 CA 数据库属于同一冷备恢复集。
 
 SCEP 公开域名与内部 CA 地址独立；网关只代理实际生成的精确 SCEP 路径，管理接口保持内网。step-ca 0.30.2 首次增加 SCEP 后用普通 Compose 重启一次 CA。初始化及 GetCACaps/GetCACert 通过只证明服务端配置，不代表真实设备注册或回调交付已经通过。实现依据 [固定 step-ca admin client](https://github.com/smallstep/certificates/blob/v0.30.2/ca/adminClient.go)。
 

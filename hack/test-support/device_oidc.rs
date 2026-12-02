@@ -58,7 +58,7 @@ impl Keycloak {
             process,
         })
     }
-    pub async fn finish(mut self, test: Result<()>) -> Result<()> {
+    pub async fn finish<T>(mut self, test: Result<T>) -> Result<T> {
         let cleanup = async {
             drop(self.process.stdin.take());
             let exit = tokio::time::timeout(Duration::from_secs(60), self.process.wait()).await??;
@@ -70,7 +70,8 @@ impl Keycloak {
             (Err(test), Err(cleanup)) => {
                 Err(test.context(format!("Keycloak cleanup also failed: {cleanup:#}")))
             }
-            (result, Ok(())) | (Ok(()), result) => result,
+            (result, Ok(())) => result,
+            (Ok(_), Err(cleanup)) => Err(cleanup),
         }
     }
     pub fn configure(&self, config: &mut Value, tenant: &str) {
@@ -90,6 +91,22 @@ impl Keycloak {
         cookie: &str,
         csrf: &str,
     ) -> Result<()> {
+        let id = self
+            .create_provider(client, base, tenant, cookie, csrf, false)
+            .await?;
+        self.provider
+            .set(id)
+            .map_err(|_| anyhow::anyhow!("provider already installed"))
+    }
+    pub async fn create_provider(
+        &self,
+        client: &Client,
+        base: &str,
+        tenant: &str,
+        cookie: &str,
+        csrf: &str,
+        jit: bool,
+    ) -> Result<Uuid> {
         let providers = format!("{base}/api/v1/identity/tenants/{tenant}/providers");
         let post = |url: &str| {
             client
@@ -101,7 +118,7 @@ impl Keycloak {
         };
         let settings = json!({"issuer":self.info["issuer"],"clientId":"host",
             "redirectUri":format!("{}/api/v1/identity/oidc/callback",self.origin),"scopes":["openid"],
-            "claims":{"subject":{"kind":"oidc"},"profile":{"maxAgeSeconds":14400}},"jit":false});
+            "claims":{"subject":{"kind":"oidc"},"profile":{"maxAgeSeconds":14400}},"jit":jit});
         let created: Value = post(&providers)
             .json(
                 &json!({"settings":settings,"clientSecret":self.info["clientSecret"],
@@ -118,9 +135,7 @@ impl Keycloak {
             .send()
             .await?
             .error_for_status()?;
-        self.provider
-            .set(id)
-            .map_err(|_| anyhow::anyhow!("provider already installed"))
+        Ok(id)
     }
     async fn link_employee(&self, pool: &sqlx::PgPool, tenant: &str, person: Uuid) -> Result<()> {
         let mut tx = pool.begin().await?;
@@ -282,7 +297,7 @@ impl Keycloak {
         cookie(&response, "__Host-identity-operation=")
     }
 }
-fn cookie(response: &Response, prefix: &str) -> Result<String> {
+pub fn cookie(response: &Response, prefix: &str) -> Result<String> {
     response
         .headers()
         .get_all("set-cookie")

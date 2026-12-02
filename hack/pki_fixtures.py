@@ -67,9 +67,10 @@ def running(root, env, *, case, windows=False, agent=False, agent_origin=None, a
         raise RuntimeError('one CA database per device purpose is required')
     root = case_root / 'pki' / (purpose)
     root.mkdir(mode=0o700, parents=True)
-    for name in ('ca.crt', 'server.crt', 'case.json'):
-        shutil.copyfile(case_root / name, root / name)
-        (root / name).chmod(0o600)
+    if windows or agent:
+        for name in ('ca.crt', 'server.crt', 'case.json'):
+            shutil.copyfile(case_root / name, root / name)
+            (root / name).chmod(0o600)
     provider = Provider(root, hashlib.sha256((case + ':' + purpose).encode()).hexdigest()[:20], compose_file=compose_file, providers=providers, owner_root=owner_root)
     step = binary('step')
     password = private(root / 'step-password', secrets.token_urlsafe(32))
@@ -112,22 +113,31 @@ def running(root, env, *, case, windows=False, agent=False, agent_origin=None, a
             source = Path(windows_template) if windows_template else Path(__file__).resolve().parents[1] / 'deployment/windows-leaf.tpl'
             template = private(root / 'step/templates/windows-leaf.tpl', source.read_text())
             cli('ca', 'provisioner', 'add', 'rss-windows', '--type', 'JWK', '--public-key', root / 'windows.pub.json', '--x509-template', template, '--disable-renewal', '--ssh=false', '--x509-default-dur', '2160h', '--x509-max-dur', '2160h', *admin)
-        tenant = json.loads((root / 'case.json').read_text())['tenant']
-        if agent:
-            value = json.loads((root / 'agent-pki.json').read_text())
-            if agent_origin:
-                value['endpoint']['origin'] = agent_origin
-            value['trust_file'] = str(trust(root, 'agent', value['endpoint']['origin'], tenant, 'rss-agent', 'agent-candidate-key', origin, instance_id))
-            private(case_root / 'agent-pki.json', value)
-        if windows:
-            value = json.loads((case_root / 'windows.json').read_text())
-            value['trust_file'] = str(trust(root, 'windows', value['management']['origin'], tenant, 'rss-windows', 'windows-candidate-key', origin, instance_id))
-            private(case_root / 'windows.json', value)
-        providers_file = case_root / 'device-pki.json'
-        authority_entries = json.loads(providers_file.read_text()) if providers_file.exists() else []
-        trust_value = json.loads(Path(value['trust_file']).read_text())
-        authority_entries.append(dict(purpose=purpose, issuer=trust_value['issuers'][0]['digest'], origin=origin, tls_root_file=str(root_certificate), provisioner='rss-' + purpose, kid=purpose + '-candidate-key', provisioner_key_file=str(root / (purpose + '-provisioner.pk8'))))
-        private(providers_file, authority_entries)
+        if not (windows or agent):
+            certificate, key = root / 'administrator.crt', root / 'administrator.key'
+            cli('ca', 'certificate', 'rss-admin', certificate, key, '--ca-url', origin, '--root', root_certificate,
+                '--provisioner', 'rss-admin', '--provisioner-password-file', password, '--kty', 'RSA', '--size', '2048')
+            key.chmod(0o600)
+            private(case_root / 'initialize-ca.json', dict(origin=origin, root_certificate_file=str(root_certificate),
+                root_crl_file=str(root / 'root.crl.der'), administrator_certificate_file=str(certificate),
+                administrator_key_file=str(key), public_scep_origin=None))
+        else:
+            tenant = json.loads((root / 'case.json').read_text())['tenant']
+            if agent:
+                value = json.loads((root / 'agent-pki.json').read_text())
+                if agent_origin:
+                    value['endpoint']['origin'] = agent_origin
+                value['trust_file'] = str(trust(root, 'agent', value['endpoint']['origin'], tenant, 'rss-agent', 'agent-candidate-key', origin, instance_id))
+                private(case_root / 'agent-pki.json', value)
+            if windows:
+                value = json.loads((case_root / 'windows.json').read_text())
+                value['trust_file'] = str(trust(root, 'windows', value['management']['origin'], tenant, 'rss-windows', 'windows-candidate-key', origin, instance_id))
+                private(case_root / 'windows.json', value)
+            providers_file = case_root / 'device-pki.json'
+            authority_entries = json.loads(providers_file.read_text()) if providers_file.exists() else []
+            trust_value = json.loads(Path(value['trust_file']).read_text())
+            authority_entries.append(dict(purpose=purpose, issuer=trust_value['issuers'][0]['digest'], origin=origin, tls_root_file=str(root_certificate), provisioner='rss-' + purpose, kid=purpose + '-candidate-key', provisioner_key_file=str(root / (purpose + '-provisioner.pk8'))))
+            private(providers_file, authority_entries)
         yield provider
         provider.check()
     finally:
