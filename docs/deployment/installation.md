@@ -146,11 +146,9 @@ docker compose --env-file /absolute/sit/compose.env up -d --no-deps --force-recr
 # 复用已导入卷内的原请求，保留原 operation_id / expected_revision。
 docker compose --env-file /absolute/sit/compose.env run --rm --no-deps --user 10001:10001 \
   --entrypoint /usr/local/bin/rss-mdm-installer init configure-host --config /var/lib/rss-mdm/channels-request.json
-docker compose --env-file /absolute/sit/compose.env run --rm --no-deps --user 10001:10001 \
-  --entrypoint /usr/local/bin/rss-mdm-installer init maintain-materials --config /var/lib/rss-mdm/materials-request.json
 ```
 
-维护输入、证书和秘密导入命名卷的方法见[Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)。领域材料变更完成后读取当前租户状态。只有回执 `deploymentRequired=true` 的实际部署变更才需要导出、重建并复验原操作；此时 `applied=null`、仅文件保存或历史观察均不能算已加载。
+复验材料时，将保存的单项请求从 stdin 交给 `maintain-materials`，使用原租户、集成和操作 UUID。私有请求的调用命令及证书导入方法见 [Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)。领域材料变更完成后读取当前租户状态。只有回执 `deploymentRequired=true` 的实际部署变更才需要导出、重建并复验原操作；此时 `applied=null`、仅文件保存或历史观察均不能算已加载。
 
 服务端 SIT 部署检查必须覆盖：
 
