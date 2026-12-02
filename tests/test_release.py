@@ -3,13 +3,18 @@ import sys
 import hashlib
 import io
 import json
+import os
 import tarfile
 from pathlib import Path
 import tempfile
 import unittest
+import uuid
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hack"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deployment"))
+
+import initialize
 
 spec = importlib.util.spec_from_file_location("release", Path(__file__).resolve().parents[1] / "hack/release.py")
 release = importlib.util.module_from_spec(spec)
@@ -17,6 +22,75 @@ spec.loader.exec_module(release)
 
 
 class CandidatePublication(unittest.TestCase):
+    def test_sit_ca_uses_the_installed_business_tenant(self):
+        tenant = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            state = directory / "state"
+            content = directory / "content"
+            inputs = directory / "inputs"
+            inputs.mkdir()
+            for name in ("database-password", "platform-password", "administrator-password",
+                         "postgres-ca.crt", "postgres.crt", "postgres.key",
+                         "gateway-ca.crt", "gateway.crt", "gateway.key"):
+                (inputs / name).write_text("deployment input")
+            ca = {"origin": "https://step-ca:9000"}
+            for field in ("root_certificate_file", "root_crl_file",
+                          "administrator_certificate_file", "administrator_key_file"):
+                ca[field] = field
+                (inputs / field).write_text("deployment input")
+            ca_file = inputs / "step-ca.json"
+            ca_file.write_text(json.dumps(ca))
+            environment = {
+                "MDM_INITIALIZE_CA_ONLY": "1",
+                "MDM_STEP_CA_CONFIG": str(ca_file),
+                "MDM_PRODUCT_ORIGIN": "https://mdm.example.test",
+                "MDM_GATEWAY_BIND_IP": "127.0.0.1",
+                "MDM_BACKEND_ADDRESS": "172.30.86.3",
+                "MDM_GATEWAY_ADDRESS": "172.30.86.2",
+                "MDM_HTTP_REQUEST_SLOTS": "32",
+                "MDM_HTTP_BUFFERED_BODY_BYTES": "134217728",
+            }
+            for owner in ("APNS", "WNS", "ADE", "PUBLICATION", "PLANNING", "DEVICE"):
+                environment[f"MDM_{owner}_CONCURRENCY"] = "8"
+            for slot in ("identity", "access", "inventory", "command", "scope_group",
+                         "asset_input", "publication", "content"):
+                environment[f"MDM_{slot.upper()}_LOGIN"] = f"test_{slot}"
+
+            def deployment_path(value):
+                return {"/var/lib/rss-mdm": state, "/var/lib/rss-mdm-content": content,
+                        "/inputs": inputs}.get(str(value), Path(value))
+
+            ca_receipt = {"operationId": str(uuid.uuid4()), "requestedRevision": 2,
+                          "deploymentRequired": True, "applied": None}
+
+            def installer(command):
+                if command[1] == "install":
+                    return json.dumps({"tenantId": tenant}).encode()
+                self.assertEqual(command[1:3], ["initialize-ca", "--config"])
+                request = Path(command[3])
+                self.assertEqual(request.stat().st_mode & 0o777, 0o600)
+                payload = json.loads(request.read_text())
+                self.assertEqual(payload["tenant"], tenant)
+                self.assertEqual(payload["installation"], json.loads((state / "installation-input.json").read_text()))
+                self.assertEqual(payload["settings"]["origin"], ca["origin"])
+                return json.dumps(ca_receipt).encode()
+
+            with mock.patch.object(initialize, "Path", side_effect=deployment_path), \
+                 mock.patch.dict(os.environ, environment, clear=True), \
+                 mock.patch.multiple(initialize.os, chown=mock.DEFAULT, setgroups=mock.DEFAULT,
+                                     setgid=mock.DEFAULT, setuid=mock.DEFAULT), \
+                 mock.patch.object(initialize.subprocess, "check_output", side_effect=installer), \
+                 mock.patch("render_gateway.render"), mock.patch("builtins.print") as output:
+                initialize.run()
+                self.assertEqual(json.loads(output.call_args.args[0]), ca_receipt)
+                ca_receipt["applied"] = {"revision": 2}
+                initialize.run()
+                self.assertEqual(json.loads(output.call_args.args[0]), ca_receipt)
+                del os.environ["MDM_INITIALIZE_CA_ONLY"]
+                initialize.run()
+                self.assertEqual(json.loads(output.call_args.args[0]), {"tenantId": tenant})
+
     def test_candidate_inputs_reject_mutable_image_tags(self):
         for value in ['rss-identity-web:latest','rss-tools:test','sha256:short']:
             with self.assertRaises(ValueError):release.immutable_image(value)

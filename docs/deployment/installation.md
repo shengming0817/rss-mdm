@@ -130,10 +130,10 @@ docker compose --env-file /absolute/sit/compose.env up -d step-ca rustfs
 
 接线按下面顺序执行一次，保留维护输入、操作 UUID 和回执。变更通过原领域 API/维护 CLI 完成；不能修改生成的 `runtime.json` 或写 SQL 伪造就绪。
 
-新实例使用 S3 作为内容后端时，在首次 `init` 前设置 `MDM_CONTENT_STORAGE=s3` 并保留在部署环境中。该选项暂缓首次内容存储绑定；准备下述租户连接后，由明确 tenant 的 `maintain-materials` 核验连接，领域 owner 选择后续读取的实际内容资源。默认 `volume` 使用持久内容卷。已经绑定的后端不能通过修改这个选项或重放初始化来迁移，须保留原内容身份和数据。
+首次 `init` 使用持久内容卷，供租户开通及内容服务初始化。使用 S3 时先完成租户开通，再资格验证 S3 连接并执行[内容存储迁移](operations.md#内容存储迁移)。待连接查询显示目标 revision 已应用后，再上传验收制品。
 
-1. **基础初始化**：沿上节启动一次性 `init` 和管理服务，取得原安装回执及首租户身份，使用真实业务管理员登录。后续维护从原 `installation-input.json` 派生独立输入，不修改首次安装输入。
-2. **内容存储**：确认实际桶存在并开启版本控制，在维护输入的 `storage_profiles` 登记真实 endpoint、region、bucket、namespace、CA 和部署管理员文件引用。业务管理员向 `POST /api/v1/tenants/{tenant}/storage/connections` 提交 `{"expectedRevision":0,"profile":"sit-rustfs","source":{"kind":"generate"}}` 及稳定 `Idempotency-Key`。初始 revision 仅适用于未创建连接的租户；已有连接先读目录。执行明确 tenant 的 `maintain-materials`，完成受限工作负载身份、真实版本化读写/删除及跨租户前缀拒绝检查，回执须为 `qualified` 且被选中。运行端只取得加密持久化的工作负载版本，不使用管理员身份。
+1. **基础初始化**：沿上节启动一次性 `init` 和管理服务，取得原安装回执及首租户身份，使用真实业务管理员登录。服务就绪后，用原安装输入执行 `observe-installation`，核对宿主已经应用的 revision，再进行存储资格验证。后续维护从原 `installation-input.json` 派生独立输入，不修改首次安装输入。
+2. **内容存储**：确认实际桶存在并开启版本控制，在维护输入的 `storage_profiles` 登记真实 endpoint、region、bucket、namespace、CA 和部署管理员文件引用。业务管理员向 `POST /api/v1/tenants/{tenant}/storage/connections` 提交 `{"expectedRevision":0,"profile":"sit-rustfs","source":{"kind":"generate"}}` 及稳定 `Idempotency-Key`。初始 revision 仅适用于未创建连接的租户；已有连接先读目录。执行明确 tenant 的 `maintain-materials`，完成受限工作负载身份、真实版本化读写/删除及跨租户前缀拒绝检查。回执达到 `qualified` 后，调用原内容存储迁移入口将租户的活动代次切换到 S3，核对 `activeRevision` 和运行端 `applied`。运行端只取得加密持久化的工作负载版本。
 3. **任务签名**：通过 `POST /api/v1/tenants/{tenant}/task-signing/trust` 提交 `{"action":"prepare","expectedRevision":0}` 及稳定 `Idempotency-Key`。无已注册 Agent 的首把密钥由原 owner 生成并加密保存为 active；重放原操作，不再生成另一把钥。已有权威遵循原轮换流程。通过同一租户的任务签名与通道状态核对当前 revision；无需导出启动版本或重启。
 4. **设备 CA**：只准备下方的一份 `step-ca.json`。先通过 channels 保存需要启用的通道及最终公开 origin（缺材料可为空）；随后 SIT 的独立 `ca-init` 调用统一初始化，发现真实签发者、准备所有用途、安装固定模板及回调、生成或复用凭据并导出网关。无需填写 purpose、provisioner、kid、模板、回调或每用途操作 ID。已有管理员、租户、设备、历史信任和签发材料保留。
 5. **通道**：使用原 `configure-host` 的 `channels` 变更，CA 信任和回调从统一初始化结果自动接入，不再手填 trust/provider；Agent 标准证书期限为 `{"mode":"standard"}`，Windows 为 `{"mode":"production"}`。Windows 首注 origin 必须独立于需要设备证书的入口；例如注册使用 `https://enroll.example.test`，Agent、Windows 管理和 Apple 共用 `https://mdm.example.test`。也可使用同域名不同端口；网关服务器证书覆盖全部公开名称。Windows 配置显式轮询计划，可在无 WNS 时使用轮询。Rust 仅使用隔离网络内的单个 HTTP 地址，Nginx 终止 TLS/mTLS、分流协议路径并覆盖证书证据；内部端口不公开。
@@ -214,7 +214,7 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 ### 对象存储开通与凭据更新
 
-已有内容的存储迁移与首次 S3 安装是不同操作。候选资格成功不会替换已有活动存储；卷 → S3 和 S3 目标变化须使用[内容存储迁移](operations.md#内容存储迁移)的 API 与维护命令。相同目标的凭据轮换需验证原目标身份标记，不以 URL 相同作为证明。当前版本不升级历史候选 schema。
+首次安装使用持久内容卷。即使卷为空，启用 S3 也须在候选连接取得资格后执行[内容存储迁移](operations.md#内容存储迁移)。更换 S3 目标沿用同一流程。
 
 部署输入 `storage_profiles` 列出允许使用的 HTTPS S3 端点、region、bucket、基础 namespace 和 CA 文件。`rustfs_administrator` 只供部署进程执行固定 IAM 创建动作；导入其它 S3 凭据时提供 `boundary_verifier`，用于确认租户前缀之外的实际对象确实存在。管理 HTTP 只接受 profile 名称，不能提交任意端点或部署管理员材料。
 
@@ -222,7 +222,7 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 部署进程在首次外部调用前固定端点、桶、命名空间与信任材料。自动创建验证 IAM 用户、策略和绑定；两条路径都验证 TLS、桶版本控制、真实版本化读写、精确版本删除以及对已确认存在的外部前缀对象的拒绝。失败保持原操作和凭据，可恢复重试；运行服务无权限自行标记供应方校验成功。桶须预先存在并启用版本控制。每个租户使用 `namespace/<tenant UUID>`；更新凭据不能改绑到其它桶或前缀。
 
-首次 S3 安装在内容尚未绑定时使用合格版本初始化。已有租户的活动代次由数据库唯一持有；同目标凭据经原身份标记验证后切换材料引用，异目标必须执行迁移。运行配置 `content.storage` 仅承担首次初始化，运行时按已提交的活动绑定刷新；不接受运行凭据文件。候选失败保留源绑定，过期或撤销材料仍拒绝使用。资格回执是当次验证证据，不代表供应方永久健康。
+数据库记录每个租户的活动存储代次。同目标凭据经原身份标记验证后切换材料引用，异目标必须执行迁移。运行配置 `content.storage` 仅承担首次初始化，运行时按已提交的活动绑定刷新；不接受运行凭据文件。候选失败保留源绑定，过期或撤销材料仍拒绝使用。资格回执是当次验证证据，不代表供应方永久健康。
 
 
 
@@ -445,20 +445,26 @@ Agent 证书由统一 step-ca 初始化准备，默认有效期 365 天；Window
 }
 ```
 
-这四份材料分别是公开 CA 根证书、离线根发布的公开 CRL，以及仅供初始化使用的管理证书和私钥。不提供 CA 根或中间签发私钥。管理员证书的主体和 CA 当前内部地址自动发现，不填写容器 IP。管理证书须有该 CA 的 provisioner 管理权限；根 CRL 由根 CA 运维续发；管理身份续期与根 CRL 更新后沿原文件重跑 `init`。SCEP 解密身份在剩余不足 30 天时由该次初始化自动续期，保留原回调和设备身份。
+这四份材料分别是公开 CA 根证书、离线根发布的公开 CRL，以及仅供初始化使用的管理证书和私钥。不提供 CA 根或中间签发私钥。管理员证书的主体和 CA 当前内部地址自动发现，不填写容器 IP。管理证书须有该 CA 的 provisioner 管理权限；根 CRL 由根 CA 运维续发。管理身份续期或根 CRL 更新后，用原输入重跑 CA 初始化。SCEP 解密身份在剩余不足 30 天时由该次初始化自动续期，保留原回调和设备身份。
 
-SIT Compose 已设置 `MDM_STEP_CA_CONFIG=/inputs/step-ca.json`，`init` 等待 CA 健康后执行一次性初始化。使用外置 step-ca 时，在基础 Compose 的 `init.environment` 设置同一变量并提供该文件。内部地址只需能从初始化和服务容器访问；不要求公网解析或宿主 Linux。
-
-首次接入步骤如下；已有部署使用原项目名、卷、秘密和输入目录：
+SIT 的 `ca-init` 等待基础安装完成和 step-ca 健康，然后从安装回执取得首个业务租户的 `tenantId`。使用基础 Compose 接入外置 step-ca 时，先完成基础安装和通道配置，再对原项目运行以下命令。示例沿用基础安装一节导出的环境变量、项目名和网关端口文件。CA 的内部地址需能从初始化和服务容器访问。
 
 ```sh
-docker compose --env-file /absolute/sit/compose.env run --rm init
+docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml \
+  -f /absolute/gateway-ports.compose.yaml run --rm \
+  -e MDM_INITIALIZE_CA_ONLY=1 -e MDM_STEP_CA_CONFIG=/inputs/step-ca.json init
+```
+
+SIT 保存通道的公开地址后，用原 Compose 项目、卷和输入目录执行以下命令。
+
+```sh
+docker compose --env-file /absolute/sit/compose.env run --rm ca-init
 # step-ca 0.30.2 首次增加 SCEP 后需要重新挂载其协议路由；不重新初始化 CA。
 docker compose --env-file /absolute/sit/compose.env restart step-ca
 docker compose --env-file /absolute/sit/compose.env up -d --force-recreate server gateway
 ```
 
-重复运行 `ca-init` 复用同一 CA 初始化操作，核验远端 provisioner、模板和原回调身份；不重新生成原密钥或追加配置版本。首次没有运行进程时，配置回执可以处于待观察状态；重放原 `configure-host` 操作读取实际进程观察，不能把初始化成功当成设备注册成功。
+`ca-init` 输出 CA 配置回执。保留 `operationId` 和 `requestedRevision`。如果 `deploymentRequired=true` 且 `applied=null`，在服务和网关应用配置后用相同输入再运行 `ca-init`，核对同一操作的 `applied.revision`。重放会核验远端 provisioner、模板和原回调身份。
 
 统一初始化自动处理 Agent、Windows、Apple 和可选 Agent bootstrap 所需资源。首次为缺失资源生成受限密钥；已有资源从当前部署材料及认证 CA 管理接口核对、复用。产品内部仍保留各通道授权、证书用途和租户隔离。其他租户由维护命令 `initialize-ca` 明确指定 `tenant`，复用安装中按用途与 issuer 管理的 CA 资源和回调凭据；证书 SAN、原注册授权与领域 Trust 绑定租户。原逐用途准备入口已移除，初始化只使用这一套输入；旧维护记录与材料继续保留。
 

@@ -57,7 +57,7 @@ def run():
             password_file=str(inputs/'database-password'),ca_file=str(inputs/'postgres-ca.crt')),
             **{slot: dict(user=os.environ['MDM_' + slot.upper() + '_LOGIN'])
                for slot in ('identity', 'access', 'inventory', 'command', 'scope_group', 'asset_input', 'publication', 'content')}),
-        audit_mode='plain',content_storage=os.environ.get('MDM_CONTENT_STORAGE','volume'),
+        audit_mode='plain',
         request_slots=int(os.environ['MDM_HTTP_REQUEST_SLOTS']),
         buffered_body_bytes=int(os.environ['MDM_HTTP_BUFFERED_BODY_BYTES']),
         external_calls=external_calls(),
@@ -67,7 +67,7 @@ def run():
         platform_login='platform',administrator_login='administrator',
         platform_password_file=str(inputs/'platform-password'),administrator_password_file=str(inputs/'administrator-password'),
         origin=os.environ['MDM_PRODUCT_ORIGIN'],listen=os.environ['MDM_BACKEND_ADDRESS']+':8081',trusted_gateway=os.environ['MDM_GATEWAY_ADDRESS'])
-    ca_request = None
+    ca_settings = None
     ca_source = os.environ.get('MDM_STEP_CA_CONFIG') if os.environ.get('MDM_INITIALIZE_CA_ONLY') == '1' else None
     if ca_source:
         source = Path(ca_source)
@@ -89,10 +89,7 @@ def run():
             os.chown(staged, 10001, 10001)
             staged.replace(target)
             ca[field] = str(target)
-        ca_request = root/'step-ca-input.json'
-        ca_request.write_text(json.dumps(dict(installation=config, settings=ca)))
-        ca_request.chmod(0o600)
-        os.chown(ca_request, 10001, 10001)
+        ca_settings = ca
     path = root/'installation-input.json'
     if path.exists() and json.loads(path.read_text()) != config:
         raise ValueError('initialization input changed')
@@ -109,8 +106,12 @@ def run():
         staged.replace(path)
     finally:
         staged.unlink(missing_ok=True)
-    if ca_request:
-        subprocess.run([binary, 'initialize-ca', '--config', str(ca_request)], check=True, stdout=subprocess.DEVNULL)
+    if ca_settings is not None:
+        tenant = json.loads(receipt)['tenantId']
+        with tempfile.NamedTemporaryFile(mode='w', dir=root) as request:
+            json.dump(dict(installation=config, settings=ca_settings, tenant=tenant), request)
+            request.flush()
+            receipt = subprocess.check_output([binary, 'initialize-ca', '--config', request.name])
     from render_gateway import render
     render(Path(config['deployment']['gateway_directory']), os.environ['MDM_GATEWAY_BIND_IP'])
     print(receipt.decode().strip())

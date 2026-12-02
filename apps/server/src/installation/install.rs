@@ -115,14 +115,6 @@ fn database_password_name(user: &str) -> String {
         format!("database-login-{key}.password")
     }
 }
-#[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContentStorage {
-    #[default]
-    Volume,
-    /// Qualify a tenant connection before the first content-store admission.
-    S3,
-}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
@@ -132,8 +124,6 @@ pub struct Input {
     pub storage_profiles: Vec<super::providers::storage::Profile>,
     #[serde(default)]
     pub mail_profiles: Vec<super::providers::mail::Profile>,
-    #[serde(default)]
-    pub content_storage: ContentStorage,
     pub database: DatabaseInput,
     #[serde(default)]
     pub audit_mode: AuditMode,
@@ -465,7 +455,7 @@ pub async fn install(input: Input) -> Result<Receipt> {
             .background(budget)
             .compile_pools(
                 false,
-                matches!(input.content_storage, ContentStorage::Volume),
+                true,
                 false,
                 true,
                 [super::default_telemetry::CONNECTIONS],
@@ -600,13 +590,18 @@ async fn resume(input: &Input, journal: &Journal, mut saved: Saved) -> Result<Re
     let telemetry =
         super::default_telemetry::prepare(input, journal, saved.receipt.instance_id).await?;
     runtime["telemetry"] = serde_json::to_value(vec![telemetry]).map_err(invalid)?;
-    runtime["content"] = match input.content_storage {
-        ContentStorage::Volume => {
-            let content = input.deployment.prepare_content_storage()?;
-            serde_json::json!({"storage":content,"imports":{},"max_artifact_bytes":1073741824u64,"max_temporary_bytes":2147483648u64,"max_uploads":8,"transfer_seconds":60,"retention_seconds":86400,"max_bundle_entries":4096,"max_expansion_ratio":100})
-        }
-        ContentStorage::S3 => serde_json::Value::Null,
-    };
+    let content = input.deployment.prepare_content_storage()?;
+    runtime["content"] = serde_json::json!({
+        "storage": content,
+        "imports": {},
+        "max_artifact_bytes": 1073741824u64,
+        "max_temporary_bytes": 2147483648u64,
+        "max_uploads": 8,
+        "transfer_seconds": 60,
+        "retention_seconds": 86400,
+        "max_bundle_entries": 4096,
+        "max_expansion_ratio": 100
+    });
     let config: crate::config::Config = serde_json::from_value(runtime.clone()).map_err(invalid)?;
     verify_da_deployment(&config).await?;
     config.compile().map_err(invalid)?;
