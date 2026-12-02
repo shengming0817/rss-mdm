@@ -917,29 +917,29 @@ impl Directory {
                 let heads = &value.heads;
                 let materials = &value.materials;
                 configured(projection, heads.len());
-                if heads.iter().any(|head| head.active_revision.is_none()) {
+                let tenant =
+                    uuid::Uuid::parse_str(proof.tenant_id()).map_err(|_| Error::Malformed)?;
+                let unavailable = heads.iter().any(|head| {
+                    head.active_revision.is_some_and(|rev| {
+                        !materials.iter().any(|m| {
+                            m.reference == head.reference
+                                && m.revision == rev
+                                && self.webhooks.material_qualified(tenant, m)
+                        })
+                    })
+                });
+                let pending = heads.iter().any(|head| head.active_revision.is_none());
+                if unavailable {
+                    projection.status = Status::Unavailable;
+                } else if pending {
                     projection.status = Status::Pending;
                 }
-                if heads.iter().any(|head| {
-                    materials.iter().any(|material| {
-                        material.reference == head.reference
-                            && Some(material.revision) == head.active_revision
-                            && material.revoked
-                    })
-                }) {
-                    projection.status = Status::Unavailable;
-                }
-                projection.ready = !heads.is_empty()
-                    && heads.iter().all(|head| {
-                        materials.iter().any(|m| {
-                            m.reference == head.reference
-                                && Some(m.revision) == head.active_revision
-                                && !m.revoked
-                                && m.confirmed
-                        })
-                    });
-                projection.reason =
-                    Some("receiver_key_possession_is_not_business_delivery_confirmation");
+                projection.ready = !heads.is_empty() && !pending && !unavailable;
+                projection.reason = Some(if unavailable {
+                    "active_webhook_material_unqualified"
+                } else {
+                    "receiver_key_possession_is_not_business_delivery_confirmation"
+                });
                 projection.actions.push(model::Action {
                     name: "subscriptions",
                     href: format!(

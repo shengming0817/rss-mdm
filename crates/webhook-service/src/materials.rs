@@ -62,6 +62,14 @@ pub struct Material {
     pub confirmed_at: Option<i64>,
     pub failure_reason: Option<String>,
 }
+impl Material {
+    pub(crate) fn qualified_for(&self, policy: &crate::network::Policy) -> bool {
+        self.confirmed
+            && self.confirmed_at.is_some()
+            && !self.revoked
+            && self.configuration_sha256 == policy.digest
+    }
+}
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Receipt {
@@ -278,12 +286,7 @@ pub async fn transition(
         Action::Activate { material_revision } => {
             let (value, _) = secret(c, tenant, &input.reference, *material_revision, key).await?;
             let policy = policies.resolve(tenant, &value.network_reference, &value.endpoint)?;
-            if !value.confirmed
-                || value.confirmed_at.is_none()
-                || value.revoked
-                || value.configuration_sha256 != policy.digest
-                || result.active_revision == Some(*material_revision)
-            {
+            if !value.qualified_for(policy) || result.active_revision == Some(*material_revision) {
                 return Err(Error::Conflict);
             }
             // Only keys qualified for this receiver may participate in its overlap window.
@@ -385,20 +388,12 @@ pub(crate) async fn load(
         key,
     )
     .await?;
-    if current.revoked
-        || !current.confirmed
-        || current.confirmed_at.is_none()
-        || current.configuration_sha256 != policy.digest
-    {
+    if !current.qualified_for(policy) {
         return Err(Error::Denied);
     }
     let retiring = if let Some(revision) = head.retiring_revision {
         let (old, secret) = self::secret(c, tenant, reference, revision, key).await?;
-        if old.revoked
-            || !old.confirmed
-            || old.confirmed_at.is_none()
-            || old.configuration_sha256 != policy.digest
-        {
+        if !old.qualified_for(policy) {
             return Err(Error::Denied);
         }
         Some(secret)
@@ -554,7 +549,13 @@ pub async fn begin_confirmation<'a>(
     }
     let policy = match policies.resolve(tenant, &material.network_reference, &material.endpoint) {
         Ok(policy) if material.configuration_sha256 == policy.digest => policy,
-        Ok(_) | Err(Error::Denied) => return Ok(None),
+        Ok(_) | Err(Error::Denied) => {
+            sqlx::query("UPDATE mdm_webhook.key_materials SET failure_reason='network_policy_changed'
+                WHERE tenant_id=$1 AND reference=$2 AND revision=$3 AND NOT confirmed AND NOT revoked
+                AND failure_reason IS DISTINCT FROM 'network_policy_changed'")
+                .bind(tenant).bind(reference).bind(revision).execute(c).await?;
+            return Ok(None);
+        }
         Err(error) => return Err(error),
     };
     let body = serde_json::to_vec(&ConfirmationRequest {

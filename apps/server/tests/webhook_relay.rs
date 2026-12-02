@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
 use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::hmac;
-use rss_mdm_webhook_service::{events, management::Service, materials, model::*};
+use rss_mdm_webhook_service::{events, management::Service, materials, model::*, storage};
 use sqlx::Connection;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Notify, mpsc};
@@ -162,7 +162,11 @@ async fn qualify(c: &Context, resources: &Prepared) -> Result<()> {
     Ok(())
 }
 
-async fn subscription(c: &Context, network: &crate::config::webhooks::Network) -> Result<()> {
+async fn subscription(
+    c: &Context,
+    network: &crate::config::webhooks::Network,
+    resources: &Prepared,
+) -> Result<()> {
     let tenant = network.tenant;
     let id = Uuid::new_v4();
     let settings = Settings {
@@ -176,14 +180,59 @@ async fn subscription(c: &Context, network: &crate::config::webhooks::Network) -
         event_types: vec![EventType::Registered],
         selection: Selection::AllDevices,
     };
-    settings.validate()?;
+    let policies = resources.config.webhooks.compile()?;
     let mut tx = seed_transaction(c).await?;
-    let settings = serde_json::to_value(settings)?;
-    sqlx::query("INSERT INTO mdm_webhook.subscriptions(tenant_id,id,revision,target_version,enabled,settings) VALUES($1,$2,1,1,true,$3)")
-        .bind(tenant).bind(id).bind(&settings).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO mdm_webhook.versions(tenant_id,subscription,version,settings,activated_at) VALUES($1,$2,1,$3,clock_timestamp())")
-        .bind(tenant).bind(id).bind(settings).execute(&mut *tx).await?;
+    for (revision, change) in [
+        storage::Change::Put(settings.clone()),
+        storage::Change::Enabled(true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        storage::mutate(
+            &mut tx,
+            tenant,
+            id,
+            &storage::Mutation {
+                operation_id: Uuid::new_v4(),
+                expected_revision: revision as i64,
+                change,
+            },
+            &policies,
+            &resources.protection,
+        )
+        .await?;
+    }
     tx.commit().await?;
+
+    // A live subscription cannot be edited onto a different, equally reachable policy
+    // using the original key. Both receiver scopes belong to this same tenant.
+    let mut config = resources.config.webhooks.clone();
+    let mut other = network.clone();
+    other.reference = "alternative".into();
+    config.networks.push(other);
+    let mut tx = seed_transaction(c).await?;
+    let result = storage::mutate(
+        &mut tx,
+        tenant,
+        id,
+        &storage::Mutation {
+            operation_id: Uuid::new_v4(),
+            expected_revision: 2,
+            change: storage::Change::Put(Settings {
+                network_reference: "alternative".into(),
+                ..settings
+            }),
+        },
+        &config.compile()?,
+        &resources.protection,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(rss_mdm_webhook_service::Error::Denied)
+    ));
+    tx.rollback().await?;
     Ok(())
 }
 async fn emit(c: &Context, id: Uuid) -> Result<()> {
@@ -313,6 +362,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
         Uuid::new_v4(),
         Uuid::new_v4(),
     );
+    let overlap = Uuid::new_v4();
     let (probed, mut probes) = mpsc::unbounded_channel();
     let confirm = move |headers: HeaderMap, body: axum::body::Bytes| {
         let probed = probed.clone();
@@ -321,7 +371,8 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
             let byte = match (req.tenant_id, req.revision) {
                 (t, 1) if t == first_id => 1,
                 (t, 1) if t == second_id => 2,
-                (t, 3) if t == first_id => 3,
+                (t, 4) if t == first_id => 3,
+                (t, 6) if t == first_id => 4,
                 _ => panic!("unexpected receiver challenge"),
             };
             assert_eq!(
@@ -352,16 +403,25 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
             async move {
                 let event: Event = serde_json::from_slice(&body)
                     .expect("the signed Webhook body contains the event");
-                let byte = if event.tenant_id == first_id {
-                    if event.event_id == recovered { 3 } else { 1 }
+                let expected = if event.tenant_id == first_id {
+                    if event.event_id == overlap {
+                        format!(
+                            "{} {}",
+                            signature(&headers, &body, 4),
+                            signature(&headers, &body, 3)
+                        )
+                    } else {
+                        signature(
+                            &headers,
+                            &body,
+                            if event.event_id == recovered { 3 } else { 1 },
+                        )
+                    }
                 } else {
                     assert_eq!(event.tenant_id, second_id);
-                    2
+                    signature(&headers, &body, 2)
                 };
-                assert_eq!(
-                    headers["webhook-signature"],
-                    signature(&headers, &body, byte)
-                );
+                assert_eq!(headers["webhook-signature"], expected);
                 let _ = sender.send(event.event_id);
                 if event.event_id == a {
                     release.notified().await;
@@ -396,7 +456,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
             },
         )
         .await?;
-        subscription(c, network).await?;
+        subscription(c, network, &resources).await?;
     }
     let service = open_service(&first, &resources).await?;
     let fenced = Uuid::new_v4();
@@ -465,6 +525,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     runner.await??;
     service.close_recovery().await;
 
+    let pending = prepare(&first, &resources, 2, 8).await?;
     resources.config.webhooks.networks[0].cidrs = vec!["127.0.0.0/24".parse()?];
     let service = open_service(&first, &resources).await?;
     let token = tokio_util::sync::CancellationToken::new();
@@ -473,13 +534,31 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     emit(&first, stale_a).await?;
     settled(&first, stale_a, false).await?;
     assert!(receipts.try_recv().is_err());
-    let fresh = prepare(&first, &resources, 2, 3).await?;
+    qualify(&first, &resources).await?;
+    assert!(probes.try_recv().is_err());
+    let (attempt,reason): (Option<i64>,String) = sqlx::query_as("SELECT attempted_at,failure_reason FROM mdm_webhook.key_materials WHERE tenant_id=$1 AND operation_id=$2").bind(first_id).bind(pending.operation_id).fetch_one(&first.operator).await?;
+    assert_eq!(attempt, None);
+    assert_eq!(reason, "network_policy_changed");
+    let fresh = prepare(&first, &resources, pending.revision, 3).await?;
+    let unconfirmed = transition(
+        &first,
+        &resources,
+        fresh.revision,
+        materials::Action::Activate {
+            material_revision: fresh.revision,
+        },
+    )
+    .await;
+    assert!(matches!(
+        unconfirmed.err().and_then(|e| e.downcast().ok()),
+        Some(rss_mdm_webhook_service::Error::Conflict)
+    ));
     qualify(&first, &resources).await?;
     assert_eq!(probes.try_recv()?, (first_id, fresh.revision));
     let head = transition(
         &first,
         &resources,
-        3,
+        fresh.revision,
         materials::Action::Activate {
             material_revision: fresh.revision,
         },
@@ -489,12 +568,28 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     emit(&first, recovered).await?;
     settled(&first, recovered, true).await?;
     assert_eq!(receipts.try_recv()?, recovered);
+    let next = prepare(&first, &resources, head.revision, 4).await?;
+    qualify(&first, &resources).await?;
+    assert_eq!(probes.try_recv()?, (first_id, next.revision));
+    let rotation = transition(
+        &first,
+        &resources,
+        next.revision,
+        materials::Action::Activate {
+            material_revision: next.revision,
+        },
+    )
+    .await?;
+    assert_eq!(rotation.retiring_revision, Some(fresh.revision));
+    emit(&first, overlap).await?;
+    settled(&first, overlap, true).await?;
+    assert_eq!(receipts.try_recv()?, overlap);
     transition(
         &first,
         &resources,
-        4,
+        rotation.revision,
         materials::Action::Revoke {
-            material_revision: fresh.revision,
+            material_revision: next.revision,
         },
     )
     .await?;

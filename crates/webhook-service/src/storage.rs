@@ -98,6 +98,8 @@ pub async fn mutate(
     t: Uuid,
     id: Uuid,
     request: &Mutation,
+    policies: &crate::network::Policies,
+    protection: &rss_mdm_native_protection::Protector,
 ) -> Result<Value, Error> {
     if id.is_nil() || request.expected_revision < 0 {
         return Err(Error::Invalid);
@@ -147,6 +149,13 @@ pub async fn mutate(
         Change::Delete => false,
         _ => old.as_ref().is_some_and(|s| s.enabled),
     };
+    // Use the locked subscription revision. Drafts can be saved before a key is active.
+    if matches!(request.change, Change::Put(_) | Change::Enabled(true)) {
+        let policy = policies.resolve(t, &settings.network_reference, &settings.endpoint)?;
+        if enabled {
+            crate::materials::load(c, t, &settings.key_reference, policy, protection).await?;
+        }
+    }
     let deleted = matches!(request.change, Change::Delete);
     let rotate = old
         .as_ref()

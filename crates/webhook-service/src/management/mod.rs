@@ -140,6 +140,13 @@ impl Service {
         check.map_err(|_| Error::Storage)?;
         Ok(result)
     }
+    /// Whether this tenant's material can sign under the currently loaded receiver policy.
+    pub fn material_qualified(&self, tenant: Uuid, material: &crate::materials::Material) -> bool {
+        self.host
+            .policies
+            .resolve(tenant, &material.network_reference, &material.endpoint)
+            .is_ok_and(|policy| material.qualified_for(policy))
+    }
     pub async fn close_recovery(&self) {
         self.recovery.close().await;
     }
@@ -487,33 +494,22 @@ impl Service {
     ) -> Result<Value, Error> {
         let t = Uuid::parse_str(p.tenant_id()).map_err(|_| Error::Invalid)?;
         match &mutation.change {
-            storage::Change::Put(settings) => {
-                self.host
-                    .policies
-                    .resolve(t, &settings.network_reference, &settings.endpoint)?;
-                authority::settings(p, settings)?;
-            }
+            storage::Change::Put(settings) => authority::settings(p, settings)?,
             storage::Change::Enabled(true) => {
-                let settings = storage::get(c, t, id).await?.settings;
-                let policy = self.host.policies.resolve(
-                    t,
-                    &settings.network_reference,
-                    &settings.endpoint,
-                )?;
-                authority::settings(p, &settings)?;
-                webhooks::materials::load(
-                    c,
-                    t,
-                    &settings.key_reference,
-                    policy,
-                    &self.host.protection,
-                )
-                .await?;
+                authority::settings(p, &storage::get(c, t, id).await?.settings)?;
             }
             // Stopping an integration must work even after its network/key config is removed.
             storage::Change::Enabled(false) | storage::Change::Delete => (),
         }
-        storage::mutate(c, t, id, mutation).await
+        storage::mutate(
+            c,
+            t,
+            id,
+            mutation,
+            &self.host.policies,
+            &self.host.protection,
+        )
+        .await
     }
     async fn lock_operation_on(
         &self,

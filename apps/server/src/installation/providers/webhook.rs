@@ -201,11 +201,10 @@ async fn qualify_material(
     )
     .await
     .map_err(|_| Error::Storage)?;
+    tx.commit().await.map_err(|_| Error::Storage)?;
     let Some(attempt) = attempt else {
-        tx.rollback().await.map_err(|_| Error::Storage)?;
         return Ok(());
     };
-    tx.commit().await.map_err(|_| Error::Storage)?;
     let response = probe(&attempt).await;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
