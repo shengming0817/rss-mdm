@@ -208,7 +208,7 @@ pub(super) async fn native_collection(
     let frozen = serde_json::to_value(frozen)?;
     sqlx::query("INSERT INTO mdm_policy.policies(tenant_id,id,revision,current_version,version_number,state,definition,author,updated_at) VALUES($1::uuid,$2,1,$3,1,'enabled',$4,$5,$6)")
         .bind(c.tenant.to_string()).bind(policy).bind(version).bind(serde_json::to_value(policy_definition)?).bind(serde_json::to_value(actor)?).bind(at).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,frozen,fingerprint) VALUES($1::uuid,$2,$3,1,'native_collection',$4,$5)")
+    sqlx::query("INSERT INTO mdm_policy.versions(tenant_id,id,policy,number,action_kind,frozen,fingerprint,resource,resource_version) VALUES($1::uuid,$2,$3,1,'native_collection',$4,$5,'windows.identity','1')")
         .bind(c.tenant.to_string()).bind(version).bind(policy).bind(&frozen).bind(Sha256::digest(serde_json::to_vec(&frozen)?).to_vec()).execute(&mut *tx).await?;
     native::start(
         &mut tx,
