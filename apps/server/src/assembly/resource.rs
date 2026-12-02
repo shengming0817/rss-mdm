@@ -3,39 +3,16 @@ use crate::{Error, clock::Clock};
 use rss_mdm_resource_service::{self as service, transaction::Fault};
 use rss_transactional_messaging_postgres::{PgRuntime, PgTransaction};
 use std::sync::Arc;
-pub(crate) async fn catalog(
+pub(crate) fn catalog(
     audit: Arc<rss_mdm_audit_integration::AuditStore>,
     runtime: Arc<PgRuntime>,
-    probe: rss_transactional_messaging::fence::ExecutionBinding,
     clock: Arc<dyn Clock>,
     key: Vec<u8>,
 ) -> std::result::Result<Arc<service::ResourceCatalog>, Error> {
-    runtime
-        .local_tx(probe, crate::identity::deadline(), move |tx| {
-            Box::pin(async move {
-                tx.with_connection(move |c| {
-                    Box::pin(async move {
-                        rss_mdm_inventory_postgres::verify_asset_history(c).await?;
-                        Ok(())
-                    })
-                })
-                .await
-            })
-        })
-        .await
-        .fold(
-            Ok,
-            |_| Err(Error::Unavailable(crate::Failure::Database)),
-            |_| Err(Error::Unavailable(crate::Failure::Database)),
-            |_| Err(Error::RollbackFailed),
-            |_| Err(Error::CommitUnknown),
-            |_| Err(Error::Unavailable(crate::Failure::Database)),
-        )?;
-    Ok(Arc::new(
-        service::ResourceCatalog::new(service::Dependencies {
+    Ok(Arc::new(service::ResourceCatalog::new(
+        service::Dependencies {
             audit_store: audit,
             runtime: runtime.clone(),
-            probe,
             clock: Arc::new(ResourceClock(clock)),
             cursor_key: key,
             references: Arc::new(crate::resource_usage::StoredReferences {
@@ -47,9 +24,8 @@ pub(crate) async fn catalog(
             collections: Arc::new(Validators),
             telemetry: Arc::new(Validators),
             software: Arc::new(Validators),
-        })
-        .await?,
-    ))
+        },
+    )?))
 }
 struct ResourceClock(Arc<dyn Clock>);
 impl service::clock::Clock for ResourceClock {

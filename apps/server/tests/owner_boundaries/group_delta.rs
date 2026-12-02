@@ -182,12 +182,7 @@ async fn matrix(context: AssetContext) -> Result<()> {
         ])
         .await?;
     let owners = Owners::open(&c).await?;
-    let store = pg::GroupStore::new(
-        owners.storage.runtime.clone(),
-        c.execution(),
-        group::transaction::deadline(),
-    )
-    .await?;
+    let store = pg::GroupStore::new(owners.storage.runtime.clone());
     let associated = context == AssetContext::AssociatedDevice;
     let (universe, positive) = seed_universe(&c, associated).await?;
     let ids = initial_groups(&c, &owners, &account, context).await?;

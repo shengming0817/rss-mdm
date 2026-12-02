@@ -2,7 +2,7 @@
 mod audit;
 mod authorization;
 mod lifecycle;
-pub(crate) use lifecycle::shared_da_installation;
+pub(crate) use lifecycle::{fact_context, shared_da_installation};
 mod tenants;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -50,5 +50,5 @@ pub async fn verify_authority(connection: &mut sqlx::PgConnection) -> Result<(),
             "trusted function rejected: {signature}"
         )));
     }
-    rss_mdm_inventory_postgres::verify_asset_history(connection).await
+    Ok(())
 }

@@ -90,7 +90,7 @@ impl Scopes {
         definition: &ScopeDefinition,
     ) -> transaction::Result<wire::ScopeRead> {
         self.store.lock_scope_in(tx, id).await?;
-        self.store.admit_configuration_in(tx).await?;
+        self.store.validate_in(tx)?;
         self.authorize_definition_in(tx, proof, definition).await?;
         self.validate_references_in(tx, definition).await?;
         let previous = self.store.owned_in(tx, owner).await?;
@@ -166,7 +166,7 @@ impl Scopes {
         if operation.is_nil() {
             return Err(Error::Malformed.into());
         }
-        self.store.admit_configuration_in(tx).await?;
+        self.store.validate_in(tx)?;
         let child = self
             .store
             .owned_in(tx, owner)

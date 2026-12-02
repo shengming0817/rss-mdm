@@ -289,8 +289,8 @@
       "host": "postgres.example.test",
       "port": 5432,
       "name": "mdm",
-      "user": "mdm_scope_runtime",
-      "password_file": "/run/mdm/mdm-planning-password",
+      "user": "mdm_scope_login",
+      "password_file": "/run/secrets/mdm_scope_login_password",
       "ca_file": "/run/mdm/database-ca.pem"
     },
     "policy": {
@@ -305,8 +305,8 @@
       "host": "postgres.example.test",
       "port": 5432,
       "name": "mdm",
-      "user": "mdm_resource_runtime",
-      "password_file": "/run/mdm/mdm-planning-password",
+      "user": "mdm_resource_login",
+      "password_file": "/run/secrets/mdm_resource_login_password",
       "ca_file": "/run/mdm/database-ca.pem"
     },
     "software": {

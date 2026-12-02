@@ -15,7 +15,6 @@ struct SourcePosition {
     object: rss_mdm_agent_wire::ObjectRef,
 }
 pub struct ScopeProjection {
-    runtime: Arc<PgRuntime>,
     scope: ScopeBinding,
 }
 impl ScopeProjection {
@@ -24,36 +23,8 @@ impl ScopeProjection {
     }
     pub fn new(profile: rss_mdm_install_support::StorageProfile, runtime: Arc<PgRuntime>) -> Self {
         Self {
-            scope: ScopeBinding::new(profile, runtime.clone()),
-            runtime,
+            scope: ScopeBinding::new(profile, runtime),
         }
-    }
-    fn validate(&self, tx: &PgTransaction<'_>) -> Result<()> {
-        self.runtime.validate_transaction(tx)?;
-        Ok(())
-    }
-    async fn admit(&self, tx: &mut PgTransaction<'_>) -> Result<()> {
-        let profile = self.profile();
-
-        self.validate(tx)?;
-        tx.with_connection(move |c| {
-            Box::pin(async move {
-                rss_mdm_scope_postgres::verify_authority(profile, c).await?;
-                let valid: bool =
-                    sqlx::query_scalar(rss_mdm_scope_postgres::projection_admission_sql(profile))
-                        .bind(true)
-                        .fetch_one(c)
-                        .await?;
-                if !valid {
-                    return Err(sqlx::Error::Protocol(
-                        "Scope projection admission rejected".into(),
-                    ));
-                }
-                Ok(())
-            })
-        })
-        .await?;
-        Ok(())
     }
     async fn advance(
         &self,
@@ -63,7 +34,6 @@ impl ScopeProjection {
     ) -> Result<bool> {
         let profile = self.profile();
 
-        self.admit(tx).await?;
         let head = self.scope.head_in(tx, p.scope, true).await?;
         if head.revision != p.definition_revision || head.resolution != p.previous_resolution {
             return Err(Error::Conflict.into());
@@ -172,7 +142,6 @@ impl ScopeProjection {
     async fn publish(&self, tx: &mut PgTransaction<'_>, p: &Publication) -> Result<bool> {
         let profile = self.profile();
 
-        self.admit(tx).await?;
         let head = self.scope.head_in(tx, p.scope, true).await?;
         if head.revision != p.definition_revision || head.resolution != p.previous_resolution {
             return Err(Error::Conflict.into());

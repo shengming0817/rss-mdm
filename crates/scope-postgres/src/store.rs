@@ -97,53 +97,6 @@ impl ScopeBinding {
         Ok(())
     }
 
-    pub async fn admit_in(&self, tx: &mut PgTransaction<'_>) -> Result<(), BindingError> {
-        let profile = self.profile();
-
-        self.validate_in(tx)?;
-        let ok = tx
-            .with_connection(move |c| {
-                Box::pin(async move {
-                    crate::verify_authority(profile, c).await?;
-                    let definitions: bool =
-                        sqlx::query_scalar(crate::storage_profile::sql(profile).admission)
-                            .fetch_one(&mut *c)
-                            .await?;
-                    let projections: bool =
-                        sqlx::query_scalar(crate::projection_admission_sql(profile))
-                            .bind(true)
-                            .fetch_one(c)
-                            .await?;
-                    Ok::<_, sqlx::Error>(definitions && projections)
-                })
-            })
-            .await?;
-        if !ok {
-            return Err(invariant());
-        }
-        Ok(())
-    }
-    /// Exact privileges for the Policy's configuration participant, without calculation writes.
-    pub async fn admit_configuration_in(
-        &self,
-        tx: &mut PgTransaction<'_>,
-    ) -> Result<(), BindingError> {
-        self.validate_in(tx)?;
-        let profile = self.profile();
-        let ok = tx
-            .with_connection(move |c| {
-                Box::pin(async move {
-                    crate::verify_authority(profile, c).await?;
-                    sqlx::query_scalar::<_, bool>(
-                        crate::storage_profile::sql(profile).configuration_admission,
-                    )
-                    .fetch_one(c)
-                    .await
-                })
-            })
-            .await?;
-        if ok { Ok(()) } else { Err(invariant()) }
-    }
     pub async fn head_in(
         &self,
         tx: &mut PgTransaction<'_>,

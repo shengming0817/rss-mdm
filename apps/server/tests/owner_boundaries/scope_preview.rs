@@ -424,7 +424,12 @@ async fn frozen_membership_does_not_follow_current_heads() -> Result<()> {
 #[ignore = "T2: draft and publication agree on absence in a complete frozen Group set"]
 async fn frozen_set_absence_matches_formal_scope_publication() -> Result<()> {
     use rss_mdm_scope_service::pages;
-    let c = Context::open("shared", &[]).await?;
+    let temp = tempfile::tempdir()?;
+    let c = Box::pin(crate::foundation_t2::fact_context(
+        "scope_fact_installation",
+        &temp.path().canonicalize()?,
+    ))
+    .await?;
     let account = c
         .account(&[
             P::PolicyRead,
@@ -482,6 +487,9 @@ async fn frozen_set_absence_matches_formal_scope_publication() -> Result<()> {
             &c.request(&p)?,
         )
         .await?;
+    assert_eq!(page["result"], json!(task));
+    assert_eq!(page["current"], true);
+    assert_eq!(page["channel"], "mdm");
     assert_eq!(
         page["page"]["items"],
         json!([{"object":new.object,"available":true}])

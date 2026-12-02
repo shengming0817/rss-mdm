@@ -98,12 +98,7 @@ async fn verify_endpoint_full(
     )
     .await?;
     owners.settle(c, full).await?;
-    let store = pg::GroupStore::new(
-        owners.storage.runtime.clone(),
-        c.execution(),
-        group::transaction::deadline(),
-    )
-    .await?;
+    let store = pg::GroupStore::new(owners.storage.runtime.clone());
     assert_eq!(
         decisions(c, owners, &store, changed).await?,
         decisions(c, owners, &store, full).await?
@@ -245,12 +240,7 @@ async fn verify_frozen_pair(
 ) -> Result<()> {
     recovered.settle(c, delta).await?;
     recovered.settle(c, full).await?;
-    let store = pg::GroupStore::new(
-        recovered.storage.runtime.clone(),
-        c.execution(),
-        group::transaction::deadline(),
-    )
-    .await?;
+    let store = pg::GroupStore::new(recovered.storage.runtime.clone());
     assert_eq!(counts(c, delta).await?, (1, 0, 0));
     assert_eq!(
         decisions(c, recovered, &store, delta).await?,

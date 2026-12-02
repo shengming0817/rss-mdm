@@ -25,14 +25,9 @@ impl Owners {
     }
     pub(super) async fn with_discovery(c: &Context, discovery: sqlx::PgPool) -> Result<Self> {
         let storage = planning::owner(c, "mdm_inventory_runtime").await?;
-        let groups = Arc::new(
-            rss_mdm_group_postgres::GroupStore::new(
-                storage.runtime.clone(),
-                c.execution(),
-                group::transaction::deadline(),
-            )
-            .await?,
-        );
+        let groups = Arc::new(rss_mdm_group_postgres::GroupStore::new(
+            storage.runtime.clone(),
+        ));
         let messaging = Box::pin(rss_reconcile_postgres::PgMessagingStore::new(
             storage.runtime.clone(),
             c.execution(),

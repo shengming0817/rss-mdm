@@ -40,13 +40,19 @@ pub const RELATIONS_SQL: &str = concat!(
     include_str!("../schema/collection-task-relations.sql")
 );
 
-/// Verify the inventory storage contracts on the caller's transaction.
-pub async fn admit_storage_in(
+/// Verify Inventory storage and effective access during deployment.
+pub async fn verify_deployment(
     profile: rss_mdm_install_support::StorageProfile,
     c: &mut sqlx::PgConnection,
-    _tenant: rss_request_context::TenantId,
+    shared_resource_writer: bool,
 ) -> Result<(), sqlx::Error> {
     verify_authority(profile, c).await?;
+    rss_mdm_resource_postgres::verify_field_reference_access(c, shared_resource_writer).await?;
+    rss_mdm_install_support::access_admission::verify_task_tables(
+        c,
+        &["mdm_resource.field_refs", "mdm_resource.aggregates"],
+    )
+    .await?;
     rss_mdm_inventory_postgres::verify_collections(c)
         .await
         .map_err(|error| sqlx::Error::Protocol(format!("collection storage admission: {error}")))?;

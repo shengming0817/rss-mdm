@@ -23,15 +23,6 @@ impl Services {
                 Box::pin(async move {
                     tx.with_connection(move |c| {
                         Box::pin(async move {
-                            rss_identity_postgres::verify_personnel_connection(c)
-                                .await
-                                .map_err(|_| sqlx::Error::Protocol("personnel read role".into()))?;
-                            rss_mdm_inventory_service::admit_storage_in(
-                                rss_mdm_install_support::StorageProfile::Mdm,
-                                c,
-                                probe.tenant(),
-                            )
-                            .await?;
                             rss_mdm_compliance_service::admit_storage_in(c, probe.tenant()).await?;
                             Ok(())
                         })
@@ -55,15 +46,7 @@ impl Services {
         ))
         .await
         .map_err(|_| Error::Unavailable(Failure::Database))?;
-        let groups = Arc::new(
-            rss_mdm_group_postgres::GroupStore::new(
-                runtime.clone(),
-                probe,
-                rss_mdm_inventory_service::transaction::deadline(),
-            )
-            .await
-            .map_err(|_| Error::Unavailable(Failure::Database))?,
-        );
+        let groups = Arc::new(rss_mdm_group_postgres::GroupStore::new(runtime.clone()));
         let group_service = Arc::new(
             rss_mdm_group_service::Groups::new(rss_mdm_group_service::Dependencies {
                 read_pool: read_pool.clone(),

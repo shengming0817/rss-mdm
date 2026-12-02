@@ -53,8 +53,8 @@ class CandidatePublication(unittest.TestCase):
             }
             for owner in ("APNS", "WNS", "ADE", "PUBLICATION", "PLANNING", "DEVICE"):
                 environment[f"MDM_{owner}_CONCURRENCY"] = "8"
-            for slot in ("identity", "access", "inventory", "command", "scope_group",
-                         "asset_input", "publication", "content"):
+            for slot in ("identity", "access", "inventory", "scope", "resource", "command",
+                         "scope_group", "asset_input", "publication", "content"):
                 environment[f"MDM_{slot.upper()}_LOGIN"] = f"test_{slot}"
 
             def deployment_path(value):

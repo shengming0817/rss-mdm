@@ -4,7 +4,7 @@ pub async fn execute() -> Result<(), ProcessError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "rss-mdm install|observe-installation|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-da-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
+            "rss-mdm install|observe-installation|maintain-materials|maintain-content-storage|maintain-default-telemetry|prepare-telemetry|prepare-telemetry-tenant|telemetry-tenant-operation-status|cancel-telemetry-tenant-operation|maintain-telemetry-storage|rotate-protection|initialize-ca|configure-host|public-host-config|export-webhook-key|backup-installation|restore-installation|serve|migrate|verify-database-access|tenant-get|tenant-list|tenant-update|tenant-delete|tenant-operation-status|initialize|initialize-authorization|recover-password --config /absolute/private-config.json\nrss-mdm --version|--describe|http-contract"
         );
         return Ok(());
     }
@@ -132,10 +132,10 @@ pub(crate) async fn run(command: &str, path: &std::path::Path) -> Result<(), Pro
 async fn installation(command: &str, path: &std::path::Path) -> Result<(), ProcessError> {
     match command {
         #[cfg(unix)]
-        "verify-da-access" => {
-            crate::installation::install::verify_da_deployment(&config::load(path)?)
+        "verify-database-access" => {
+            crate::installation::install::verify_database_access(&config::load(path)?)
                 .await
-                .map_err(|error| setup_failure("installation.da_access", error))
+                .map_err(|error| setup_failure("installation.database_access", error))
         }
         #[cfg(unix)]
         "maintain-materials" => crate::installation::providers::reconcile::run(config::load(path)?)
@@ -332,6 +332,7 @@ fn setup_failure(stage: &'static str, error: crate::installation::Error) -> Proc
             };
         }
         Error::Capacity(field) => field,
+        Error::DatabaseAccess(connection) => connection,
         Error::Input => "input_rejected: correct deployment inputs before retrying",
         Error::Busy => {
             "busy: preserve the operation and retry after the active maintenance finishes"

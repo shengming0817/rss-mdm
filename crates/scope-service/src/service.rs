@@ -40,26 +40,6 @@ impl Scopes {
         clock: Arc<dyn clock::Clock>,
         dependencies: Dependencies,
     ) -> std::result::Result<Self, Error> {
-        Self::bind(profile, runtime, probe, clock, dependencies, false).await
-    }
-    /// Bind a configuration participant to the caller's existing Policy runtime.
-    pub async fn bind_policy(
-        profile: rss_mdm_install_support::StorageProfile,
-        runtime: Arc<PgRuntime>,
-        probe: rss_transactional_messaging::fence::ExecutionBinding,
-        clock: Arc<dyn clock::Clock>,
-        dependencies: Dependencies,
-    ) -> std::result::Result<Self, Error> {
-        Self::bind(profile, runtime, probe, clock, dependencies, true).await
-    }
-    async fn bind(
-        profile: rss_mdm_install_support::StorageProfile,
-        runtime: Arc<PgRuntime>,
-        probe: rss_transactional_messaging::fence::ExecutionBinding,
-        clock: Arc<dyn clock::Clock>,
-        dependencies: Dependencies,
-        editing: bool,
-    ) -> std::result::Result<Self, Error> {
         let store = rss_mdm_scope_postgres::ScopeBinding::new(profile, runtime.clone());
         let s = Self {
             storage: probe.storage(),
@@ -79,19 +59,8 @@ impl Scopes {
             runner_health: Default::default(),
         };
         s.runtime
-            .local_tx_with_context(probe, deadline(), (&s, editing), |(s, editing), tx| {
-                Box::pin(async move {
-                    s.audit_store.bind_in(tx).await.map_err(PgError::from)?;
-                    (if *editing {
-                        s.store.admit_configuration_in(tx).await
-                    } else {
-                        s.store.admit_in(tx).await
-                    })
-                    .map_err(|e| match e {
-                        rss_mdm_scope_postgres::BindingError::Storage(e) => e,
-                        _ => sqlx::Error::Protocol("Scope admission".into()).into(),
-                    })
-                })
+            .local_tx_with_context(probe, deadline(), &s, |s, tx| {
+                Box::pin(async move { s.audit_store.bind_in(tx).await.map_err(PgError::from) })
             })
             .await
             .fold(
