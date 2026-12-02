@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 autotests = false
 [dependencies]
+rss-mdm-native-protection.workspace = true
 tower.workspace = true
 rss-mdm-vault-sync.workspace = true
 rss-mdm-pki-service.workspace = true
@@ -74,7 +75,6 @@ time.workspace = true
 reqwest = {workspace = true, features=["json"]}
 sha2.workspace = true
 rss-mdm-device-trust.workspace = true
-rss-mdm-native-protection.workspace = true
 rss-mdm-query.workspace = true
 rss-audit-postgres.workspace = true
 rss-identity-postgres.workspace = true

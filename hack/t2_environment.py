@@ -88,7 +88,13 @@ def prepared(root, modules, binary, command, resources, junit):
         version = subprocess.run([binary_path, '-v'], capture_output=True, text=True, check=True)
         resources.append(dict(kind='nginx', identity=version.stderr.strip(), action='host-loopback'))
     group = 'foundation-capacity-t2' if 'inventory_mixed' in profiles(modules) else 'foundation-t2'
+    browser_socket = os.environ.get('MDM_T2_PLATFORM_BROWSER_SOCKET') if list(modules) == ['registration.device_access'] else None
+    if browser_socket:
+        # Both PostgreSQL projects belong to this browser invocation and its cleanup.
+        group = 'browser-' + Path(browser_socket).parent.name.lower().replace('_', '-')
     environment = Environment(root, group=group)
+    if browser_socket:
+        environment.prepare_inputs(certificates=False)
     if group == 'foundation-capacity-t2':
         # Two complete hosts plus the producer, observer and gated transactions.
         environment.extra = {'MDM_PG_MAX_CONNECTIONS': '512'}
@@ -96,6 +102,8 @@ def prepared(root, modules, binary, command, resources, junit):
     held = lock_file(environment.root / '.prepare.lock')
     require(held is not None, 'foundation environment is already in use')
     with os.fdopen(held, 'r'), ExitStack() as isolated:
+        if browser_socket:
+            isolated.callback(environment.reset)
         with environment.phase('foundation-pg'):
             before = environment.compose('ps', '--all', '-q', 'postgres')
             environment.up()
@@ -151,7 +159,7 @@ def prepared(root, modules, binary, command, resources, junit):
                 if profile in ('installation', 'installation_shared', 'installation_partial', 'installation_command_split', 'shared_telemetry', 'da_embedded', 'da_split', 'da_shared'):
                     # The installer owns cluster roles as well as databases; an already
                     # migrated shared foundation cannot prove a fresh installation.
-                    fresh = Environment(root, group=profile.replace('_','-')+'-t2')
+                    fresh = Environment(root, group=group+'-installed' if browser_socket else profile.replace('_','-')+'-t2')
                     if fresh.root.exists():
                         fresh.reset()
                     isolated.callback(fresh.reset)

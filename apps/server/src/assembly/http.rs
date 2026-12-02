@@ -607,7 +607,6 @@ pub(crate) fn from_state(
     .assemble()
     .rejections(crate::identity::scope_rejections)
     .rejections(crate::native::gateway::callback_admission);
-    let browser = browser.into_checked_axum(rss_mdm_http_contract::module::Listener::Browser);
     let browser = state
         .identity
         .scope_browser(browser, state.request_timeout)

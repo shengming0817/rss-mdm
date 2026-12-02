@@ -398,6 +398,6 @@ Windows 本地账号使用 RSS 附加因子时，管理员沿原绑定入口提�
 管理员可用 `GET /api/v1/tenants/{tenant}/apple/platform-sso/status?deviceId=...&bindingId=...` 读取登录资格。
 `bindingId` 为可选项。证据包含预置部署签名方的 ID 和公钥指纹、序号、策略版本、应用与配置描述文件及有效期。
 首个应用为当前租户 RSS MDM 的同源 `/login`。它通过 `/api/v1/apple/platform-sso/{tenant}/browser/begin` 取得一次性 challenge 和 HttpOnly cookie，
-在 `/api/v1/apple/platform-sso/{tenant}/browser/complete` 提交与该 audience 绑定的原生证明，由 Identity 签发普通浏览器会话。
+在 `/api/v1/apple/platform-sso/{tenant}/browser/complete` 提交与该 audience 绑定的原生证明，由 Web 持有的当前操作将返回的会话与主体坐标提交给同源 `/browser/confirm`。确认成功后 Identity 签发普通浏览器会话 Cookie。
 
 DA 设备以 mTLS 直接领取有界执行许可；响应 `null` 表示当前没有工作。设备事件和脱敏结算回执分别使用 DA wire schema 的 `CredentialEvent` 与 `CredentialSettlement`。每次领取、托管和确认均复核当前策略版本、时间窗口及设备资格。

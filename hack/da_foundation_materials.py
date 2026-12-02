@@ -30,7 +30,7 @@ def main():
     server_ext.write_text('basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nsubjectAltName=DNS:localhost\n')
     run('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-keyout', directory / 'server.key', '-out', directory / 'server.csr')
     run('x509', '-req', '-in', directory / 'server.csr', '-CA', root / 'ca.pem', '-CAkey', root / 'ca.key', '-set_serial', '99999', '-days', '2', '-extfile', server_ext, '-out', directory / 'server.pem')
-    for index in (1, 2, 3):
+    for index in (1, 2, 3, 4):
         run('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=rss-da-device', '-keyout', directory / f'device{index}.key', '-out', directory / f'device{index}.csr')
         (directory / f'device{index}.der').write_bytes(run('req', '-in', directory / f'device{index}.csr', '-outform', 'DER'))
     (root / 'issued').mkdir(mode=0o700)

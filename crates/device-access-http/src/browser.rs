@@ -340,6 +340,7 @@ async fn admit(State(s): State<Arc<Services>>, mut request: Request, next: Next)
     let binding = locator
         .and_then(|tenant| rss_request_context::TenantId::parse(tenant).ok())
         .map(|tenant| s.identity.execution(tenant));
+    let invalid_tenant = locator.is_some() && binding.is_none();
     let audit = match binding {
         Some(binding) => {
             request.extensions_mut().insert(binding);
@@ -366,7 +367,8 @@ async fn admit(State(s): State<Arc<Services>>, mut request: Request, next: Next)
             return secure(Error::Unavailable.into_response(), request_id);
         }
     };
-    let invalid = request.headers().get_all("host").iter().count() != 1
+    let invalid = invalid_tenant
+        || request.headers().get_all("host").iter().count() != 1
         || request.headers().get("host").and_then(|h| h.to_str().ok()) != Some(s.host.as_str())
         || request.uri().to_string().len() > 8192
         || request.headers().contains_key("x-client-certificate")

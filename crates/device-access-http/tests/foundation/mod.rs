@@ -61,25 +61,18 @@ async fn installed_journey(
     let (installed_host, stop, running) =
         Box::pin(host::verify(c, &material, &registration, browser, protocol)).await?;
     let token = material::administrator(c).await?;
-    let authenticate = || async {
-        Ok::<_, anyhow::Error>(
-            c.sessions
-                .authenticate(
-                    c.execution(),
-                    &c.authorization,
-                    rss_mdm_authorization_service::credential::RequestCredential::Bearer(
-                        rss_identity_core::session::BearerSecret::parse(token.clone())?,
-                    ),
-                    rss_request_context::Deadline::from_timeout(
-                        &rss_mdm_audit_integration::budget::RuntimeTimer,
-                        std::time::Duration::from_secs(10),
-                    )
-                    .expect("bounded fixture deadline"),
-                )
-                .await?,
-        )
+    let authenticate = async || -> Result<_> {
+        Ok(c.sessions
+            .authenticate(
+                c.execution(),
+                &c.authorization,
+                rss_mdm_authorization_service::credential::RequestCredential::Bearer(
+                    rss_identity_core::session::BearerSecret::parse(token.clone())?,
+                ),
+                platform::deadline(),
+            )
+            .await?)
     };
-    let proof = authenticate().await?;
     let audit = || {
         rss_mdm_audit_integration::RequestAudit::new(
             rss_mdm_audit_integration::Origin::Request,
@@ -102,7 +95,7 @@ async fn installed_journey(
     let request_audit = audit();
     let first = trust
         .change_task_trust(
-            &proof,
+            &authenticate().await?,
             &request_audit,
             Uuid::new_v4(),
             &Change::Prepare {
@@ -292,8 +285,12 @@ async fn installed_journey(
         expected_revision: 0,
         publication: publication.clone(),
     };
-    let (cookie, csrf) =
-        credentials::login(c, &client, Uuid::parse_str(proof.principal_id())?).await?;
+    let (cookie, csrf) = credentials::login(
+        c,
+        &client,
+        Uuid::parse_str(authenticate().await?.principal_id())?,
+    )
+    .await?;
     let published: rss_mdm_agent_wire::da::Publication = material::success(
         client
             .post(format!(
@@ -333,7 +330,7 @@ async fn installed_journey(
         delivery: da::DeliveryPermission::Da,
         lifetime_seconds: 600,
     };
-    configuration::concurrent_export(c, &client, &token, &proof, &export).await?;
+    configuration::concurrent_export(c, &client, &token, &authenticate().await?, &export).await?;
     let signed: da::SignedConfiguration = material::success(
         client
             .post(format!("{management}/configurations"))
@@ -446,10 +443,9 @@ async fn installed_journey(
     assert_eq!(fetched.signature, signed.signature);
     reports::verify(c, &client, &peer, base, &token, &receipt, &signed).await?;
     let request_audit = audit();
-    let proof = authenticate().await?;
     let prepared = trust
         .change_task_trust(
-            &proof,
+            &authenticate().await?,
             &request_audit,
             Uuid::new_v4(),
             &Change::Prepare {
@@ -469,7 +465,7 @@ async fn installed_journey(
     let request_audit = audit();
     let active = trust
         .change_task_trust(
-            &proof,
+            &authenticate().await?,
             &request_audit,
             Uuid::new_v4(),
             &Change::Activate {
@@ -530,7 +526,7 @@ async fn installed_journey(
     assert!(
         trust
             .change_task_trust(
-                &proof,
+                &authenticate().await?,
                 &audit(),
                 Uuid::new_v4(),
                 &Change::Retire {

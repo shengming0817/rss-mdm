@@ -346,21 +346,56 @@ pub(crate) fn browser(
         authentication,
         false,
     );
-    rss_mdm_http_contract::route_module! {struct DaBrowser for [Browser]{protected,broker [optional],browser}}
-    let router=DaBrowser{protected,broker:http::enterprise_broker::mount(state.map(|s|Arc::new(http::enterprise_broker::Services{registration:s.da.as_ref().expect("enabled DA assembly").runtime.business.clone(),admission:s.da.as_ref().expect("enabled DA assembly").runtime.admission.clone(),identity:s.identity.da_browser(),origin:format!("https://{}",runtime.unwrap().1.host),platform_configuration:match &s.platform_configuration {Some(c)=>serde_json::to_value(c).expect("closed configuration"),None=>serde_json::json!({"authorities":s.da.as_ref().expect("enabled DA assembly").runtime.admission.evidence.fingerprints()})}})),true),browser:http::platform_sso::browser_routes().bind_with(psso.as_ref(),Arc::clone)}.assemble();
-    let router = if let Some((s, envelope)) = runtime {
-        rss_mdm_management_http::boundary::wrap(
-            router,
-            rss_mdm_management_http::boundary::Envelope {
-                profile: StorageProfile::Da,
-                audit_store: s.da.as_ref().expect("enabled DA assembly").audit.clone(),
-                ..envelope.clone()
-            },
+    let broker = http::enterprise_broker::mount(
+        runtime.map(|(s, envelope)| {
+            let da = &s.da.as_ref().expect("enabled DA assembly").runtime;
+            Arc::new(http::enterprise_broker::Services {
+                registration: da.business.clone(),
+                admission: da.admission.clone(),
+                identity: s.identity.da_browser(),
+                origin: format!("https://{}", envelope.host),
+                platform_configuration: match &s.platform_configuration {
+                    Some(config) => serde_json::to_value(config).expect("closed configuration"),
+                    None => {
+                        serde_json::json!({"authorities": da.admission.evidence.fingerprints()})
+                    }
+                },
+            })
+        }),
+        true,
+    );
+    rss_mdm_http_contract::route_module! {struct DaTenantRoutes for [Browser]{protected,broker [optional]}}
+    let tenant = DaTenantRoutes { protected, broker }.assemble();
+    let platform = http::platform_sso::browser_routes().bind_with(psso.as_ref(), Arc::clone);
+    let (tenant, platform) = if let Some((s, envelope)) = runtime {
+        let envelope = rss_mdm_management_http::boundary::Envelope {
+            profile: StorageProfile::Da,
+            audit_store: s.da.as_ref().expect("enabled DA assembly").audit.clone(),
+            ..envelope.clone()
+        };
+        (
+            rss_mdm_management_http::boundary::wrap(tenant, envelope.clone()),
+            rss_mdm_management_http::boundary::wrap_unresolved(
+                platform,
+                envelope,
+                "apple_platform_sso",
+            ),
         )
     } else {
-        router
+        (tenant, platform)
     };
-    router.when("device_access", enabled)
+    rss_mdm_http_contract::route_module! {struct DaBrowser for [Browser]{tenant,platform [optional]}}
+    DaBrowser {
+        tenant,
+        platform: platform
+            .rejections(rss_mdm_management_http::boundary::rejections)
+            .when(
+                "apple_platform_sso",
+                state.is_none_or(|s| s.platform_configuration.is_some()),
+            ),
+    }
+    .assemble()
+    .when("device_access", enabled)
 }
 
 pub(crate) async fn listener(

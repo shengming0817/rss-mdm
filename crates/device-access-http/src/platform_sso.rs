@@ -1,7 +1,11 @@
+mod browser;
 use crate::business_error::Error;
+use browser::{begin, complete, confirm};
 use rss_mdm_device_access_postgres::platform_sso::{
     self as psso, Context, Runtime, crypto, service,
 };
+use rss_mdm_identity_http::CookieJson;
+use rss_transactional_messaging::fence::ExecutionBinding;
 use std::sync::Arc;
 pub struct HttpState {
     pub context: Arc<Context>,
@@ -71,7 +75,7 @@ post_revoke: rss_mdm_http_contract::module::Route::new("/platform-sso/sources/{i
 pub fn browser_routes()
 -> Router<Arc<HttpState>, impl rss_mdm_http_contract::module::Declaration + use<>> {
     {
- rss_mdm_http_contract::route_module! { struct BrowserRoutesModule1 for [Browser] { get_association, get_jwks, post_nonce, post_token, post_begin, post_complete } }
+ rss_mdm_http_contract::route_module! { struct BrowserRoutesModule1 for [Browser] { get_association, get_jwks, post_nonce, post_token, post_begin, post_complete, post_confirm } }
  BrowserRoutesModule1 { get_association: rss_mdm_http_contract::module::Route::new("/.well-known/apple-app-site-association", get(association, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action])),
 get_jwks: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/jwks", get(jwks, &contracts::PROTOCOL_APPLE_CHANNEL,
@@ -79,10 +83,12 @@ get_jwks: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/
 post_nonce: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/nonce", post(nonce, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action])),
 post_token: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/token", post(token, &contracts::PROTOCOL_APPLE_CHANNEL,
-                &[RouteOperation::Action])),
+                &[RouteOperation::Action]).settles_transaction()),
 post_begin: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/begin", post(begin, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action]).settles_transaction().layer(axum::middleware::from_fn(crate::browser_ingress::cookie_route))),
 post_complete: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/complete", post(complete, &contracts::PROTOCOL_APPLE_CHANNEL,
+                &[RouteOperation::Action]).settles_transaction().layer(axum::middleware::from_fn(crate::browser_ingress::cookie_route))),
+post_confirm: rss_mdm_http_contract::module::Route::new("/api/v1/apple/platform-sso/{tenant}/browser/confirm", post(confirm, &contracts::PROTOCOL_APPLE_CHANNEL,
                 &[RouteOperation::Action]).settles_transaction().layer(axum::middleware::from_fn(crate::browser_ingress::cookie_route))) }.assemble()
 }
         .layer(DefaultBodyLimit::max(65536))
@@ -119,18 +125,6 @@ pub fn management_routes(
         .bind_with(runtime.as_ref(), Clone::clone)
     }
 }
-fn tenant(
-    app: &HttpState,
-    t: Uuid,
-) -> Result<rss_transactional_messaging::fence::ExecutionBinding, Error> {
-    if t.is_nil() {
-        return Err(Error::Unauthorized);
-    }
-    runtime(app)?;
-    let tenant =
-        rss_request_context::TenantId::parse(&t.to_string()).map_err(|_| Error::Malformed)?;
-    Ok(app.context.execution(tenant))
-}
 async fn principal(
     origin: Option<&rss_mdm_certificate::GatewayOrigin>,
     s: &AgentState,
@@ -158,7 +152,10 @@ async fn bootstrap(
     State(s): State<AgentState>,
     AgentHeaders(headers): AgentHeaders,
     peer: Option<Extension<rss_mdm_certificate::ClientCertificateEvidence>>,
-    Extension(audit): Extension<RequestAudit>,
+    (Extension(audit), Extension(control)): (
+        Extension<RequestAudit>,
+        Extension<rss_axum::RequestControl>,
+    ),
     body: Result<Json<Bootstrap>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<rss_mdm_agent_wire::platform_sso::BootstrapResponse>, Error> {
     let p = principal(origin.as_ref().map(|v| &v.0), &s, &headers, peer, &audit).await?;
@@ -167,6 +164,7 @@ async fn bootstrap(
         s.app.context.as_ref(),
         Some(&p),
         &audit,
+        control.deadline(),
         Action::Bootstrap(body.map_err(|_| Error::Malformed)?.0),
     )
     .await
@@ -179,7 +177,10 @@ async fn register(
     State(s): State<AgentState>,
     AgentHeaders(headers): AgentHeaders,
     peer: Option<Extension<rss_mdm_certificate::ClientCertificateEvidence>>,
-    Extension(audit): Extension<RequestAudit>,
+    (Extension(audit), Extension(control)): (
+        Extension<RequestAudit>,
+        Extension<rss_axum::RequestControl>,
+    ),
     body: Result<
         Json<rss_mdm_agent_wire::platform_sso::Registration>,
         axum::extract::rejection::JsonRejection,
@@ -191,6 +192,7 @@ async fn register(
         s.app.context.as_ref(),
         Some(&p),
         &audit,
+        control.deadline(),
         Action::Register(body.map_err(|_| Error::Malformed)?.0),
     )
     .await
@@ -204,7 +206,10 @@ async fn revoke(
     Path(id): Path<Uuid>,
     AgentHeaders(headers): AgentHeaders,
     peer: Option<Extension<rss_mdm_certificate::ClientCertificateEvidence>>,
-    Extension(audit): Extension<RequestAudit>,
+    (Extension(audit), Extension(control)): (
+        Extension<RequestAudit>,
+        Extension<rss_axum::RequestControl>,
+    ),
     body: Result<
         Json<rss_mdm_agent_wire::platform_sso::Revocation>,
         axum::extract::rejection::JsonRejection,
@@ -216,6 +221,7 @@ async fn revoke(
         s.app.context.as_ref(),
         Some(&p),
         &audit,
+        control.deadline(),
         Action::Revoke(id, body.map_err(|_| Error::Malformed)?.0),
     )
     .await
@@ -225,22 +231,17 @@ async fn revoke(
 }
 async fn jwks(
     State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
+    Path(_tenant): Path<Uuid>,
+    Extension(_execution): Extension<ExecutionBinding>,
 ) -> Result<Json<psso::Jwks>, Error> {
-    tenant(&app, t)?;
     Ok(Json(runtime(&app)?.jwks()))
 }
 async fn nonce(
     State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
-    Extension(audit): Extension<RequestAudit>,
+    Path(_tenant): Path<Uuid>,
+    Extension(execution): Extension<ExecutionBinding>,
 ) -> Result<Json<service::Nonce>, Error> {
-    let execution = tenant(&app, t)?;
-    service::mutate(execution, app.context.as_ref(), None, &audit, Action::Nonce)
-        .await
-        .and_then(service::Outcome::nonce)
-        .map(Json)
-        .map_err(Into::into)
+    Ok(Json(service::login_nonce(runtime(&app)?, execution)?))
 }
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,25 +258,30 @@ impl Drop for Token {
 }
 async fn token(
     State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
+    Path(_tenant): Path<Uuid>,
+    Extension(execution): Extension<ExecutionBinding>,
+    Extension(deadline): Extension<rss_request_context::Deadline>,
     Extension(audit): Extension<RequestAudit>,
     body: Result<Form<Token>, axum::extract::rejection::FormRejection>,
 ) -> Result<JoseResponse, NativeError> {
-    let execution = tenant(&app, t)?;
+    runtime(&app)?;
     let mut input = body.map_err(|_| Error::Malformed)?.0;
     if input.platform_sso_version != "1.0" || input.grant_type != GRANT {
         return Err(Error::Malformed.into());
     }
     let assertion = zeroize::Zeroizing::new(std::mem::take(&mut input.assertion));
     let context = app.context.as_ref();
-    let result = if psso::password::is_password(execution, context, &assertion).await? {
-        psso::password::login(execution, context, &audit, &assertion).await?
+    let result = if let Some(value) =
+        psso::password::login_if_password(execution, context, &audit, &assertion, deadline).await?
+    {
+        value
     } else {
         service::mutate(
             execution,
             context,
             None,
             &audit,
+            deadline,
             Action::Login(assertion.to_string()),
         )
         .await?
@@ -364,106 +370,6 @@ fn origin(app: &HttpState, h: &HeaderMap) -> Result<(), Error> {
         return Err(Error::Unauthorized);
     }
     Ok(())
-}
-fn identity_error(e: rss_identity_postgres::AuthorityError) -> Error {
-    match e {
-        rss_identity_postgres::AuthorityError::CommitUnknown(_) => Error::CommitUnknown,
-        rss_identity_postgres::AuthorityError::RollbackFailed(_) => Error::RollbackFailed,
-        rss_identity_postgres::AuthorityError::Rejected => Error::Unauthorized,
-        _ => Error::Unavailable,
-    }
-}
-async fn begin(
-    Extension(address): Extension<rss_mdm_identity_http::ClientAddress>,
-    Extension(deadline): Extension<rss_request_context::Deadline>,
-    State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
-    BeginHeaders(headers): BeginHeaders,
-    body: Result<Json<BrowserBegin>, axum::extract::rejection::JsonRejection>,
-) -> Result<BrowserBeginResponse, crate::identity::ChallengeError> {
-    let execution = tenant(&app, t)?;
-    origin(&app, &headers)?;
-    let input = body.map_err(|_| Error::Malformed)?.0;
-    let browser = crypto::random()?;
-    let challenge = app
-        .authority
-        .begin_platform_login(
-            execution,
-            input.binding_id,
-            rss_identity_postgres::platform::PlatformPurpose::BrowserLogin,
-            browser.clone(),
-            rss_identity_postgres::AttemptSource::parse(&address.0.to_string())
-                .map_err(|_| Error::Malformed)?,
-            deadline,
-        )
-        .await?;
-    let cookie = format!(
-        "{COOKIE}={}.{}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=120",
-        challenge.id, browser
-    );
-    let challenge = BrowserChallenge {
-        id: challenge.id,
-        nonce: challenge.nonce,
-        expires_at: challenge.expires_at,
-        audience: app.context.as_ref().runtime()?.browser_audience.clone(),
-    };
-    Ok(BrowserBeginResponse {
-        challenge,
-        cookie: HeaderValue::from_str(&cookie).map_err(|_| Error::Malformed)?,
-    })
-}
-
-async fn complete(
-    Extension(deadline): Extension<rss_request_context::Deadline>,
-    State(app): State<Arc<HttpState>>,
-    Path(t): Path<Uuid>,
-    CompleteHeaders(headers): CompleteHeaders,
-    body: Result<Json<BrowserComplete>, axum::extract::rejection::JsonRejection>,
-) -> Result<IdentityCompletion, Error> {
-    let execution = tenant(&app, t)?;
-    origin(&app, &headers)?;
-    let input = body.map_err(|_| Error::Malformed)?.0;
-    let mut cookies = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|h| h.split(';'))
-        .filter_map(|p| p.trim().split_once('='))
-        .filter(|(k, _)| *k == COOKIE);
-    let (_, value) = cookies.next().ok_or(Error::Unauthorized)?;
-    if cookies.next().is_some() {
-        return Err(Error::Unauthorized);
-    }
-    let (id, secret) = value.split_once('.').ok_or(Error::Unauthorized)?;
-    if id != input.challenge_id.to_string() || crypto::decode(secret)?.len() != 32 {
-        return Err(Error::Unauthorized);
-    }
-    let session = app
-        .authority
-        .complete_platform_login(
-            execution,
-            input.challenge_id,
-            input.nonce,
-            secret.into(),
-            input.proof.into_bytes(),
-            deadline,
-        )
-        .await
-        .map_err(identity_error)?;
-    if session.assertion.is_some() {
-        return Err(Error::Unauthorized);
-    }
-    let (body, cookie) = rss_mdm_identity_http::issued_session_parts(&session.session)
-        .map_err(|_| Error::Unavailable)?;
-    let mut response = Json(body).into_response();
-    response.headers_mut().insert(header::SET_COOKIE, cookie);
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        HeaderValue::from_static(
-            "__Host-rss-psso=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0",
-        ),
-    );
-    Ok(IdentityCompletion(response))
 }
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -647,30 +553,6 @@ impl rss_mdm_http_contract::signature::Output for JoseResponse {
         vec![response]
     }
 }
-struct BrowserBeginResponse {
-    challenge: BrowserChallenge,
-    cookie: HeaderValue,
-}
-impl IntoResponse for BrowserBeginResponse {
-    fn into_response(self) -> Response {
-        let mut response = Json(self.challenge).into_response();
-        response
-            .headers_mut()
-            .append(header::SET_COOKIE, self.cookie);
-        response
-    }
-}
-impl rss_mdm_http_contract::signature::Output for BrowserBeginResponse {
-    fn responses() -> Vec<rss_mdm_http_contract::signature::Response> {
-        let mut response =
-            rss_mdm_http_contract::signature::Response::json::<BrowserChallenge>(200);
-        response.headers.insert(
-            "set-cookie".into(),
-            rss_mdm_http_contract::signature::Schema::response::<String>(),
-        );
-        vec![response]
-    }
-}
 struct IdentityCompletion(Response);
 impl IntoResponse for IdentityCompletion {
     fn into_response(self) -> Response {
@@ -742,4 +624,54 @@ async fn platform_status(
             .platform_status(&app.context, &auth.proof, q.device_id, q.binding_id)
             .await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn settled_provider_outage_preserves_the_native_token_error() {
+        let response =
+            NativeError::from(rss_mdm_device_access_postgres::Error::Runtime).into_response();
+        assert_eq!(response.status(), 503);
+        assert!(
+            response
+                .extensions()
+                .get::<rss_mdm_audit_integration::completion::ResponseFailure>()
+                .is_none()
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({"error":"temporarily_unavailable"})
+        );
+    }
+
+    #[tokio::test]
+    async fn uncertain_identity_completion_preserves_outcome_and_issues_no_cookie() {
+        use rss_identity_postgres::{AuthorityError, StorageFailure};
+        for (error, code) in [
+            (
+                AuthorityError::CommitUnknown(StorageFailure::DeadlineElapsed),
+                "operation_unknown",
+            ),
+            (
+                AuthorityError::RollbackFailed(StorageFailure::DeadlineElapsed),
+                "operation_rollback_unconfirmed",
+            ),
+        ] {
+            let response = browser::activation(Err(error)).into_response();
+            assert_eq!(response.status(), 503);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                json!({"code":code})
+            );
+        }
+    }
 }

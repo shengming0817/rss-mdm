@@ -1,6 +1,7 @@
 //! Request audit completion is transport-neutral; each ingress projects its own wire response.
 use crate::{AuditStore, Error, FailureReason, ManagementResult, RequestAudit, WriteOutcome};
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ResponseFailure {
     CommitUnknown,
     RollbackFailed,

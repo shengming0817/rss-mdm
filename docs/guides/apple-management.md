@@ -234,7 +234,7 @@ Password 用户注册的 signingKey 为 null，proof 由当前共享设备 signi
 
 Password 原生请求仍使用相同外层 form，但 assertion 是设备签署的 login-request，内部 grant_type 为 password 并携带必要生命周期内的密码，不带 SE 用户内层 assertion。服务端先原子保留 nonce 和无秘密的 attempt，再在 SQL 锁外调用 Keycloak 密码验证，最后复核注册、绑定、配置及主体代际后签发加密响应。密码不进入数据库、事件或审计。状态 passwordExchange 只表示服务端交换结果；中断超时显示 unknown，客户端查询后使用新 nonce 重新认证，不盲目重放原请求。IdP 持有密码权威，正式改密后由 Mac 验证和同步；离线本地修改不会自动回写 IdP。
 
-首个浏览器消费者是当前租户 RSS MDM `/login`。同源 POST `/browser/begin` 携带 `bindingId`，取得 Identity challenge 并设置 Secure/HttpOnly/SameSite=Strict 的浏览器绑定 cookie；POST `/browser/complete` 携带 `challengeId/nonce/proof`。proof 在 Secure Enclave 模式使用用户 signing key，Password 模式使用当前共享设备 signing key，typ 为 `rss-mdm-platform-sso-browser+jwt`，绑定 `iss`（source ID）、`aud`（challenge audience）、`nonce`、`sourceVersion`、尚有效的原生 `accessToken` 与 `iat/exp`。服务端通过 P2 再核验当前人员/绑定/设备/策略状态后创建普通 Identity 会话，不接收任意 ID token，不转换为平台管理员或自助门户会话。密钥、nonce、原始 proof/token 和本地密码不进入审计详情。
+首个浏览器消费者是当前租户 RSS MDM `/login`。同源 POST `/browser/begin` 携带 `bindingId`，取得 Identity challenge 并设置 Secure/HttpOnly/SameSite=Strict 的浏览器绑定 cookie；POST `/browser/complete` 携带 `challengeId/nonce/proof`。proof 在 Secure Enclave 模式使用用户 signing key，Password 模式使用当前共享设备 signing key，typ 为 `rss-mdm-platform-sso-browser+jwt`，绑定 `iss`（source ID）、`aud`（challenge audience）、`nonce`、`sourceVersion`、尚有效的原生 `accessToken` 与 `iat/exp`。服务端通过 P2 再核验当前人员/绑定/设备/策略状态后返回会话和主体坐标，并将短期待确认凭据封装在同一 HttpOnly Cookie。页面仍然有效时用这些坐标 POST `/browser/confirm`，由 Identity 一次性轮换凭据并签发正式会话 Cookie。关闭页面后普通会话读取无法使用待确认 Cookie。协议不接收任意 ID token，不转换为平台管理员或自助门户会话。密钥、nonce、原始 proof/token 和本地密码不进入审计详情。
 
 ### 管理目录与材料历史
 
