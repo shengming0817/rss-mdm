@@ -3,7 +3,26 @@ WITH tables AS (
  WHERE n.nspname='mdm_group' AND c.relkind='r'
 )
 SELECT
- (SELECT array_agg(relname::text ORDER BY relname)=ARRAY['definition_walk','graph_clock','groups','member_changes','member_pages','member_rows','member_runs','operations','rules','source_state'] FROM tables)
+ has_schema_privilege(current_user,'mdm_group','USAGE')
+ AND has_function_privilege(current_user,'mdm_group.lock_scope_dependencies(uuid[])','EXECUTE')
+ AND has_function_privilege(current_user,'mdm_group.decision_history(uuid,uuid)','EXECUTE')
+ AND NOT EXISTS(SELECT FROM tables WHERE relname IN('groups','source_state','member_runs','member_rows','member_changes')
+    AND NOT has_table_privilege(current_user,oid,'SELECT'))
+ AND (NOT $1 OR (
+    NOT EXISTS(SELECT FROM tables t WHERE NOT has_table_privilege(current_user,t.oid,'SELECT')
+       OR NOT has_table_privilege(current_user,t.oid,'INSERT'))
+    AND has_table_privilege(current_user,'mdm_group.definition_walk','DELETE')
+    AND NOT EXISTS(SELECT FROM (VALUES
+      ('groups',ARRAY['presentation','revision','member_version','member_count','rule_version','deleted','calculation_revision','input_revision','input_cut','member_set']),
+      ('member_runs',ARRAY['semantics_changed','phase','cursor_kind','cursor','diff_cursor_kind','diff_cursor','object_count','processed_count','member_count','added','removed','receipt','authority_version']),
+      ('definition_walk',ARRAY['graph_revision','visited']),
+      ('graph_clock',ARRAY['revision']),('source_state',ARRAY['definition_version','authority_version'])
+    ) changes(relation,cols) CROSS JOIN LATERAL unnest(changes.cols) col
+    WHERE NOT has_column_privilege(current_user,'mdm_group.'||relation,col,'UPDATE'))
+    AND has_function_privilege(current_user,'mdm_group.lock_reference_target(uuid)','EXECUTE')
+    AND has_function_privilege(current_user,'mdm_group.input_candidate_groups(uuid[],uuid[])','EXECUTE')
+    AND has_function_privilege(current_user,'mdm_group.group_current(uuid)','EXECUTE')))
+ AND (SELECT array_agg(relname::text ORDER BY relname)=ARRAY['definition_walk','graph_clock','groups','member_changes','member_pages','member_rows','member_runs','operations','rules','source_state'] FROM tables)
  AND NOT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='mdm_group' AND c.relkind NOT IN('r','i'))
  AND NOT EXISTS(SELECT 1 FROM tables t WHERE NOT t.relrowsecurity OR NOT t.relforcerowsecurity

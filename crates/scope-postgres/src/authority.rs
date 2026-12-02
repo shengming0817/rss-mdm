@@ -31,7 +31,8 @@ pub async fn verify_authority(
             .bind(channel)
             .fetch_optional(c)
             .await?;
-    if rejected.is_some() {
+    if let Some(signature) = rejected {
+        eprintln!("Scope deployment trusted function rejected: {signature}");
         return Err(sqlx::Error::Protocol("Scope authority rejected".into()));
     }
     Ok(())

@@ -167,6 +167,9 @@ mod definition;
 
 pub mod runtime;
 
+/// Deployment contract for the Inventory login that writes Group facts.
+pub const DEPLOYMENT_SQL: &str = include_str!("admission.sql");
+
 mod ingress;
 mod relations;
 
@@ -200,19 +203,7 @@ impl Groups {
         let valid = service
             .runtime
             .local_tx_with_context(probe, deadline(), &service, |s, tx| {
-                Box::pin(async move {
-                    if s.groups.graph_revision_in(tx).await?.is_err() {
-                        return Ok(false);
-                    }
-                    tx.with_connection(|c| {
-                        Box::pin(async move {
-                            sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
-                                .fetch_one(c)
-                                .await
-                        })
-                    })
-                    .await
-                })
+                Box::pin(async move { Ok(s.groups.graph_revision_in(tx).await?.is_ok()) })
             })
             .await
             .fold(

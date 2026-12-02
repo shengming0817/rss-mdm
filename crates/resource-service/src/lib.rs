@@ -449,11 +449,10 @@ pub enum Command {
     },
 }
 impl ResourceCatalog {
-    pub async fn new(deps: Dependencies) -> std::result::Result<Self, Error> {
+    pub fn new(deps: Dependencies) -> std::result::Result<Self, Error> {
         let Dependencies {
             audit_store,
             runtime,
-            probe,
             clock,
             references,
             cursor_key: key,
@@ -465,22 +464,6 @@ impl ResourceCatalog {
         let directory_cursor = rss_mdm_query::cursor::CursorCodec::new(&key)
             .map_err(|_| Error::Unavailable(Failure::ResourceAdmission))?;
         let resources = pg::ResourceStore::new(runtime.clone());
-        runtime
-            .local_tx(probe, deadline(), |tx| {
-                Box::pin(async move {
-                    pg::admit_application_in(tx).await?;
-                    Ok(())
-                })
-            })
-            .await
-            .fold(
-                Ok,
-                |_| Err(Error::Unavailable(Failure::ResourceAdmission)),
-                |_| Err(Error::Unavailable(Failure::ResourceAdmission)),
-                |_| Err(Error::RollbackFailed),
-                |_| Err(Error::CommitUnknown),
-                |_| Err(Error::Unavailable(Failure::ResourceAdmission)),
-            )?;
         Ok(Self {
             directory_cursor,
             audit_store,
@@ -542,7 +525,6 @@ impl ResourceCatalog {
                         let (Command::Resource { id, .. } | Command::ResourceRead { id }) = command;
                         crate::authorization::baseline::check_in(tx, proof, permission, id).await?;
                     }
-                    admit_in(tx).await?;
                     // Field writers take authorization before the catalog fence too.
                     // Reversing these locks deadlocks publication against retirement.
                     let current = transaction::current(tx, proof).await?;
@@ -642,16 +624,10 @@ mod error_projection;
 mod operation;
 use rss_mdm_authorization_service as authorization;
 
-pub const ADMISSION_SQL: &str = pg::APPLICATION_ADMISSION_SQL;
-async fn admit_in(tx: &mut PgTransaction<'_>) -> Result<()> {
-    pg::admit_application_in(tx).await?;
-    Ok(())
-}
 /// Explicit dependencies, constructed by the host without a Flow container.
 pub struct Dependencies {
     pub audit_store: Arc<rss_mdm_audit_integration::AuditStore>,
     pub runtime: Arc<PgRuntime>,
-    pub probe: rss_transactional_messaging::fence::ExecutionBinding,
     pub clock: Arc<dyn clock::Clock>,
     pub cursor_key: Vec<u8>,
     pub references: Arc<dyn UsageReader<Error = Fault>>,

@@ -213,7 +213,7 @@ let resource_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.bus
 let software_owner=crate::owner_storage::OwnerRuntime::open(&compiled.config.business_databases.software,probe,2,audit_store.clone(),"software-runtime-postgres",|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
 let policy_application=crate::assembly::policy::application(&compiled.background,&policy_owner,probe,&cursor_key,application_clock.clone(),protection.clone(),content.clone()).await.map_err(assembly_error)?;
 let publications=crate::assembly::publication::open(access.archive_pool(),&compiled.config.publication,&compiled.config.storage_binding,&software_owner,probe,&cursor_key,application_clock.clone(),content.clone(),|resource|{startup.stage_resource(DynManagedResource::new_box(resource));}).await.map_err(assembly_error)?;
-let resource_catalog=crate::assembly::resource::catalog(resource_owner.audit.clone(),resource_owner.runtime.clone(),probe,application_clock.clone(),cursor_key.clone()).await.map_err(assembly_error)?;
+let resource_catalog=crate::assembly::resource::catalog(resource_owner.audit.clone(),resource_owner.runtime.clone(),application_clock.clone(),cursor_key.clone()).map_err(assembly_error)?;
 let software_catalog=crate::assembly::software::catalog(rss_transactional_messaging::fence::Epoch::new(compiled.config.storage_binding.epoch).map_err(|_|assembly_error(Error::Malformed))?,&software_owner,probe,&cursor_key,application_clock.clone(),content.clone()).await.map_err(assembly_error)?;
 let scope_group_health=Arc::new(crate::local_delivery::Health::default());
 let asset_input_health=Arc::new(crate::local_delivery::Health::default());
@@ -454,7 +454,7 @@ Some(crate::assembly::content::access(&content_owner,&identity,access.authorizat
                             registration_owner.materials.clone(),
                             queries.clone(),
                         );
-                        let scope_editor = Box::pin(crate::scopes::editor(policy_owner.runtime.clone(), probe, application_clock.clone(), policy_owner.audit.clone(), cursor_key.clone(), access.archive_pool())).await.map_err(assembly_error)?;
+                        let scope_editor = Box::pin(crate::scopes::open(policy_owner.runtime.clone(), probe, application_clock.clone(), policy_owner.audit.clone(), cursor_key.clone(), access.archive_pool())).await.map_err(assembly_error)?;
                         let policies = crate::assembly::policy::management(
             probe,                            scope_editor,
                             &policy_application,

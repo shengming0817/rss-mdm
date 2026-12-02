@@ -175,7 +175,7 @@ async fn recompute_replaces_inflight_tasks_without_changing_definition() -> Resu
     let object = fixture::endpoint(&c).await?;
     let s = open(&c).await?;
     let editor_owner = fixture::owner(&c, "mdm_policy_runtime").await?;
-    let editor = crate::scopes::editor(
+    let editor = crate::scopes::open(
         editor_owner.runtime.clone(),
         c.execution(),
         Arc::new(crate::clock::SystemClock),

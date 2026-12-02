@@ -106,7 +106,7 @@ impl Scopes {
     ) -> transaction::Result<()> {
         let profile = self.profile();
 
-        self.store.admit_in(tx).await?;
+        self.store.validate_in(tx)?;
         let task = self.store.task_in(tx, id).await?;
         self.store.lock_scope_in(tx, task.scope).await?;
         let task = self.store.task_in(tx, id).await?;

@@ -16,7 +16,7 @@ pub struct Publication {
 
 /// Binding for a host-admitted Scope participant, not an authorization grant.
 /// App supplies the initiating runtime; all provider methods must validate it
-/// before SQL. Application construction additionally verifies the effective-role storage contract.
+/// before SQL. Deployment verifies the configured login's storage access.
 pub struct ScopeBinding {
     profile: rss_mdm_install_support::StorageProfile,
     runtime: Arc<PgRuntime>,
@@ -178,8 +178,6 @@ pub const fn group_reference_facts_sql(
     storage_profile::sql(profile).group_reference_facts
 }
 
-impl ScopeBinding {}
-
 /// Current Scope schema.
 pub const fn install_sql(profile: rss_mdm_install_support::StorageProfile) -> &'static str {
     storage_profile::sql(profile).install
@@ -198,16 +196,50 @@ pub use authority::verify_authority;
 /// Minimal frozen Scope facts consumed by the access role.
 pub const ACCESS_CONTRACT: &str =
     crate::storage_profile::sql(rss_mdm_install_support::StorageProfile::Mdm).access_contract;
-pub async fn verify_access(
+/// Scope tables and permissions consumed by each configured deployment connection.
+pub enum DeploymentAccess {
+    Reader { shared_writer: bool },
+    Calculation,
+    Configuration,
+}
+
+/// Verify facts, trusted functions and tenant isolation with the actual deployment login.
+pub async fn verify_deployment(
     profile: rss_mdm_install_support::StorageProfile,
     connection: &mut sqlx::PgConnection,
+    access: DeploymentAccess,
 ) -> Result<(), sqlx::Error> {
-    let valid: bool = sqlx::query_scalar(crate::storage_profile::sql(profile).access_admission)
+    verify_authority(profile, connection).await?;
+    let sql = storage_profile::sql(profile);
+    let (facts, writer, allow_projection_writes) = match access {
+        DeploymentAccess::Reader { shared_writer } => (
+            sqlx::query_scalar(sql.access_admission).bind(shared_writer),
+            false,
+            shared_writer,
+        ),
+        DeploymentAccess::Calculation => (sqlx::query_scalar(sql.admission), true, true),
+        DeploymentAccess::Configuration => (
+            sqlx::query_scalar(sql.configuration_admission),
+            false,
+            false,
+        ),
+    };
+    let valid: bool = facts.fetch_one(&mut *connection).await?;
+    if !valid {
+        eprintln!("Scope facts grants or tenant policy rejected");
+        return Err(sqlx::Error::Protocol(
+            "Scope facts grants or tenant policy".into(),
+        ));
+    }
+    let valid: bool = sqlx::query_scalar(sql.projection_admission)
+        .bind(writer)
+        .bind(allow_projection_writes)
         .fetch_one(connection)
         .await?;
     if !valid {
+        eprintln!("Scope projection grants or tenant policy rejected");
         return Err(sqlx::Error::Protocol(
-            "Scope reader admission rejected".into(),
+            "Scope projection grants or tenant policy".into(),
         ));
     }
     Ok(())
@@ -266,27 +298,6 @@ pub const fn projection_relations_sql(
 ) -> &'static str {
     storage_profile::sql(profile).projection_relations
 }
-pub const fn projection_admission_sql(
-    profile: rss_mdm_install_support::StorageProfile,
-) -> &'static str {
-    storage_profile::sql(profile).projection_admission
-}
-pub async fn verify_projection_access(
-    profile: rss_mdm_install_support::StorageProfile,
-    c: &mut sqlx::PgConnection,
-) -> Result<(), sqlx::Error> {
-    let valid: bool = sqlx::query_scalar(projection_admission_sql(profile))
-        .bind(false)
-        .fetch_one(c)
-        .await?;
-    if !valid {
-        return Err(sqlx::Error::Protocol(
-            "Scope projection reader rejected".into(),
-        ));
-    }
-    Ok(())
-}
-
 mod storage_profile;
 
 /// Shared owner objects, combined by the host for complete schema admission.

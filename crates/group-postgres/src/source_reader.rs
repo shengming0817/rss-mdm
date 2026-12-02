@@ -7,8 +7,6 @@ use crate::{
     store::{active, input},
 };
 use rss_mdm_group::{GroupId, GroupSource, OperationId, SourceCoordinates};
-use rss_transactional_messaging::fence::ExecutionBinding;
-use rss_transactional_messaging::policy::OperationDeadline;
 use rss_transactional_messaging_postgres::{PgRuntime, PgTransaction};
 use sqlx::Row;
 use std::sync::Arc;
@@ -19,27 +17,9 @@ pub struct GroupSources {
     runtime: Arc<PgRuntime>,
 }
 impl GroupSources {
-    pub(crate) fn bound(runtime: Arc<PgRuntime>) -> Self {
+    /// Bind source reads to the caller's runtime and tenant transactions.
+    pub fn bind(runtime: Arc<PgRuntime>) -> Self {
         Self { runtime }
-    }
-    /// Admit only the source-reader profile, without Group mutation or Outbox privileges.
-    pub async fn bind(
-        runtime: Arc<PgRuntime>,
-        binding: ExecutionBinding,
-        deadline: OperationDeadline,
-    ) -> Result<Self, Error> {
-        crate::model::settle(
-            runtime
-                .local_tx(binding, deadline, |tx| {
-                    Box::pin(async move {
-                        crate::admission::verify(tx).await?;
-                        Ok(Ok(()))
-                    })
-                })
-                .await,
-            None,
-        )?;
-        Ok(Self::bound(runtime))
     }
     pub(crate) fn check_transaction(&self, tx: &PgTransaction<'_>) -> InTransaction<()> {
         self.runtime.validate_transaction(tx)?;

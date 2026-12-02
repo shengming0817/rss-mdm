@@ -6,6 +6,7 @@
 #![warn(clippy::cognitive_complexity)]
 
 mod admission;
+pub use admission::verify_deployment;
 mod codec;
 mod decisions;
 mod event;

@@ -42,6 +42,7 @@ pub async fn verify_authority(
             .fetch_optional(&mut *connection)
             .await?;
     if let Some(signature) = rejected {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", %signature, "Inventory trusted function rejected");
         return Err(sqlx::Error::Protocol(format!(
             "trusted function rejected: {signature}"
         )));

@@ -99,6 +99,6 @@ async fn host_reports_its_binding_then_releases_listener_and_database_resources(
 
 #[path = "lifecycle_installation.rs"]
 mod installation;
-pub(crate) use installation::shared_da_installation;
+pub(crate) use installation::{fact_context, shared_da_installation};
 
 pub(super) use installation::shared_telemetry;

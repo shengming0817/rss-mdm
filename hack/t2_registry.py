@@ -100,7 +100,7 @@ MODULES = {
     'registration.directory': dict(prefix='assembly::registration_directory_t2::', profiles=('shared',),
         inputs=('crates/agent-wire/src/identity.rs', 'crates/registration-service/src/enrollment/registration.rs', 'crates/registration-service/src/storage_profile.rs',
                 'crates/management-http/src/enrollment/http.rs', 'apps/server/tests/registration/directory.rs')),
-    'references.lifecycle': dict(prefix='assembly::reference_blockers_t2::', profiles=('shared',),
+    'references.lifecycle': dict(prefix='assembly::reference_blockers_t2::', profiles=('shared','resource_fact_installation',),
         inputs=('crates/resource-service/*','crates/resource-postgres/*','crates/group-service/*','crates/scope-service/*','crates/scope-postgres/*','crates/policy-postgres/*','crates/policy-service/src/management/scope_changes.rs','crates/inventory-service/src/assets/*','crates/compliance-postgres/*','crates/software-service/src/publication/*','crates/software-service/src/catalog/*','crates/management-http/*','crates/http-contract/*','apps/server/src/resource_usage.rs','apps/server/src/assembly/resource.rs','apps/server/src/assembly/policy.rs','apps/server/tests/reference_blockers/*')),
 
     'device_access.foundation': dict(package='rss-mdm-device-access-http', target='foundation', installer=None,
@@ -132,7 +132,7 @@ MODULES = {
     'task.command_owners': dict(prefix='assembly::execution_owners_t2::command_recovery::', profiles=('shared',),
         inputs=('crates/audit-integration/src/command_transaction.rs', 'apps/server/src/assembly/host_storage.rs','apps/server/tests/support/command_runtime.rs','crates/work-page/*', 'crates/software-service/*','crates/device-service/src/control/*','crates/device-service/schema/control-command-runtime.sql','crates/registration-service/src/installation/*','crates/recovery-credentials/src/native/*','apps/server/tests/execution_owners/*','apps/server/tests/credential_owners/*')),
 
-    'planning.owners': dict(prefix='assembly::owner_boundaries_t2::', profiles=('shared','planning_workers','policy_reruns','projection_outcomes','frozen_inputs'),
+    'planning.owners': dict(prefix='assembly::owner_boundaries_t2::', profiles=('shared','scope_fact_installation','planning_workers','policy_reruns','projection_outcomes','frozen_inputs'),
         inputs=('apps/server/schema/personnel-fields.sql','apps/server/src/administration/user_profiles/device_fields*','apps/server/src/administration/user_profiles/device_fields/*','crates/inventory/src/personnel.rs','crates/inventory-service/src/assets/personnel.rs','crates/device-service/src/personnel.rs','apps/server/tests/owner_boundaries/personnel_fields.rs','crates/policy-service/src/management/*', 'crates/policy-postgres/*', 'crates/scope-service/src/channels/*', 'crates/device-service/src/planning.rs', 'apps/server/tests/support/policies.rs', 'apps/server/schema/messaging-runtime.sql', 'crates/policy-service/src/worker/*', 'crates/work-page/*', 'crates/agent-wire/src/identity.rs', 'crates/device-service/src/identity_projection.rs','crates/device-service/src/worker.rs','crates/device-service/src/object_published.rs','crates/device-service/schema/object-publication.sql','crates/device-service/schema/object-published-v1.json','crates/device-service/schema/identity.sql','crates/recovery-observation/*','crates/device-service/src/control/source_changes.rs','crates/device-service/src/control/health.rs','crates/device-service/src/control/recovery.rs','crates/software-service/src/deployment/source_changes.rs','crates/software-service/src/deployment/health.rs','crates/software-service/src/deployment/recovery.rs','apps/server/src/asset_inputs.rs','apps/server/src/delivery_capacity.rs','apps/server/src/local_delivery.rs','apps/server/src/worker_wake.rs','crates/inventory-postgres/*','crates/inventory/*','crates/management-http/src/planning/http.rs','crates/scope-service/*','crates/device-service/src/planning*','crates/group-service/*','crates/compliance-service/*','crates/group-postgres/*','crates/compliance-postgres/*','crates/inventory-service/*','crates/resource-postgres/*','crates/scope-postgres/*','crates/policy-postgres/*','apps/server/src/assembly/inventory.rs','apps/server/tests/owner_boundaries/*','apps/server/tests/support/policies.rs','crates/management-http/src/planning/policies/*')),
 
     'task.scheduled_owners': dict(prefix='assembly::execution_owners_t2::scheduled::', profiles=('shared',),
@@ -310,7 +310,7 @@ MODULES = {
         inputs=('crates/telemetry-service/src/schema.sql','crates/install-support/src/maintenance/*','crates/audit-integration/src/backup.rs','crates/pki-service/src/backup.rs','apps/server/src/installation/backup.rs',
                 'crates/inventory-postgres/migrations/asset-cuts.sql',
                 'crates/inventory-postgres/migrations/install.sql',
-                'apps/server/tests/foundation/recovery.rs')),
+                'crates/group-postgres/src/admission.sql', 'crates/group-postgres/src/authority-admission.sql', 'apps/server/tests/foundation/recovery.rs')),
     'telemetry.shared_installation': dict(
         prefix='foundation_t2::shared_telemetry_on_a_running_installation', output_verifier='t2_telemetry', profiles=('shared_telemetry',),
         inputs=('crates/work-page/*', 'apps/server/tests/foundation/mod.rs','apps/server/tests/foundation/lifecycle*.rs',
@@ -321,7 +321,7 @@ MODULES = {
                 'hack/task_trust_materials.py','hack/t2_telemetry.py')),
     'foundation.lifecycle': dict(
         prefix='foundation_t2::lifecycle::', profiles=('lifecycle','installation','installation_shared','installation_partial','installation_command_split'),
-        inputs=('crates/work-page/*', 'apps/server/src/lifecycle.rs', 'apps/server/src/identity.rs',
+        inputs=('crates/work-page/*', 'crates/resource-postgres/src/application-admission.sql', 'crates/scope-postgres/src/storage_profile.rs', 'crates/resource-postgres/src/artifacts.rs', 'apps/server/src/lifecycle.rs', 'apps/server/src/identity.rs',
                 'apps/server/src/database.rs', 'apps/server/src/owner_storage.rs',
                 'apps/server/src/worker_wake.rs', 'apps/server/src/scheduler.rs',
                 'apps/server/src/runtime_diagnostics.rs', 'crates/policy-service/src/worker/health.rs',

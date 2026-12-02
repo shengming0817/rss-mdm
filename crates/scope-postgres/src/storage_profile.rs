@@ -595,11 +595,12 @@ GRANT SELECT ON "###, $schema, "scope_projection_runs, ", $schema, "scope_channe
 )
 SELECT (SELECT count(*) FROM relations)=2
 AND NOT EXISTS(SELECT 1 FROM reachable WHERE rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR oid IN(SELECT relowner FROM relations))
+AND has_schema_privilege(current_user,"###, $schema_name, r###",'USAGE')
 AND NOT EXISTS(SELECT 1 FROM relations t WHERE NOT relrowsecurity OR NOT relforcerowsecurity
- OR NOT has_table_privilege(current_user,t.oid,'SELECT') OR has_table_privilege(current_user,t.oid,'INSERT')<>$1
+ OR NOT has_table_privilege(current_user,t.oid,'SELECT') OR ($1 AND NOT has_table_privilege(current_user,t.oid,'INSERT'))
  OR has_table_privilege(current_user,t.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
  OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
-    AND (has_column_privilege(current_user,t.oid,a.attnum,'UPDATE')<>($1 AND a.attname=ANY(t.updates)) OR has_column_privilege(current_user,t.oid,a.attnum,'REFERENCES')))
+    AND (($1 AND a.attname=ANY(t.updates) AND NOT has_column_privilege(current_user,t.oid,a.attnum,'UPDATE')) OR has_column_privilege(current_user,t.oid,a.attnum,'REFERENCES')))
  OR (SELECT count(*) FROM pg_policy WHERE polrelid=t.oid AND polroles && (ARRAY[0::oid] || ARRAY(SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(current_user,oid,'MEMBER'))))<>1
  OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=t.oid AND p.polname='tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]
   AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'
@@ -611,10 +612,10 @@ AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid IN(SELECT oid FROM relatio
  (tgname='scope_channel_result_guard' AND tgrelid='"###, $schema, "scope_channel_results'::regclass AND tgfoid='", $schema, r###"guard_scope_channel_result()'::regprocedure AND tgenabled='O')))
 AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='"###, $schema, r###"scope_channel_results'::regclass AND tgname='scope_channel_result_guard' AND tgenabled='O')
 AND NOT EXISTS(SELECT 1 FROM relations t CROSS JOIN reachable r WHERE
- has_table_privilege(r.oid,t.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+ (NOT $2 AND has_any_column_privilege(r.oid,t.oid,'INSERT,UPDATE')) OR has_table_privilege(r.oid,t.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
  OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
   AND (has_column_privilege(r.oid,t.oid,a.attnum,'REFERENCES')
-   OR (has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE') AND NOT ($1 AND a.attname=ANY(t.updates))))))
+   OR (has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE') AND NOT a.attname=ANY(t.updates)))))
 AND NOT EXISTS(SELECT 1 FROM relations t JOIN pg_attribute col ON col.attrelid=t.oid
  CROSS JOIN LATERAL aclexplode(col.attacl) a WHERE a.grantee=0 OR (a.grantee IN(SELECT oid FROM reachable) AND a.is_grantable))
 "###),
@@ -709,6 +710,9 @@ AND NOT EXISTS(SELECT 1 FROM owned t JOIN pg_attribute col ON col.attrelid=t.oid
 ), owned AS (SELECT e.*,c.* FROM expected e JOIN pg_class c ON c.oid=to_regclass(e.relation))
 SELECT current_setting('transaction_isolation')='read committed'
 AND (SELECT count(*) FROM owned)=12
+AND has_function_privilege(current_user,'"###, $schema, r###"scope_admission(uuid,uuid)','EXECUTE')
+AND has_function_privilege(current_user,'"###, $schema, r###"scope_state(uuid,uuid)','EXECUTE')
+AND has_function_privilege(current_user,'"###, $schema, r###"channel_admission(uuid,text,uuid)','EXECUTE')
 AND NOT EXISTS(SELECT FROM reachable WHERE rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR oid IN(SELECT relowner FROM owned)
  OR has_schema_privilege(oid,"###, $schema_name, r###",'CREATE'))
 AND NOT EXISTS(SELECT FROM owned t WHERE NOT relrowsecurity OR NOT relforcerowsecurity
@@ -733,7 +737,11 @@ AND NOT EXISTS(SELECT FROM owned t JOIN pg_attribute col ON col.attrelid=t.oid C
 AND EXISTS(SELECT FROM pg_index i WHERE i.indrelid='"###, $schema, r###"scopes'::regclass AND i.indisunique AND i.indnullsnotdistinct AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND i.indpred IS NULL AND i.indexprs IS NULL
  AND (SELECT array_agg(a.attname::text ORDER BY k.n) FROM unnest(i.indkey) WITH ORDINALITY k(num,n) JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num WHERE k.n<=i.indnkeyatts)=ARRAY['tenant_id','policy_id','stage_id'])
 "###),
-                access_admission: concat!(r###"WITH expected(name) AS (VALUES
+                access_admission: concat!(r###"WITH execution_roles AS (
+ SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(session_user,oid,'SET')
+), reachable AS (
+ SELECT r.* FROM pg_roles r WHERE EXISTS(SELECT FROM execution_roles e WHERE pg_has_role(e.oid,r.oid,'USAGE'))
+), expected(name) AS (VALUES
  ('"###, $schema, r###"scopes'),
  ('"###, $schema, r###"scope_runs'),
  ('"###, $schema, r###"scope_source_members')
@@ -741,15 +749,26 @@ AND EXISTS(SELECT FROM pg_index i WHERE i.indrelid='"###, $schema, r###"scopes':
  SELECT c.* FROM expected e JOIN pg_class c ON c.oid=to_regclass(e.name)
 )
 SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
+ AND NOT EXISTS(SELECT FROM unnest(ARRAY['scope_work_scopes(uuid)','scope_work_epoch(uuid,uuid)',
+ 'scope_admission(uuid,uuid)','scope_state(uuid,uuid)','channel_admission(uuid,text,uuid)']) f
+ WHERE NOT has_function_privilege(current_user,to_regprocedure('"###, $schema, r###"'||f),'EXECUTE') OR to_regprocedure('"###, $schema, r###"'||f) IS NULL)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
-  OR c.relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user)
+  OR c.relowner IN(SELECT oid FROM reachable)
   OR NOT has_table_privilege(current_user,c.oid,'SELECT')
-  OR has_table_privilege(current_user,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-  OR has_any_column_privilege(current_user,c.oid,'INSERT,UPDATE,REFERENCES'))
+ )
+ -- The calculation login is independently verified against the owner's exact write contract.
+ AND NOT EXISTS(SELECT FROM relations c CROSS JOIN reachable r
+  WHERE (NOT $1 AND has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE'))
+     OR has_table_privilege(r.oid,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+     OR has_any_column_privilege(r.oid,c.oid,'REFERENCES')
+     OR (has_any_column_privilege(r.oid,c.oid,'INSERT') AND NOT has_table_privilege('"###, $scope_runtime, r###"',c.oid,'INSERT'))
+     OR EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+         AND has_column_privilege(r.oid,c.oid,a.attnum,'UPDATE')
+         AND NOT has_column_privilege('"###, $scope_runtime, r###"',c.oid,a.attnum,'UPDATE')))
  AND NOT EXISTS(SELECT 1 FROM relations c,LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
-  WHERE a.grantee=0 OR a.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND a.is_grantable)
+  WHERE a.grantee=0 OR a.grantee IN(SELECT oid FROM reachable) AND a.is_grantable)
  AND NOT EXISTS(SELECT 1 FROM relations c JOIN pg_attribute col ON col.attrelid=c.oid,LATERAL aclexplode(col.attacl) a
-  WHERE a.grantee=0 OR a.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND a.is_grantable)
+  WHERE a.grantee=0 OR a.grantee IN(SELECT oid FROM reachable) AND a.is_grantable)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE
  (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid AND polroles && (ARRAY[0::oid] || ARRAY(SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(current_user,oid,'MEMBER'))))<>1
  OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='tenant'

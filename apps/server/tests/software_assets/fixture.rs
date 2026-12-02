@@ -37,12 +37,7 @@ impl Fixture {
             Arc::new(rt::Readiness::default()),
         ));
         let owner = planning::owner(c, "mdm_inventory_runtime").await?;
-        let groups = rss_mdm_group_postgres::GroupStore::new(
-            owner.runtime.clone(),
-            c.execution(),
-            rss_mdm_inventory_service::transaction::deadline(),
-        )
-        .await?;
+        let groups = rss_mdm_group_postgres::GroupStore::new(owner.runtime.clone());
         let messaging = Box::pin(rss_reconcile_postgres::PgMessagingStore::new(
             owner.runtime.clone(),
             c.execution(),
@@ -50,37 +45,6 @@ impl Fixture {
         ))
         .await?;
 
-        let tenant = c.tenant;
-        owner
-            .runtime
-            .local_tx(
-                c.execution(),
-                rss_mdm_inventory_service::transaction::deadline(),
-                |tx| {
-                    Box::pin(async move {
-                        tx.with_connection(move |connection| {
-                            Box::pin(async move {
-                                rss_mdm_inventory_service::admit_storage_in(
-                                    rss_mdm_install_support::StorageProfile::Mdm,
-                                    connection,
-                                    tenant,
-                                )
-                                .await
-                            })
-                        })
-                        .await
-                    })
-                },
-            )
-            .await
-            .fold(
-                |_| Ok(()),
-                |e| Err(anyhow::anyhow!("{e:?}")),
-                |e| Err(anyhow::anyhow!("{e:?}")),
-                |_| Err(anyhow::anyhow!("unknown")),
-                |_| Err(anyhow::anyhow!("unknown")),
-                |e| Err(anyhow::anyhow!("{e:?}")),
-            )?;
         Ok(Self {
             assets: Arc::new(a::AssetService::new(a::AssetDependencies {
                 read_pool: discovery,

@@ -203,12 +203,6 @@ async fn verify_runtime_storage(connection: &mut sqlx::PgConnection) -> Result<(
     rss_mdm_device_service::verify_authority(connection)
         .await
         .map_err(storage_admission_error)?;
-    rss_mdm_scope_postgres::verify_authority(
-        rss_mdm_install_support::StorageProfile::Mdm,
-        connection,
-    )
-    .await
-    .map_err(storage_admission_error)?;
     rss_mdm_policy_postgres::verify_authority(
         rss_mdm_install_support::StorageProfile::Mdm,
         connection,
@@ -219,21 +213,6 @@ async fn verify_runtime_storage(connection: &mut sqlx::PgConnection) -> Result<(
     rss_mdm_apple_channel::verify_authority(connection)
         .await
         .map_err(storage_admission_error)?;
-    rss_mdm_inventory_service::verify_authority(
-        rss_mdm_install_support::StorageProfile::Mdm,
-        connection,
-    )
-    .await
-    .map_err(storage_admission_error)?;
-    rss_mdm_scope_postgres::verify_access(rss_mdm_install_support::StorageProfile::Mdm, connection)
-        .await
-        .map_err(storage_admission_error)?;
-    rss_mdm_scope_postgres::verify_projection_access(
-        rss_mdm_install_support::StorageProfile::Mdm,
-        connection,
-    )
-    .await
-    .map_err(storage_admission_error)?;
     Ok(())
 }
 
@@ -295,9 +274,6 @@ pub(crate) async fn admission(
             let _ = error;
             Error::Unavailable(Failure::Database)
         })?;
-    rss_mdm_inventory_postgres::verify_asset_history(&mut tx)
-        .await
-        .map_err(db)?;
     if !valid {
         return Err(Error::Unavailable(Failure::AccessAdmission));
     }

@@ -502,12 +502,7 @@ async fn frozen_decisions_with_long_history() -> Result<()> {
             ])
             .await?;
         let rules = create_rules(c, &owners, &account, fanout).await?;
-        let store = rss_mdm_group_postgres::GroupStore::new(
-            owners.storage.runtime.clone(),
-            c.execution(),
-            group::transaction::deadline(),
-        )
-        .await?;
+        let store = rss_mdm_group_postgres::GroupStore::new(owners.storage.runtime.clone());
         sqlx::raw_sql("ANALYZE mdm.asset_changes; ANALYZE mdm_assets.group_fields")
             .execute(&c.operator)
             .await?;
