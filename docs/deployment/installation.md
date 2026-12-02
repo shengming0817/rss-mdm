@@ -133,7 +133,7 @@ docker compose --env-file /absolute/sit/compose.env up -d step-ca rustfs
 首次 `init` 使用持久内容卷，供租户开通及内容服务初始化。使用 S3 时先完成租户开通，再资格验证 S3 连接并执行[内容存储迁移](operations.md#内容存储迁移)。待连接查询显示目标 revision 已应用后，再上传验收制品。
 
 1. **基础初始化**：沿上节启动一次性 `init` 和管理服务，取得原安装回执及首租户身份，使用真实业务管理员登录。服务就绪后，用原安装输入执行 `observe-installation`，核对宿主已经应用的 revision，再进行存储资格验证。后续维护从原 `installation-input.json` 派生独立输入，不修改首次安装输入。
-2. **内容存储**：确认实际桶存在并开启版本控制，在维护输入的 `storage_profiles` 登记真实 endpoint、region、bucket、namespace、CA 和部署管理员文件引用。业务管理员向 `POST /api/v1/tenants/{tenant}/storage/connections` 提交 `{"expectedRevision":0,"profile":"sit-rustfs","source":{"kind":"generate"}}` 及稳定 `Idempotency-Key`。初始 revision 仅适用于未创建连接的租户；已有连接先读目录。执行明确 tenant 的 `maintain-materials`，完成受限工作负载身份、真实版本化读写/删除及跨租户前缀拒绝检查。回执达到 `qualified` 后，调用原内容存储迁移入口将租户的活动代次切换到 S3，核对 `activeRevision` 和运行端 `applied`。运行端只取得加密持久化的工作负载版本。
+2. **内容存储**：确认实际桶存在并开启版本控制，用 `configure-material-profile` 为目标租户批准真实 endpoint、region、bucket、namespace、CA 和部署管理员文件引用。业务管理员向 `POST /api/v1/tenants/{tenant}/storage/connections` 提交 `{"expectedRevision":0,"profile":"sit-rustfs","source":{"kind":"generate"}}` 及稳定 `Idempotency-Key`。初始 revision 仅适用于未创建连接的租户；已有连接先读目录。将该 tenant、`s3` 和回执的 operation ID 交给 `maintain-materials`，完成受限工作负载身份、真实版本化读写/删除及跨租户前缀拒绝检查。回执达到 `qualified` 后，调用原内容存储迁移入口将租户的活动代次切换到 S3，核对 `activeRevision` 和运行端 `applied`。运行端只取得加密持久化的工作负载版本。
 3. **任务签名**：通过 `POST /api/v1/tenants/{tenant}/task-signing/trust` 提交 `{"action":"prepare","expectedRevision":0}` 及稳定 `Idempotency-Key`。无已注册 Agent 的首把密钥由原 owner 生成并加密保存为 active；重放原操作，不再生成另一把钥。已有权威遵循原轮换流程。通过同一租户的任务签名与通道状态核对当前 revision；无需导出启动版本或重启。
 4. **设备 CA**：只准备下方的一份 `step-ca.json`。先通过 channels 保存需要启用的通道及最终公开 origin（缺材料可为空）；随后 SIT 的独立 `ca-init` 调用统一初始化，发现真实签发者、准备所有用途、安装固定模板及回调、生成或复用凭据并导出网关。无需填写 purpose、provisioner、kid、模板、回调或每用途操作 ID。已有管理员、租户、设备、历史信任和签发材料保留。
 5. **通道**：使用原 `configure-host` 的 `channels` 变更，CA 信任和回调从统一初始化结果自动接入，不再手填 trust/provider；Agent 标准证书期限为 `{"mode":"standard"}`，Windows 为 `{"mode":"production"}`。Windows 首注 origin 必须独立于需要设备证书的入口；例如注册使用 `https://enroll.example.test`，Agent、Windows 管理和 Apple 共用 `https://mdm.example.test`。也可使用同域名不同端口；网关服务器证书覆盖全部公开名称。Windows 配置显式轮询计划，可在无 WNS 时使用轮询。Rust 仅使用隔离网络内的单个 HTTP 地址，Nginx 终止 TLS/mTLS、分流协议路径并覆盖证书证据；内部端口不公开。
@@ -210,17 +210,17 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 安装目录及数据库/材料秘密位于源码仓之外。私有目录、普通秘密文件和读取者权限按现有安装与 CA 规则设置，不使用符号链接或将整个部署根目录挂入运行容器。根私钥及离线根密码独立保管，在线 CA 只取得必要中间签发材料；初始化的 CA 管理凭据、SCEP 解密私钥不进入 MDM 运行宿主。服务 TLS 根、设备 issuer、Profile 签名身份和 APNs 身份分别校验，不能互相替代。
 
-先安装可登录的基础管理宿主，再由授权会话导入组织材料，经原领域校验和受控宿主应用启用通道。缺少 APNs 等外部材料时明确保持相应通道关闭；材料保存、CA 准备通过、当前进程已加载与设备实际生效分别记录。S3 通过受限 `storage_profiles` 和下节连接流程准备，工作负载凭据不使用 RustFS root 身份，必须验证真实版本化及跨租户前缀拒绝。
+先安装可登录的基础管理宿主，再由授权会话导入组织材料，经原领域校验和受控宿主应用启用通道。缺少 APNs 等外部材料时明确保持相应通道关闭；材料保存、CA 准备通过、当前进程已加载与设备实际生效分别记录。S3 通过租户获准的 profile 和下节连接流程准备，工作负载凭据不使用 RustFS root 身份，必须验证真实版本化及跨租户前缀拒绝。
 
 ### 对象存储开通与凭据更新
 
 首次安装使用持久内容卷。即使卷为空，启用 S3 也须在候选连接取得资格后执行[内容存储迁移](operations.md#内容存储迁移)。更换 S3 目标沿用同一流程。
 
-部署输入 `storage_profiles` 列出允许使用的 HTTPS S3 端点、region、bucket、基础 namespace 和 CA 文件。`rustfs_administrator` 只供部署进程执行固定 IAM 创建动作；导入其它 S3 凭据时提供 `boundary_verifier`，用于确认租户前缀之外的实际对象确实存在。管理 HTTP 只接受 profile 名称，不能提交任意端点或部署管理员材料。
+部署方通过 [Compose 维护入口](operations.md#compose-维护材料与数据库-tls-续期) 的 `approve_s3` 指定 profile 的 `id`、HTTPS `endpoint`、`region`、`bucket`、`namespace` 和 `ca_file`。`rustfs_administrator` 只供部署进程执行固定 IAM 创建动作；导入其它 S3 凭据时提供 `boundary_verifier`，用于确认租户前缀之外的实际对象确实存在。管理 HTTP 只接受 profile 名称，不能提交任意端点或部署管理员材料。
 
 业务管理员调用 `POST /api/v1/tenants/{tenant}/storage/connections`，携带 UUID `Idempotency-Key`，请求包含 `expectedRevision`、`profile`、`source`。`source.kind=generate` 在领域保护侧生成 RustFS 工作负载身份；`source.kind=import` 导入 `access_key`、`secret_key`，可选 `session_token` 和 `expires_at`，临时 token 必须有有效期限。材料加密入库后返回 202，供应方准备异步执行。`GET /api/v1/tenants/{tenant}/storage/connections` 投影当前目录；`GET /api/v1/tenants/{tenant}/storage/connections/operations/{id}` 查询原操作，未知提交不得换操作 ID 重建凭据。
 
-部署进程在首次外部调用前固定端点、桶、命名空间与信任材料。自动创建验证 IAM 用户、策略和绑定；两条路径都验证 TLS、桶版本控制、真实版本化读写、精确版本删除以及对已确认存在的外部前缀对象的拒绝。失败保持原操作和凭据，可恢复重试；运行服务无权限自行标记供应方校验成功。桶须预先存在并启用版本控制。每个租户使用 `namespace/<tenant UUID>`；更新凭据不能改绑到其它桶或前缀。
+管理员提交候选的事务固定端点、桶、命名空间与 CA 字节。维护进程在外呼前核对当前批准项。自动创建验证 IAM 用户、策略和绑定；两条路径都验证 TLS、桶版本控制、真实版本化读写、精确版本删除以及对已确认存在的外部前缀对象的拒绝。失败保持原操作和凭据，可恢复重试；运行服务无权限自行标记供应方校验成功。桶须预先存在并启用版本控制。每个租户使用 `namespace/<tenant UUID>`；更新凭据不能改绑到其它桶或前缀。
 
 数据库记录每个租户的活动存储代次。同目标凭据经原身份标记验证后切换材料引用，异目标必须执行迁移。运行配置 `content.storage` 仅承担首次初始化，运行时按已提交的活动绑定刷新；不接受运行凭据文件。候选失败保留源绑定，过期或撤销材料仍拒绝使用。资格回执是当次验证证据，不代表供应方永久健康。
 

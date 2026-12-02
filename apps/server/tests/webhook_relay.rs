@@ -150,15 +150,11 @@ async fn check_policy_scope(
     Ok(())
 }
 
-async fn qualify(c: &Context, resources: &Prepared) -> Result<()> {
-    let mut owner =
-        sqlx::PgConnection::connect_with(&c.inputs.options("webhook_relay", "mdm_owner")?).await?;
-    crate::installation::providers::webhook::qualify_tenant(
-        &resources.config,
-        &mut owner,
-        c.tenant.to_string().parse()?,
-    )
-    .await?;
+#[path = "material_maintenance.rs"]
+mod maintenance;
+
+async fn qualify(c: &Context, resources: &Prepared, operation: Uuid) -> Result<()> {
+    maintenance::run(c, resources, "webhook", operation).await?;
     Ok(())
 }
 
@@ -441,11 +437,21 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
         )
         .into_future(),
     );
+    let first_key = prepare(&first, &resources, 0, 1).await?;
+    let second_key = prepare(&second, &resources, 0, 2).await?;
+    maintenance::smtp_isolation(&first, &resources, dir, &ca, async {
+        for (c, key) in [(&first, &first_key), (&second, &second_key)] {
+            qualify(c, &resources, key.operation_id).await?;
+            assert_eq!(
+                probes.try_recv()?,
+                (c.tenant.to_string().parse::<Uuid>()?, key.revision)
+            );
+        }
+        Ok(())
+    })
+    .await?;
     for (index, c) in [&first, &second].into_iter().enumerate() {
         let network = &resources.config.webhooks.networks[index];
-        let candidate = prepare(c, &resources, 0, index as u8 + 1).await?;
-        qualify(c, &resources).await?;
-        assert_eq!(probes.try_recv()?, (network.tenant, candidate.revision));
         if index == 0 {
             check_policy_scope(c, &resources, dir).await?;
         }
@@ -535,7 +541,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     emit(&first, stale_a).await?;
     settled(&first, stale_a, false).await?;
     assert!(receipts.try_recv().is_err());
-    qualify(&first, &resources).await?;
+    qualify(&first, &resources, pending.operation_id).await?;
     assert!(probes.try_recv().is_err());
     let (attempt,reason): (Option<i64>,String) = sqlx::query_as("SELECT attempted_at,failure_reason FROM mdm_webhook.key_materials WHERE tenant_id=$1 AND operation_id=$2").bind(first_id).bind(pending.operation_id).fetch_one(&first.operator).await?;
     assert_eq!(attempt, None);
@@ -554,7 +560,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
         unconfirmed.err().and_then(|e| e.downcast().ok()),
         Some(rss_mdm_webhook_service::Error::Conflict)
     ));
-    qualify(&first, &resources).await?;
+    qualify(&first, &resources, fresh.operation_id).await?;
     assert_eq!(probes.try_recv()?, (first_id, fresh.revision));
     let head = transition(
         &first,
@@ -570,7 +576,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     settled(&first, recovered, true).await?;
     assert_eq!(receipts.try_recv()?, recovered);
     let next = prepare(&first, &resources, head.revision, 4).await?;
-    qualify(&first, &resources).await?;
+    qualify(&first, &resources, next.operation_id).await?;
     assert_eq!(probes.try_recv()?, (first_id, next.revision));
     let rotation = transition(
         &first,
@@ -615,7 +621,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     assert_eq!(exited.retiring_revision, None);
     // Establish another overlap to demonstrate revocation cannot fall back to the old key.
     let final_key = prepare(&first, &resources, exited.revision, 5).await?;
-    qualify(&first, &resources).await?;
+    qualify(&first, &resources, final_key.operation_id).await?;
     assert_eq!(probes.try_recv()?, (first_id, final_key.revision));
     let final_head = transition(
         &first,

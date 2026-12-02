@@ -239,7 +239,7 @@ Windows 保护配置现在使用 `protocol_protection`，包含 `active_file`、
 
 ### SMTP 固定资格投递
 
-部署输入 `mail_profiles` 给出受限 profile ID、`hostname`、确切 `address`、`tls`（`implicit` 或 `starttls`）和 `ca_file`。普通服务只提交 profile ID，不接收任意服务器地址或 CA 管理材料。`POST /api/v1/tenants/{tenant}/smtp` 接受 `expectedRevision`、`profile`、`sender`、`recipient`、`username`、`password`，要求最近认证的业务管理会话、注册配置写权限与 `Idempotency-Key`。这一动作授权发送一封固定资格消息，不接收主题、正文、附件或额外收件人。
+部署方通过 `configure-material-profile` 的 `approve_smtp` 给出本租户获准的 profile ID、`hostname`、确切 `address`、`tls`（`implicit` 或 `starttls`）和 `ca_file`。普通服务只提交 profile ID，不接收任意服务器地址或 CA 管理材料。`POST /api/v1/tenants/{tenant}/smtp` 接受 `expectedRevision`、`profile`、`sender`、`recipient`、`username`、`password`，要求最近认证的业务管理会话、注册配置写权限与 `Idempotency-Key`。这一动作授权发送一封固定资格消息，不接收主题、正文、附件或额外收件人。
 
 邮件 owner 加密保存凭据；一次性维护命令对精确地址验证 TLS 名字、认证并实际投递。STARTTLS 失败不会降级，TLS 后重新 EHLO，再执行 AUTH PLAIN。DATA 发送前提交持久检查点；服务器明确拒绝与连接中断/响应丢失分别记录，未知结果不自动重投。`GET /api/v1/tenants/{tenant}/smtp/operations/{id}` 查询原操作，`GET /api/v1/tenants/{tenant}/smtp` 返回版本及选择状态。`accepted` 仅表示 SMTP DATA 取得 250 回应，不证明收件箱送达。正式 DTO 见 [Mail schema](../guides/http-contract.md#按需导出)。未知操作应按原 Message-ID 从邮件系统核对，不能用新操作掩盖原结果。
 
@@ -359,7 +359,26 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
 docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 --entrypoint /usr/local/bin/rss-mdm-installer init maintain-materials --config /var/lib/rss-mdm/materials-request.json
 ```
 
-`maintain-materials` 输入为 `{ "installation": 原安装输入, "tenant": 明确租户 UUID }`，消费该租户的原供应方待办；不分配宿主或管理进程。领域材料保持原 operation 与版本，失败沿原记录重试。只有实际部署变更才通过 `configure-host` 导出配置、受控重建服务并重放原操作，核对 requested revision、摘要和当前进程观察。
+两个部署命令复用相同的安装定位。下例批准一个租户的 SMTP profile，私有请求文件仅供安装器读取。
+
+```json
+{
+  "installation": {
+    "directory": "/var/lib/rss-mdm/installation",
+    "owner_database": {
+      "host": "postgres", "port": 5432, "name": "mdm", "user": "mdm_owner",
+      "password_file": "/var/lib/rss-mdm/installation/database-mdm_owner.password",
+      "ca_file": "/inputs/pg-ca.crt"
+    }
+  },
+  "tenant": "11111111-1111-4111-8111-111111111111",
+  "change": {"kind":"approve_smtp","profile":{"id":"primary","hostname":"mail.example.org","address":"192.0.2.25:465","tls":"implicit","ca_file":"/inputs/mail-ca.pem"}}
+}
+```
+
+用上述 Compose 命令将子命令换为 `configure-material-profile`，并指向该私有文件。S3 使用 `approve_s3`，字段见[对象存储开通](installation.md#对象存储开通与凭据更新)。同名批准更新当前目标；`{"kind":"withdraw_smtp","id":"primary"}` 或 `withdraw_s3` 撤下批准。提交新候选时固定获准目标和 CA。历史和活动版本继续使用原材料。恢复部署时，在原私有路径提供 RustFS 管理员和边界验证凭据，数据库备份保存 profile、CA 和领域版本。
+
+运行 `maintain-materials` 时保留 `installation` 和 `tenant`，将 `change` 换成 `"integration":"smtp","operation_id":"原提交的 UUID"`。集成可选 `s3`、`smtp`、`wns`、`webhook`。每次读取一份 JSON 回执，通过 `revision`、`state`、`failureReason` 核对结果。可恢复故障沿同一操作重新运行。SMTP 的 `unknown` 需要按原 Message-ID 核对。遇到 `profile_unavailable` 时核对部署批准项，目标已更换则提交新候选。其它租户或集成可以独立调用。
 
 `rotate-protection` 的 distributing/activating 阶段同样先导出文件，保持原 operation；运维分阶段重建服务，再重复原命令取得真实观察，全部宿主确认后才切换写钥及重加密。不会自动恢复旧容器；需要回退时由运维恢复先前已确认的配置和 Compose 版本，保留原密钥。
 

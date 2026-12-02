@@ -15,7 +15,7 @@ COMMAND_PROJECTION = ('crates/command-projection/*', 'crates/recovery-observatio
 MODULES = {
     'webhook.relay': dict(prefix='assembly::webhook_relay_t2::', profiles=('webhook_relay',),
         inputs=('apps/server/tests/support/provider_http.rs','crates/webhook-service/*','crates/work-page/*','apps/server/src/assembly/webhooks.rs',
-                'apps/server/tests/webhook_relay.rs','apps/server/src/adapters/webhooks.rs','apps/server/src/installation/providers/webhook.rs',
+                'apps/server/tests/webhook_relay.rs','apps/server/tests/material_maintenance.rs','apps/server/src/installation/providers/reconcile.rs','apps/server/src/installation/providers/mail.rs','crates/mail-service/*','apps/server/src/adapters/webhooks.rs','apps/server/src/installation/providers/webhook.rs',
                 'apps/server/src/config/webhooks.rs','apps/server/tests/support/command_runtime.rs','hack/native_protocol_materials.py')),
     'telemetry.query': dict(prefix='assembly::telemetry_queries_t2::', profiles=('shared',),
         inputs=('apps/server/schema/telemetry-stream-inputs.sql','crates/registration-service/src/lifecycle.rs','crates/inventory-postgres/src/catalog.rs','crates/work-page/*', 'crates/agent-wire/src/identity.rs', 'crates/management-http/src/telemetry*', 'crates/management-http/src/decimal.rs', 'crates/management-http/src/body_limits.json', 'deployment/render_gateway.py', 'hack/gateway_fixture.py',
@@ -328,7 +328,7 @@ MODULES = {
                 'crates/policy-service/src/worker/completion.rs', 'crates/policy-service/src/configuration/source_changes.rs',
                 'crates/policy-service/schema/configuration-source-changes.sql',
                 'apps/server/src/delivery_capacity.rs','apps/server/src/local_delivery.rs','apps/server/src/asset_inputs.rs', 'apps/server/src/assembly/*',
-                'crates/install-support/src/maintenance/fence.rs', 'apps/server/tests/foundation/lifecycle.rs','apps/server/tests/foundation/lifecycle_installation.rs','apps/server/tests/foundation/deployment_logins.rs','apps/server/tests/foundation/publication_proof.rs','apps/server/src/migration/software-content.sql','crates/management-http/src/content/http.rs','crates/management-http/src/software_native.rs','crates/management-http/src/software_publication/http.rs','crates/software-service/src/publication/worker.rs','apps/server/tests/software/support.rs','apps/server/tests/foundation/lifecycle_maintenance*.rs','apps/server/tests/support/host.rs', 'apps/server/src/installation/*', 'apps/server/src/administration/baseline/*', 'apps/server/src/administration/tenants/*')),
+                'crates/install-support/src/maintenance/fence.rs', 'apps/server/tests/foundation/lifecycle.rs','apps/server/tests/foundation/lifecycle_installation.rs','apps/server/tests/foundation/material_profiles.rs','apps/server/src/installation/providers/profiles.rs','apps/server/tests/foundation/deployment_logins.rs','apps/server/tests/foundation/publication_proof.rs','apps/server/src/migration/software-content.sql','crates/management-http/src/content/http.rs','crates/management-http/src/software_native.rs','crates/management-http/src/software_publication/http.rs','crates/software-service/src/publication/worker.rs','apps/server/tests/software/support.rs','apps/server/tests/foundation/lifecycle_maintenance*.rs','apps/server/tests/support/host.rs', 'apps/server/src/installation/*', 'apps/server/src/administration/baseline/*', 'apps/server/src/administration/tenants/*')),
 }
 SUPPORT = ('apps/server/tests/support/authority.rs',)
 
