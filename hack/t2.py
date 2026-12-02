@@ -28,9 +28,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     from ci import working_source_state
-    revision = subprocess.check_output(['/usr/bin/git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    evidence = dict(coverage(), requestedMode=args.module, sourceRevision=revision,
-                    sourceState=working_source_state(), discovered={}, cases=[], resources=[])
+    evidence = dict(coverage(), requestedMode=args.module, discovered={}, cases=[], resources=[])
+    try:
+        evidence['sourceRevision'] = subprocess.check_output(
+            ['/usr/bin/git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        evidence['sourceState'] = working_source_state()
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        evidence.update(status='failed', reason='source-state', error=str(error))
     publish(receipt, evidence)
     print(json.dumps(evidence, indent=2))
     return 1

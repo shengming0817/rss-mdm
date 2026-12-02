@@ -90,7 +90,7 @@ pub fn registration(
         }
     })
 }
-/// One bounded page/effect per invocation. Used by the real worker and protocol T2.
+/// One bounded page/effect per invocation.
 async fn cycle(
     execution: rss_transactional_messaging::fence::ExecutionBinding,
     app: &HttpState,

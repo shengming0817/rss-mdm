@@ -443,17 +443,23 @@ class Environment:
             result=run(['cargo','build','--locked','-p','rss-mdm-app','--bin','rss-mdm','--message-format=json'],cwd=ROOT,capture_output=True)
             binaries=[x['executable'] for line in result.stdout.splitlines() if (x:=json.loads(line)).get('reason')=='compiler-artifact' and x.get('executable') and x['target']['name']=='rss-mdm']
             if len(binaries)!=1:raise RuntimeError('product binary unavailable')
-        from t2_environment import installed_database
+        from verification_result import publish
         if mode == 'container':
             manifest = self.compose('--profile', 'product', 'run', '--rm', '--no-deps', 'operator', '--describe')
         else:
             manifest = run([binaries[0], '--describe'], capture_output=True).stdout
         marker = self.root / 'installed-database.json'
-        present = self.sql("SELECT count(*) FROM pg_database WHERE datname='mdm_dev'") == '1'
-        if not present:
-            marker.unlink(missing_ok=True)
+        oid_query = "SELECT oid FROM pg_database WHERE datname='mdm_dev'"
+        oid = self.sql(oid_query)
+        if not oid:
+            if marker.exists():
+                raise RuntimeError('installed database is missing; reset this environment')
             self.sql('CREATE DATABASE mdm_dev OWNER mdm_owner')
-        identity = installed_database(self, 'mdm_dev', manifest, installation())
+            oid = self.sql(oid_query)
+        identity = dict(system=self.sql('SELECT system_identifier FROM pg_control_system()'),
+                        oid=oid,
+                        schema=hashlib.sha256(manifest.strip().encode()).hexdigest(),
+                        installation=installation())
         if marker.is_file() and json.loads(marker.read_text()) != identity:
             raise RuntimeError('installed database identity or migration inputs changed; reset this environment')
         self.sql('GRANT CREATE ON DATABASE mdm_dev TO mdm_owner,da_owner,mdm_audit_owner,mdm_ledger_owner; GRANT CREATE ON SCHEMA public TO mdm_owner,da_owner','mdm_dev')
@@ -466,7 +472,7 @@ class Environment:
             with self.phase(verb):
                 if mode=='container':self.compose('--profile','product','run','--rm','operator',verb,'--config','/run/mdm/'+file)
                 else:run([binaries[0],verb,'--config',operator/file],capture_output=True)
-        private(marker, identity)
+        publish(marker, identity)
         if mode=='container':
             public=self.compose('--profile','product','run','--rm','--no-deps','server','public-host-config','--config','/run/mdm/runtime.json')
         else:

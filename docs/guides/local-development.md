@@ -112,7 +112,7 @@ make dev ACTION=stop
 make dev ACTION=reset
 ```
 
-默认管理 `development` 环境。stop 保留数据，reset 核验 worktree 归属后只删除指定环境，不清理共享 target 池。不要依赖 Compose 自动推导项目名。环境数据可丢弃。角色输入、已安装数据库标识、安装身份或迁移清单发生变化时，使用对应环境的 reset 后重新 init。
+默认管理 `development` 环境。stop 保留数据，reset 核验 worktree 归属后只删除指定环境，不清理共享 target 池。不要依赖 Compose 自动推导项目名。环境数据可丢弃。角色输入、已安装数据库标识、安装身份或 MDM 迁移清单发生变化时，使用对应环境的 reset 后重新 init。DA 安装单元由随后执行的产品迁移核验。
 
 init 使用正式角色 SQL、产品 migrate、initialize 和 initialize-authorization。输出本机 Rust 的配置路径、HTTPS origin 和 nginx 配置路径，账号密码仅写入权限 0600 的 operator/account-password 文件。通过已有构建启动器运行 `rss-mdm serve --config <输出路径>`；`serve` 在绑定管理 listener 后向 stdout 写一行 `{"event":"listener-bound","address":"127.0.0.1:实际端口"}`；`listen` 端口为 0 时由操作系统分配，回执不代表 readiness，仍须探测 `/readyz`。本机 HTTPS 调试使用输出的 nginx 配置，设置 `MDM_WEB_ROOT` 指向已构建 UI，必要时设置 `MDM_NGINX_MIME_TYPES`。私有 CA 仅为该环境使用，不跳过 TLS 校验。
 

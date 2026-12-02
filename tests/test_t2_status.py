@@ -32,6 +32,11 @@ class T2Status(unittest.TestCase):
                         self.assertEqual((receipt['reason'], receipt['executedCases']), ('not-built', 0))
                         self.assertEqual(receipt['requestedMode'], args[-1] if args else 'affected')
                         self.assertFalse((output / 'junit.xml').exists())
+                with patch.object(ci, 'working_source_state', side_effect=RuntimeError('source changed')):
+                    self.assertNotEqual(t2.main([]), 0)
+                    failure = json.loads((output / 'result.json').read_text())
+                    self.assertEqual((failure['status'], failure['reason'], failure['executedCases']),
+                                     ('failed', 'source-state', 0))
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     t2.main(['--module', 'unknown'])
                 self.assertFalse((output / 'result.json').exists())

@@ -79,4 +79,4 @@ Agent、Registration、PKI、Task Trust、Policy、Scope 与 Recovery 的共享�
 
 `rss-mdm-install-support` 只拥有有界安装连接、排他锁、单元回执与不可变安装绑定。Identity、Audit 与业务单元的装配由宿主持有。DA 的共享对象集中在 `rss_da`，owner 提供精确对象和权限清单，宿主合并校验；不探测其它 schema，不回退旧存储。当前 V1 直接替换，既有数据升级不属于本次交付。
 
-Agent owner 的 `foundation` T2 使用独立数据库和真实公共安装单元，运行 Enrollment 任务提供者、持久化观测、签名与重放流程。该证明不要求 MDM App bootstrap 或原生 MDM 监听器。`Opened` 只表示系统注册入口已打开；只有服务端实际 MDM 注册与独立采集的观测可分别证明其对应事实。
+`Opened` 只表示系统注册入口已打开；只有服务端实际 MDM 注册与独立采集的观测可分别证明其对应事实。

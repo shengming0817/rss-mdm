@@ -375,10 +375,25 @@ class ExternalGatewayTests(unittest.TestCase):
             if '--describe' in args:return 'migration manifest'
             if 'public-host-config' in args:return json.dumps(generated)
             return '0.0.0.0:443' if args[0]=='port' else ''
-        with patch('dev_environment.Ingress.allocate',return_value={'MDM_INGRESS_SUBNET':'172.29.0.0/24','MDM_GATEWAY_ADDRESS':'172.29.0.2','MDM_BACKEND_ADDRESS':'172.29.0.3'}),patch.object(self.env,'gateway_settings',return_value=tls),patch.object(self.env,'up'),patch.object(self.env,'roles'),patch.object(self.env,'sql',side_effect=lambda statement,*args: '0' if 'FROM pg_database WHERE datname=' in statement and not args else '1'), \
+        database_present = False
+        def sql(statement, *args):
+            nonlocal database_present
+            if statement.startswith('SELECT oid FROM pg_database'):
+                return '42' if database_present else ''
+            if statement.startswith('CREATE DATABASE'):
+                database_present = True
+            return '1'
+        with patch('dev_environment.Ingress.allocate',return_value={'MDM_INGRESS_SUBNET':'172.29.0.0/24','MDM_GATEWAY_ADDRESS':'172.29.0.2','MDM_BACKEND_ADDRESS':'172.29.0.3'}),patch.object(self.env,'gateway_settings',return_value=tls),patch.object(self.env,'up'),patch.object(self.env,'roles'),patch.object(self.env,'sql',side_effect=sql), \
              patch.object(self.env,'compose',side_effect=compose), \
              patch('dev_environment.run',return_value=SimpleNamespace(stdout='[{"Id":"sha256:reviewed"}]')):
             self.env.initialize('container','server','web')
+            marker = self.env.root / 'installed-database.json'
+            self.assertEqual(json.loads(marker.read_text())['oid'], '42')
+            database_present = False
+            with self.assertRaisesRegex(RuntimeError, 'reset'):
+                self.env.initialize('container','server','web')
+            self.assertFalse(database_present)
+            self.assertTrue(marker.is_file())
         container=self.env.root/'container'
         origin='https://mdm.example.test'
         self.assertEqual(json.loads((container/'runtime/runtime.json').read_text())['product_origin'],origin)
