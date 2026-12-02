@@ -12,8 +12,8 @@ use tower::ServiceExt;
 )]
 async fn complete_large_report_survives_authenticated_intake_replay_and_projection()
 -> anyhow::Result<()> {
-    // This proof starts the whole host and observes installation-wide readiness.
-    let h = Harness::open_in("inventory_capacity").await?;
+    // The committed epoch change fences this database even if an assertion aborts the case.
+    let h = Harness::open_in("agent_report_capacity").await?;
     let vocabulary = (0..1024)
         .map(|i| format!("state{i:04}{}", "s".repeat(128)))
         .collect::<std::collections::BTreeSet<_>>();
@@ -268,8 +268,16 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
         serde_json::to_value(&pending.ack)?,
         serde_json::from_slice::<serde_json::Value>(&first.1)?
     );
-    let replay = send(body.clone(), true).await?;
-    assert_eq!(replay, first);
+    let mut padded = body.clone();
+    padded.resize(4 * 1024 * 1024, b' ');
+    assert_eq!(send(padded.clone(), true).await?, first);
+    padded.push(b' ');
+    let (status, error) = send(padded, true).await?;
+    assert_eq!(status, 400);
+    assert_eq!(
+        serde_json::from_slice::<w::ErrorBody>(&error)?.code,
+        w::ErrorCode::MalformedRequest
+    );
     let mut changed = values;
     changed.last_mut().expect("registered boolean field").value =
         w::CollectedValue::Value(w::Scalar::Boolean(false));
