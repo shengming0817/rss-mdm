@@ -35,6 +35,11 @@ pub enum Action {
         definition: rss_mdm_policy::Definition<rss_mdm_scope::ScopeDefinition>,
     },
 }
+impl Action {
+    pub(super) fn needs_content(&self) -> bool {
+        matches!(self, Self::Resource { .. } | Self::Upload { .. } | Self::Policy { .. })
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -344,6 +349,7 @@ pub fn build(tenant: Uuid) -> Result<Manifest, Error> {
     if steps.is_empty() || steps.len() > 512 {
         return Err(Error::Malformed);
     }
+    steps.sort_by_key(|step| step.action.needs_content());
     Ok(Manifest { version: 1, steps })
 }
 fn fields() -> Result<Vec<d::FieldDefinition>, Error> {

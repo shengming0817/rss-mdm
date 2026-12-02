@@ -503,7 +503,10 @@ impl RuntimeDiagnostics {
                         truncated: Some(false),
                     },
                 ];
-                if phase != "configured" {
+                if blocked.as_deref() == Some("content_unbound") {
+                    initialization.readiness = Readiness::NotApplicable;
+                    initialization.reasons.push(Reason::MaterialNotSelected);
+                } else if phase != "configured" {
                     initialization.health = Health::Degraded;
                     initialization.reasons.push(match blocked.as_deref() {
                         Some("authorization") => Reason::InitializationAuthorization,
