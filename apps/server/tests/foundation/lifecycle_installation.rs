@@ -184,6 +184,7 @@ struct Installed {
     address: SocketAddr,
     gateway: maintenance::Gateway,
 }
+const SPLIT_FACTS: [&str; 2] = ["deployment_scope_login", "deployment_resource_login"];
 const SPLIT: [&str; 6] = [
     "PUBLIC",
     "installation_command",
@@ -257,6 +258,7 @@ pub(crate) async fn shared_da_installation(
         ],
         "installation_publish",
         "installation_content",
+        SPLIT_FACTS,
     ))
     .await?;
     Ok((
@@ -265,12 +267,93 @@ pub(crate) async fn shared_da_installation(
     ))
 }
 
+/// Use the actual deployment logins and secrets in both sides of a cross-owner fact test.
+pub(crate) async fn fact_context(
+    profile: &str,
+    root: &Path,
+) -> Result<crate::authority_t2_support::Context> {
+    use crate::authority_t2_support::{Context, Inputs, seed_tenant};
+    let mut inputs = Inputs::load()?;
+    let mut admin = inputs.database(profile, "postgres");
+    let logins = [
+        "facts_inventory",
+        "facts_command",
+        "facts_group_lane",
+        "facts_asset_lane",
+        "facts_identity",
+        "facts_access",
+    ];
+    let installed = Box::pin(fresh(
+        root,
+        &admin,
+        logins,
+        "facts_publication",
+        "facts_content",
+        [logins[5], logins[0]],
+    ))
+    .await?;
+    let runtime = maintenance::desired_path(root, installed.first.host_id);
+    crate::commands::run("verify-database-access", &runtime).await?;
+    let config: crate::config::Config = crate::config::load(&runtime)?;
+    ensure!(
+        config.access_database.user == config.business_databases.scope.user
+            && config.business_databases.inventory.user == config.business_databases.resource.user
+            && config.access_database.user != config.business_databases.inventory.user
+    );
+    admin.name.clone_from(&config.access_database.name);
+    inputs
+        .databases
+        .get_mut(profile)
+        .context("installed profile")?
+        .extend([
+            ("postgres".into(), admin),
+            ("mdm_runtime".into(), config.runtime_database),
+            ("mdm_access".into(), config.access_database),
+            ("mdm_command_runtime".into(), config.command_database),
+            ("mdm_identity_runtime".into(), config.identity.database),
+            (
+                "mdm_inventory_runtime".into(),
+                config.business_databases.inventory,
+            ),
+            ("mdm_scope_runtime".into(), config.business_databases.scope),
+            (
+                "mdm_policy_runtime".into(),
+                config.business_databases.policy,
+            ),
+            (
+                "mdm_resource_runtime".into(),
+                config.business_databases.resource,
+            ),
+            (
+                "mdm_software_runtime".into(),
+                config.business_databases.software,
+            ),
+            (
+                "da_access".into(),
+                config.device_access.context("DA installation")?.database,
+            ),
+        ]);
+    inputs.installation = crate::migration::Installation {
+        instance_id: config.identity.instance_id,
+        target: config.storage_binding.target,
+        lineage: config.storage_binding.lineage,
+        audit_mode: config.audit.mode(),
+    };
+    let operator = inputs.pool(profile, "postgres").await?;
+    let tenant = rss_request_context::TenantId::parse(&Uuid::new_v4().to_string())?;
+    seed_tenant(&operator, tenant).await?;
+    let mut c = Context::connect(profile, inputs, operator, tenant, &config.audit).await?;
+    c.installed_protection = Some(config.native_protection.load()?);
+    Ok(c)
+}
+
 async fn fresh(
     root: &Path,
     administrator: &crate::config::Database,
     logins: [&str; 6],
     publication: &str,
     content: &str,
+    fact_logins: [&str; 2],
 ) -> Result<Installed> {
     use crate::installation::install::{Input, install};
 
@@ -300,6 +383,7 @@ async fn fresh(
             "identity":{"user":logins[4]},"access":{"user":logins[5]},
             "inventory":{"user":logins[0]},"command":{"user":logins[1]},
             "scope_group":{"user":logins[2]},"asset_input":{"user":logins[3]},
+            "scope":{"user":fact_logins[0]},"resource":{"user":fact_logins[1]},
             "publication":{"user":publication},"content":{"user":content}},
         "request_slots":32,"buffered_body_bytes":134217728,
         "external_calls":{"apns":{"total":8},"wns":{"total":8,"per_credential":3},"ade":8,"publication":{"total":8}},"device_concurrency":8,"planning_concurrency":8,"organization_name":"First organization","platform_login":"platform","administrator_login":"administrator",
@@ -370,6 +454,7 @@ async fn installed_service_creates_another_tenant_without_reassembly() -> Result
         SPLIT,
         "installation_publish",
         "installation_content",
+        SPLIT_FACTS,
     )
     .await?;
     let management = management.as_str();
@@ -479,6 +564,7 @@ pub(in crate::foundation_t2) async fn shared_telemetry() -> Result<()> {
         SPLIT,
         "installation_publish",
         "installation_content",
+        SPLIT_FACTS,
     ))
     .await?;
     let original = maintenance::desired(&root, installed.first.host_id)?;

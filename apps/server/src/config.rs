@@ -229,6 +229,34 @@ impl Config {
     ) -> Result<Arc<rss_mdm_native_protection::Protector>, Error> {
         self.native_protection.load()
     }
+    pub(crate) fn validate_database_topology(&self) -> Result<(), Error> {
+        if !self.runtime_database.same_database(&self.access_database) {
+            return Err(Error::Configuration(ConfigIssue::RuntimeDatabase));
+        }
+        if !self.identity.database.same_database(&self.access_database) {
+            return Err(Error::Configuration(ConfigIssue::IdentityDatabase));
+        }
+        if [
+            &self.command_database,
+            &self.scope_group_database,
+            &self.asset_input_database,
+        ]
+        .iter()
+        .any(|db| !db.same_database(&self.access_database))
+        {
+            return Err(Error::Configuration(ConfigIssue::CommandStorage));
+        }
+        self.business_databases.validate(&self.access_database)?;
+        if !self
+            .publication
+            .database
+            .same_database(&self.access_database)
+        {
+            return Err(Error::Configuration(ConfigIssue::Publication));
+        }
+        Ok(())
+    }
+
     pub(crate) fn compile(self) -> Result<Compiled, Error> {
         let background = self.background.compile(&self)?;
         let audit_query = self.audit_query.compile()?;
@@ -257,9 +285,7 @@ impl Config {
         if self.listen.ip().is_unspecified() || self.trusted_gateway.is_unspecified() {
             return Err(Error::Configuration(ConfigIssue::Listen));
         }
-        if !self.runtime_database.same_database(&self.access_database) {
-            return Err(Error::Configuration(ConfigIssue::RuntimeDatabase));
-        }
+        self.validate_database_topology()?;
         let product = https_url(&self.product_origin)
             .map_err(|_| Error::Configuration(ConfigIssue::ProductOrigin))?;
         if product.origin().ascii_serialization() != self.product_origin {
@@ -271,32 +297,13 @@ impl Config {
         if instance.to_string() != self.identity.instance_id {
             return Err(Error::Configuration(ConfigIssue::Instance));
         }
-        if !self.identity.database.same_database(&self.access_database) {
-            return Err(Error::Configuration(ConfigIssue::IdentityDatabase));
-        }
         self.native_protector()?;
         let tenant = uuid::Uuid::parse_str(&self.identity.management_tenant)
             .map_err(|_| Error::Configuration(ConfigIssue::Tenant))?;
         if tenant.is_nil() || tenant.to_string() != self.identity.management_tenant {
             return Err(Error::Configuration(ConfigIssue::Tenant));
         }
-        if [
-            &self.command_database,
-            &self.scope_group_database,
-            &self.asset_input_database,
-        ]
-        .iter()
-        .any(|db| !db.same_database(&self.access_database))
-        {
-            return Err(Error::Configuration(ConfigIssue::CommandStorage));
-        }
-        self.business_databases.validate(&self.access_database)?;
-        if !self
-            .publication
-            .database
-            .same_database(&self.access_database)
-            || self.publication.sources.len() > 16
-        {
+        if self.publication.sources.len() > 16 {
             return Err(Error::Configuration(ConfigIssue::Publication));
         }
         if self

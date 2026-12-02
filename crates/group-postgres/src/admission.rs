@@ -38,13 +38,14 @@ pub async fn verify_deployment(c: &mut PgConnection, writer: bool) -> Result<(),
         ))
         .fetch_optional(c)
         .await?;
-    if accepted && rejected.is_none() {
-        Ok(())
-    } else {
-        Err(sqlx::Error::Protocol(
-            rejected.unwrap_or_else(|| "Group facts or source grants".into()),
-        ))
+    if let Some(reason) = rejected
+        .as_deref()
+        .or((!accepted).then_some("facts or source grants"))
+    {
+        tracing::error!(target: "rss_mdm_app::storage_diagnostic", reason, "Group deployment check rejected");
+        return Err(sqlx::Error::Protocol(reason.to_owned()));
     }
+    Ok(())
 }
 
 fn owner_body(sql: &'static str, declaration: &str) -> &'static str {

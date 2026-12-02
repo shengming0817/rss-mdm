@@ -146,9 +146,9 @@ def prepared(root, modules, binary, command, resources, junit):
             prepare(directory)
             resources.append(dict(kind='task-trust-ca', identity=str(material), action='reused' if existed else 'created'))
 
-        def database(name, role, server=environment):
-            return dict(host='localhost', port=server.port(), name=name, user=role,
-                        ca_file=str(server.root / 'ca.crt'),
+        def database(name, role):
+            return dict(host='localhost', port=environment.port(), name=name, user=role,
+                        ca_file=str(environment.root / 'ca.crt'),
                         password_file=str(directory / (role + '-password')
                                           if role in role_passwords else directory / 'runtime-password'))
 
@@ -156,7 +156,7 @@ def prepared(root, modules, binary, command, resources, junit):
         values = {}
         try:
             for profile in profiles(modules):
-                if profile in ('installation', 'installation_shared', 'installation_partial', 'installation_command_split', 'shared_telemetry', 'da_embedded', 'da_split', 'da_shared'):
+                if profile in ('scope_fact_installation', 'resource_fact_installation', 'installation', 'installation_shared', 'installation_partial', 'installation_command_split', 'shared_telemetry', 'da_embedded', 'da_split', 'da_shared'):
                     # The installer owns cluster roles as well as databases; an already
                     # migrated shared foundation cannot prove a fresh installation.
                     fresh = Environment(root, group=group+'-installed' if browser_socket else profile.replace('_','-')+'-t2')
@@ -185,35 +185,23 @@ def prepared(root, modules, binary, command, resources, junit):
                             values[profile][role] = dict(admin, user=login, password_file=str(path))
                     resources.append(dict(kind='postgres', identity=fresh.container(), profile=profile, action='created'))
                     continue
-                server = environment
-                if profile == 'shared_fact_logins':
-                    # LOGIN membership is cluster-wide. Other tests certify the sole Access
-                    # login for the cursor secret and must not see this deployment's roles.
-                    server = Environment(root, group='shared-fact-logins-t2')
-                    if server.root.exists():
-                        server.reset()
-                    isolated.callback(server.reset)
-                    server.up()
-                    server.roles()
-                    resources.append(dict(kind='postgres', identity=server.container(), profile=profile, action='created'))
                 selected_installation = dict(installation, audit_mode='ledger') if profile == 'audit_ledger' else installation
                 shared = profile == 'shared'
                 name = 't2_foundation' if shared else 't2_' + uuid.uuid4().hex
-                present = server.sql("SELECT oid FROM pg_database WHERE datname='" + name + "'")
+                present = environment.sql("SELECT oid FROM pg_database WHERE datname='" + name + "'")
                 marker = directory / (name + '.json')
                 if present:
                     expected = dict(system=system, oid=present, schema=schema, installation=installation)
                     require(marker.is_file() and json.loads(marker.read_text()) == expected,
                             f"incompatible foundation database in {group}; reset with make dev ACTION=reset DEV_ARGS='--group {group}'")
                 else:
-                    server.sql('CREATE DATABASE ' + name + ' OWNER mdm_owner TEMPLATE template0;')
-                    if server is environment:
-                        created.append(name)
-                    server.sql('GRANT CREATE ON SCHEMA public TO mdm_owner,da_owner,mdm_group_owner; '
+                    environment.sql('CREATE DATABASE ' + name + ' OWNER mdm_owner TEMPLATE template0;')
+                    created.append(name)
+                    environment.sql('GRANT CREATE ON SCHEMA public TO mdm_owner,da_owner,mdm_group_owner; '
                                     'GRANT CREATE ON DATABASE ' + name + ' TO da_owner,mdm_audit_owner,mdm_ledger_owner,mdm_group_owner;', name)
                 resources.append(dict(kind='database', identity=name, profile=profile,
                                       action='reused' if present else 'created'))
-                values[profile] = {role: database(name, role, server) for role in (
+                values[profile] = {role: database(name, role) for role in (
                     'postgres', 'mdm_owner', 'da_owner', 'da_access', 'mdm_access', 'mdm_runtime', 'mdm_command_runtime',
                     'mdm_identity_runtime', 'mdm_identity_maintenance', 'mdm_tenant_registry',
                     'mdm_identity_provisioning', 'mdm_inventory_runtime', 'mdm_scope_runtime',
@@ -221,28 +209,21 @@ def prepared(root, modules, binary, command, resources, junit):
                     'mdm_content_login', 'mdm_telemetry_runtime', 'mdm_scheduler_runtime','mdm_wns_runtime',
                     'mdm_scope_group_consumer', 'mdm_asset_ingress_consumer', 'mdm_webhook_operator', 'mdm_publication_login')}
                 if profile in ('agent_foundation','da_foundation'):
-                    server.sql('ALTER DATABASE ' + name + ' OWNER TO da_owner; GRANT CREATE ON DATABASE ' + name + ' TO mdm_owner; GRANT CREATE ON SCHEMA public TO da_owner;', name)
-                    values[profile].update({role: database(name, role, server) for role in ('da_owner','da_access',
+                    environment.sql('ALTER DATABASE ' + name + ' OWNER TO da_owner; GRANT CREATE ON DATABASE ' + name + ' TO mdm_owner; GRANT CREATE ON SCHEMA public TO da_owner;', name)
+                    values[profile].update({role: database(name, role) for role in ('da_owner','da_access',
                         'da_command_runtime','da_policy_runtime','da_scope_runtime','da_inventory_runtime','da_report_projection','da_observation_maintenance',
                         'da_identity_runtime','da_identity_maintenance','da_identity_provisioning','da_runtime')})
                 if profile not in ('recovery', 'agent_foundation', 'da_foundation'):
                     config = directory / (name + '-migrate.json')
-                    private(config, dict(database=database(name, 'mdm_owner', server),device_access_database=database(name,'da_owner',server),installation=selected_installation))
+                    private(config, dict(database=database(name, 'mdm_owner'),device_access_database=database(name,'da_owner'),installation=selected_installation))
                     command([str(binary), 'migrate', '--config', str(config)], name + '-migrate.log')
                     resources.append(dict(kind='schema', identity=name, action='validated' if present else 'installed'))
                     if shared:
                         private(marker, dict(system=system,
-                            oid=server.sql("SELECT oid FROM pg_database WHERE datname='" + name + "'"),
+                            oid=environment.sql("SELECT oid FROM pg_database WHERE datname='" + name + "'"),
                             schema=schema, installation=installation))
-                if profile == 'shared_fact_logins':
-                    for slots in [('mdm_access', 'mdm_scope_runtime'),
-                                  ('mdm_inventory_runtime', 'mdm_resource_runtime')]:
-                        login = 'facts_' + uuid.uuid4().hex
-                        server.sql(f"CREATE ROLE {login} LOGIN PASSWORD 'runtime-fixture' IN ROLE {','.join(slots)}")
-                        for slot in slots:
-                            values[profile][slot] = database(name, login, server)
                 if profile == 'residual_reads':
-                    server.sql('ALTER DATABASE ' + name + ' SET log_executor_stats=on; '
+                    environment.sql('ALTER DATABASE ' + name + ' SET log_executor_stats=on; '
                                     'ALTER DATABASE ' + name + ' SET log_parameter_max_length=0; '
                                     'ALTER DATABASE ' + name + ' SET log_min_error_statement=log')
             manifest = directory / 'inputs.json'

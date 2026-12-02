@@ -198,7 +198,7 @@ pub const ACCESS_CONTRACT: &str =
     crate::storage_profile::sql(rss_mdm_install_support::StorageProfile::Mdm).access_contract;
 /// Scope tables and permissions consumed by each configured deployment connection.
 pub enum DeploymentAccess {
-    Reader,
+    Reader { shared_writer: bool },
     Calculation,
     Configuration,
 }
@@ -211,24 +211,33 @@ pub async fn verify_deployment(
 ) -> Result<(), sqlx::Error> {
     verify_authority(profile, connection).await?;
     let sql = storage_profile::sql(profile);
-    let (facts, writer) = match access {
-        DeploymentAccess::Reader => (sql.access_admission, false),
-        DeploymentAccess::Calculation => (sql.admission, true),
-        DeploymentAccess::Configuration => (sql.configuration_admission, false),
+    let (facts, writer, allow_projection_writes) = match access {
+        DeploymentAccess::Reader { shared_writer } => (
+            sqlx::query_scalar(sql.access_admission).bind(shared_writer),
+            false,
+            shared_writer,
+        ),
+        DeploymentAccess::Calculation => (sqlx::query_scalar(sql.admission), true, true),
+        DeploymentAccess::Configuration => (
+            sqlx::query_scalar(sql.configuration_admission),
+            false,
+            false,
+        ),
     };
-    let valid: bool = sqlx::query_scalar(facts)
-        .fetch_one(&mut *connection)
-        .await?;
+    let valid: bool = facts.fetch_one(&mut *connection).await?;
     if !valid {
+        eprintln!("Scope facts grants or tenant policy rejected");
         return Err(sqlx::Error::Protocol(
             "Scope facts grants or tenant policy".into(),
         ));
     }
     let valid: bool = sqlx::query_scalar(sql.projection_admission)
         .bind(writer)
+        .bind(allow_projection_writes)
         .fetch_one(connection)
         .await?;
     if !valid {
+        eprintln!("Scope projection grants or tenant policy rejected");
         return Err(sqlx::Error::Protocol(
             "Scope projection grants or tenant policy".into(),
         ));

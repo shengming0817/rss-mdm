@@ -20,9 +20,7 @@ const FIXED_LOGINS: &[&str] = &[
     "mdm_owner",
     "mdm_identity_maintenance",
     "mdm_runtime",
-    "mdm_scope_runtime",
     "mdm_policy_runtime",
-    "mdm_resource_runtime",
     "mdm_software_runtime",
     "mdm_telemetry_runtime",
     "mdm_scheduler_runtime",
@@ -46,6 +44,8 @@ pub struct DatabaseInput {
     pub identity: Login,
     pub access: Login,
     pub inventory: Login,
+    pub scope: Login,
+    pub resource: Login,
     pub publication: Login,
     pub content: Login,
     pub command: Login,
@@ -54,11 +54,13 @@ pub struct DatabaseInput {
 }
 impl DatabaseInput {
     // Installation grants only. Messaging domains and consumer groups are bound by the product.
-    pub(super) fn grants(&self) -> [(&str, &Login); 8] {
+    pub(super) fn grants(&self) -> [(&str, &Login); 10] {
         [
             ("mdm_identity_runtime", &self.identity),
             ("mdm_access", &self.access),
             ("mdm_inventory_runtime", &self.inventory),
+            ("mdm_scope_runtime", &self.scope),
+            ("mdm_resource_runtime", &self.resource),
             ("mdm_software_driver", &self.publication),
             ("mdm_content_runtime", &self.content),
             ("mdm_command_runtime", &self.command),
@@ -773,7 +775,7 @@ fn runtime(
         "access_database":input.database(&input.database.access.user)?,"runtime_database":input.database("mdm_runtime")?,"command_database":input.database(&input.database.command.user)?,
         "storage_binding":{"target":saved.target,"lineage":saved.lineage,"epoch":1},
         "telemetry":[],
-        "business_databases":{"inventory":input.database(&input.database.inventory.user)?,"scope":input.database("mdm_scope_runtime")?,"policy":input.database("mdm_policy_runtime")?,"resource":input.database("mdm_resource_runtime")?,"software":input.database("mdm_software_runtime")?,"content":input.database(&input.database.content.user)?,"telemetry":input.database("mdm_telemetry_runtime")?,"scheduler":input.database("mdm_scheduler_runtime")?,"wns":input.database("mdm_wns_runtime")?},
+        "business_databases":{"inventory":input.database(&input.database.inventory.user)?,"scope":input.database(&input.database.scope.user)?,"policy":input.database("mdm_policy_runtime")?,"resource":input.database(&input.database.resource.user)?,"software":input.database("mdm_software_runtime")?,"content":input.database(&input.database.content.user)?,"telemetry":input.database("mdm_telemetry_runtime")?,"scheduler":input.database("mdm_scheduler_runtime")?,"wns":input.database("mdm_wns_runtime")?},
         "publication":{"database":input.database(&input.database.publication.user)?,"sources":[]},
         "tenant_administration":{"registry_database":input.database("mdm_tenant_registry")?,"provisioning_database":input.database("mdm_identity_provisioning")?,"fingerprint_key_file":journal.path("operation.key")?},
         "scope_group_database":input.database(&input.database.scope_group.user)?,"asset_input_database":input.database(&input.database.asset_input.user)?,"webhooks":{"networks":[],"recovery_database":input.database("mdm_webhook_operator")?},"content":null,"recovery_credentials":null
@@ -941,9 +943,13 @@ async fn verify_inventory_access(config: &crate::config::Config) -> Result<()> {
         .map_err(|_| {
             deployment_error("Inventory personnel reads")(sqlx::Error::Protocol("personnel".into()))
         })?;
-    rss_mdm_inventory_service::verify_deployment(Mdm, &mut inventory)
-        .await
-        .map_err(deployment_error("Inventory facts"))?;
+    rss_mdm_inventory_service::verify_deployment(
+        Mdm,
+        &mut inventory,
+        config.business_databases.inventory.user == config.business_databases.resource.user,
+    )
+    .await
+    .map_err(deployment_error("Inventory facts"))?;
     rss_mdm_group_postgres::verify_deployment(&mut inventory, true)
         .await
         .map_err(deployment_error("Inventory Group facts"))?;
@@ -970,7 +976,7 @@ async fn verify_resource_access(config: &crate::config::Config) -> Result<()> {
     rss_mdm_inventory_postgres::verify_asset_history(&mut resource)
         .await
         .map_err(deployment_error("Resource asset history"))?;
-    rss_mdm_resource_postgres::verify_field_reference_access(&mut resource)
+    rss_mdm_resource_postgres::verify_field_reference_access(&mut resource, true)
         .await
         .map_err(deployment_error("Resource field references"))?;
     rss_mdm_install_support::access_admission::verify_task_tables(
@@ -1009,6 +1015,9 @@ pub(crate) async fn verify_database_access(config: &crate::config::Config) -> Re
 }
 
 async fn verify_connections(config: &crate::config::Config) -> Result<()> {
+    config
+        .validate_database_topology()
+        .map_err(|_| Error::DatabaseAccess("database topology"))?;
     verify_scope_writers(config).await?;
     verify_inventory_access(config).await?;
     verify_resource_access(config).await?;
@@ -1054,7 +1063,9 @@ async fn verify_reader_access(config: &crate::config::Config) -> Result<()> {
     rss_mdm_scope_postgres::verify_deployment(
         StorageProfile::Mdm,
         &mut reader,
-        rss_mdm_scope_postgres::DeploymentAccess::Reader,
+        rss_mdm_scope_postgres::DeploymentAccess::Reader {
+            shared_writer: config.access_database.user == config.business_databases.scope.user,
+        },
     )
     .await
     .map_err(deployment_error("Access Scope facts"))?;

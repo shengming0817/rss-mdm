@@ -35,6 +35,8 @@ services:
       MDM_IDENTITY_LOGIN: ${MDM_IDENTITY_LOGIN:-mdm_identity_login}
       MDM_ACCESS_LOGIN: ${MDM_ACCESS_LOGIN:-mdm_access_login}
       MDM_INVENTORY_LOGIN: ${MDM_INVENTORY_LOGIN:-mdm_inventory_login}
+      MDM_SCOPE_LOGIN: ${MDM_SCOPE_LOGIN:-mdm_scope_login}
+      MDM_RESOURCE_LOGIN: ${MDM_RESOURCE_LOGIN:-mdm_resource_login}
       MDM_COMMAND_LOGIN: ${MDM_COMMAND_LOGIN:-mdm_command_login}
       MDM_PUBLICATION_LOGIN: ${MDM_PUBLICATION_LOGIN:-mdm_publication_login}
       MDM_CONTENT_LOGIN: ${MDM_CONTENT_LOGIN:-mdm_content_login}

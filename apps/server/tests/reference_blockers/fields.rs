@@ -3,7 +3,12 @@ use rss_mdm_inventory_service::{assets as a, inventory_runtime as rt};
 #[tokio::test]
 #[ignore = "T2: field pages include every source and foreign saved-query composite identity, exclude archived mappings, and keep reads separate from retirement"]
 async fn field_blockers_and_profile_lifecycle() -> Result<()> {
-    let c = Context::open("shared_fact_logins", &[]).await?;
+    let temp = tempfile::tempdir()?;
+    let c = Box::pin(crate::foundation_t2::fact_context(
+        "resource_fact_installation",
+        &temp.path().canonicalize()?,
+    ))
+    .await?;
     let account = c
         .account(&[
             P::InventoryFieldsWrite,

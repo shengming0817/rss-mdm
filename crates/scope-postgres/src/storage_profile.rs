@@ -612,7 +612,7 @@ AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid IN(SELECT oid FROM relatio
  (tgname='scope_channel_result_guard' AND tgrelid='"###, $schema, "scope_channel_results'::regclass AND tgfoid='", $schema, r###"guard_scope_channel_result()'::regprocedure AND tgenabled='O')))
 AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='"###, $schema, r###"scope_channel_results'::regclass AND tgname='scope_channel_result_guard' AND tgenabled='O')
 AND NOT EXISTS(SELECT 1 FROM relations t CROSS JOIN reachable r WHERE
- has_table_privilege(r.oid,t.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+ (NOT $2 AND has_any_column_privilege(r.oid,t.oid,'INSERT,UPDATE')) OR has_table_privilege(r.oid,t.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
  OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
   AND (has_column_privilege(r.oid,t.oid,a.attnum,'REFERENCES')
    OR (has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE') AND NOT a.attname=ANY(t.updates)))))
@@ -710,6 +710,9 @@ AND NOT EXISTS(SELECT 1 FROM owned t JOIN pg_attribute col ON col.attrelid=t.oid
 ), owned AS (SELECT e.*,c.* FROM expected e JOIN pg_class c ON c.oid=to_regclass(e.relation))
 SELECT current_setting('transaction_isolation')='read committed'
 AND (SELECT count(*) FROM owned)=12
+AND has_function_privilege(current_user,'"###, $schema, r###"scope_admission(uuid,uuid)','EXECUTE')
+AND has_function_privilege(current_user,'"###, $schema, r###"scope_state(uuid,uuid)','EXECUTE')
+AND has_function_privilege(current_user,'"###, $schema, r###"channel_admission(uuid,text,uuid)','EXECUTE')
 AND NOT EXISTS(SELECT FROM reachable WHERE rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR oid IN(SELECT relowner FROM owned)
  OR has_schema_privilege(oid,"###, $schema_name, r###",'CREATE'))
 AND NOT EXISTS(SELECT FROM owned t WHERE NOT relrowsecurity OR NOT relforcerowsecurity
@@ -755,7 +758,8 @@ SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
  )
  -- The calculation login is independently verified against the owner's exact write contract.
  AND NOT EXISTS(SELECT FROM relations c CROSS JOIN reachable r
-  WHERE has_table_privilege(r.oid,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+  WHERE (NOT $1 AND has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE'))
+     OR has_table_privilege(r.oid,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
      OR has_any_column_privilege(r.oid,c.oid,'REFERENCES')
      OR (has_any_column_privilege(r.oid,c.oid,'INSERT') AND NOT has_table_privilege('"###, $scope_runtime, r###"',c.oid,'INSERT'))
      OR EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped

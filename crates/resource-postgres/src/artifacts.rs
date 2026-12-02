@@ -279,7 +279,10 @@ const FIELD_REFERENCE_FACTS_SQL: &str = "SELECT owner,version,telemetry FROM mdm
 
 /// Check the bounded field-reference reader's effective permissions at deployment.
 /// A combined writer may update the archive flag on a reference; its identity is immutable.
-pub async fn verify_field_reference_access(c: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+pub async fn verify_field_reference_access(
+    c: &mut sqlx::PgConnection,
+    shared_or_writer: bool,
+) -> Result<(), sqlx::Error> {
     let valid = sqlx::query_scalar::<_, bool>(r"
 WITH execution_roles AS (
  SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(session_user,oid,'SET')
@@ -289,13 +292,18 @@ WITH execution_roles AS (
 SELECT has_schema_privilege(current_user,'mdm_resource','USAGE')
  AND has_table_privilege(current_user,'mdm_resource.aggregates','SELECT')
  AND has_table_privilege(current_user,'mdm_resource.field_refs','SELECT')
+ -- Additional restrictive reads can hide live blockers even under a valid tenant policy.
+ AND NOT EXISTS(SELECT FROM pg_policy p WHERE p.polrelid IN('mdm_resource.field_refs'::regclass,'mdm_resource.aggregates'::regclass)
+    AND NOT p.polpermissive AND p.polcmd IN('*','r')
+    AND (0=ANY(p.polroles) OR EXISTS(SELECT FROM pg_roles r WHERE r.oid=ANY(p.polroles) AND pg_has_role(current_user,r.oid,'USAGE'))))
  AND NOT EXISTS(SELECT FROM pg_class c CROSS JOIN reachable r WHERE c.oid='mdm_resource.field_refs'::regclass
    AND (r.oid=c.relowner OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
      OR has_table_privilege(r.oid,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+     OR (NOT $1 AND has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE'))
      OR has_any_column_privilege(r.oid,c.oid,'REFERENCES')
      OR EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
         AND a.attname<>'archived' AND has_column_privilege(r.oid,c.oid,a.attnum,'UPDATE'))))
-").fetch_one(c).await?;
+").bind(shared_or_writer).fetch_one(c).await?;
     if valid {
         Ok(())
     } else {

@@ -44,9 +44,10 @@ pub const RELATIONS_SQL: &str = concat!(
 pub async fn verify_deployment(
     profile: rss_mdm_install_support::StorageProfile,
     c: &mut sqlx::PgConnection,
+    shared_resource_writer: bool,
 ) -> Result<(), sqlx::Error> {
     verify_authority(profile, c).await?;
-    rss_mdm_resource_postgres::verify_field_reference_access(c).await?;
+    rss_mdm_resource_postgres::verify_field_reference_access(c, shared_resource_writer).await?;
     rss_mdm_install_support::access_admission::verify_task_tables(
         c,
         &["mdm_resource.field_refs", "mdm_resource.aggregates"],

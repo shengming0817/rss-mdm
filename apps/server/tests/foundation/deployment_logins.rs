@@ -51,33 +51,23 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         } else {
             "deployment_content"
         };
-        let installed = Box::pin(fresh(&root, &admin, logins, publication, content))
-            .await
-            .context(profile)?;
+        let installed = Box::pin(fresh(
+            &root,
+            &admin,
+            logins,
+            publication,
+            content,
+            SPLIT_FACTS,
+        ))
+        .await
+        .context(profile)?;
         admin.name = "mdm_installation_proof".into();
         let operator = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect_with(admin.options()?)
             .await?;
         if shared {
-            sqlx::query("REVOKE INSERT ON mdm_resource.field_refs FROM mdm_resource_runtime")
-                .execute(&operator)
-                .await?;
-            let rejected = crate::commands::run(
-                "verify-database-access",
-                &root.join("installation/runtime.json"),
-            )
-            .await;
-            sqlx::query("GRANT INSERT ON mdm_resource.field_refs TO mdm_resource_runtime")
-                .execute(&operator)
-                .await?;
-            ensure!(matches!(
-                rejected,
-                Err(crate::ProcessError::Stage {
-                    stage: "installation.database_access",
-                    kind: "Resource writes",
-                })
-            ));
+            verify_fact_grants(&operator, &root.join("installation/runtime.json")).await?;
         }
         sqlx::raw_sql("CREATE SCHEMA deployment_reports; CREATE TABLE deployment_reports.totals(day date, total bigint);
             GRANT USAGE ON SCHEMA deployment_reports TO deployment_writer;
@@ -152,6 +142,53 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
         running.close().await?;
         operator.close().await;
     }
+    Ok(())
+}
+
+async fn verify_fact_grants(operator: &sqlx::PgPool, path: &Path) -> Result<()> {
+    for (change, undo, expected) in [
+        (
+            "REVOKE INSERT ON mdm_resource.field_refs FROM mdm_resource_runtime",
+            "GRANT INSERT ON mdm_resource.field_refs TO mdm_resource_runtime",
+            "Resource writes",
+        ),
+        (
+            "REVOKE EXECUTE ON FUNCTION mdm_scope.scope_admission(uuid,uuid) FROM mdm_policy_runtime",
+            "GRANT EXECUTE ON FUNCTION mdm_scope.scope_admission(uuid,uuid) TO mdm_policy_runtime",
+            "Policy Scope configuration",
+        ),
+        (
+            "CREATE POLICY t2_hidden ON mdm_resource.field_refs AS RESTRICTIVE FOR SELECT TO mdm_inventory_runtime USING(false)",
+            "DROP POLICY t2_hidden ON mdm_resource.field_refs",
+            "Inventory facts",
+        ),
+        (
+            "GRANT UPDATE(matched) ON mdm_scope.scope_channel_results TO deployment_access",
+            "REVOKE UPDATE(matched) ON mdm_scope.scope_channel_results FROM deployment_access",
+            "Access Scope facts",
+        ),
+        (
+            "GRANT UPDATE(archived) ON mdm_resource.field_refs TO deployment_writer",
+            "REVOKE UPDATE(archived) ON mdm_resource.field_refs FROM deployment_writer",
+            "Inventory facts",
+        ),
+    ] {
+        sqlx::query(change).execute(operator).await?;
+        let result = crate::commands::run("verify-database-access", path).await;
+        sqlx::query(undo).execute(operator).await?;
+        ensure!(
+            matches!(result, Err(crate::ProcessError::Stage { stage: "installation.database_access", kind }) if kind == expected),
+            "{change}: {result:?}"
+        );
+    }
+    let mut config: crate::config::Config = crate::config::load(path)?;
+    config.business_databases.resource.name.push_str("_other");
+    ensure!(matches!(
+        crate::installation::install::verify_database_access(&config).await,
+        Err(crate::installation::Error::DatabaseAccess(
+            "database topology"
+        ))
+    ));
     Ok(())
 }
 
@@ -711,6 +748,7 @@ async fn split_command_login_projects_agent_run() -> Result<()> {
         SPLIT,
         "installation_publish",
         "installation_content",
+        SPLIT_FACTS,
     ))
     .await?;
     admin.name = "mdm_installation_proof".into();
