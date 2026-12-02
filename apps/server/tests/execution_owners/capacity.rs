@@ -12,8 +12,8 @@ use tower::ServiceExt;
 )]
 async fn complete_large_report_survives_authenticated_intake_replay_and_projection()
 -> anyhow::Result<()> {
-    // This proof starts the whole host and observes installation-wide readiness.
-    let h = Harness::open_in("inventory_capacity").await?;
+    // The committed epoch change fences this database even if an assertion aborts the case.
+    let h = Harness::open_in("agent_report_capacity").await?;
     let vocabulary = (0..1024)
         .map(|i| format!("state{i:04}{}", "s".repeat(128)))
         .collect::<std::collections::BTreeSet<_>>();
@@ -671,16 +671,6 @@ async fn complete_large_report_survives_authenticated_intake_replay_and_projecti
     ));
     assert_eq!(poll(id, evidence.clone()).await?.0, 401);
     assert!(lifecycle.shutdown().join().await?.is_clean());
-    // Other tests start installation-wide workers against this same database.
-    // Return this fixture's report stream to its original execution after the fence proof.
-    assert_eq!(
-        sqlx::query("UPDATE rss_transactional_messaging.tenant_epoch SET epoch=1 WHERE tenant_id=$1::uuid AND epoch=2")
-            .bind(h.c.tenant.to_string())
-            .execute(&h.c.operator)
-            .await?
-            .rows_affected(),
-        1
-    );
     h.close().await
 }
 
