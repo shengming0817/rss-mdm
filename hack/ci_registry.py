@@ -1,8 +1,5 @@
 """Current CI input owners; business proofs are declared by their actual consumers."""
 from pathlib import Path
-from t2_registry import MODULES, SUPPORT
-
-T2_INPUTS = {name: value["inputs"] + SUPPORT for name, value in MODULES.items()}
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,19 +50,15 @@ TOOL_INPUTS = {'deployment/da.compose.yaml': ('test_release',),
  'hack/pki_fixtures.py': ('test_candidate_smoke', 'test_pki_ca'),
  'hack/release.py': ('test_release',),
  'hack/t2.py': ('test_t2_status',),
- 'hack/t2_registry.py': ('test_t2_status', 'test_ci_impact', 'test_ci_selection'),
- 'hack/t2_telemetry.py': ('test_t2_status',),
- 'hack/t2_material_storage.py': ('test_t2_status',),
- 'hack/t2_environment.py': ('test_t2_status',),
- '.config/nextest.toml': ('test_t2_status',),
+ 'hack/t2_environment.py': ('test_dev_environment',),
+ 'hack/test-support/inventory-pages.sql': ('test_candidate_smoke',),
  'hack/test_ownership.py': ('test_ci_selection',),
  'hack/verification_result.py': ('test_t2_status',
                                  'test_ci_selection',
                                  'test_ci'),
  'hack/windows_fixtures.py': ('test_candidate_smoke',)}
 
-T1_INPUTS = ('apps/server/tests/foundation/mod.rs',
- 'apps/server/examples/http_contract.rs',
+T1_INPUTS = ('apps/server/examples/http_contract.rs',
  'apps/server/examples/management_capabilities.rs',
  'apps/server/src/installation/mod.rs',
  'apps/server/tests/agent_pki/health.rs',
@@ -77,8 +70,6 @@ T1_INPUTS = ('apps/server/tests/foundation/mod.rs',
  'apps/server/tests/diagnostic/unit.rs',
  'apps/server/tests/error_projection/unit.rs',
  'apps/server/tests/identity/unit.rs',
- 'apps/server/tests/execution_owners/*',
- 'apps/server/tests/device/*',
  'apps/server/tests/lifecycle/unit.rs',
  'apps/server/tests/migration/mod.rs',
  'apps/server/tests/native/admission_unit.rs',

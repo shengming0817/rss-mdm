@@ -420,8 +420,6 @@ class Environment:
         private(auth,dict(runtime=config['identity']['runtime'],profile='mdm',audit={'mode':'plain'},database=database(operator,'mdm_access'),identityDatabase=database(operator,'mdm_identity_runtime'),
                          installation=installation(),expectedEpoch=1,login='admin',passwordFile=path(operator,'account-password'),operationId=operation,
                          user=dict(instanceId=INSTANCE,tenantId=TENANTS[0],principalId=ADMIN)))
-        if self.sql("SELECT count(*) FROM pg_database WHERE datname='mdm_dev'")=='0':self.sql('CREATE DATABASE mdm_dev OWNER mdm_owner')
-        self.sql('GRANT CREATE ON DATABASE mdm_dev TO mdm_owner,da_owner,mdm_audit_owner,mdm_ledger_owner; GRANT CREATE ON SCHEMA public TO mdm_owner,da_owner','mdm_dev')
         if mode!='container' or not tls['origin']:
             self.issue_leaf(self.root/'gateway-cert'/mode,['localhost','mdm.example.test'])
             for name in ('server.crt','server.key'):private(gateway/name,(self.root/'gateway-cert'/mode/name).read_text())
@@ -445,6 +443,21 @@ class Environment:
             result=run(['cargo','build','--locked','-p','rss-mdm-app','--bin','rss-mdm','--message-format=json'],cwd=ROOT,capture_output=True)
             binaries=[x['executable'] for line in result.stdout.splitlines() if (x:=json.loads(line)).get('reason')=='compiler-artifact' and x.get('executable') and x['target']['name']=='rss-mdm']
             if len(binaries)!=1:raise RuntimeError('product binary unavailable')
+        from t2_environment import installed_database
+        if mode == 'container':
+            manifest = self.compose('--profile', 'product', 'run', '--rm', '--no-deps', 'operator', '--describe')
+        else:
+            manifest = run([binaries[0], '--describe'], capture_output=True).stdout
+        marker = self.root / 'installed-database.json'
+        present = self.sql("SELECT count(*) FROM pg_database WHERE datname='mdm_dev'") == '1'
+        if not present:
+            self.sql('CREATE DATABASE mdm_dev OWNER mdm_owner')
+        identity = installed_database(self, 'mdm_dev', manifest, installation())
+        if present and (not marker.is_file() or json.loads(marker.read_text()) != identity):
+            raise RuntimeError('installed database identity or migration inputs changed; reset this environment')
+        if not present:
+            private(marker, identity)
+        self.sql('GRANT CREATE ON DATABASE mdm_dev TO mdm_owner,da_owner,mdm_audit_owner,mdm_ledger_owner; GRANT CREATE ON SCHEMA public TO mdm_owner,da_owner','mdm_dev')
         for verb,file in [('migrate','migrate.json'),('initialize','initialize.json'),('initialize-authorization','authorization.json')]:
             if verb=='initialize' and self.sql(f"SELECT count(*) FROM public.mdm_tenants WHERE tenant_id='{TENANTS[0]}'",'mdm_dev')=='0':
                 self.sql(f"SELECT public.create_new_tenant('{TENANTS[0]}',1,NULL,NULL)",'mdm_dev')
