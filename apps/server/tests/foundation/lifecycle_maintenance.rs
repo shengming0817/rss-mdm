@@ -557,7 +557,6 @@ pub(super) async fn exercise(
         .fetch_one(&pool)
         .await?;
         assert_eq!(&unchanged, request);
-        pool.close().await;
         let (status, value) = browser
             .call(
                 Method::POST,
@@ -581,7 +580,8 @@ pub(super) async fn exercise(
                 "Pending-installation-admin!42",
             )
             .await?;
-        business.defaults(&tenant.to_string()).await?;
+        business.defaults(&tenant.to_string(), &pool).await?;
+        pool.close().await;
     }
     running.close().await?;
     Ok(())
