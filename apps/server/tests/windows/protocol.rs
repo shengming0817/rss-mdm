@@ -1668,10 +1668,14 @@ async fn historical_msi_readback_settles_the_original_run() -> Result<()> {
         .bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_all(&c.operator).await?;
     assert_eq!(retained_collections, old_collections);
 
+    // New authorization needs current channel readiness independently of the
+    // package effect above. Reuse the normal native-channel fixture evidence.
+    sw::native_observation(&c, n.device, vec![]).await?;
     let fixture = software::reopen(&c).await?;
     let repeat = sw::accept(&c, &fixture, policy, &target, Uuid::new_v4()).await?;
     assert!(
-        matches!(repeat, PolicyEventDecision::NoChange { reason } if reason=="software_verified")
+        matches!(&repeat, PolicyEventDecision::NoChange { reason } if reason=="software_verified"),
+        "current authorization after verified MSI: {repeat:?}"
     );
     fixture.close().await?;
     h.close().await?;

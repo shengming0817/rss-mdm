@@ -945,13 +945,13 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     let accepted: bool = sqlx::query_scalar(
         "SELECT gateway_accepted FROM mdm_inventory.collection_tasks WHERE tenant_id=$1 AND id=$2",
     )
-    .bind(Uuid::from_bytes(h.c.tenant.octets()))
+    .bind(Uuid::from_bytes(late.c.tenant.octets()))
     .bind(collection)
-    .fetch_one(&h.c.operator)
+    .fetch_one(&late.c.operator)
     .await?;
     assert!(accepted);
     command::check_projection_receipt(
-        &h.c,
+        &late.c,
         &format!("collection.{collection}"),
         "mdm.collection.dispatch",
         true,
