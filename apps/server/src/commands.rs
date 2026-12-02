@@ -1,6 +1,11 @@
 //! Command-line parsing, dispatch and public receipts.
 use crate::{ProcessError, config};
-pub async fn execute() -> Result<(), ProcessError> {
+// Erase the one-shot dispatch future at the library boundary. The binary drives one command.
+pub fn execute() -> futures::future::LocalBoxFuture<'static, Result<(), ProcessError>> {
+    Box::pin(dispatch())
+}
+
+async fn dispatch() -> Result<(), ProcessError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] {
         println!(

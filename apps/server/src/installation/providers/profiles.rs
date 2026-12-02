@@ -48,6 +48,19 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+async fn lock_migration(c: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> {
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,30042))")
+            .bind(tenant.to_string())
+            .fetch_one(c)
+            .await
+            .map_err(|_| Error::Storage)?;
+    if !acquired {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+
 pub async fn configure(request: Request) -> Result<()> {
     let root = Journal::open(&request.installation.directory)?;
     let (_, mut c) = request
@@ -65,26 +78,10 @@ pub async fn configure(request: Request) -> Result<()> {
         request.change,
         Change::ApproveS3 { .. } | Change::WithdrawS3 { .. }
     ) {
-        let acquired: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,30042))")
-                .bind(request.tenant.to_string())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| Error::Storage)?;
-        if !acquired {
-            return Err(Error::Busy);
-        }
+        lock_migration(&mut tx, request.tenant).await?;
     }
-    let write = match &request.change {
-        Change::ApproveS3 { profile } => {
-            validate_id(&profile.id)?;
-            let tenant = rss_request_context::TenantId::parse(&request.tenant.to_string())
-                .map_err(|_| Error::Input)?;
-            profile.target.validate(tenant).map_err(|_| Error::Input)?;
-            let roots = ca(&profile.ca_file)?;
-            sqlx::query("INSERT INTO mdm_content_connections.profiles(tenant_id,id,target,verifier,private_ca) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,id) DO UPDATE SET target=excluded.target, verifier=excluded.verifier, private_ca=excluded.private_ca")
-                .bind(request.tenant).bind(&profile.id).bind(Json(&profile.target)).bind(Json(&profile.boundary_verifier)).bind(roots).execute(&mut *tx).await
-        }
+    match &request.change {
+        Change::ApproveS3 { profile } => approve_s3(&mut tx, request.tenant, profile).await?,
         Change::ApproveSmtp { profile } => {
             validate_id(&profile.id)?;
             let endpoint = Endpoint {
@@ -95,14 +92,17 @@ pub async fn configure(request: Request) -> Result<()> {
             };
             endpoint.validate().map_err(|_| Error::Input)?;
             sqlx::query("INSERT INTO mdm_mail.profiles(tenant_id,id,endpoint) VALUES($1,$2,$3) ON CONFLICT(tenant_id,id) DO UPDATE SET endpoint=excluded.endpoint")
-                .bind(request.tenant).bind(&profile.id).bind(Json(endpoint)).execute(&mut *tx).await
+                .bind(request.tenant).bind(&profile.id).bind(Json(endpoint)).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
         }
         Change::WithdrawS3 { id } => {
-            sqlx::query("DELETE FROM mdm_content_connections.profiles WHERE tenant_id=$1 AND id=$2")
-                .bind(request.tenant)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
+            sqlx::query(
+                "DELETE FROM mdm_content_connections.profiles WHERE tenant_id=$1 AND id=$2",
+            )
+            .bind(request.tenant)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?;
         }
         Change::WithdrawSmtp { id } => {
             sqlx::query("DELETE FROM mdm_mail.profiles WHERE tenant_id=$1 AND id=$2")
@@ -110,20 +110,33 @@ pub async fn configure(request: Request) -> Result<()> {
                 .bind(id)
                 .execute(&mut *tx)
                 .await
+                .map_err(|_| Error::Storage)?;
         }
     };
-    write.map_err(|_| Error::Storage)?;
-    if let Change::ApproveS3 { profile } = &request.change {
-        // Re-admission resumes a qualified head that could not activate while approval was absent.
-        sqlx::query("UPDATE mdm_content_connections.versions v SET failure_reason='activation_pending'
+    tx.commit().await.map_err(|_| Error::Storage)
+}
+
+async fn approve_s3(
+    c: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    profile: &storage::Profile,
+) -> Result<()> {
+    validate_id(&profile.id)?;
+    let tenant =
+        rss_request_context::TenantId::parse(&tenant_id.to_string()).map_err(|_| Error::Input)?;
+    profile.target.validate(tenant).map_err(|_| Error::Input)?;
+    let roots = ca(&profile.ca_file)?;
+    sqlx::query("INSERT INTO mdm_content_connections.profiles(tenant_id,id,target,verifier,private_ca) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,id) DO UPDATE SET target=excluded.target, verifier=excluded.verifier, private_ca=excluded.private_ca")
+                .bind(tenant_id).bind(&profile.id).bind(Json(&profile.target)).bind(Json(&profile.boundary_verifier)).bind(roots).execute(&mut *c).await.map_err(|_|Error::Storage)?;
+    // Re-admission resumes a qualified head that could not activate while approval was absent.
+    sqlx::query("UPDATE mdm_content_connections.versions v SET failure_reason='activation_pending'
           FROM mdm_content_connections.approved_materials a JOIN mdm_content_connections.heads h USING(tenant_id,revision)
           WHERE v.tenant_id=$1 AND v.tenant_id=a.tenant_id AND v.revision=a.revision AND v.target=$2
           AND v.state='qualified' AND NOT v.revoked AND v.failure_reason='profile_unavailable'")
-            .bind(request.tenant).bind(Json(&profile.target)).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
-        sqlx::query("SELECT pg_notify('mdm_work','storage_connections')")
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| Error::Storage)?;
-    }
-    tx.commit().await.map_err(|_| Error::Storage)
+            .bind(tenant_id).bind(Json(&profile.target)).execute(&mut *c).await.map_err(|_| Error::Storage)?;
+    sqlx::query("SELECT pg_notify('mdm_work','storage_connections')")
+        .execute(&mut *c)
+        .await
+        .map_err(|_| Error::Storage)?;
+    Ok(())
 }

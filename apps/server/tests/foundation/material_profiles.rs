@@ -39,6 +39,17 @@ async fn maintain(
     )?)
 }
 
+async fn active_storage(business: &mut Browser, path: &str, revision: i64) -> Result<()> {
+    let (status, active) = business.call(Method::GET, path, None, None).await?;
+    ensure!(
+        status == 200
+            && active["activeRevision"] == revision
+            && active["applied"]["revision"] == revision,
+        "active S3: {active}"
+    );
+    Ok(())
+}
+
 pub(super) async fn exercise(
     source: &Value,
     business: &mut Browser,
@@ -201,7 +212,7 @@ impl Coordinates<'_> {
         );
         Ok(())
     }
-    async fn storage_migration(&self, business: &mut Browser, mut profile: Value) -> Result<()> {
+    async fn storage_migration(&self, business: &mut Browser, profile: Value) -> Result<()> {
         let a = self.a;
         let path = format!("/api/v1/tenants/{a}/storage/connections");
         let migrations = format!("/api/v1/tenants/{a}/storage/migrations");
@@ -227,6 +238,17 @@ impl Coordinates<'_> {
             phase = committed.phase,
             reason = committed.blocked_reason
         );
+        self.check_profile_withdrawal(business, profile).await
+    }
+
+    async fn check_profile_withdrawal(
+        &self,
+        business: &mut Browser,
+        mut profile: Value,
+    ) -> Result<()> {
+        let a = self.a;
+        let path = format!("/api/v1/tenants/{a}/storage/connections");
+        let migrations = format!("/api/v1/tenants/{a}/storage/migrations");
         profile["target"]["prefix"] = json!("third");
         change(
             &self.installation,
@@ -234,11 +256,7 @@ impl Coordinates<'_> {
             json!({"kind":"approve_s3","profile":profile}),
         )
         .await?;
-        let (status, active) = business.call(Method::GET, &path, None, None).await?;
-        ensure!(
-            status == 200 && active["activeRevision"] == 2 && active["applied"]["revision"] == 2,
-            "active S3: {active}"
-        );
+        active_storage(business, &path, 2).await?;
         let third = Uuid::new_v4();
         let body = self.storage_request(a, &profile, 2).await?;
         submit(business, &path, 202, &body, third).await?;
@@ -280,11 +298,7 @@ impl Coordinates<'_> {
         )
         .await?;
         submit(business, &migrations, 409, &migration_body, Uuid::new_v4()).await?;
-        let (status, active) = business.call(Method::GET, &path, None, None).await?;
-        ensure!(
-            status == 200 && active["activeRevision"] == 2 && active["applied"]["revision"] == 2
-        );
-
+        active_storage(business, &path, 2).await?;
         Ok(())
     }
     async fn smtp(
