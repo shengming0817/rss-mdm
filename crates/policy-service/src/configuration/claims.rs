@@ -237,7 +237,13 @@ async fn cancel_objects(
         .collect::<BTreeSet<_>>();
     for id in ids {
         let op = storage::load(tx, &service.protection, id).await?;
-        if op.expected_epoch != tx.expected_epoch().get() {
+        if op.expected_epoch != tx.expected_epoch().get()
+            && !(op.expected_epoch < tx.expected_epoch().get()
+                && op.request.profile_target().is_some()
+                && !service.dispatched_in(tx, id).await?)
+        {
+            // A never-sent Profile reservation needs a terminal RSS command before
+            // the channel can reserve its replacement under the same device lock.
             continue;
         }
         let command = service.required_command(tx, &op).await?;
@@ -671,7 +677,7 @@ impl Transactions {
                 }
                 // Use the same outcome rule for retired owners and removal reuse.
                 if is_remove
-                    && (!command.status().is_terminal()
+                    && ((op.expected_epoch == tx.expected_epoch().get() && !command.status().is_terminal())
                         || (requires_sent_guard(&op.request.task, command.status())
                             && self.dispatched_in(tx, id).await?))
                 {

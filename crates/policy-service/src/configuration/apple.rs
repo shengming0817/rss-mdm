@@ -58,7 +58,10 @@ impl Transactions {
                 Box::pin(async move { Ok(authority.dispatch_ready(source.as_ref(), c).await) })
             })
             .await??;
-        admission(op, accepted, dispatch)
+        // A received command may still need its read-only native observation.
+        let current_or_received = op.expected_epoch == tx.expected_epoch().get()
+            || self.required_command(tx, &op).await?.status() == dc::Status::Received;
+        admission(op, accepted, dispatch && current_or_received)
     }
     pub async fn apple_candidates_in(
         &self,
@@ -74,7 +77,7 @@ impl Transactions {
         let scope = user.to_owned();
         let cursor = after;
         Ok(tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query_scalar::<_,Uuid>("SELECT o.id FROM mdm_planning.configuration_operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.gateway_accepted AND o.dispatch_failure IS NULL AND o.input_context ->> 'platform' = 'macos' AND d.status IN ('published', 'received') AND o.id > $3 AND ($4 = '' OR (o.input_context -> 'target' ->> 'kind' = 'user' AND o.input_context -> 'target' ->> 'userId' = $4)) AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) ORDER BY o.id LIMIT 64")
+        sqlx::query_scalar::<_,Uuid>("SELECT o.id FROM mdm_planning.configuration_operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND (o.expected_epoch=current_setting('rss.execution_epoch')::bigint OR d.status='received') AND o.gateway_accepted AND o.dispatch_failure IS NULL AND o.input_context ->> 'platform' = 'macos' AND d.status IN ('published', 'received') AND o.id > $3 AND ($4 = '' OR (o.input_context -> 'target' ->> 'kind' = 'user' AND o.input_context -> 'target' ->> 'userId' = $4)) AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) ORDER BY o.id LIMIT 64")
             .bind(tenant).bind(registration.into_uuid()).bind(cursor).bind(scope).fetch_all(c).await
   })).await?)
     }
@@ -323,7 +326,7 @@ impl Transactions {
         self.runtime.validate_transaction(tx)?;
         let tenant = tx.tenant_id().to_string();
         let ids:Vec<Uuid>=tx.with_connection(move|c|Box::pin(async move {
-   sqlx::query_scalar("SELECT o.id FROM mdm_planning.configuration_operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.gateway_accepted AND d.status IN ('published', 'received') AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) AND o.input_context ->> 'platform' = 'macos' AND o.dispatch_failure IS NULL AND o.id > $3 ORDER BY o.id LIMIT 64")
+   sqlx::query_scalar("SELECT o.id FROM mdm_planning.configuration_operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND (o.expected_epoch=current_setting('rss.execution_epoch')::bigint OR d.status='received') AND o.gateway_accepted AND d.status IN ('published', 'received') AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) AND o.input_context ->> 'platform' = 'macos' AND o.dispatch_failure IS NULL AND o.id > $3 ORDER BY o.id LIMIT 64")
     .bind(tenant).bind(device.into_uuid()).bind(after).fetch_all(c).await
   })).await?;
         let next = if ids.len() == 64 {

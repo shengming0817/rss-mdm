@@ -42,7 +42,7 @@ impl Transactions {
                 "SELECT id, device, input_context, request, authority::text
                  FROM mdm_planning.configuration_operations
                  WHERE tenant_id=$1::uuid AND device=$2 AND id>$3
-                   AND gateway_accepted AND dispatch_failure IS NULL
+                   AND expected_epoch=$4 AND gateway_accepted AND dispatch_failure IS NULL
                    AND (input_context->>'deadline')::bigint > extract(epoch FROM clock_timestamp())
                    AND mdm_planning.configuration_windows_command_pending(id)
                  ORDER BY id LIMIT 64",
@@ -50,6 +50,7 @@ impl Transactions {
             .bind(&tenant)
             .bind(device.into_uuid())
             .bind(after)
+            .bind(binding.epoch().get())
             .fetch_all(&mut *c)
             .await
             .map_err(db)?;
