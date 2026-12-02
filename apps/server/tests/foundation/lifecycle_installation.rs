@@ -317,6 +317,10 @@ pub(crate) async fn fact_context(
             ),
             ("mdm_scope_runtime".into(), config.business_databases.scope),
             (
+                "mdm_scheduler_runtime".into(),
+                config.business_databases.scheduler,
+            ),
+            (
                 "mdm_policy_runtime".into(),
                 config.business_databases.policy,
             ),
