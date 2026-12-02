@@ -1605,7 +1605,7 @@ async fn input_health_is_durable_across_instances() -> Result<()> {
             .input_failed(c.execution(), Duration::from_secs(6))
             .await?
     );
-    wait_sql(&c,"SELECT $2::uuid IS NOT NULL AND NOT EXISTS(SELECT FROM rss_reconcile.targets WHERE tenant_id=$1::uuid AND reconciler IN('mdm.commands.v1','mdm.software.deployment.v1') AND entity='inputs' AND next_run IS NOT NULL)",Uuid::new_v4()).await?;
+    wait_sql(&c,"SELECT $2::uuid IS NOT NULL AND count(*)=2 AND bool_and(next_run IS NULL) FROM rss_reconcile.targets WHERE tenant_id=$1::uuid AND reconciler IN('mdm.commands.v1','mdm.software.deployment.v1') AND entity='inputs:1'",Uuid::new_v4()).await?;
     let fresh_control =
         rss_reconcile::Control::new(&timer, timer.now() + Duration::from_secs(6), &cancel);
     assert!(

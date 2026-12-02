@@ -260,7 +260,7 @@ impl SoftwareService {
         let tenant = tx.tenant_id().to_string();
         let registration = p.device().to_owned();
 
-        tx.with_connection(move|c|Box::pin(async move{sqlx::query("UPDATE mdm_software_deployment.operations SET dispatch_failure = $3, revision = revision + 1 WHERE tenant_id = CAST($1 AS uuid) AND id = $2 AND device = $4 AND dispatch_failure IS NULL").bind(tenant).bind(id).bind(sqlx::types::Json(crate::deployment::DispatchFailure::Macos{reason})).bind(registration.into_uuid()).execute(c).await?;Ok(())})).await?;
+        tx.with_connection(move|c|Box::pin(async move{sqlx::query("UPDATE mdm_software_deployment.operations SET dispatch_failure = $3, revision = revision + 1 WHERE tenant_id = CAST($1 AS uuid) AND id = $2 AND device = $4 AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND dispatch_failure IS NULL").bind(tenant).bind(id).bind(sqlx::types::Json(crate::deployment::DispatchFailure::Macos{reason})).bind(registration.into_uuid()).execute(c).await?;Ok(())})).await?;
         Ok(())
     }
     pub async fn apple_declarations_in(
