@@ -1,7 +1,13 @@
 use super::*;
 use rss_reconcile::{ActualState, DesiredState, ReconcileDiff, ReconcileStep, Reconciler};
 use rss_reconcile_postgres::ProtectedStep;
+use rss_transactional_messaging::fence::ExecutionBinding;
 use std::sync::Mutex;
+
+enum ClaimBinding {
+    Active(ExecutionBinding),
+    Retired(ExecutionBinding),
+}
 #[path = "completion.rs"]
 mod completion;
 #[path = "configuration.rs"]
@@ -226,24 +232,18 @@ impl PolicyWork {
         let profile = self.profile();
 
         Box::pin(async move {
-            let binding = self.binding_for(claim, control).await?;
             self.check_claim(claim)?;
-            control.check()?;
-            if control
-                .run(crate::worker::epoch::successor(&self.read_pool, binding))
-                .await?
-                .is_some()
-            {
+            let ClaimBinding::Active(binding) = self.binding_for(claim, control).await? else {
                 return Ok(ReconcileStep::Ready(ReconcileDiff::between(
                     DesiredState::present(false),
                     ActualState::present(false),
                 )));
-            }
+            };
             if crate::configuration::recovery::owns_entity(claim.target().entity()) {
-                return self.observe_configuration(claim, control).await;
+                return self.observe_configuration(claim, binding, control).await;
             }
             if jobs::calendar_epoch(claim.target().entity()).is_some() {
-                return self.observe_schedules(claim, control).await;
+                return self.observe_schedules(binding, control).await;
             }
             let failure = Mutex::new(None);
             let result = self
@@ -318,13 +318,15 @@ impl PolicyWork {
         let profile = self.profile();
 
         Box::pin(async move {
-            let binding = self.binding_for(claim, control).await?;
+            let ClaimBinding::Active(binding) = self.binding_for(claim, control).await? else {
+                return Ok(ReconcileStep::Ready(()));
+            };
             self.check_claim(claim)?;
             if crate::configuration::recovery::owns_entity(claim.target().entity()) {
-                return self.apply_configuration(claim, control).await;
+                return self.apply_configuration(claim, binding, control).await;
             }
             if jobs::calendar_epoch(claim.target().entity()).is_some() {
-                return self.apply_schedules(claim, control).await;
+                return self.apply_schedules(claim, binding, control).await;
             }
             let failure = Mutex::new(None);
             let attempt = self
@@ -600,10 +602,9 @@ impl Reconciler<rss_reconcile_postgres::PgClaim> for Automation {
 impl PolicyWork {
     async fn observe_schedules<T: rss_reconcile::Timer>(
         &self,
-        claim: &rss_reconcile_postgres::PgClaim,
+        binding: ExecutionBinding,
         control: &rss_reconcile::Control<'_, T>,
     ) -> std::result::Result<ReconcileStep<ReconcileDiff<bool>>, rss_reconcile::Error> {
-        let binding = self.binding_for(claim, control).await?;
         let profile = self.profile();
 
         let now = self.service.clock.unix_seconds().map_err(reconcile_error)?;
@@ -640,9 +641,9 @@ impl PolicyWork {
     async fn apply_schedules<T: rss_reconcile::Timer>(
         &self,
         claim: &rss_reconcile_postgres::PgClaim,
+        binding: ExecutionBinding,
         control: &rss_reconcile::Control<'_, T>,
     ) -> std::result::Result<ReconcileStep<()>, rss_reconcile::Error> {
-        let binding = self.binding_for(claim, control).await?;
         self.service
             .runtime
             .local_tx_with_context(
@@ -681,47 +682,106 @@ impl PolicyWork {
 }
 
 impl PolicyWork {
+    async fn work_epoch(
+        &self,
+        tenant: TenantId,
+        entity: &str,
+    ) -> std::result::Result<Option<(i64, Option<String>)>, rss_reconcile::Error> {
+        let query = match self.profile() {
+            rss_mdm_install_support::StorageProfile::Mdm => {
+                "SELECT epoch,calendar_kind FROM mdm_policy.policy_work_binding($1::uuid,$2)"
+            }
+            rss_mdm_install_support::StorageProfile::Da => {
+                "SELECT epoch,calendar_kind FROM rss_da.policy_work_binding($1::uuid,$2)"
+            }
+        };
+        sqlx::query_as(query)
+            .bind(tenant.to_string())
+            .bind(entity)
+            .fetch_optional(&self.read_pool)
+            .await
+            .map_err(|_| reconcile_error(Error::Unavailable(Failure::PolicyStorage)))
+    }
+    async fn resume_calendar<T: rss_reconcile::Timer>(
+        &self,
+        scope: &rss_reconcile::Scope,
+        control: &rss_reconcile::Control<'_, T>,
+    ) -> std::result::Result<(), rss_reconcile::Error> {
+        let profile = self.profile();
+        if scope.reconciler() != jobs::domain(profile) {
+            return Ok(());
+        }
+        let Some((registered, _)) = control
+            .run(self.work_epoch(scope.tenant(), "schedules"))
+            .await?
+        else {
+            return Ok(());
+        };
+        let epoch = rss_transactional_messaging::fence::Epoch::new(registered)
+            .map_err(|_| reconcile_error(Error::Malformed))?;
+        let original = ExecutionBinding::new(self.storage, scope.tenant(), epoch);
+        if let Some(current) = control
+            .run(super::epoch::successor(&self.read_pool, original))
+            .await?
+        {
+            crate::transaction::inspect_budget(
+                &self.service.runtime,
+                current,
+                rss_transactional_messaging::policy::OperationDeadline::from_remaining(
+                    control.remaining(),
+                ),
+                &self.service.reconcile_messaging,
+                |messaging, tx| {
+                    Box::pin(async move { jobs::wake_calendar_in(profile, messaging, tx).await })
+                },
+            )
+            .await
+            .map_err(reconcile_error)?;
+        }
+        Ok(())
+    }
     async fn binding_for<T: rss_reconcile::Timer>(
         &self,
         claim: &rss_reconcile_postgres::PgClaim,
         control: &rss_reconcile::Control<'_, T>,
-    ) -> std::result::Result<
-        rss_transactional_messaging::fence::ExecutionBinding,
-        rss_reconcile::Error,
-    > {
+    ) -> std::result::Result<ClaimBinding, rss_reconcile::Error> {
         control.check()?;
         let tenant = claim.target().scope().tenant();
         let entity = claim.target().entity();
-        if let Some(epoch) = crate::configuration::recovery::target_epoch(entity)
-            .or_else(|| jobs::calendar_epoch(entity))
+        let (epoch, calendar_device) = if let Some(epoch) =
+            crate::configuration::recovery::target_epoch(entity)
+                .or_else(|| jobs::calendar_epoch(entity))
         {
-            return Ok(rss_transactional_messaging::fence::ExecutionBinding::new(
-                self.storage,
-                tenant,
-                epoch,
-            ));
-        }
-        let query = match self.profile() {
-            rss_mdm_install_support::StorageProfile::Mdm => {
-                "SELECT mdm_policy.policy_work_epoch($1::uuid,$2)"
+            (epoch, false)
+        } else {
+            let (epoch, kind) = self
+                .work_epoch(tenant, entity)
+                .await?
+                .ok_or_else(|| reconcile_error(Error::NotFound))?;
+            let epoch = rss_transactional_messaging::fence::Epoch::new(epoch)
+                .map_err(|_| reconcile_error(Error::Malformed))?;
+            if kind.is_none() {
+                return Ok(ClaimBinding::Active(ExecutionBinding::new(
+                    self.storage,
+                    tenant,
+                    epoch,
+                )));
             }
-            rss_mdm_install_support::StorageProfile::Da => {
-                "SELECT rss_da.policy_work_epoch($1::uuid,$2)"
-            }
+            (epoch, kind.as_deref() == Some("device"))
         };
-        let epoch: i64 = sqlx::query_scalar(query)
-            .bind(tenant.to_string())
-            .bind(entity)
-            .fetch_one(&self.read_pool)
-            .await
-            .map_err(|_| reconcile_error(Error::Unavailable(Failure::PolicyStorage)))?;
-        let epoch = rss_transactional_messaging::fence::Epoch::new(epoch)
-            .map_err(|_| reconcile_error(Error::Malformed))?;
-        Ok(rss_transactional_messaging::fence::ExecutionBinding::new(
-            self.storage,
-            tenant,
-            epoch,
-        ))
+        let original = ExecutionBinding::new(self.storage, tenant, epoch);
+        Ok(
+            match control
+                .run(super::epoch::successor(&self.read_pool, original))
+                .await?
+            {
+                // The existing device job preserves its deadline and revalidates the policy,
+                // current Scope, and exact registration under the Device owner lock.
+                Some(current) if calendar_device => ClaimBinding::Active(current),
+                Some(current) => ClaimBinding::Retired(current),
+                None => ClaimBinding::Active(original),
+            },
+        )
     }
     async fn run_domain(
         self: &Arc<Self>,
@@ -826,17 +886,7 @@ impl PolicyWork {
             );
         result
     }
-    pub async fn project_batch<S: Send>(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        slots: Vec<S>,
-    ) -> std::result::Result<
-        rss_mdm_command_projection::BatchProgress,
-        rss_mdm_command_projection::BatchFailure,
-    > {
-        let Some(projection) = &self.service.projection else {
-            return Ok(Default::default());
-        };
+    pub async fn retired_relay_binding(&self, binding: ExecutionBinding) -> bool {
         let observation = &self.service.automation_observation;
         let started = observation.relay_mark();
         if matches!(
@@ -848,9 +898,24 @@ impl PolicyWork {
             Ok(Ok(Some(_)))
         ) {
             observation.relay_claim(binding, started, Ok(()));
-            return Ok(Default::default());
+            return true;
         }
-        projection.batch(observation, binding, slots).await
+        false
+    }
+    pub async fn project_batch<S: Send>(
+        &self,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+        slots: Vec<S>,
+    ) -> std::result::Result<
+        rss_mdm_command_projection::BatchProgress,
+        rss_mdm_command_projection::BatchFailure,
+    > {
+        let Some(projection) = &self.service.projection else {
+            return Ok(Default::default());
+        };
+        projection
+            .batch(&self.service.automation_observation, binding, slots)
+            .await
     }
     pub async fn verify_relay(&self) {
         if let Some(projection) = &self.service.projection

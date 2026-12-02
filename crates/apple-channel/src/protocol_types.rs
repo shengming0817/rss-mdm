@@ -256,6 +256,7 @@ pub trait Apple: Send + Sync {
         c: &'a mut PgConnection,
         p: &'a DevicePrincipal,
         command: &'a AppleCommand,
+        observe_only: bool,
     ) -> Pending<'a, AppleDispatch>;
     fn prerequisites<'a>(
         &'a self,

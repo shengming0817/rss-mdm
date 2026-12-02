@@ -29,9 +29,6 @@ impl Transactions {
         entity: &str,
     ) -> Result<Option<rss_mdm_agent_wire::DeviceId>> {
         let (digest, epoch) = device_target(entity).ok_or(Error::Malformed)?;
-        if epoch != tx.expected_epoch() {
-            return Err(Error::Conflict.into());
-        }
         let digest = digest.to_owned();
         let tenant = tx.tenant_id().to_string();
         Ok(tx.with_connection(move|c|Box::pin(async move{

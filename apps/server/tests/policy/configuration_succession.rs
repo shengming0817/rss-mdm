@@ -169,7 +169,7 @@ async fn configuration_removal_survives_tenant_promotion() -> Result<()> {
         let (app, worker) = f.runtime(&c).await?;
         step(&worker, previous, &f.device).await?;
         check_released(&c, f.device, previous.epoch().get()).await?;
-        f.reconcile(&c, &app, &worker).await?;
+        step(&worker, c.execution(), &f.device).await?;
         let (current, _) = removal(&c, f.device).await?;
         if cut == Cut::Queued {
             assert_ne!(current, old);

@@ -796,7 +796,7 @@ async fn original_trigger_reports_later_scope_acceptance_after_its_own_scan_expi
 #[tokio::test]
 #[ignore = "T2: calendar work discovered on time cannot dispatch past the configured misfire tolerance"]
 async fn queued_calendar_page_expires_at_original_lateness_cutoff() -> Result<()> {
-    let c = Context::open("policy_reruns", &[]).await?;
+    let mut c = Context::open("policy_reruns", &[]).await?;
     let f = Fixture::open(&c).await?;
     let account = manager(&c).await?;
     let worker = Worker::open(&c, &f).await?;
@@ -819,7 +819,9 @@ async fn queued_calendar_page_expires_at_original_lateness_cutoff() -> Result<()
     while now(&c).await? <= at + 10 {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    worker.step(&c, jobs([page, child])).await?;
+    worker.step(&c, jobs([page])).await?;
+    c.promote_tenant().await?;
+    worker.step(&c, jobs([child])).await?;
     assert_eq!(outcome(&c, page).await?["state"], "expired");
     assert_eq!(outcome(&c, child).await?["state"], "accepted");
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM mdm_policy.work WHERE tenant_id=$1::uuid AND kind='policy_lifecycle' AND input->>'version'=$2")
@@ -865,7 +867,7 @@ async fn wait_calendar(c: &Context, epoch: i64) -> Result<()> {
 
 #[tokio::test]
 #[ignore = "T2: current calendar executes a pending occurrence and deduplicates the original device effect"]
-async fn open_calendar_succeeds_unexecuted_page_and_device_job() -> Result<()> {
+async fn open_calendar_succeeds_unexecuted_page() -> Result<()> {
     let mut c = Context::open("policy_reruns", &[]).await?;
     let f = Fixture::open(&c).await?;
     let account = manager(&c).await?;
@@ -874,41 +876,32 @@ async fn open_calendar_succeeds_unexecuted_page_and_device_job() -> Result<()> {
     let at = now(&c).await?;
     let view=submit(&c,&f,&account,json!({"scope":{"targets":[{"kind":"device","id":device}],"exclusions":[],"limitations":null},
         "action":{"kind":"unmanage_device","runLifetimeSeconds":300,"schedule":{"trigger":{"kind":"once","at":at},"notBefore":0,"jitterSeconds":0}}})).await?;
-    let publication = publish(&c, &view).await?;
+    publish(&c, &view).await?;
     let scan = |epoch| BTreeSet::from([format!("schedules:{epoch}")]);
     worker.step(&c, scan(1)).await?;
-    worker.step(&c, jobs([publication])).await?;
     let old_page = calendar_job(&c, view.version_id, "retirement_page", 1, None).await?;
-    let refresh =
-        calendar_job(&c, view.version_id, "retirement_page", 1, Some(publication)).await?;
-    worker.step(&c, jobs([refresh])).await?;
-    let old_child = calendar_job(&c, view.version_id, "policy_lifecycle", 1, None).await?;
-    let rows = |ids: Vec<Uuid>| {
+    let snapshot = |tenant: String| {
         sqlx::query_scalar::<_, Value>(
-            "SELECT to_jsonb(w) FROM mdm_policy.work w WHERE id=ANY($1) ORDER BY id",
+            "SELECT to_jsonb(w) FROM mdm_policy.work w WHERE tenant_id=$1::uuid AND id=$2",
         )
-        .bind(ids)
+        .bind(tenant)
+        .bind(old_page)
     };
-    let frozen = rows(vec![old_page, old_child])
-        .fetch_all(&c.operator)
+    let frozen = snapshot(c.tenant.to_string())
+        .fetch_one(&c.operator)
         .await?;
-    assert_eq!(frozen.len(), 2);
-    assert!(
-        frozen
-            .iter()
-            .all(|r| r["completed"] == false && r["started"] == false)
-    );
+    assert_eq!(frozen["started"], false);
+    assert_eq!(frozen["completed"], false);
     c.promote_tenant().await?;
+    worker.step(&c, scan(2)).await?;
     wait_calendar(&c, 1).await?;
-    let mut old_tickets = jobs([old_page, old_child]);
+    let mut old_tickets = jobs([old_page]);
     old_tickets.extend(scan(1));
     worker.step(&c, old_tickets.clone()).await?;
-    worker.step(&c, scan(2)).await?;
     let page = calendar_job(&c, view.version_id, "retirement_page", 2, None).await?;
     assert_ne!(page, old_page);
     worker.step(&c, jobs([page])).await?;
     let child = calendar_job(&c, view.version_id, "policy_lifecycle", 2, None).await?;
-    assert_ne!(child, old_child);
     worker.step(&c, jobs([child])).await?;
     let accepted = outcome(&c, child).await?;
     assert_eq!(accepted["state"], "accepted");
@@ -925,8 +918,8 @@ async fn open_calendar_succeeds_unexecuted_page_and_device_job() -> Result<()> {
         .bind(c.tenant.to_string()).bind(view.version_id.to_string()).fetch_one(&c.operator).await?;
     assert_eq!(current_jobs, 2);
     assert_eq!(
-        rows(vec![old_page, old_child])
-            .fetch_all(&c.operator)
+        snapshot(c.tenant.to_string())
+            .fetch_one(&c.operator)
             .await?,
         frozen
     );
@@ -934,7 +927,7 @@ async fn open_calendar_succeeds_unexecuted_page_and_device_job() -> Result<()> {
         AND entity=ANY($2) AND result='converged' AND next_run IS NULL AND token IS NULL AND queue_ticket IS NULL
         AND NOT EXISTS(SELECT FROM rss_reconcile.target_resources r WHERE (r.tenant_id,r.reconciler,r.entity)=(t.tenant_id,t.reconciler,t.entity) AND r.waiting_ticket IS NOT NULL)")
         .bind(c.tenant.to_string()).bind(old_tickets.into_iter().collect::<Vec<_>>()).fetch_one(&c.operator).await?;
-    assert_eq!(settled, 3);
+    assert_eq!(settled, 2);
     worker.close().await;
     f.close().await?;
     c.close().await;

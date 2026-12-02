@@ -321,14 +321,7 @@ impl crate::application::Application {
                 // Device execution deduplicates by the original occurrence and registration.
                 let id = work_id(
                     b"retirement-device/v1",
-                    &(
-                        policy.id,
-                        version,
-                        &occurrence,
-                        item.scope_result,
-                        &object,
-                        calendar.then(|| tx.expected_epoch().get()),
-                    ),
+                    &(policy.id, version, &occurrence, item.scope_result, &object),
                 )?;
                 jobs::enqueue_job_in(
                     profile,

@@ -4,10 +4,10 @@ impl PolicyWork {
     pub(super) async fn observe_configuration<T: rss_reconcile::Timer>(
         &self,
         claim: &rss_reconcile_postgres::PgClaim,
+        binding: ExecutionBinding,
         control: &rss_reconcile::Control<'_, T>,
     ) -> std::result::Result<ReconcileStep<ReconcileDiff<bool>>, rss_reconcile::Error> {
         control.check()?;
-        let binding = self.binding_for(claim, control).await?;
         let service = self
             .service
             .configuration
@@ -32,10 +32,10 @@ impl PolicyWork {
     pub(super) async fn apply_configuration<T: rss_reconcile::Timer>(
         &self,
         claim: &rss_reconcile_postgres::PgClaim,
+        binding: ExecutionBinding,
         control: &rss_reconcile::Control<'_, T>,
     ) -> std::result::Result<ReconcileStep<()>, rss_reconcile::Error> {
         control.check()?;
-        let binding = self.binding_for(claim, control).await?;
         let service = self
             .service
             .configuration

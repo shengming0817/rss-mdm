@@ -469,7 +469,7 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
     use rss_mdm_policy_service::configuration::{
         Configuration, NativeTarget, Owner, Protected, Task, frozen::Frozen,
     };
-    let c = Context::open("shared", &[]).await?;
+    let mut c = Context::open("shared", &[]).await?;
     seed_catalog(&c).await?;
     let n = identity::seed(&c, "apple").await?;
     let key = crate::device_material_support::protection(&c)?;
@@ -551,20 +551,21 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
     let signed = child.wait_with_output().await?;
     assert!(signed.status.success());
     let manifest = plist::Value::from_reader(std::io::Cursor::new(signed.stdout))?;
-    let attempt = Uuid::parse_str(packet["CommandUUID"].as_string().unwrap())?;
-    let response = manage(
-        &d,
-        &apple,
-        &p,
-        &c,
-        receipt(&n.device.to_string(), attempt, None)?,
+    // Lose the execute ACK. The same verified certificate on the promoted tenant
+    // may observe this Profile, but cannot send a second native mutation.
+    let previous = c.execution();
+    c.promote_tenant().await?;
+    let credential = rss_mdm_registration_service::device::ChannelMount::new(
+        rss_mdm_install_support::StorageProfile::Mdm,
+        rss_mdm_inventory::ReportSource::MdmApple,
+        rss_mdm_registration_service::Purpose::Primary,
     )
-    .await?;
-    let query = if response.is_empty() {
-        next_command(&d, &apple, &p, &c, "ProfileList").await?
-    } else {
-        rss_mdm_apple_mdm::protocol::decode(&response)?
-    };
+    .credential(c.execution(), Sha256::digest(&n.certificate).into())?;
+    let p = crate::device::DeviceService::new(c.database.registration(), c.audit.clone())
+        .management_principal(&credential)
+        .await?;
+    let d = delivery(&c, &a).await?;
+    let query = next_command(&d, &apple, &p, &c, "ProfileList").await?;
     assert_eq!(
         query["Command"].as_dictionary().unwrap()["RequestType"].as_string(),
         Some("ProfileList")
@@ -575,6 +576,7 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
     report.insert("CommandUUID".into(), query["CommandUUID"].clone());
     report.insert("ProfileList".into(), plist::Value::Array(vec![manifest]));
     plist_send(&d, &apple, &p, &c, report).await?;
+    crate::policy_configuration_t2::step(&worker, previous, &n.device).await?;
     reconcile(&c, &owner, cfg, &n.device, &worker).await?;
     let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
     assert_eq!(observed, (1, true));

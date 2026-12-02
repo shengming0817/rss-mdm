@@ -436,8 +436,9 @@ impl channels::Apple for super::Apple {
         c: &'a mut PgConnection,
         p: &'a DevicePrincipal,
         command: &'a AppleCommand,
+        observe_only: bool,
     ) -> Pending<'a, AppleDispatch> {
-        Box::pin(async move { send_command(c, self, p, command).await })
+        Box::pin(async move { send_command(c, self, p, command, observe_only).await })
     }
     fn prerequisites<'a>(
         &'a self,
@@ -528,9 +529,13 @@ async fn send_command(
     apple: &super::Apple,
     p: &DevicePrincipal,
     command: &AppleCommand,
+    observe_only: bool,
 ) -> Result<AppleDispatch, Error> {
     use rss_mdm_apple_mdm::native::{self, request::Request as A};
     let Some(context) = super::native::context(c, &apple.protection, p, command).await? else {
+        if observe_only {
+            return Ok(AppleDispatch::Waiting);
+        }
         if !command.target.user_key().is_empty() {
             crate::notify(c, "apple").await.map_err(db)?;
             return Ok(AppleDispatch::Waiting);
@@ -588,6 +593,9 @@ async fn send_command(
     } else {
         "execute"
     };
+    if observe_only && phase != "observe" {
+        return Ok(AppleDispatch::Waiting);
+    }
     let id = Uuid::new_v4();
     let now = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
         .fetch_one(&mut *c)

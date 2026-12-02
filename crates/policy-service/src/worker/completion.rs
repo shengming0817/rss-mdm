@@ -49,6 +49,7 @@ impl DurableStore for PolicyWork {
         control: &Control<'_, T>,
     ) -> std::result::Result<ClaimBatch<PgClaim>, ReconcileError> {
         self.check_scope(scope)?;
+        self.resume_calendar(scope, control).await?;
         let result = self
             .store
             .claim_due(scope, limit, scan_budget, lease, control)
@@ -82,46 +83,74 @@ impl DurableStore for PolicyWork {
         let profile = self.profile();
 
         Box::pin(async move {
-            let binding = self.binding_for(claim, control).await?;
             self.check_claim(claim)?;
             // RSS settles with the runner's lifetime control, not the attempt control.
             // Never turn an unbounded process lifetime into PostgreSQL statement_timeout.
             let settlement = control.child(Duration::from_secs(6));
             let control = &settlement;
             let calendar = jobs::calendar_epoch(claim.target().entity()).is_some();
-            if let Some(current) = control
-                .run(crate::worker::epoch::successor(&self.read_pool, binding))
-                .await?
-            {
-                // Register the successor before releasing the last recurring wake.
-                if calendar {
-                    crate::transaction::inspect_budget(
-                        &self.service.runtime,
-                        current,
-                        rss_transactional_messaging::policy::OperationDeadline::from_remaining(
-                            control.remaining(),
-                        ),
-                        &self.service.reconcile_messaging,
-                        |reconcile, tx| {
-                            Box::pin(
-                                async move { jobs::wake_calendar_in(profile, reconcile, tx).await },
-                            )
-                        },
-                    )
-                    .await
-                    .map_err(reconcile_error)?;
-                }
-                self.store
-                    .finish(claim, Completion::Converged, control)
-                    .await?;
-                self.service
-                    .record_settled(claim.target(), Completion::Converged);
-                return Ok(());
-            }
             let configuration =
                 crate::configuration::recovery::owns_entity(claim.target().entity());
             let configuration_inputs =
                 super::epoch::input(claim.target().entity(), "configuration-inputs").is_some();
+            let binding = match self.binding_for(claim, control).await? {
+                ClaimBinding::Active(binding) => binding,
+                ClaimBinding::Retired(current) => {
+                    if matches!(
+                        completion,
+                        Completion::Retry { .. } | Completion::Suspended { .. }
+                    ) {
+                        // The runner emits its prior failure after finish. Keep a clean
+                        // observation due to settle both that failure and the original claim.
+                        return self
+                            .store
+                            .finish(
+                                claim,
+                                Completion::Reobserve(crate::worker_wake::RECOVERY),
+                                control,
+                            )
+                            .await;
+                    }
+                    if configuration {
+                        crate::transaction::inspect_budget(
+                            &self.service.runtime,
+                            current,
+                            rss_transactional_messaging::policy::OperationDeadline::from_remaining(
+                                control.remaining(),
+                            ),
+                            (&self.service, claim.target().entity()),
+                            |(service, entity), tx| {
+                                Box::pin(async move {
+                                    let messaging = &service.reconcile_messaging;
+                                    if configuration_inputs {
+                                        crate::configuration::wake::inputs_in(
+                                            profile, messaging, tx,
+                                        )
+                                        .await?;
+                                    } else {
+                                        let config = service
+                                            .configuration
+                                            .as_ref()
+                                            .ok_or(Error::Unsupported)?;
+                                        if let Some(device) = config.device_in(tx, entity).await? {
+                                            config.wake_devices_in(tx, &[device]).await?;
+                                        }
+                                    }
+                                    Ok(())
+                                })
+                            },
+                        )
+                        .await
+                        .map_err(reconcile_error)?;
+                    }
+                    self.store
+                        .finish(claim, Completion::Converged, control)
+                        .await?;
+                    self.service
+                        .record_settled(claim.target(), Completion::Converged);
+                    return Ok(());
+                }
+            };
             if configuration_inputs && matches!(completion, Completion::Suspended { .. }) {
                 let result = self
                     .service
