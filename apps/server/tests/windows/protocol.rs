@@ -1280,6 +1280,26 @@ async fn promoted_policy_receives_delete_then_verifies_with_get() -> Result<()> 
             | s::Command::Exec { .. }
             | s::Command::Add { .. }
     )));
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND command_id=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(id.to_string())
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(status, "received", "late native Execute receipt");
+    // Business receipt settlement commits after preparing the ACK response. Start
+    // the next real management session to collect the independently authorized Get.
+    send(
+        &http,
+        &h,
+        &first_package(&n, "/ManagementServer/MDM.svc", "client-secret", 18)?,
+    )
+    .await?;
+    let mut poll = next(&n, 2, 212, true);
+    poll.header.session_id = 18;
+    let response = send(&http, &h, &s::encode(&poll, &limits)?).await?;
+    let reply = s::decode(&response, &limits)?;
     let get = reply
         .commands
         .iter()
@@ -1292,7 +1312,9 @@ async fn promoted_policy_receives_delete_then_verifies_with_get() -> Result<()> 
             _ => None,
         })
         .ok_or_else(|| anyhow::anyhow!("expected readback of original Delete"))?;
-    send(&http, &h, &ack(4, get, s::CommandName::Get, 404)?).await?;
+    let mut observed = s::decode(&ack(3, get, s::CommandName::Get, 404)?, &limits)?;
+    observed.header.session_id = 18;
+    send(&http, &h, &s::encode(&observed, &limits)?).await?;
     let (status,mutations):(String,i64)=sqlx::query_as("SELECT c.status,(SELECT count(*) FROM mdm_windows.attempts a WHERE a.tenant_id=c.tenant_id AND a.operation=$2 AND a.phase='execute') FROM rss_device_command.commands c WHERE tenant_id=$1::uuid AND command_id=$2::uuid::text")
         .bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
     assert_eq!((status.as_str(), mutations), ("applied", 1));

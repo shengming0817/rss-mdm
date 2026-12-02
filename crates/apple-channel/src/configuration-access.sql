@@ -3,6 +3,7 @@ WITH required(relation,col) AS (VALUES
  ('mdm_apple.attempts','operation'),
  ('mdm_apple.attempts','phase'),
  ('mdm_apple.attempts','state'),
+ ('mdm_apple.attempts','accepted'),
  ('mdm_apple.declarations','tenant_id'),
  ('mdm_apple.declarations','operation'),
  ('mdm_apple.declarations','device'),

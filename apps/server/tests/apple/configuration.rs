@@ -86,6 +86,25 @@ async fn seed_catalog(c: &Context) -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
+async fn signed_profile(packet: &plist::Dictionary) -> Result<plist::Value> {
+    let payload = packet["Command"].as_dictionary().unwrap()["Payload"]
+        .as_data()
+        .unwrap();
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("openssl")
+        .args(["cms", "-verify", "-noverify", "-inform", "DER"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    child.stdin.as_mut().unwrap().write_all(payload).await?;
+    drop(child.stdin.take());
+    let signed = child.wait_with_output().await?;
+    assert!(signed.status.success());
+    Ok(plist::Value::from_reader(std::io::Cursor::new(
+        signed.stdout,
+    ))?)
+}
 pub(super) async fn next_command(
     d: &rss_mdm_apple_channel::delivery::Delivery,
     apple: &Arc<rss_mdm_apple_channel::Apple>,
@@ -139,22 +158,7 @@ pub(super) async fn next_command(
                 response.insert("QueryResponses".into(), values.into());
             }
             "InstallProfile" => {
-                use tokio::io::AsyncWriteExt;
-                let payload = command
-                    .get("Payload")
-                    .and_then(plist::Value::as_data)
-                    .unwrap();
-                let mut child = tokio::process::Command::new("openssl")
-                    .args(["cms", "-verify", "-noverify", "-inform", "DER"])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()?;
-                child.stdin.as_mut().unwrap().write_all(payload).await?;
-                drop(child.stdin.take());
-                let result = child.wait_with_output().await?;
-                assert!(result.status.success());
-                let profile = plist::Value::from_reader(std::io::Cursor::new(result.stdout))?;
+                let profile = signed_profile(&packet).await?;
                 if wanted == "InstallProfile"
                     && profile
                         .as_dictionary()
@@ -468,6 +472,10 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one real protocol fixture checks ordered receipt, promotion, observation and reservation outcomes"
+)]
 async fn profile_succession(declined: bool) -> Result<()> {
     use rss_mdm_apple_mdm::native::{
         input::{FieldValue, Fields},
@@ -543,21 +551,7 @@ async fn profile_succession(declined: bool) -> Result<()> {
     let worker = policy_worker(&c, &a, app.clone()).await?;
     reconcile(&c, &owner, cfg, &n.device, &worker).await?;
     let packet = next_command(&d, &apple, &p, &c, "InstallProfile").await?;
-    let payload = packet["Command"].as_dictionary().unwrap()["Payload"]
-        .as_data()
-        .unwrap();
-    use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new("openssl")
-        .args(["cms", "-verify", "-noverify", "-inform", "DER"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child.stdin.as_mut().unwrap().write_all(payload).await?;
-    drop(child.stdin.take());
-    let signed = child.wait_with_output().await?;
-    assert!(signed.status.success());
-    let manifest = plist::Value::from_reader(std::io::Cursor::new(signed.stdout))?;
+    let manifest = signed_profile(&packet).await?;
     if declined {
         let mut reply = plist::Dictionary::new();
         reply.insert("UDID".into(), n.device.to_string().into());
