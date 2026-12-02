@@ -597,7 +597,7 @@ impl Diagnostics {
                     let value = authority.operation(p, a, id).await?;
                     result.revision = Some(value.revision);
                     result.state = Some(value.state);
-                    result.object = Some(value.profile);
+                    result.object = Some(value.target.bucket);
                 } else {
                     let value = authority.migration_operation(p, a, id).await?;
                     result.revision = Some(value.target_revision);
