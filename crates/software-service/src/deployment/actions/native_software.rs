@@ -307,22 +307,6 @@ pub async fn advance_run(
             &audit,
         )
         .await?;
-    let target = crate::deployment::service::target(tx.tenant_id(), &run.target.device);
-    service
-        .transactions
-        .reconcile_messaging
-        .wake_in(
-            tx,
-            &target,
-            &rss_mdm_registration_service::lifecycle::resources::device(
-                target.scope().tenant(),
-                &run.target.device,
-                rss_mdm_registration_service::lifecycle::resources::Work::Exclusive,
-            ),
-            (),
-            |_, _| Box::pin(async { Ok(()) }),
-        )
-        .await?;
     audit.finalize(None);
     run.state.claim(run.id, now)?;
     run.state.received(run.id, now)?;

@@ -32,6 +32,14 @@
     {
       "name": "mdm_software_deployment.artifact_scope",
       "search_path": "search_path=pg_catalog"
+    },
+    {
+      "name": "mdm_software_deployment.accept_deployment_inputs",
+      "search_path": "search_path=pg_catalog, pg_temp"
+    },
+    {
+      "name": "mdm_software_deployment.accept_policy_work",
+      "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],
   "external_relations": [

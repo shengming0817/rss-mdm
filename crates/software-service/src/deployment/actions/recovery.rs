@@ -5,15 +5,19 @@ use rss_mdm_task_state::{Cancellation, Execution};
 use rss_transactional_messaging_postgres::PgTransaction;
 use uuid::Uuid;
 
+pub fn policy_target(entity: &str) -> Option<(Uuid, rss_transactional_messaging::fence::Epoch)> {
+    let (id, number) = entity.strip_prefix("policy.")?.split_once(':')?;
+    let id = Uuid::parse_str(id).ok()?;
+    let epoch = rss_transactional_messaging::fence::Epoch::new(number.parse().ok()?).ok()?;
+    (entity == format!("policy.{id}:{}", epoch.get())).then_some((id, epoch))
+}
 pub fn policy_id(entity: &str) -> Option<Uuid> {
-    entity
-        .strip_prefix("policy.")
-        .and_then(|v| Uuid::parse_str(v).ok())
+    policy_target(entity).map(|(id, _)| id)
 }
 pub async fn active(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<bool> {
     let tenant = tx.tenant_id().to_string();
     Ok(tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2 AND (input_revision>input_consumed OR dispatch_revision>dispatch_consumed)) OR EXISTS(SELECT 1 FROM mdm_policy.policies WHERE tenant_id=$1::uuid AND id=$2 AND state='enabled' AND definition->'action'->>'kind'='software')")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND (input_revision>input_consumed OR dispatch_revision>dispatch_consumed)) OR EXISTS(SELECT 1 FROM mdm_policy.policies WHERE tenant_id=$1::uuid AND id=$2 AND state='enabled' AND definition->'action'->>'kind'='software')")
             .bind(tenant).bind(id).fetch_one(c).await
     })).await?)
 }
@@ -21,7 +25,7 @@ pub async fn active(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<bool> {
 pub(crate) async fn backlog_in(tx: &mut PgTransaction<'_>, policy: Uuid) -> Result<bool> {
     let tenant = tx.tenant_id().to_string();
     Ok(tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2 AND (input_revision>input_consumed OR dispatch_revision>dispatch_consumed)) OR EXISTS(SELECT FROM mdm_policy.policies p CROSS JOIN LATERAL generate_series(0,jsonb_array_length(coalesce(p.definition#>'{action,rollout,stages}','[]'::jsonb))-1) stage(index) LEFT JOIN mdm_software_deployment.software_stage_stats s ON(s.tenant_id,s.version,s.stage)=(p.tenant_id,p.current_version,stage.index) WHERE p.tenant_id=$1::uuid AND p.id=$2 AND p.state='enabled' AND (s.version IS NULL OR NOT s.membership_complete OR NOT s.ready))").bind(tenant).bind(policy).fetch_one(c).await
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND (input_revision>input_consumed OR dispatch_revision>dispatch_consumed)) OR EXISTS(SELECT FROM mdm_policy.policies p CROSS JOIN LATERAL generate_series(0,jsonb_array_length(coalesce(p.definition#>'{action,rollout,stages}','[]'::jsonb))-1) stage(index) LEFT JOIN mdm_software_deployment.software_stage_stats s ON(s.tenant_id,s.version,s.stage)=(p.tenant_id,p.current_version,stage.index) WHERE p.tenant_id=$1::uuid AND p.id=$2 AND p.state='enabled' AND (s.version IS NULL OR NOT s.membership_complete OR NOT s.ready))").bind(tenant).bind(policy).fetch_one(c).await
     })).await?)
 }
 
@@ -73,7 +77,7 @@ async fn recover_runs_in(
         .ok_or(crate::deployment::Error::NotFound)?;
     let tenant = tx.tenant_id().to_string();
     let (revision, consumed, mut window, mut after): (i64, i64, i64, Option<Uuid>) = tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_as("SELECT input_revision,input_consumed,input_window,recovery_after FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2 FOR UPDATE").bind(tenant).bind(policy).fetch_one(c).await
+        sqlx::query_as("SELECT input_revision,input_consumed,input_window,recovery_after FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint FOR UPDATE").bind(tenant).bind(policy).fetch_one(c).await
     })).await?;
     if consumed == window {
         window = revision;
@@ -84,7 +88,7 @@ async fn recover_runs_in(
     }
     let tenant = tx.tenant_id().to_string();
     let rows: Vec<Uuid> = tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_scalar("SELECT r.id FROM mdm_software_deployment.action_runs r JOIN mdm_policy.versions v ON(v.tenant_id,v.id)=(r.tenant_id,r.policy_version) WHERE r.tenant_id=$1::uuid AND v.policy=$2 AND ($3::uuid IS NULL OR r.id>$3) ORDER BY r.id LIMIT 33").bind(tenant).bind(policy).bind(after).fetch_all(c).await
+        sqlx::query_scalar("SELECT r.id FROM mdm_software_deployment.action_runs r JOIN mdm_policy.versions v ON(v.tenant_id,v.id)=(r.tenant_id,r.policy_version) WHERE r.tenant_id=$1::uuid AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint AND v.policy=$2 AND ($3::uuid IS NULL OR r.id>$3) ORDER BY r.id LIMIT 33").bind(tenant).bind(policy).bind(after).fetch_all(c).await
     })).await?;
     for id in rows.iter().take(32) {
         super::run_recovery::wake_run(&service.transactions.reconcile_messaging, tx, *id).await?;
@@ -94,7 +98,7 @@ async fn recover_runs_in(
     let consumed = if more { consumed } else { window };
     let tenant = tx.tenant_id().to_string();
     tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query("UPDATE mdm_software_deployment.policy_recovery SET input_consumed=$3,input_window=$4,recovery_after=$5 WHERE tenant_id=$1::uuid AND policy=$2").bind(tenant).bind(policy).bind(consumed).bind(window).bind(after).execute(c).await?; Ok(())
+        sqlx::query("UPDATE mdm_software_deployment.policy_recovery SET input_consumed=$3,input_window=$4,recovery_after=$5 WHERE tenant_id=$1::uuid AND policy=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(tenant).bind(policy).bind(consumed).bind(window).bind(after).execute(c).await?; Ok(())
     })).await?;
     Ok(())
 }

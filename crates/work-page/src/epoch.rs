@@ -1,8 +1,9 @@
 //! Resolve generation-bound scheduler input without acquiring new business authority.
+//! ref: RSS transactional-messaging-postgres/src/fence.rs@f2044832f5722ecc8165fa562982da66706522b0
 use rss_reconcile::{Error, ErrorKind};
 use rss_transactional_messaging::fence::{Epoch, ExecutionBinding};
 
-pub(crate) fn input(entity: &str, name: &str) -> Option<Epoch> {
+pub fn input(entity: &str, name: &str) -> Option<Epoch> {
     let (kind, number) = entity.rsplit_once(':')?;
     if kind != name {
         return None;
@@ -12,7 +13,7 @@ pub(crate) fn input(entity: &str, name: &str) -> Option<Epoch> {
 }
 
 /// Resolve a higher authorized generation on the original storage lineage.
-pub(super) async fn successor(
+pub async fn successor(
     pool: &sqlx::PgPool,
     binding: ExecutionBinding,
 ) -> Result<Option<ExecutionBinding>, Error> {

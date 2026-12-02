@@ -119,7 +119,8 @@ impl SoftwareService {
             transactions.clone(),
             storage,
         )
-        .await?;
+        .await?
+        .with_original_binding();
         let readiness = rss_mdm_recovery_observation::Readiness::new(DOMAIN, true, true);
         Ok(Self {
             read_pool,

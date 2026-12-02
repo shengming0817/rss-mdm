@@ -92,7 +92,8 @@ impl DurableStore for PolicyWork {
             let configuration =
                 crate::configuration::recovery::owns_entity(claim.target().entity());
             let configuration_inputs =
-                super::epoch::input(claim.target().entity(), "configuration-inputs").is_some();
+                rss_mdm_work_page::epoch::input(claim.target().entity(), "configuration-inputs")
+                    .is_some();
             let binding = match self.binding_for(claim, control).await? {
                 ClaimBinding::Active(binding) => binding,
                 ClaimBinding::Retired(current) => {

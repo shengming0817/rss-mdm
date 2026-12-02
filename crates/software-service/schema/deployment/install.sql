@@ -149,7 +149,7 @@ ALTER TABLE ONLY mdm_software_deployment.action_runs FORCE ROW LEVEL SECURITY;
 CREATE TABLE mdm_software_deployment.device_recovery (
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
  tenant_id uuid NOT NULL,device uuid NOT NULL,authority_epoch bigint NOT NULL CHECK(authority_epoch>0),recovery_after text,
- PRIMARY KEY(tenant_id,device)
+ PRIMARY KEY(tenant_id,device,expected_epoch)
 );
 ALTER TABLE mdm_software_deployment.device_recovery ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_software_deployment.device_recovery FORCE ROW LEVEL SECURITY;
@@ -447,17 +447,17 @@ CREATE FUNCTION mdm_software_deployment.recovery_key(p_device uuid) RETURNS text
  AS $$ SELECT encode(sha256(convert_to(p_device::text,'UTF8')),'hex'); $$;
 REVOKE ALL ON FUNCTION mdm_software_deployment.recovery_key(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_software_deployment.recovery_key(uuid) TO mdm_command_runtime,mdm_policy_runtime;
-CREATE INDEX command_device_recovery ON mdm_software_deployment.device_recovery(tenant_id,mdm_software_deployment.recovery_key(device));
+CREATE INDEX command_device_recovery ON mdm_software_deployment.device_recovery(tenant_id,mdm_software_deployment.recovery_key(device),expected_epoch);
 
 CREATE TABLE mdm_software_deployment.agent_install_inputs(
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
  tenant_id uuid NOT NULL,device uuid NOT NULL,input_revision bigint NOT NULL DEFAULT 1 CHECK(input_revision>0),observed_revision bigint NOT NULL DEFAULT 0 CHECK(observed_revision>=0),
- PRIMARY KEY(tenant_id,device),FOREIGN KEY(tenant_id,device) REFERENCES mdm_access.devices(tenant_id,id)
+ PRIMARY KEY(tenant_id,device,expected_epoch),FOREIGN KEY(tenant_id,device) REFERENCES mdm_access.devices(tenant_id,id)
 );
 ALTER TABLE mdm_software_deployment.agent_install_inputs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_software_deployment.agent_install_inputs FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_software_deployment.agent_install_inputs USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
-CREATE INDEX agent_install_input_recovery ON mdm_software_deployment.agent_install_inputs(tenant_id,mdm_software_deployment.recovery_key(device));
+CREATE INDEX agent_install_input_recovery ON mdm_software_deployment.agent_install_inputs(tenant_id,mdm_software_deployment.recovery_key(device),expected_epoch);
 GRANT SELECT,INSERT ON mdm_software_deployment.agent_install_inputs TO mdm_command_runtime,mdm_policy_runtime;
 GRANT UPDATE(input_revision,observed_revision) ON mdm_software_deployment.agent_install_inputs TO mdm_command_runtime;
 GRANT UPDATE(input_revision) ON mdm_software_deployment.agent_install_inputs TO mdm_policy_runtime;

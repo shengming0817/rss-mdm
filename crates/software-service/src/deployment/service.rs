@@ -5,13 +5,34 @@ use rss_mdm_audit_integration::Fact;
 use rss_mdm_command_projection::dispatch::DispatchV1;
 use sha2::{Digest, Sha256};
 
-pub fn target(tenant: TenantId, device: &rss_mdm_agent_wire::DeviceId) -> rss_reconcile::Target {
+pub fn target(
+    tenant: TenantId,
+    device: &rss_mdm_agent_wire::DeviceId,
+    epoch: rss_transactional_messaging::fence::Epoch,
+) -> rss_reconcile::Target {
     rss_reconcile::Target::new(
         recovery_scope(tenant),
-        format!("{:x}", Sha256::digest(device.to_string().as_bytes())),
+        format!(
+            "command:{:x}:{}",
+            Sha256::digest(device.to_string().as_bytes()),
+            epoch.get()
+        ),
     )
     .expect("bounded digest")
 }
+pub(super) fn device_target(
+    entity: &str,
+) -> Option<(&str, rss_transactional_messaging::fence::Epoch)> {
+    let (digest, number) = entity.strip_prefix("command:")?.split_once(':')?;
+    let epoch = rss_transactional_messaging::fence::Epoch::new(number.parse().ok()?).ok()?;
+    (digest.len() == 64
+        && digest
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && number == epoch.get().to_string())
+    .then_some((digest, epoch))
+}
+
 impl SoftwareService {}
 
 async fn receipt<T: serde::Serialize + ?Sized>(
@@ -119,7 +140,7 @@ impl crate::deployment::transactions::Transactions {
         self.reconcile_messaging
             .wake_in(
                 tx,
-                &target(tx.tenant_id(), device),
+                &target(tx.tenant_id(), device, tx.expected_epoch()),
                 &rss_mdm_registration_service::lifecycle::resources::device(
                     tx.tenant_id(),
                     device,
@@ -350,8 +371,6 @@ impl crate::deployment::transactions::Transactions {
         let recovery_device = device.into_uuid();
         tx.with_connection(move|c|Box::pin(async move {
             sqlx::query("INSERT INTO mdm_software_deployment.device_recovery(tenant_id,device,authority_epoch,expected_epoch) SELECT tenant_id,device,epoch,$3 FROM mdm_access.command_authorities WHERE tenant_id=$1::uuid AND device=$2 ON CONFLICT DO NOTHING").bind(&recovery_tenant).bind(recovery_device).bind(expected_epoch).execute(&mut *c).await?;
-            let original:i64=sqlx::query_scalar("SELECT expected_epoch FROM mdm_software_deployment.device_recovery WHERE tenant_id=$1::uuid AND device=$2").bind(recovery_tenant).bind(recovery_device).fetch_one(c).await?;
-            if original!=expected_epoch {return Err(sqlx::Error::Protocol("native recovery epoch mismatch".into()))}
             Ok(())
         })).await?;
         tx.with_connection(move|c|Box::pin(async move {sqlx::query("INSERT INTO mdm_software_deployment.operations (tenant_id, id, device, request, fingerprint, generation, epoch, authority, dispatch_fingerprint, source_kind, policy_version, input_context,expected_epoch) VALUES (CAST($1 AS uuid), CAST($2 AS uuid), $3, $4, $5, $6, $7, CAST($8 AS jsonb), $9, $10, $11, $12,$13)").bind(tenant).bind(id).bind(name.into_uuid()).bind(request).bind(digest).bind(coordinate.generation()).bind(coordinate.epoch()).bind(authority).bind(dispatch_fingerprint).bind(source).bind(policy_version).bind(input_context).bind(expected_epoch).execute(c).await?;Ok(())})).await?;

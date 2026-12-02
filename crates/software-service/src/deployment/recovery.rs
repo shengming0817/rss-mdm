@@ -136,18 +136,28 @@ async fn device(
     tx: &mut PgTransaction<'_>,
     entity: &str,
 ) -> Result<Option<rss_mdm_agent_wire::DeviceId>> {
+    let Some((digest, epoch)) = service::device_target(entity) else {
+        return Ok(None);
+    };
+    if epoch != tx.expected_epoch() {
+        return Err(Error::Conflict.into());
+    }
     let tenant = tx.tenant_id().to_string();
-    let entity = entity.to_owned();
-    Ok(tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar("SELECT device FROM mdm_access.command_authorities WHERE tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(device)=$2").bind(tenant).bind(entity).fetch_optional(c).await.and_then(|id| id.map(crate::deployment::database::device_id).transpose())})).await?)
+    let digest = digest.to_owned();
+    Ok(tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar("SELECT device FROM mdm_software_deployment.device_recovery WHERE tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(device)=$2 AND expected_epoch=$3").bind(tenant).bind(digest).bind(epoch.get()).fetch_optional(c).await.and_then(|id| id.map(crate::deployment::database::device_id).transpose())})).await?)
 }
 async fn agent_install_device(
     tx: &mut PgTransaction<'_>,
-    digest: &str,
+    entity: &str,
 ) -> Result<Option<rss_mdm_agent_wire::DeviceId>> {
     let tenant = tx.tenant_id().to_string();
+    let (digest, epoch) = wake::agent_install_target(entity).ok_or(Error::Malformed)?;
+    if epoch != tx.expected_epoch() {
+        return Err(Error::Conflict.into());
+    }
     let digest = digest.to_owned();
     Ok(tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_scalar("SELECT device FROM mdm_software_deployment.agent_install_inputs WHERE tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(device)=$2")
+        sqlx::query_scalar("SELECT device FROM mdm_software_deployment.agent_install_inputs WHERE tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(device)=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint")
             .bind(tenant).bind(digest).fetch_optional(c).await.and_then(|id| id.map(crate::deployment::database::device_id).transpose())
     })).await?)
 }
@@ -182,13 +192,15 @@ pub(crate) async fn resources_in(
             Work::Exclusive,
         ));
     }
-    if let Some(digest) = entity.strip_prefix("agent-install:") {
-        return Ok(match agent_install_device(tx, digest).await? {
+    if wake::agent_install_target(entity).is_some() {
+        return Ok(match agent_install_device(tx, entity).await? {
             Some(device) => resources::device(tx.tenant_id(), &device, Work::Exclusive),
             None => rss_reconcile::ResourceSet::empty(tx.tenant_id()),
         });
     }
-    if entity == "inputs" || actions::recovery::policy_id(entity).is_some() {
+    if rss_mdm_work_page::epoch::input(entity, "inputs").is_some()
+        || actions::recovery::policy_id(entity).is_some()
+    {
         return Ok(rss_reconcile::ResourceSet::empty(tx.tenant_id()));
     }
     Ok(match device(tx, entity).await? {
@@ -198,23 +210,26 @@ pub(crate) async fn resources_in(
 }
 
 pub(crate) async fn backlog_in(tx: &mut PgTransaction<'_>, entity: &str) -> Result<bool> {
-    if let Some(digest) = entity.strip_prefix("agent-install:") {
-        return match agent_install_device(tx, digest).await? {
+    if wake::agent_install_target(entity).is_some() {
+        return match agent_install_device(tx, entity).await? {
             Some(device) => crate::deployment::agent_install::inputs_pending(tx, &device).await,
             None => Ok(false),
         };
     }
     let tenant = tx.tenant_id().to_string();
-    let entity = entity.to_owned();
+    let Some((digest, _)) = service::device_target(entity) else {
+        return Ok(false);
+    };
+    let entity = digest.to_owned();
     Ok(tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_software_deployment.device_recovery WHERE tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(device)=$2 AND recovery_after IS NOT NULL) OR EXISTS(SELECT FROM mdm_software_deployment.operations o LEFT JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text) WHERE o.tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(o.device)=$2 AND (c.command_id IS NULL OR c.version<>o.observed_command_version OR c.outbox_domain IS DISTINCT FROM $3 OR c.device_id IS DISTINCT FROM (SELECT a.command_device FROM mdm_access.command_authorities a WHERE a.tenant_id=o.tenant_id AND a.device=o.device))) OR EXISTS(SELECT FROM rss_device_command.commands c JOIN mdm_access.command_authorities a ON(a.tenant_id,a.command_device)=(c.tenant_id,c.device_id) LEFT JOIN mdm_software_deployment.operations o ON(o.tenant_id,o.id::text,o.device)=(c.tenant_id,c.command_id,a.device) WHERE c.tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(a.device)=$2 AND c.outbox_domain=$3 AND o.id IS NULL)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_software_deployment.device_recovery WHERE tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(device)=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND recovery_after IS NOT NULL) OR EXISTS(SELECT FROM mdm_software_deployment.operations o LEFT JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text) WHERE o.tenant_id=$1::uuid AND o.expected_epoch=current_setting('rss.execution_epoch')::bigint AND mdm_software_deployment.recovery_key(o.device)=$2 AND (c.command_id IS NULL OR c.version<>o.observed_command_version OR c.outbox_domain IS DISTINCT FROM $3 OR c.device_id IS DISTINCT FROM (SELECT a.command_device FROM mdm_access.command_authorities a WHERE a.tenant_id=o.tenant_id AND a.device=o.device))) OR EXISTS(SELECT FROM rss_device_command.commands c JOIN mdm_access.command_authorities a ON(a.tenant_id,a.command_device)=(c.tenant_id,c.device_id) LEFT JOIN mdm_software_deployment.operations o ON(o.tenant_id,o.id::text,o.device)=(c.tenant_id,c.command_id,a.device) WHERE c.tenant_id=$1::uuid AND mdm_software_deployment.recovery_key(a.device)=$2 AND c.outbox_domain=$3 AND o.id IS NULL)")
             .bind(tenant).bind(entity).bind(messaging_domain().as_str().to_owned()).fetch_one(c).await
     })).await?)
 }
 pub(crate) enum PreparedRecovery {
     Empty,
 
-    Native(actions::run_recovery::Work, Uuid),
+    Native(actions::run_recovery::Work),
     Policy(Uuid),
     Scheduled(actions::scheduled::Work, Uuid),
     AgentInstall(rss_mdm_agent_wire::DeviceId),
@@ -254,9 +269,8 @@ pub(crate) async fn prepare(
             let actions::run_recovery::Work::Run(id) = work;
             actions::storage::load_run(tx, id).await?;
         }
-        let run_id = Uuid::new_v4();
 
-        PreparedRecovery::Native(work, run_id)
+        PreparedRecovery::Native(work)
     } else if let Some(work) = actions::scheduled::Work::parse(entity) {
         if let Some(device) =
             actions::scheduled::device_in(&service.transactions.policy_reader, tx, &work).await?
@@ -272,9 +286,9 @@ pub(crate) async fn prepare(
         crate::deployment::sources::storage::lock(tx, id).await?;
         PreparedRecovery::Policy(id)
     } else {
-        let installation = entity.strip_prefix("agent-install:");
+        let installation = wake::agent_install_target(entity);
         let device = match installation {
-            Some(digest) => agent_install_device(tx, digest).await?,
+            Some(_) => agent_install_device(tx, entity).await?,
             None => device(tx, entity).await?,
         };
         if let Some(device) = device {
@@ -288,7 +302,7 @@ pub(crate) async fn prepare(
                 let tenant = tx.tenant_id().to_string();
                 let selected = device;
                 tx.with_connection(move |c| Box::pin(async move {
-                    sqlx::query("SELECT input_revision FROM mdm_software_deployment.agent_install_inputs WHERE tenant_id=$1::uuid AND device=$2 FOR UPDATE")
+                    sqlx::query("SELECT input_revision FROM mdm_software_deployment.agent_install_inputs WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint FOR UPDATE")
                         .bind(tenant).bind(selected.into_uuid()).fetch_one(c).await?;
                     Ok(())
                 })).await?;
@@ -320,8 +334,8 @@ pub(crate) async fn apply_prepared(
 ) -> Result<bool> {
     match prepared {
         PreparedRecovery::Empty => Ok(false),
-        PreparedRecovery::Native(work, run_id) => {
-            actions::run_recovery::step(audit.binding()?, service, tx, work, run_id).await
+        PreparedRecovery::Native(work) => {
+            actions::run_recovery::step(audit.binding()?, service, tx, work).await
         }
         PreparedRecovery::Policy(id) => actions::recovery::discover_in(service, tx, id)
             .await
@@ -337,7 +351,7 @@ pub(crate) async fn apply_prepared(
                 .reconcile_agent_install_in(tx, &device, audit)
                 .await?;
             let tenant = tx.tenant_id().to_string();
-            tx.with_connection(move|c|Box::pin(async move{sqlx::query("UPDATE mdm_software_deployment.agent_install_inputs SET observed_revision=input_revision WHERE tenant_id=$1::uuid AND device=$2").bind(tenant).bind(device.into_uuid()).execute(c).await?;Ok(())})).await?;
+            tx.with_connection(move|c|Box::pin(async move{sqlx::query("UPDATE mdm_software_deployment.agent_install_inputs SET observed_revision=input_revision WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(tenant).bind(device.into_uuid()).execute(c).await?;Ok(())})).await?;
             Ok(false)
         }
         PreparedRecovery::Device(name) => {
@@ -357,7 +371,7 @@ pub(crate) async fn apply_prepared(
                 )
                 .await?;
             }
-            let row=tx.with_connection(move|c|Box::pin(async move {sqlx::query("SELECT CAST(a.command_device AS text), a.generation, a.epoch, CASE WHEN r.authority_epoch = a.epoch THEN r.recovery_after END AS recovery_after FROM mdm_access.command_authorities AS a LEFT JOIN mdm_software_deployment.device_recovery AS r USING (tenant_id, device) WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 FOR UPDATE OF a").bind(tenant).bind(key.into_uuid()).fetch_one(c).await})).await?;
+            let row=tx.with_connection(move|c|Box::pin(async move {sqlx::query("SELECT CAST(a.command_device AS text), a.generation, a.epoch, CASE WHEN r.authority_epoch = a.epoch THEN r.recovery_after END AS recovery_after FROM mdm_access.command_authorities AS a LEFT JOIN mdm_software_deployment.device_recovery AS r ON (a.tenant_id,a.device)=(r.tenant_id,r.device) AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 FOR UPDATE OF a").bind(tenant).bind(key.into_uuid()).fetch_one(c).await})).await?;
             let scope = dc::Scope::new(
                 tx.tenant_id(),
                 stored(dc::DeviceId::parse(
@@ -485,7 +499,7 @@ pub(crate) async fn apply_prepared(
             }
             let cursor = candidates.after;
             let tenant = tx.tenant_id().to_string();
-            tx.with_connection(move|c|Box::pin(async move {sqlx::query("UPDATE mdm_software_deployment.device_recovery r SET authority_epoch=a.epoch,recovery_after=$3 FROM mdm_access.command_authorities a WHERE r.tenant_id=$1::uuid AND r.device=$2 AND (a.tenant_id,a.device)=(r.tenant_id,r.device)").bind(tenant).bind(name.into_uuid()).bind(cursor).execute(c).await?;Ok(())})).await?;
+            tx.with_connection(move|c|Box::pin(async move {sqlx::query("UPDATE mdm_software_deployment.device_recovery r SET authority_epoch=a.epoch,recovery_after=$3 FROM mdm_access.command_authorities a WHERE r.tenant_id=$1::uuid AND r.device=$2 AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint AND (a.tenant_id,a.device)=(r.tenant_id,r.device)").bind(tenant).bind(name.into_uuid()).bind(cursor).execute(c).await?;Ok(())})).await?;
             Ok(false)
         }
     }
@@ -500,7 +514,12 @@ impl Reconciler<rss_reconcile_postgres::PgClaim> for SoftwareService {
         Output = std::result::Result<ReconcileStep<ReconcileDiff<bool>>, rss_reconcile::Error>,
     > + Send {
         Box::pin(async move {
-            let execution = self.binding_for(claim, control).await?;
+            let Some(execution) = self.binding_for(claim, control).await? else {
+                return Ok(ReconcileStep::Ready(ReconcileDiff::between(
+                    DesiredState::present(false),
+                    ActualState::present(false),
+                )));
+            };
             control.check()?;
             if claim.target().scope().reconciler() != DOMAIN {
                 return Err(rss_reconcile::Error::new(
@@ -517,18 +536,18 @@ impl Reconciler<rss_reconcile_postgres::PgClaim> for SoftwareService {
             let active=crate::deployment::Transaction::inspect(&self.transactions.runtime,execution,(self,claim.target().entity()),|ctx,tx|Box::pin(async move {
             let (service,entity) = *ctx;
             if entity.starts_with("scheduled:") && actions::scheduled::Work::parse(entity).is_none() { return Err(Error::Unavailable(Failure::CommandInvariant).into()); }
-            if entity == "inputs" { return crate::deployment::source_changes::pending_in(tx, service.transactions.source.clone()).await; }
-            if let Some(work)=actions::run_recovery::Work::parse(entity) { return actions::run_recovery::needs_step(service,tx,work).await; }
+            if rss_mdm_work_page::epoch::input(entity, "inputs").is_some() { return crate::deployment::source_changes::pending_in(tx, service.transactions.source.clone()).await; }
+            if let Some(work)=actions::run_recovery::Work::parse(entity) { return actions::run_recovery::active(tx,work).await; }
             if let Some(work)=actions::scheduled::Work::parse(entity) { return Ok(actions::scheduled::device_in(&service.transactions.policy_reader, tx,&work).await?.is_some()); }
             if let Some(id)=actions::recovery::policy_id(entity){return actions::recovery::active(tx,id).await;}
-            if let Some(digest)=entity.strip_prefix("agent-install:") {
-                let Some(device)=agent_install_device(tx,digest).await? else {return Ok(false)};
+            if wake::agent_install_target(entity).is_some() {
+                let Some(device)=agent_install_device(tx,entity).await? else {return Ok(false)};
                 return crate::deployment::agent_install::inputs_pending(tx,&device).await;
             }
             let Some(device)=device(tx,entity).await? else{return Ok(false)};
             let tenant=tx.tenant_id().to_string();
             Ok(tx.with_connection(move |c| Box::pin(async move {
-                sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_software_deployment.device_recovery WHERE tenant_id=$1::uuid AND device=$2 AND recovery_after IS NOT NULL) OR EXISTS(SELECT FROM mdm_software_deployment.operations o LEFT JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text) WHERE o.tenant_id=$1::uuid AND o.device=$2 AND(c.terminal_at IS NULL OR (c.command_id IS NULL OR c.version<>o.observed_command_version OR c.outbox_domain IS DISTINCT FROM $3 OR c.device_id IS DISTINCT FROM (SELECT a.command_device FROM mdm_access.command_authorities a WHERE a.tenant_id=o.tenant_id AND a.device=o.device)))) OR EXISTS(SELECT FROM rss_device_command.commands c JOIN mdm_access.command_authorities a ON(a.tenant_id,a.command_device)=(c.tenant_id,c.device_id) LEFT JOIN mdm_software_deployment.operations o ON(o.tenant_id,o.id::text,o.device)=(c.tenant_id,c.command_id,a.device) WHERE c.tenant_id=$1::uuid AND a.device=$2 AND c.outbox_domain=$3 AND o.id IS NULL)")
+                sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_software_deployment.device_recovery WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND recovery_after IS NOT NULL) OR EXISTS(SELECT FROM mdm_software_deployment.operations o LEFT JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text) WHERE o.tenant_id=$1::uuid AND o.expected_epoch=current_setting('rss.execution_epoch')::bigint AND o.device=$2 AND(c.terminal_at IS NULL OR (c.command_id IS NULL OR c.version<>o.observed_command_version OR c.outbox_domain IS DISTINCT FROM $3 OR c.device_id IS DISTINCT FROM (SELECT a.command_device FROM mdm_access.command_authorities a WHERE a.tenant_id=o.tenant_id AND a.device=o.device)))) OR EXISTS(SELECT FROM rss_device_command.commands c JOIN mdm_access.command_authorities a ON(a.tenant_id,a.command_device)=(c.tenant_id,c.device_id) LEFT JOIN mdm_software_deployment.operations o ON(o.tenant_id,o.id::text,o.device)=(c.tenant_id,c.command_id,a.device) WHERE c.tenant_id=$1::uuid AND a.device=$2 AND c.outbox_domain=$3 AND o.id IS NULL)")
                     .bind(tenant).bind(device.into_uuid()).bind(messaging_domain().as_str().to_owned()).fetch_one(c).await
             })).await?)
         })).await;
@@ -554,14 +573,16 @@ impl Reconciler<rss_reconcile_postgres::PgClaim> for SoftwareService {
         Output = std::result::Result<ReconcileStep<()>, rss_reconcile::Error>,
     > + Send {
         Box::pin(async move {
-            let execution = self.binding_for(claim, control).await?;
+            let Some(execution) = self.binding_for(claim, control).await? else {
+                return Ok(ReconcileStep::Ready(()));
+            };
 
             if claim.target().scope().reconciler() != DOMAIN {
                 return Err(rss_reconcile::Error::new(
                     rss_reconcile::ErrorKind::Invariant,
                 ));
             }
-            if claim.target().entity() == "inputs" {
+            if rss_mdm_work_page::epoch::input(claim.target().entity(), "inputs").is_some() {
                 return self.apply_inputs(execution, claim, control).await;
             }
             {
@@ -684,7 +705,7 @@ async fn command_candidates_in(
         sqlx::query_as(r#"WITH candidates AS (
           (SELECT o.id::text AS command_id, CASE WHEN c.device_id=$4 AND c.outbox_domain=$5 THEN o.id END AS operation, o.observed_command_version AS observed
            FROM mdm_software_deployment.operations o LEFT JOIN rss_device_command.commands c ON(c.tenant_id,c.command_id)=(o.tenant_id,o.id::text)
-           WHERE o.tenant_id=$1::uuid AND o.device=$2 AND ($3::text IS NULL OR o.id::text COLLATE "C">$3 COLLATE "C")
+           WHERE o.tenant_id=$1::uuid AND o.expected_epoch=current_setting('rss.execution_epoch')::bigint AND o.device=$2 AND ($3::text IS NULL OR o.id::text COLLATE "C">$3 COLLATE "C")
              AND (c.terminal_at IS NULL OR c.version<>o.observed_command_version OR c.device_id IS DISTINCT FROM $4 OR c.outbox_domain IS DISTINCT FROM $5)
            ORDER BY o.id::text COLLATE "C" LIMIT $6)
           UNION ALL
@@ -716,45 +737,67 @@ async fn command_candidates_in(
 }
 
 impl SoftwareService {
+    /// None is a proven retired ticket, never an execution or storage failure.
     pub(super) async fn binding_for<T: rss_reconcile::Timer>(
         &self,
         claim: &rss_reconcile_postgres::PgClaim,
         control: &rss_reconcile::Control<'_, T>,
     ) -> std::result::Result<
-        rss_transactional_messaging::fence::ExecutionBinding,
+        Option<rss_transactional_messaging::fence::ExecutionBinding>,
         rss_reconcile::Error,
     > {
+        use rss_transactional_messaging::fence::{Epoch, ExecutionBinding};
         control.check()?;
+        if claim.target().scope().reconciler() != DOMAIN {
+            return Err(rss_reconcile::Error::new(
+                rss_reconcile::ErrorKind::Invariant,
+            ));
+        }
         let tenant = claim.target().scope().tenant();
         let entity = claim.target().entity();
-        let epoch = if let Some(work) = actions::scheduled::Work::parse(entity) {
-            work.epoch
-        } else {
-            let epoch: i64 =
-                sqlx::query_scalar("SELECT mdm_software_deployment.work_epoch($1::uuid,$2)")
-                    .bind(tenant.to_string())
-                    .bind(entity)
-                    .fetch_one(&self.read_pool)
-                    .await
-                    .map_err(|_| failure(Error::Unavailable(Failure::CommandStorage)))?;
-            rss_transactional_messaging::fence::Epoch::new(epoch)
-                .map_err(|_| failure(Error::Unavailable(Failure::CommandInvariant)))?
+        let parsed = rss_mdm_work_page::epoch::input(entity, "inputs")
+            .or_else(|| service::device_target(entity).map(|(_, epoch)| epoch))
+            .or_else(|| actions::recovery::policy_target(entity).map(|(_, epoch)| epoch))
+            .or_else(|| wake::agent_install_target(entity).map(|(_, epoch)| epoch))
+            .or_else(|| actions::scheduled::Work::parse(entity).map(|work| work.epoch));
+        let epoch = match parsed {
+            Some(epoch) => epoch,
+            None => {
+                let epoch: i64 = control
+                    .run(async {
+                        sqlx::query_scalar("SELECT mdm_software_deployment.work_epoch($1::uuid,$2)")
+                            .bind(tenant.to_string())
+                            .bind(entity)
+                            .fetch_one(&self.read_pool)
+                            .await
+                            .map_err(|_| failure(Error::Unavailable(Failure::CommandStorage)))
+                    })
+                    .await?;
+                Epoch::new(epoch)
+                    .map_err(|_| failure(Error::Unavailable(Failure::CommandInvariant)))?
+            }
         };
-        Ok(rss_transactional_messaging::fence::ExecutionBinding::new(
-            self.storage,
-            tenant,
-            epoch,
-        ))
+        let original = ExecutionBinding::new(self.storage, tenant, epoch);
+        Ok(control
+            .run(rss_mdm_work_page::epoch::successor(
+                &self.read_pool,
+                original,
+            ))
+            .await?
+            .is_none()
+            .then_some(original))
     }
     pub async fn relay_page(
         &self,
         after: Option<(Uuid, i64)>,
     ) -> std::result::Result<Vec<(Uuid, i64)>, Error> {
         let result = sqlx::query_as(
-            "SELECT tenant_id,expected_epoch FROM mdm_software_deployment.work_relay_scopes($1,$2)",
+            "SELECT tenant_id,expected_epoch FROM mdm_software_deployment.work_relay_scopes($1,$2,$3,$4)",
         )
         .bind(after.map(|x| x.0))
         .bind(after.map(|x| x.1))
+        .bind(self.storage.target().to_vec())
+        .bind(self.storage.lineage().to_vec())
         .fetch_all(&self.read_pool)
         .await
         .map_err(|_| Error::Unavailable(Failure::CommandStorage));

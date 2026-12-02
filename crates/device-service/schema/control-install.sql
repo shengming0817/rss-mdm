@@ -115,7 +115,7 @@ ALTER TABLE ONLY mdm_devices.unmanage_runs FORCE ROW LEVEL SECURITY;
 CREATE TABLE mdm_devices.control_recovery (
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
  tenant_id uuid NOT NULL,device uuid NOT NULL,authority_epoch bigint NOT NULL CHECK(authority_epoch>0),recovery_after text,
- PRIMARY KEY(tenant_id,device)
+ PRIMARY KEY(tenant_id,device,expected_epoch)
 );
 
 ALTER TABLE mdm_devices.control_recovery ENABLE ROW LEVEL SECURITY;
@@ -215,7 +215,7 @@ ALTER TABLE ONLY mdm_devices.control_operations
     ADD CONSTRAINT control_operations_pkey PRIMARY KEY (tenant_id, id);
 
 ALTER TABLE ONLY mdm_devices.unmanage_policy_recovery
-    ADD CONSTRAINT unmanage_policy_recovery_pkey PRIMARY KEY (tenant_id, policy);
+    ADD CONSTRAINT unmanage_policy_recovery_pkey PRIMARY KEY (tenant_id, policy, expected_epoch);
 
 ALTER TABLE ONLY mdm_devices.control_requests
     ADD CONSTRAINT control_requests_pkey PRIMARY KEY (tenant_id, actor, id);
@@ -311,4 +311,4 @@ REVOKE ALL ON FUNCTION mdm_devices.recovery_key(uuid) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION mdm_devices.recovery_key(uuid) TO mdm_command_runtime,mdm_policy_runtime;
 
-CREATE INDEX command_device_recovery ON mdm_devices.control_recovery(tenant_id,mdm_devices.recovery_key(device));
+CREATE INDEX command_device_recovery ON mdm_devices.control_recovery(tenant_id,mdm_devices.recovery_key(device),expected_epoch);

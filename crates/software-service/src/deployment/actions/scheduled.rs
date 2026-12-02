@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub struct VerifiedSoftwareVersion<'a> {
     reader: &'a rss_mdm_policy_postgres::PolicyReader,
     version: Uuid,
+    policy: Uuid,
     channel: rss_mdm_policy::SoftwareChannel,
 }
 impl<'a> VerifiedSoftwareVersion<'a> {
@@ -56,6 +57,7 @@ impl<'a> VerifiedSoftwareVersion<'a> {
         Ok(Some(Self {
             reader,
             version,
+            policy: policy.id,
             channel,
         }))
     }
@@ -84,6 +86,8 @@ impl<'a> VerifiedSoftwareVersion<'a> {
                 .bind(tenant).bind(version).bind(channel).bind(device).bind(epoch).fetch_one(c).await
         })).await?;
         if current {
+            crate::deployment::sources::storage::wake_dispatch_in(reconcile, tx, self.policy)
+                .await?;
             wake_in(reconcile, tx, self, &work).await?;
         }
         Ok(())
@@ -180,7 +184,7 @@ pub(crate) async fn dispatch_in(
     ))?;
     let tenant = tx.tenant_id().to_string();
     let (revision, consumed, mut window, mut after): (i64, i64, i64, Option<Uuid>) = tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_as("SELECT dispatch_revision,dispatch_consumed,dispatch_window,dispatch_after FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2 FOR UPDATE").bind(tenant).bind(policy).fetch_one(c).await
+        sqlx::query_as("SELECT dispatch_revision,dispatch_consumed,dispatch_window,dispatch_after FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint FOR UPDATE").bind(tenant).bind(policy).fetch_one(c).await
     })).await?;
     if consumed == window {
         window = revision;
@@ -227,7 +231,7 @@ pub(crate) async fn dispatch_in(
     let consumed = if more { consumed } else { window };
     let tenant = tx.tenant_id().to_string();
     tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query("UPDATE mdm_software_deployment.policy_recovery SET dispatch_consumed=$3,dispatch_window=$4,dispatch_after=$5 WHERE tenant_id=$1::uuid AND policy=$2").bind(tenant).bind(policy).bind(consumed).bind(window).bind(after).execute(c).await?; Ok(())
+        sqlx::query("UPDATE mdm_software_deployment.policy_recovery SET dispatch_consumed=$3,dispatch_window=$4,dispatch_after=$5 WHERE tenant_id=$1::uuid AND policy=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(tenant).bind(policy).bind(consumed).bind(window).bind(after).execute(c).await?; Ok(())
     })).await?;
     Ok(())
 }
@@ -281,7 +285,7 @@ pub(crate) async fn delay_in(
             }
             let tenant = tx.tenant_id().to_string();
             let work = work.clone();
-            let pending:bool=tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar("SELECT EXISTS (SELECT FROM mdm_software_deployment.action_runs WHERE tenant_id = CAST($1 AS uuid) AND policy_version = $2 AND device = $3 AND (result->'evidenceRun') IS NULL AND state ->> 'execution' IN ('not_started', 'running', 'waiting_reboot', 'unknown') AND state ->> 'cancellation' <> 'confirmed')").bind(tenant).bind(work.version).bind(work.device.into_uuid()).fetch_one(c).await})).await?;
+            let pending:bool=tx.with_connection(move|c|Box::pin(async move {sqlx::query_scalar("SELECT EXISTS (SELECT FROM mdm_software_deployment.action_runs WHERE tenant_id = CAST($1 AS uuid) AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND policy_version = $2 AND device = $3 AND (result->'evidenceRun') IS NULL AND state ->> 'execution' IN ('not_started', 'running', 'waiting_reboot', 'unknown') AND state ->> 'cancellation' <> 'confirmed')").bind(tenant).bind(work.version).bind(work.device.into_uuid()).fetch_one(c).await})).await?;
             if pending {
                 return Ok(None);
             }
