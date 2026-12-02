@@ -1539,6 +1539,7 @@ async fn historical_msi_readback_settles_the_original_run() -> Result<()> {
             _ => None,
         })
         .ok_or_else(|| anyhow::anyhow!("expected original MSI Prepare"))?;
+    let msi_root = uri.strip_suffix("/DownloadInstall").unwrap().to_owned();
     let ack = |message, command_ref, command, target_refs| {
         let mut request = next(&n, message, 212, true);
         request.commands.push(s::Command::Status(s::Status {
@@ -1595,13 +1596,20 @@ async fn historical_msi_readback_settles_the_original_run() -> Result<()> {
     poll.header.session_id = 18;
     let bytes = send(&http, &h, &s::encode(&poll, &limits)?).await?;
     let observed = s::decode(&bytes, &limits)?;
-    assert!(observed.commands.iter().all(|command| !matches!(
-        command,
-        s::Command::Add { .. }
-            | s::Command::Exec { .. }
-            | s::Command::Delete { .. }
-            | s::Command::Replace { .. }
-    )));
+    // The same authenticated session may install trust. Only the original MSI's
+    // mutation URIs must remain silent while its Status/Version reads continue.
+    assert!(observed.commands.iter().all(|command| match command {
+        s::Command::Add { items, .. }
+        | s::Command::Exec { items, .. }
+        | s::Command::Delete { items, .. }
+        | s::Command::Replace { items, .. } => items.iter().all(|item| {
+            !item
+                .target
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with(&msi_root))
+        }),
+        _ => true,
+    }));
     let (get, uris) = observed
         .commands
         .iter()
