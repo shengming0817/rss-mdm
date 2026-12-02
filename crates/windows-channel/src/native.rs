@@ -533,17 +533,22 @@ pub(crate) async fn send_on(
             }
         }
         let old=sqlx::query("SELECT a.id,a.ordinal,a.phase,a.session,a.platform,a.declared_versions,a.device,a.protocol_epoch FROM mdm_windows.attempts a WHERE a.tenant_id=$1::uuid AND a.operation=$2 AND a.device=$3 ORDER BY a.ordinal DESC LIMIT 1").bind(&tenant).bind(op.id).bind(p.device().into_uuid()).fetch_optional(&mut *c).await.map_err(db)?;
-        let items = if let Some(old) = &old {
-            sqlx::query("SELECT command,item_ordinal,kind,uri,status,receipt_accepted,value,value IS NOT NULL AS has_value,result_accepted FROM mdm_windows.attempt_items WHERE tenant_id=$1::uuid AND attempt=$2")
+        let (items, role) = if let Some(old) = &old {
+            let items = sqlx::query("SELECT command,item_ordinal,kind,uri,status,receipt_accepted,value,value IS NOT NULL AS has_value,result_accepted FROM mdm_windows.attempt_items WHERE tenant_id=$1::uuid AND attempt=$2")
                 .bind(&tenant).bind(old.try_get::<Uuid, _>("id").map_err(db)?)
-                .fetch_all(&mut *c).await.map_err(db)?
+                .fetch_all(&mut *c).await.map_err(db)?;
+            (
+                items,
+                AttemptPhase::parse(&old.try_get::<String, _>("phase").map_err(db)?)?
+                    .receipt_role(),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), ReceiptRole::Execute)
         };
         let accepted = !items.is_empty()
             && items
                 .iter()
-                .map(|item| item_evidence(item, ReceiptRole::Execute))
+                .map(|item| item_evidence(item, role))
                 .collect::<std::result::Result<Vec<_>, _>>()?
                 .iter()
                 .all(ItemEvidence::successful);
@@ -1068,10 +1073,23 @@ pub(super) fn item_evidence(
     row: &sqlx::postgres::PgRow,
     phase: ReceiptRole,
 ) -> std::result::Result<ItemEvidence, Error> {
+    let kind = CommandKind::parse(&row.try_get::<String, _>("kind").map_err(db)?)
+        .map_err(|_| protocol())?;
+    let phase = if phase == ReceiptRole::Prepare
+        && kind == CommandKind::Add
+        && row
+            .try_get::<Option<String>, _>("uri")
+            .map_err(db)?
+            .as_deref()
+            .is_some_and(rss_mdm_windows_mdm::software::is_preparation_target)
+    {
+        ReceiptRole::MsiPrepare
+    } else {
+        phase
+    };
     Ok(ItemEvidence {
         phase,
-        kind: CommandKind::parse(&row.try_get::<String, _>("kind").map_err(db)?)
-            .map_err(|_| protocol())?,
+        kind,
         status: row.try_get("status").map_err(db)?,
         receipt_accepted: row
             .try_get::<Option<bool>, _>("receipt_accepted")

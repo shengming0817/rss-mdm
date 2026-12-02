@@ -69,6 +69,23 @@ fn installer_rejects_unbounded_or_injected_inputs() {
         assert!(Installer::new(input).is_err());
     }
 }
+#[test]
+fn only_canonical_msi_preparation_targets_can_resume_existing_nodes() {
+    use rss_mdm_windows_mdm::software::{is_preparation_target, property};
+    for scope in [Scope::Device, Scope::User] {
+        let target = property(scope, &job().product, "DownloadInstall").unwrap();
+        assert!(is_preparation_target(&target));
+        for invalid in [
+            target.replace("DownloadInstall", "Status"),
+            target.replace("EnterpriseDesktopAppManagement", "OtherCsp"),
+            target.replace(&job().product, "not-a-product"),
+            target.replace(&job().product, "00000000-0000-0000-0000-000000000000"),
+            target.replace("%7B", "{"),
+        ] {
+            assert!(!is_preparation_target(&invalid), "{invalid}");
+        }
+    }
+}
 
 #[test]
 fn csp_status_distinguishes_progress_failure_and_user_session() {
