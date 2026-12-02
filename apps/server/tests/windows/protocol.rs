@@ -1217,11 +1217,18 @@ async fn promoted_policy_receives_delete_then_verifies_with_get() -> Result<()> 
     let windows = windows(&c, &n).await?;
     let h = host(&c, &n, windows.clone()).await?;
     let id = uuid::Uuid::new_v4();
+    // This dynamic text node has a documented Get and deletion proves absence.
+    let configuration = serde_json::from_value(serde_json::json!({
+        "target":{"kind":"device"},"apply":{"platform":"windows","request":{"kind":"sync_ml","request":{
+            "kind":"node","node":"./Device/Vendor/MSFT/DMClient/Provider/*/FirstSyncStatus/CustomErrorText",
+            "instance":["rss-t2"],"operation":"delete","value":null
+        }}},"remove":null
+    }))?;
     identity_cases::seed_group(
         &c,
         &n,
         &h.assembly.resources.protection,
-        &identity_cases::request(false, false)?,
+        &configuration,
         &[id],
     )
     .await?;
