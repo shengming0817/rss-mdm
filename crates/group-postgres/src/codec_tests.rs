@@ -216,7 +216,6 @@ fn storage_diagnostics_survive_redaction_without_exposing_data() {
         .with_writer(move || Buffer(output.clone()))
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        StorageFault::Contract.error();
         document(b"private-fact", &[0; 32]).unwrap_err();
         data::<()>(Err("private-document")).unwrap_err();
         StorageFault::RowCount.error();
@@ -231,7 +230,6 @@ fn storage_diagnostics_survive_redaction_without_exposing_data() {
     });
     let logs = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
     for reason in [
-        "storage_contract",
         "document_digest",
         "stored_shape",
         "row_count",
@@ -242,7 +240,7 @@ fn storage_diagnostics_survive_redaction_without_exposing_data() {
             "{logs}"
         );
     }
-    assert_eq!(logs.lines().count(), 5);
+    assert_eq!(logs.lines().count(), 4);
     assert!(!logs.contains("private"));
 }
 

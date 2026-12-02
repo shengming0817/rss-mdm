@@ -3,7 +3,12 @@ WITH tables AS (
  WHERE n.nspname='mdm_group' AND c.relkind='r'
 )
 SELECT
- (SELECT array_agg(relname::text ORDER BY relname)=ARRAY['definition_walk','graph_clock','groups','member_changes','member_pages','member_rows','member_runs','operations','rules','source_state'] FROM tables)
+ has_schema_privilege(current_user,'mdm_group','USAGE')
+ AND has_function_privilege(current_user,'mdm_group.lock_scope_dependencies(uuid[])','EXECUTE')
+ AND has_function_privilege(current_user,'mdm_group.decision_history(uuid,uuid)','EXECUTE')
+ AND NOT EXISTS(SELECT FROM tables WHERE relname IN('groups','source_state','member_runs','member_rows','member_changes')
+    AND NOT has_table_privilege(current_user,oid,'SELECT'))
+ AND (SELECT array_agg(relname::text ORDER BY relname)=ARRAY['definition_walk','graph_clock','groups','member_changes','member_pages','member_rows','member_runs','operations','rules','source_state'] FROM tables)
  AND NOT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='mdm_group' AND c.relkind NOT IN('r','i'))
  AND NOT EXISTS(SELECT 1 FROM tables t WHERE NOT t.relrowsecurity OR NOT t.relforcerowsecurity

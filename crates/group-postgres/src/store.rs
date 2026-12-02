@@ -1,5 +1,5 @@
 use crate::{
-    admission, codec,
+    codec,
     event::{self, GroupChangeKind},
     model::*,
     storage::{self as db, *},
@@ -8,7 +8,6 @@ use rss_contract::Timepoint;
 use rss_mdm_group::Rule;
 use rss_mdm_group::{AssetContext, GroupId, OperationId};
 use rss_request_context::TenantId;
-use rss_transactional_messaging::fence::ExecutionBinding;
 use rss_transactional_messaging::{
     outbox::{AppendOutcome, OutboxWriter},
     policy::OperationDeadline,
@@ -53,29 +52,13 @@ impl GroupStore {
         ))
     }
 
-    /// Verify the installed Group catalog/security contract using the host-owned runtime.
-    /// The host must keep this same runtime for every borrowed transaction passed to the store.
-    pub async fn new(
-        runtime: Arc<PgRuntime>,
-        binding: ExecutionBinding,
-        deadline: OperationDeadline,
-    ) -> Result<Self, Error> {
-        settle(
-            runtime
-                .local_tx(binding, deadline, |tx| {
-                    Box::pin(async move {
-                        admission::verify(tx).await?;
-                        Ok(Ok(()))
-                    })
-                })
-                .await,
-            None,
-        )?;
-        Ok(Self {
+    /// Bind writes and source reads to the host-owned transaction runtime.
+    pub fn new(runtime: Arc<PgRuntime>) -> Self {
+        Self {
             writer: PgOutboxWriter::new(runtime.clone(), event::domain()),
-            sources: crate::GroupSources::bound(runtime.clone()),
+            sources: crate::GroupSources::bind(runtime.clone()),
             runtime,
-        })
+        }
     }
     /// Borrow the read capabilities of this already admitted Group owner.
     pub fn source_reader(&self) -> crate::GroupSources {

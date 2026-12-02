@@ -424,7 +424,25 @@ async fn frozen_membership_does_not_follow_current_heads() -> Result<()> {
 #[ignore = "T2: draft and publication agree on absence in a complete frozen Group set"]
 async fn frozen_set_absence_matches_formal_scope_publication() -> Result<()> {
     use rss_mdm_scope_service::pages;
-    let c = Context::open("shared", &[]).await?;
+    let c = Context::open("shared_fact_logins", &[]).await?;
+    let config: crate::config::Config = serde_json::from_value(
+        crate::host_t2_support::configuration(
+            &c.inputs,
+            &c.profile,
+            "127.0.0.1:0".parse()?,
+            Uuid::new_v4(),
+        )
+        .await?,
+    )?;
+    assert_eq!(
+        config.access_database.user,
+        config.business_databases.scope.user
+    );
+    assert_eq!(
+        config.business_databases.inventory.user,
+        config.business_databases.resource.user
+    );
+    crate::installation::install::verify_database_access(&config).await?;
     let account = c
         .account(&[
             P::PolicyRead,
@@ -482,6 +500,9 @@ async fn frozen_set_absence_matches_formal_scope_publication() -> Result<()> {
             &c.request(&p)?,
         )
         .await?;
+    assert_eq!(page["result"], json!(task));
+    assert_eq!(page["current"], true);
+    assert_eq!(page["channel"], "mdm");
     assert_eq!(
         page["page"]["items"],
         json!([{"object":new.object,"available":true}])

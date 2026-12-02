@@ -413,7 +413,16 @@ async fn registered_agent_projection_checks_frozen_coordinates() -> Result<()> {
 }
 
 async fn verify_command_tenant_policy(h: &Harness) -> Result<()> {
-    let verify = || crate::installation::install::verify_da_deployment(&h.a.resources.config);
+    let config = serde_json::from_value(
+        crate::host_t2_support::configuration(
+            &h.c.inputs,
+            &h.c.profile,
+            "127.0.0.1:0".parse()?,
+            Uuid::new_v4(),
+        )
+        .await?,
+    )?;
+    let verify = || crate::installation::install::verify_database_access(&config);
     verify().await?;
     for table in [
         "rss_da.access_runs",

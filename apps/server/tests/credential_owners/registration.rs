@@ -43,11 +43,11 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
         .into(),
     );
     let operator = inputs.pool(profile, "postgres").await?;
-    crate::commands::run("verify-da-access", &runtime_file).await?;
+    crate::commands::run("verify-database-access", &runtime_file).await?;
     sqlx::query("ALTER POLICY credential_read ON rss_da.credential_runs TO da_access")
         .execute(&operator)
         .await?;
-    let missing = crate::commands::run("verify-da-access", &runtime_file).await;
+    let missing = crate::commands::run("verify-database-access", &runtime_file).await;
     sqlx::query("ALTER POLICY credential_read ON rss_da.credential_runs TO da_access,mdm_access")
         .execute(&operator)
         .await?;
@@ -55,7 +55,7 @@ async fn access_binding_requires_current_device_authority() -> Result<()> {
         matches!(
             missing,
             Err(crate::ProcessError::Stage {
-                stage: "installation.da_access",
+                stage: "installation.database_access",
                 ..
             })
         ),

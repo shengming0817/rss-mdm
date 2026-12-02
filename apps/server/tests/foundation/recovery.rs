@@ -154,7 +154,7 @@ async fn restore_reservation_and_asset_epoch_survive_reentry_without_second_rota
         },
     )
     .await?;
-    verify_history_admission(&inputs, tenant, &pool).await?;
+    verify_history_admission(&inputs, &pool).await?;
     runtime.close().await;
     pool.close().await;
     assert_ne!(epoch, before);
@@ -185,48 +185,40 @@ async fn device_event(
     Ok(())
 }
 
-async fn verify_history_admission(
-    inputs: &Inputs,
-    tenant: rss_request_context::TenantId,
-    operator: &sqlx::PgPool,
-) -> Result<()> {
-    let runtime = crate::identity::open_runtime(
-        &inputs.database("recovery", "mdm_inventory_runtime"),
-        &inputs.installation.target,
-        &inputs.installation.lineage,
-        2,
-    )
-    .await?;
-    let execution = inputs.installation.execution(tenant, 1)?;
-    let open = || {
-        rss_mdm_group_postgres::GroupStore::new(
-            runtime.clone(),
-            execution,
-            rss_mdm_group_service::transaction::deadline(),
-        )
-    };
-    open().await?;
+async fn verify_history_admission(inputs: &Inputs, operator: &sqlx::PgPool) -> Result<()> {
+    let pool = inputs.pool("recovery", "mdm_inventory_runtime").await?;
+    let mut connection = pool.acquire().await?;
+    rss_mdm_group_postgres::verify_deployment(&mut connection).await?;
     sqlx::query(
         "REVOKE EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) FROM mdm_scope_runtime",
     )
     .execute(operator)
     .await?;
-    assert!(open().await.is_err());
+    assert!(
+        rss_mdm_group_postgres::verify_deployment(&mut connection)
+            .await
+            .is_err()
+    );
     sqlx::query(
         "GRANT EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) TO mdm_scope_runtime",
     )
     .execute(operator)
     .await?;
-    open().await?;
+    rss_mdm_group_postgres::verify_deployment(&mut connection).await?;
     sqlx::query("ALTER FUNCTION mdm_group.decision_history(uuid,uuid) STRICT")
         .execute(operator)
         .await?;
-    assert!(open().await.is_err());
+    assert!(
+        rss_mdm_group_postgres::verify_deployment(&mut connection)
+            .await
+            .is_err()
+    );
     sqlx::query("ALTER FUNCTION mdm_group.decision_history(uuid,uuid) CALLED ON NULL INPUT")
         .execute(operator)
         .await?;
-    open().await?;
-    runtime.close().await;
+    rss_mdm_group_postgres::verify_deployment(&mut connection).await?;
+    drop(connection);
+    pool.close().await;
     verify_range_admission(inputs, operator).await
 }
 

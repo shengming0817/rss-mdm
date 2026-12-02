@@ -19,7 +19,6 @@ pub(crate) fn fingerprint(parts: &[&[u8]]) -> Vec<u8> {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum StorageFault {
-    Contract,
     DocumentDigest,
     StoredShape,
     RowCount,
@@ -28,7 +27,6 @@ pub(crate) enum StorageFault {
 impl StorageFault {
     pub(crate) fn error(self) -> PgError {
         let reason = match self {
-            Self::Contract => "group.storage_contract",
             Self::DocumentDigest => "group.document_digest",
             Self::StoredShape => "group.stored_shape",
             Self::RowCount => "group.row_count",

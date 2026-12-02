@@ -595,11 +595,12 @@ GRANT SELECT ON "###, $schema, "scope_projection_runs, ", $schema, "scope_channe
 )
 SELECT (SELECT count(*) FROM relations)=2
 AND NOT EXISTS(SELECT 1 FROM reachable WHERE rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR oid IN(SELECT relowner FROM relations))
+AND has_schema_privilege(current_user,"###, $schema_name, r###",'USAGE')
 AND NOT EXISTS(SELECT 1 FROM relations t WHERE NOT relrowsecurity OR NOT relforcerowsecurity
- OR NOT has_table_privilege(current_user,t.oid,'SELECT') OR has_table_privilege(current_user,t.oid,'INSERT')<>$1
+ OR NOT has_table_privilege(current_user,t.oid,'SELECT') OR ($1 AND NOT has_table_privilege(current_user,t.oid,'INSERT'))
  OR has_table_privilege(current_user,t.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
  OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
-    AND (has_column_privilege(current_user,t.oid,a.attnum,'UPDATE')<>($1 AND a.attname=ANY(t.updates)) OR has_column_privilege(current_user,t.oid,a.attnum,'REFERENCES')))
+    AND (($1 AND a.attname=ANY(t.updates) AND NOT has_column_privilege(current_user,t.oid,a.attnum,'UPDATE')) OR has_column_privilege(current_user,t.oid,a.attnum,'REFERENCES')))
  OR (SELECT count(*) FROM pg_policy WHERE polrelid=t.oid AND polroles && (ARRAY[0::oid] || ARRAY(SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(current_user,oid,'MEMBER'))))<>1
  OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=t.oid AND p.polname='tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]
   AND lower(replace(regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g'),'::text',''))='tenant_id=nullifcurrent_setting''rss.tenant_id'',true,''''::uuid'
@@ -614,7 +615,7 @@ AND NOT EXISTS(SELECT 1 FROM relations t CROSS JOIN reachable r WHERE
  has_table_privilege(r.oid,t.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
  OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
   AND (has_column_privilege(r.oid,t.oid,a.attnum,'REFERENCES')
-   OR (has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE') AND NOT ($1 AND a.attname=ANY(t.updates))))))
+   OR (has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE') AND NOT a.attname=ANY(t.updates)))))
 AND NOT EXISTS(SELECT 1 FROM relations t JOIN pg_attribute col ON col.attrelid=t.oid
  CROSS JOIN LATERAL aclexplode(col.attacl) a WHERE a.grantee=0 OR (a.grantee IN(SELECT oid FROM reachable) AND a.is_grantable))
 "###),
@@ -744,8 +745,8 @@ SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
   OR c.relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user)
   OR NOT has_table_privilege(current_user,c.oid,'SELECT')
-  OR has_table_privilege(current_user,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-  OR has_any_column_privilege(current_user,c.oid,'INSERT,UPDATE,REFERENCES'))
+  OR has_table_privilege(current_user,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+  OR has_any_column_privilege(current_user,c.oid,'REFERENCES'))
  AND NOT EXISTS(SELECT 1 FROM relations c,LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
   WHERE a.grantee=0 OR a.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND a.is_grantable)
  AND NOT EXISTS(SELECT 1 FROM relations c JOIN pg_attribute col ON col.attrelid=c.oid,LATERAL aclexplode(col.attacl) a

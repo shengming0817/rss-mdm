@@ -1,63 +1,49 @@
-//! This owner verifies the Group schema and its trusted functions.
-use crate::storage::StorageFault;
-use rss_transactional_messaging_postgres::{PgError, PgTransaction};
-pub(crate) async fn verify(tx: &mut PgTransaction<'_>) -> Result<(), PgError> {
-    let accepted = tx
-        .with_connection(|c| {
-            Box::pin(async move {
-                sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
-                    .fetch_one(c)
-                    .await
-            })
-        })
+//! Deployment verification of Group facts and their trusted functions.
+use sqlx::PgConnection;
+
+/// Check the installed Group facts using the configured consumer connection.
+pub async fn verify_deployment(c: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let accepted = sqlx::query_scalar::<_, bool>(include_str!("admission.sql"))
+        .fetch_one(&mut *c)
         .await?;
-    let rejected = verify_functions(tx).await?;
+    let rejected = sqlx::query_scalar::<_, String>(include_str!("authority-admission.sql"))
+        .bind(owner_body(
+            crate::MIGRATION_SQL,
+            "CREATE FUNCTION mdm_group.group_current(",
+        ))
+        .bind(owner_body(
+            crate::MIGRATION_SQL,
+            "CREATE FUNCTION mdm_group.lock_reference_target(",
+        ))
+        .bind(owner_body(
+            crate::SCOPE_FACTS_SQL,
+            "CREATE FUNCTION mdm_group.scope_dependencies(",
+        ))
+        .bind(owner_body(
+            crate::SCOPE_FACTS_SQL,
+            "CREATE FUNCTION mdm_group.lock_scope_dependencies(",
+        ))
+        .bind(owner_body(
+            crate::SCOPE_FACTS_SQL,
+            "CREATE FUNCTION mdm_group.scope_source(",
+        ))
+        .bind(owner_body(
+            crate::MIGRATION_SQL,
+            "CREATE FUNCTION mdm_group.input_candidate_groups(",
+        ))
+        .bind(owner_body(
+            crate::MIGRATION_SQL,
+            "CREATE FUNCTION mdm_group.decision_history(",
+        ))
+        .fetch_optional(c)
+        .await?;
     if accepted && rejected.is_none() {
         Ok(())
     } else {
-        Err(StorageFault::Contract.error())
+        Err(sqlx::Error::Protocol(
+            rejected.unwrap_or_else(|| "Group facts or source grants".into()),
+        ))
     }
-}
-
-async fn verify_functions(tx: &mut PgTransaction<'_>) -> Result<Option<String>, PgError> {
-    let rejected = tx
-        .with_connection(move |c| {
-            Box::pin(async move {
-                sqlx::query_scalar::<_, String>(include_str!("authority-admission.sql"))
-                    .bind(owner_body(
-                        crate::MIGRATION_SQL,
-                        "CREATE FUNCTION mdm_group.group_current(",
-                    ))
-                    .bind(owner_body(
-                        crate::MIGRATION_SQL,
-                        "CREATE FUNCTION mdm_group.lock_reference_target(",
-                    ))
-                    .bind(owner_body(
-                        crate::SCOPE_FACTS_SQL,
-                        "CREATE FUNCTION mdm_group.scope_dependencies(",
-                    ))
-                    .bind(owner_body(
-                        crate::SCOPE_FACTS_SQL,
-                        "CREATE FUNCTION mdm_group.lock_scope_dependencies(",
-                    ))
-                    .bind(owner_body(
-                        crate::SCOPE_FACTS_SQL,
-                        "CREATE FUNCTION mdm_group.scope_source(",
-                    ))
-                    .bind(owner_body(
-                        crate::MIGRATION_SQL,
-                        "CREATE FUNCTION mdm_group.input_candidate_groups(",
-                    ))
-                    .bind(owner_body(
-                        crate::MIGRATION_SQL,
-                        "CREATE FUNCTION mdm_group.decision_history(",
-                    ))
-                    .fetch_optional(c)
-                    .await
-            })
-        })
-        .await?;
-    Ok(rejected)
 }
 
 fn owner_body(sql: &'static str, declaration: &str) -> &'static str {

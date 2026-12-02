@@ -95,11 +95,9 @@ async fn catalog(
     let service = super::resource::catalog(
         owner.audit.clone(),
         owner.runtime.clone(),
-        c.execution(),
         Arc::new(crate::clock::SystemClock),
         vec![7; 32],
-    )
-    .await?;
+    )?;
     Ok((owner, service))
 }
 async fn version(c: &Context, v: r::Version) -> Result<()> {

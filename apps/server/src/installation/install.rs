@@ -594,6 +594,8 @@ async fn resume(input: &Input, journal: &Journal, mut saved: Saved) -> Result<Re
     let connection_budget = super::postgres::connection_budget(&mut database).await?;
     database.close().await.map_err(|_| Error::Storage)?;
     if saved.receipt.stage == Stage::Initialized {
+        let config = journal.load("runtime.json")?.ok_or(Error::Corrupt)?;
+        verify_database_access(&config).await?;
         return Ok(saved.receipt);
     }
     let mut runtime = runtime(input, journal, &saved, connection_budget, management)?;
@@ -608,7 +610,7 @@ async fn resume(input: &Input, journal: &Journal, mut saved: Saved) -> Result<Re
         ContentStorage::S3 => serde_json::Value::Null,
     };
     let config: crate::config::Config = serde_json::from_value(runtime.clone()).map_err(invalid)?;
-    verify_da_deployment(&config).await?;
+    verify_database_access(&config).await?;
     config.compile().map_err(invalid)?;
     journal.save("runtime.json", &runtime)?;
     super::runtime_files::prepare(&input.directory, &input.deployment, &runtime).await?;
@@ -838,7 +840,7 @@ fn deployment_error(stage: &'static str) -> impl Fn(sqlx::Error) -> Error {
     move |error| {
         let code = error.as_database_error().and_then(|db| db.code());
         tracing::error!(target: "rss_mdm_app::storage_diagnostic", stage, sqlstate=code.as_deref(),
-            "DA deployment database verification failed");
+            "deployment database verification failed");
         Error::Storage
     }
 }
@@ -877,10 +879,95 @@ async fn verify_da_ingress(
     Ok(())
 }
 
+async fn deployment_connection(
+    database: &crate::config::Database,
+    stage: &'static str,
+) -> Result<sqlx::PgConnection> {
+    sqlx::PgConnection::connect_with(&database.options().map_err(invalid)?)
+        .await
+        .map_err(deployment_error(stage))
+}
+
+async fn verify_business_access(config: &crate::config::Config) -> Result<()> {
+    use rss_mdm_install_support::StorageProfile::Mdm;
+    use rss_mdm_scope_postgres::DeploymentAccess;
+
+    for (database, access, stage) in [
+        (
+            &config.business_databases.scope,
+            DeploymentAccess::Calculation,
+            "Scope calculation",
+        ),
+        (
+            &config.business_databases.policy,
+            DeploymentAccess::Configuration,
+            "Policy Scope configuration",
+        ),
+    ] {
+        let mut connection = deployment_connection(database, stage).await?;
+        rss_mdm_group_postgres::verify_deployment(&mut connection)
+            .await
+            .map_err(deployment_error(stage))?;
+        rss_mdm_scope_postgres::verify_deployment(Mdm, &mut connection, access)
+            .await
+            .map_err(deployment_error(stage))?;
+    }
+
+    let mut inventory =
+        deployment_connection(&config.business_databases.inventory, "Inventory login").await?;
+    rss_identity_postgres::verify_personnel_connection(&mut inventory)
+        .await
+        .map_err(|_| {
+            deployment_error("Inventory personnel reads")(sqlx::Error::Protocol("personnel".into()))
+        })?;
+    rss_mdm_inventory_service::verify_deployment(Mdm, &mut inventory)
+        .await
+        .map_err(deployment_error("Inventory facts"))?;
+    rss_mdm_group_postgres::verify_deployment(&mut inventory)
+        .await
+        .map_err(deployment_error("Inventory Group facts"))?;
+    let groups: bool = sqlx::query_scalar(rss_mdm_group_service::DEPLOYMENT_SQL)
+        .fetch_one(&mut inventory)
+        .await
+        .map_err(deployment_error("Group writes"))?;
+    if !groups {
+        return Err(deployment_error("Group writes")(sqlx::Error::Protocol(
+            "Group storage contract".into(),
+        )));
+    }
+    inventory
+        .close()
+        .await
+        .map_err(deployment_error("Inventory close"))?;
+
+    let mut resource =
+        deployment_connection(&config.business_databases.resource, "Resource login").await?;
+    rss_mdm_inventory_postgres::verify_asset_history(&mut resource)
+        .await
+        .map_err(deployment_error("Resource asset history"))?;
+    rss_mdm_install_support::access_admission::verify_task_tables(
+        &mut resource,
+        &["mdm_resource.field_refs", "mdm_resource.aggregates"],
+    )
+    .await
+    .map_err(deployment_error("Resource tenant policies"))?;
+    let writable: bool = sqlx::query_scalar(rss_mdm_resource_postgres::APPLICATION_ADMISSION_SQL)
+        .fetch_one(&mut resource)
+        .await
+        .map_err(deployment_error("Resource writes"))?;
+    if !writable {
+        return Err(deployment_error("Resource writes")(sqlx::Error::Protocol(
+            "Resource storage contract".into(),
+        )));
+    }
+    Ok(())
+}
+
 /// Inspect the installed grants using the same ordinary logins as the configured consumers.
-pub(crate) async fn verify_da_deployment(config: &crate::config::Config) -> Result<()> {
+pub(crate) async fn verify_database_access(config: &crate::config::Config) -> Result<()> {
     use rss_mdm_device_access_runtime::installation::{TaskAccess, verify_task_access};
     use rss_mdm_install_support::StorageProfile;
+    verify_business_access(config).await?;
     if let Some(da) = &config.device_access {
         verify_da_ingress(config, da).await?;
     }
@@ -888,6 +975,12 @@ pub(crate) async fn verify_da_deployment(config: &crate::config::Config) -> Resu
         sqlx::PgConnection::connect_with(&config.command_database.options().map_err(invalid)?)
             .await
             .map_err(deployment_error("command login"))?;
+    rss_mdm_scope_postgres::verify_authority(StorageProfile::Mdm, &mut command)
+        .await
+        .map_err(deployment_error("command Scope authority"))?;
+    rss_mdm_inventory_service::verify_authority(StorageProfile::Mdm, &mut command)
+        .await
+        .map_err(deployment_error("command Inventory authority"))?;
     verify_task_access(&mut command, TaskAccess::Agent)
         .await
         .map_err(deployment_error("command DA task grants"))?;
@@ -907,6 +1000,19 @@ pub(crate) async fn verify_da_deployment(config: &crate::config::Config) -> Resu
         sqlx::PgConnection::connect_with(&config.access_database.options().map_err(invalid)?)
             .await
             .map_err(deployment_error("timeline login"))?;
+    rss_mdm_scope_postgres::verify_deployment(
+        StorageProfile::Mdm,
+        &mut reader,
+        rss_mdm_scope_postgres::DeploymentAccess::Reader,
+    )
+    .await
+    .map_err(deployment_error("Access Scope facts"))?;
+    rss_mdm_inventory_service::verify_authority(StorageProfile::Mdm, &mut reader)
+        .await
+        .map_err(deployment_error("Access Inventory authority"))?;
+    rss_mdm_inventory_postgres::verify_asset_history(&mut reader)
+        .await
+        .map_err(deployment_error("Access asset history"))?;
     verify_task_access(&mut reader, TaskAccess::Timeline)
         .await
         .map_err(deployment_error("timeline DA task grants"))?;

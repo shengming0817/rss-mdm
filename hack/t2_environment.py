@@ -156,6 +156,19 @@ def prepared(root, modules, binary, command, resources, junit):
         values = {}
         try:
             for profile in profiles(modules):
+                if profile == 'shared_fact_logins':
+                    # Two independently configured connections per LOGIN, on the migrated shared DB.
+                    configured = values['shared'].copy()
+                    for slots in [('mdm_access', 'mdm_scope_runtime'),
+                                  ('mdm_inventory_runtime', 'mdm_resource_runtime')]:
+                        login = 'facts_' + uuid.uuid4().hex
+                        environment.sql(f"CREATE ROLE {login} LOGIN PASSWORD 'runtime-fixture' IN ROLE {','.join(slots)}")
+                        isolated.callback(environment.sql, f'DROP ROLE {login}')
+                        for slot in slots:
+                            configured[slot] = dict(configured[slot], user=login,
+                                                    password_file=str(directory / 'runtime-password'))
+                    values[profile] = configured
+                    continue
                 if profile in ('installation', 'installation_shared', 'installation_partial', 'installation_command_split', 'shared_telemetry', 'da_embedded', 'da_split', 'da_shared'):
                     # The installer owns cluster roles as well as databases; an already
                     # migrated shared foundation cannot prove a fresh installation.

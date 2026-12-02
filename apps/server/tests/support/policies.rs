@@ -35,7 +35,7 @@ impl Fixture {
             None,
         )
         .await?;
-        let editor = crate::scopes::editor(
+        let editor = crate::scopes::open(
             owner.runtime.clone(),
             c.execution(),
             Arc::new(crate::clock::SystemClock),

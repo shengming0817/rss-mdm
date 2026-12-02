@@ -59,6 +59,34 @@ async fn shared_and_partially_shared_logins() -> Result<()> {
             .max_connections(2)
             .connect_with(admin.options()?)
             .await?;
+        if shared {
+            sqlx::query("REVOKE INSERT ON mdm_resource.field_refs FROM mdm_resource_runtime")
+                .execute(&operator)
+                .await?;
+            let rejected = crate::commands::run(
+                "verify-database-access",
+                &root.join("installation/runtime.json"),
+            )
+            .await;
+            sqlx::query("GRANT INSERT ON mdm_resource.field_refs TO mdm_resource_runtime")
+                .execute(&operator)
+                .await?;
+            ensure!(matches!(
+                rejected,
+                Err(crate::ProcessError::Stage {
+                    stage: "installation.database_access",
+                    ..
+                })
+            ));
+            let logged = std::fs::read_to_string(diagnostics.path())?
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|event| event["fields"]["stage"] == "Resource writes");
+            ensure!(
+                logged,
+                "missing Resource INSERT must identify the failing deployment connection"
+            );
+        }
         sqlx::raw_sql("CREATE SCHEMA deployment_reports; CREATE TABLE deployment_reports.totals(day date, total bigint);
             GRANT USAGE ON SCHEMA deployment_reports TO deployment_writer;
             GRANT SELECT,INSERT ON deployment_reports.totals TO deployment_writer").execute(&operator).await?;

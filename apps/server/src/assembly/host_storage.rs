@@ -119,16 +119,6 @@ impl Storage {
                                 c,
                             )
                             .await?;
-                            rss_mdm_scope_postgres::verify_authority(
-                                rss_mdm_install_support::StorageProfile::Mdm,
-                                c,
-                            )
-                            .await?;
-                            rss_mdm_inventory_service::verify_authority(
-                                rss_mdm_install_support::StorageProfile::Mdm,
-                                c,
-                            )
-                            .await?;
                             rss_mdm_agent_channel::signature_retirement::verify_authority(
                                 rss_mdm_install_support::StorageProfile::Mdm,
                                 c,

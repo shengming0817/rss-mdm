@@ -3,7 +3,7 @@ use rss_mdm_inventory_service::{assets as a, inventory_runtime as rt};
 #[tokio::test]
 #[ignore = "T2: field pages include every source and foreign saved-query composite identity, exclude archived mappings, and keep reads separate from retirement"]
 async fn field_blockers_and_profile_lifecycle() -> Result<()> {
-    let c = Context::open("shared", &[]).await?;
+    let c = Context::open("shared_fact_logins", &[]).await?;
     let account = c
         .account(&[
             P::InventoryFieldsWrite,
@@ -170,12 +170,12 @@ async fn field_blockers_and_profile_lifecycle() -> Result<()> {
     let cancel = tokio_util::sync::CancellationToken::new();
     let control = rss_projection::Control::new(&clock, clock.startup_cutoff(), &cancel);
     let observation = rt::ObservationResource::open(
-        c.inputs.database("shared", "mdm_runtime").options()?,
+        c.inputs.database(&c.profile, "mdm_runtime").options()?,
         clock.clone(),
     )
     .await?;
     let projection = rt::ProjectionResource::open(
-        c.inputs.database("shared", "mdm_runtime").options()?,
+        c.inputs.database(&c.profile, "mdm_runtime").options()?,
         clock.clone(),
         &control,
     )
@@ -213,13 +213,7 @@ async fn field_blockers_and_profile_lifecycle() -> Result<()> {
         }),
         software_sources: a::software::Sources {
             objects: Arc::new(rss_mdm_device_service::planning::PlanningObjects),
-            groups: rss_mdm_group_postgres::GroupStore::new(
-                owner.runtime.clone(),
-                c.execution(),
-                rss_mdm_inventory_service::transaction::deadline(),
-            )
-            .await?
-            .source_reader(),
+            groups: rss_mdm_group_postgres::GroupStore::new(owner.runtime.clone()).source_reader(),
         },
     }));
     let reader = c.account(&[P::InventoryFieldsWrite]).await?;
@@ -237,6 +231,10 @@ async fn field_blockers_and_profile_lifecycle() -> Result<()> {
     let rows = http
         .pages("/asset-fields/device.os.name/references")
         .await?;
+    assert!(rows.contains(&json!({
+        "source": {"kind":"resource_version", "id":"field-template", "version":label},
+        "role":"collection_mapping", "release":"archive_referencing_version"
+    })));
     assert_eq!(rows.len(), 8);
     let saved: Vec<_> = rows
         .iter()
