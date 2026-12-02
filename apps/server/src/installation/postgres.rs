@@ -4,12 +4,17 @@ use super::{Error, Result, install::Input};
 use sqlx::Connection;
 use std::collections::BTreeMap;
 
-/// Leave the reserved PostgreSQL slots and one ordinary deployment connection outside the runtime budget.
+/// Maintenance runs alongside admitted runtime load. Reserve the telemetry/installer slot,
+/// the S3 listener/scan pool and both publication pools at their actual configured limits.
 pub(crate) async fn connection_budget(connection: &mut sqlx::PgConnection) -> Result<u32> {
     let available: i32 = sqlx::query_scalar(
         "SELECT current_setting('max_connections')::int \
          - current_setting('superuser_reserved_connections')::int \
-         - current_setting('reserved_connections')::int - 1",
+         - current_setting('reserved_connections')::int - $1::int",
+    )
+    .bind(
+        (1 + super::providers::reconcile::SCAN_CONNECTIONS
+            + 2 * super::content_storage::PUBLISH_POOL_LIMIT) as i32,
     )
     .fetch_one(connection)
     .await

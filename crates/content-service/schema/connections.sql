@@ -24,7 +24,7 @@ CREATE POLICY tenant ON mdm_content_connections.versions USING(tenant_id=nullif(
 -- Only the deployment login discovers cross-tenant work. Every operation runs tenant scoped.
 CREATE POLICY deployment_work ON mdm_content_connections.versions FOR SELECT TO mdm_owner USING(current_user='mdm_owner' AND session_user='mdm_owner');
 CREATE INDEX connection_work ON mdm_content_connections.versions(tenant_id,revision)
- WHERE NOT revoked AND (state='pending' OR failure_reason IN ('activation_pending','activation_unconfirmed'));
+ WHERE NOT revoked AND (state='pending' OR failure_reason IN ('activation_pending','activation_unconfirmed','activation_waiting_for_maintenance'));
 REVOKE ALL ON SCHEMA mdm_content_connections FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA mdm_content_connections FROM PUBLIC;
 GRANT USAGE ON SCHEMA mdm_content_connections TO mdm_access,mdm_content_runtime;
@@ -42,7 +42,7 @@ BEGIN
  UPDATE mdm_content_connections.versions SET state='rejected', failure_reason='superseded'
  WHERE tenant_id=tenant AND revision=current_revision AND state='pending';
  UPDATE mdm_content_connections.versions SET failure_reason=NULL
- WHERE tenant_id=tenant AND revision=current_revision AND state='qualified' AND failure_reason IN ('activation_pending','activation_unconfirmed');
+ WHERE tenant_id=tenant AND revision=current_revision AND state='qualified' AND failure_reason IN ('activation_pending','activation_unconfirmed','activation_waiting_for_maintenance');
  PERFORM pg_notify('mdm_work','storage_connections');
  UPDATE mdm_content_connections.heads SET revision=p_revision+1 WHERE tenant_id=tenant;
 END $reserve$;

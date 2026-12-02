@@ -586,20 +586,28 @@ impl Directory {
                     projection.status = Status::Pending;
                     projection.reason = Some("host_application_observation_required");
                 } else if let Some(latest) = directory.latest {
-                    projection.status =
-                        if latest.failure_reason.is_some() || latest.state == "rejected" {
-                            Status::Unavailable
-                        } else {
-                            Status::Pending
-                        };
-                    projection.reason = Some(match latest.failure_reason.as_deref() {
-                        Some("origin_not_admitted") => "origin_not_admitted",
-                        Some("qualification_rejected") => "qualification_rejected",
-                        Some("credentials_expired") => "credentials_expired",
-                        Some("activation_unconfirmed") => "activation_unconfirmed",
-                        Some(_) => "provider_qualification_failed",
-                        None => "awaiting_qualification",
-                    });
+                    let (status, reason) = match latest.failure_reason.as_deref() {
+                        None => (Status::Pending, "awaiting_qualification"),
+                        Some("activation_pending") => (Status::Pending, "awaiting_activation"),
+                        Some("activation_waiting_for_maintenance") => {
+                            (Status::Pending, "activation_waiting_for_maintenance")
+                        }
+                        Some("migration_required") => (Status::Pending, "migration_required"),
+                        Some("origin_not_admitted") => (Status::Unavailable, "origin_not_admitted"),
+                        Some("qualification_rejected") => {
+                            (Status::Unavailable, "qualification_rejected")
+                        }
+                        Some("credentials_expired") => (Status::Unavailable, "credentials_expired"),
+                        Some("activation_unconfirmed") => {
+                            (Status::Unavailable, "activation_unconfirmed")
+                        }
+                        Some("credential_material_unavailable") => {
+                            (Status::Unavailable, "credential_material_unavailable")
+                        }
+                        Some(_) => (Status::Unavailable, "provider_qualification_failed"),
+                    };
+                    projection.status = status;
+                    projection.reason = Some(reason);
                 }
             }
             Err(error) => unavailable(projection, error)?,

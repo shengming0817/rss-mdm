@@ -87,6 +87,8 @@ pub async fn maintain(input: Input) -> Result<Receipt> {
     pool.close().await;
     result
 }
+// Publication runs one source transaction and admits one reader on a separate pool.
+pub(crate) const PUBLISH_POOL_LIMIT: u32 = 1;
 pub(super) enum Publication {
     Migration,
     Connection(Box<rss_mdm_content_service::connections::PreparedActivation>),
@@ -107,12 +109,12 @@ pub(super) async fn publish(
         database,
         &config.storage_binding.target,
         &config.storage_binding.lineage,
-        crate::background::IDENTITY_CONNECTIONS,
+        PUBLISH_POOL_LIMIT,
     )
     .await
     .map_err(|_| Error::Storage)?;
     let audit_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(PUBLISH_POOL_LIMIT)
         .acquire_timeout(Duration::from_secs(6))
         .connect_with(config.access_options().map_err(|_| Error::Input)?)
         .await

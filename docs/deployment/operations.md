@@ -131,7 +131,7 @@ Compose 中 PostgreSQL 启动期每秒检查，稳定运行后每十秒检查。
 
 内容仓的 PostgreSQL journal 持有上传进度、对象版本、清单、额度和读 pin；服务端卷与 S3 都不能通过扫描目录或 bucket 重建业务状态。旧目录配置、上传 Saved JSON 和 checkpoint 不接受，也不自动迁移。全新安装须使用匹配 schema 和空内容 namespace；恢复旧部署时恢复匹配数据库、内容、密钥与二进制。
 
-备份须保存数据库、`native_protection` 及清单引用的全部物理对象：卷模式保存完整租户目录，S3 模式保存确切对象版本及版本控制状态。停写后制作一致备份并联合恢复；只恢复当前 S3 key 的内容不足以恢复清单。保护密钥身份保持固定；物理位置由租户活动存储代次持有。不能通过修改 endpoint/bucket/namespace/卷目录、删除 settings 或改写安装账本完成迁移。
+备份或同址恢复停写时须停止 server 和 maintenance。备份须保存数据库、`native_protection` 及清单引用的全部物理对象：卷模式保存完整租户目录，S3 模式保存确切对象版本及版本控制状态。停写后制作一致备份并联合恢复；只恢复当前 S3 key 的内容不足以恢复清单。保护密钥身份保持固定；物理位置由租户活动存储代次持有。不能通过修改 endpoint/bucket/namespace/卷目录、删除 settings 或改写安装账本完成迁移。
 
 ### 内容存储迁移
 
@@ -275,7 +275,7 @@ Apple 的 `identity_seed` 永久保留原 challenge/notify ID，实际凭据放�
 
 ### 当前安装联合冷备
 
-首装启动并就绪后，在停写前执行 `rss-mdm observe-installation --config /absolute/private-installation-input.json`。
+首装启动并就绪后，停写前先执行 `rss-mdm observe-installation --config /absolute/private-installation-input.json`。
 标准 Compose 安装可执行：
 
 ```bash
@@ -297,7 +297,7 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
 CA 的镜像、网络、卷、启停与恢复由原运维 Compose/Kubernetes 声明负责。产品命令只校验所提供的在线/离线材料、恢复数据和身份，不读取 Docker inspect，不重建容器。`restore-installation` 完成后，先用交付的部署 renderer 重新生成网关配置。安装工具仅恢复 `deployment.json`、TLS 材料和公开配置，不生成 Nginx 语法。按原部署环境先恢复 CA，再运行以下命令。这里使用标准安装卷路径。选择持久内容卷的部署须在以下每条 Compose 命令中加入 `-f deployment/content-volume.compose.yaml`；自定义安装须替换为原 `deployment.gateway_directory`。
 
 ```bash
-docker compose -f deployment/production.compose.yaml up -d --no-deps server web
+docker compose -f deployment/production.compose.yaml up -d --no-deps server web maintenance
 docker compose -f deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 --entrypoint python3 init /usr/local/lib/rss-mdm/render_gateway.py --root /var/lib/rss-mdm/runtime/gateway
 docker compose -f deployment/production.compose.yaml run --rm --no-deps --user 10001:10001 --entrypoint cat init /var/lib/rss-mdm/runtime/gateway/gateway-ports.compose.yaml > ./gateway-ports.compose.yaml
 docker compose -f deployment/production.compose.yaml -f gateway-ports.compose.yaml run --rm --no-deps --entrypoint nginx gateway -t -c /run/gateway/nginx.conf

@@ -214,6 +214,8 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 ### 对象存储开通与凭据更新
 
+本节为管理 HTTP 合同。正式控制台需选用已消费 `target`、`credentials` 和可空 `activeGeneration` 的前端版本；原 profile 表单不能操作该接口。前端接入见 [#3467](https://dev.azure.com/shengming0923/rss/_workitems/edit/3467)。
+
 正式 Compose 默认没有内容存储。平台管理员可完成开通，业务管理员可登录并管理设置。内置采集制品及其策略在首次绑定后沿原初始化意图发布。若需使用持久卷，在所有 Compose 命令中叠加 `-f deployment/content-volume.compose.yaml`，供首次授权写入使用。
 
 部署维护进程从安装目录的 `s3-trust/origins.json` 加载获准 HTTPS 源站。正式 Compose 中的绝对目录是 `/var/lib/rss-mdm/installation/s3-trust`。安装后按[Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)导入信任根和受限验证凭据，再原子替换 origins.json。目录权限 0700，文件权限 0600，所有者为 UID 10001。维护进程在下一轮读取，运行服务无需重启。每条记录包含 `endpoint`、`ca_file`、`boundary_verifier`。文件路径使用容器内绝对路径。验证身份通过 `access_key_file`、`secret_key_file` 和可选 `session_token_file` 引用受限凭据，需要读取桶版本配置并读写同一共享前缀内保留的 `<prefix>/.rss-qualification/<tenant>/` 探针前缀。
@@ -224,7 +226,9 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 {"expectedRevision":0,"target":{"endpoint":"https://rustfs:9000","region":"us-east-1","bucket":"content","prefix":"managed"},"credentials":{"accessKey":"<workload-access-key>","secretKey":"<workload-secret-key>"}}
 ```
 
-工作负载凭据须限制在 `<prefix>/<tenant UUID>/`，具备桶版本读取及该范围内的版本化读写、精确版本删除与分段上传权限。临时材料同时传入 `sessionToken` 和 `expiresAt`。服务加密保存材料，部署维护进程自动验证真实读写及对已确认存在的外部探针版本的访问拒绝，随后处理首绑或同目标凭据轮换。查询原操作 `GET /api/v1/tenants/{tenant}/storage/connections/operations/{id}` 可见失败原因。连接目录的 `activeRevision` 为已提交的活动绑定，`applied` 为当前进程已有的加载观察。更改已有物理目标按[内容存储迁移](operations.md#内容存储迁移)执行。
+共享桶的供应方管理员须先按租户签发权限：对象操作仅授予 `<prefix>/<tenant UUID>/*`，桶级操作限于版本读取和该前缀所需的分段操作。租户管理员导入这一受限身份。准入会独立验证一个同级探针对象的确切版本被拒绝，并验证租户内实际 I/O。该观察不能列出 IAM 组、继承或额外前缀的有效权限；供应方负责核对并持续维持这些权限。真实候选场景使用 RustFS。完整 IAM 权限证明单独跟踪于 [#3468](https://dev.azure.com/shengming0923/rss/_workitems/edit/3468)。
+
+受限身份需要租户内版本化读写与精确版本删除权限。临时材料同时传入 `sessionToken` 和 `expiresAt`。服务加密保存材料，部署维护进程自动验证真实读写及对已确认存在的外部探针版本的访问拒绝，随后处理首绑或同目标凭据轮换。查询原操作 `GET /api/v1/tenants/{tenant}/storage/connections/operations/{id}` 可见失败原因。连接目录的 `activeRevision` 为已提交的活动绑定，`applied` 为当前进程已有的加载观察。更改已有物理目标按[内容存储迁移](operations.md#内容存储迁移)执行。
 
 MDM 宿主公开配置只提供 `serviceId`、`canonicalOrigin`、`managementTenant`，
 由当前安装材料生成并在 `/api/v1/mdm-host/config.json` 只读提供。

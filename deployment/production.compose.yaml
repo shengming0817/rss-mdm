@@ -67,16 +67,14 @@ services:
     entrypoint: [sh, -ec]
     command:
       - |
-        next_telemetry=0
+        (
+          while true; do
+            if /usr/local/bin/rss-mdm-installer maintain-default-telemetry --config /var/lib/rss-mdm/installation-input.json; then sleep 3600; else sleep 60; fi
+          done
+        ) &
+        telemetry_pid=$$!
+        trap 'kill "$$telemetry_pid" 2>/dev/null || true; exit 0' TERM INT
         while true; do
-          now=$$(date +%s)
-          if [ "$$now" -ge "$$next_telemetry" ]; then
-            if /usr/local/bin/rss-mdm-installer maintain-default-telemetry --config /var/lib/rss-mdm/installation-input.json; then
-              next_telemetry=$$((now+3600))
-            else
-              next_telemetry=$$((now+60))
-            fi
-          fi
           /usr/local/bin/rss-mdm-installer maintain-storage-connections --config /var/lib/rss-mdm/installation-input.json || sleep 10
         done
     volumes:

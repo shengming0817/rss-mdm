@@ -110,6 +110,7 @@ BEGIN
  WHERE tenant_id=tenant AND active_generation=m.source_generation AND revision=m.expected_revision AND maintenance='switching' AND operation=p_operation;
  IF NOT FOUND THEN RAISE EXCEPTION 'source generation conflict'; END IF;
  UPDATE mdm_content.migrations SET phase='committed',blocked_reason=NULL WHERE tenant_id=tenant AND operation_id=p_operation;
+ UPDATE mdm_content_connections.versions SET failure_reason=NULL WHERE tenant_id=tenant AND revision=m.target_revision;
  RETURN false;
 END $commit_migration$;
 ALTER FUNCTION mdm_content.commit_migration(uuid) OWNER TO mdm_owner;

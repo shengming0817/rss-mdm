@@ -3,6 +3,7 @@ import json
 import secrets
 import shutil
 import subprocess
+import time
 import uuid
 
 from candidate_installation_driver import check, qualify_agent_packages, until
@@ -88,7 +89,18 @@ class RustFS:
         rejected = submit(self.identity('managed'),0)
         until(lambda: receipt(rejected)['state']=='rejected')
         check(business.call('GET',route)[1]['activeRevision'] is None,'failed proof left tenant unbound')
-        submit(self.identity('managed/'+business.tenant),1)
+        original_credentials = self.identity('managed/'+business.tenant)
+        def replace_ca(source):
+            owner.compose('run','--rm','--no-deps','-v',str(self.trust)+':/trust:ro','--entrypoint','sh','init',
+                '-ec','install -m 600 -o 10001 -g 10001 "/trust/$1" "$2/ca.new" && mv "$2/ca.new" "$2/ca.crt"',
+                'sh',source,shared)
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+            '-subj','/CN=unrelated test CA','-keyout',str(self.trust/'unused.key'),'-out',str(self.trust/'unrelated.pem')],
+            check=True,capture_output=True)
+        replace_ca('unrelated.pem')
+        first = submit(original_credentials,1)
+        until(lambda: receipt(first)['failureReason']=='provider_qualification_failed')
+        replace_ca('ca.crt')
         until(lambda: business.call('GET',route)[1]['activeRevision']==2)
         migrations = business.business_path('/storage/migrations')
         original = business.call('GET',migrations)[1]['activeGeneration']
@@ -103,21 +115,53 @@ class RustFS:
         submit(self.identity('managed/'+business.tenant),2)
         until(lambda: business.call('GET',route)[1]['activeRevision']==3)
         check(business.call('GET',migrations)[1]['activeGeneration']==original,'same-marker rotation')
+        self.admin('DELETE','/rustfs/admin/v3/remove-user?accessKey='+original_credentials['accessKey'])
+        check(visitor.request('GET',path)[2]==expected, 'new credentials read the original content')
+        check(business.call('GET',route)[1]['applied']['revision']==3, 'running process loaded rotated credentials')
         changed = submit(self.identity('new/'+business.tenant),3,dict(target,prefix='new'))
-        until(lambda: receipt(changed)['failureReason']=='migration_or_maintenance_required')
+        until(lambda: receipt(changed)['failureReason']=='migration_required')
         check(business.call('GET',route)[1]['activeRevision']==3,'different target preserves source')
-        operation = str(uuid.uuid4())
-        revision = business.call('GET',migrations)[1]['storageRevision']
-        check(business.call('POST',migrations,dict(expectedStorageRevision=revision,targetRevision=4),operation)[0]==202,'migration admission')
         host_id = json.loads(owner.read('/var/lib/rss-mdm/installation/installation.json'))['receipt']['hostId']
         runtime = '/var/lib/rss-mdm/installation/rss-mdm-'+uuid.UUID(host_id).hex+'/requested-runtime.json'
         private = '/var/lib/rss-mdm/content-migration.json'
         loaded = json.loads(owner.read(runtime))
         db = dict(loaded['access_database'], user='mdm_owner', password_file='/var/lib/rss-mdm/installation/database-mdm_owner.password')
-        request = dict(runtime_file=runtime,tenant=business.tenant,operation_id=operation,owner_database=db)
-        owner.script("from pathlib import Path; import os; os.umask(0o077); Path("+repr(private)+").write_text("+repr(json.dumps(request))+")")
+        def request_migration():
+            operation = str(uuid.uuid4())
+            revision = business.call('GET',migrations)[1]['storageRevision']
+            check(business.call('POST',migrations,dict(expectedStorageRevision=revision,targetRevision=4),operation)[0]==202,'migration admission')
+            request = dict(runtime_file=runtime,tenant=business.tenant,operation_id=operation,owner_database=db)
+            owner.script("from pathlib import Path; import os; os.umask(0o077); Path("+repr(private)+").write_text("+repr(json.dumps(request))+")")
+            return operation
+        operation = request_migration()
+        # Hold the same shared fence as an in-flight upload. Only the owner performs cutover or cancellation.
+        lock = subprocess.Popen([*owner.prefix,'exec','-T','postgres','psql','-XqAt','-U','postgres','-d','mdm'],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        try:
+            tenant=str(uuid.UUID(business.tenant))
+            lock.stdin.write(f"SELECT pg_advisory_lock_shared(hashtextextended('{tenant}',30041)); SELECT 'locked';\n")
+            lock.stdin.flush()
+            check(lock.stdout.readline().strip()=='' and lock.stdout.readline().strip()=='locked','content admission fence')
+            blocked = json.loads(owner.product('maintain-content-storage',private))
+            check(blocked['blockedReason']=='content_operations_active','migration froze before copy')
+        finally:
+            lock.stdin.close()
+            lock.wait(timeout=15)
+        expiring = self.identity('managed/'+business.tenant)
+        expiring['expiresAt']=int(time.time())+65
+        expiry_op=submit(expiring,4)
+        until(lambda: receipt(expiry_op)['failureReason']=='activation_waiting_for_maintenance')
+        until(lambda: receipt(expiry_op)['failureReason']=='credentials_expired')
+        resume=submit(self.identity('managed/'+business.tenant),5)
+        until(lambda: receipt(resume)['failureReason']=='activation_waiting_for_maintenance')
+        status,cancelled=business.call('POST',migrations+'/operations/'+operation+'/cancel')
+        check(status==200 and cancelled['phase']=='cancelled','original migration cancelled')
+        until(lambda: business.call('GET',route)[1]['activeRevision']==6)
+        check(visitor.request('GET',path)[2]==expected,'waiting rotation resumed on the original content')
+        request_migration()
         until(lambda: json.loads(owner.product('maintain-content-storage', private))['phase']=='committed')
         check(visitor.request('GET',path)[2]==expected, 'migrated bytes')
+        check(receipt(changed)['failureReason'] is None,'committed migration cleared its candidate reason')
         uploads = business.business_path('/agent-packages/uploads')
         import hashlib
         body = dict(operationId=str(uuid.uuid4()),filename='outage-agent.exe',length=len(expected),sha256=list(hashlib.sha256(expected).digest()))
@@ -129,4 +173,4 @@ class RustFS:
         check(status==503,'provider outage rejects upload data')
         check(business.call('GET',route)[1]['activeRevision']==4,'outage preserves bound revision')
         check(peer.call('GET',peer.business_path('/settings/catalog'))[0]==200,'unaffected tenant management')
-        submit(dict(accessKey='replacement',secretKey='replacement-secret'),4)
+        submit(dict(accessKey='replacement',secretKey='replacement-secret'),6)

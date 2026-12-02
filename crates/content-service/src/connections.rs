@@ -207,22 +207,6 @@ pub struct Metadata {
     pub target: Target,
     pub private_ca: Vec<u8>,
 }
-/// Freeze the host trust used for the first external effect.
-pub async fn bind_metadata(
-    c: &mut PgConnection,
-    tenant: TenantId,
-    operation: Uuid,
-    metadata: &Metadata,
-) -> Result<(), Error> {
-    let bound = sqlx::query("UPDATE mdm_content_connections.versions SET private_ca=$3 WHERE tenant_id=$1::uuid AND operation_id=$2 AND target=$4 AND (private_ca IS NULL OR private_ca=$3)")
-        .bind(tenant.to_string()).bind(operation).bind(&metadata.private_ca)
-        .bind(serde_json::to_value(&metadata.target).map_err(|_| Error::Metadata)?)
-        .execute(c).await.map_err(db)?;
-    if bound.rows_affected() != 1 {
-        return Err(Error::Conflict);
-    }
-    Ok(())
-}
 /// Deployment-only completion; API roles cannot write qualification, selection or revocation columns.
 pub async fn qualify(
     c: &mut PgConnection,
@@ -244,7 +228,6 @@ pub async fn qualify(
     if !operator || observed_at <= 0 || observed_at > now {
         return Err(Error::Configuration);
     }
-    bind_metadata(c, tenant, operation, metadata).await?;
     let current = operation_receipt(c, tenant, operation).await?;
     if current.state == "qualified" {
         return Ok(current);
@@ -253,8 +236,8 @@ pub async fn qualify(
     {
         return Err(Error::Conflict);
     }
-    sqlx::query("UPDATE mdm_content_connections.versions SET qualified_at=$3,state='qualified',failure_reason='activation_pending' WHERE tenant_id=$1::uuid AND operation_id=$2 AND state='pending'")
-        .bind(tenant.to_string()).bind(operation).bind(observed_at).execute(&mut *c).await.map_err(db)?;
+    sqlx::query("UPDATE mdm_content_connections.versions SET qualified_at=$3,private_ca=$4,state='qualified',failure_reason='activation_pending' WHERE tenant_id=$1::uuid AND operation_id=$2 AND state='pending' AND target=$5")
+        .bind(tenant.to_string()).bind(operation).bind(observed_at).bind(&metadata.private_ca).bind(serde_json::to_value(&metadata.target).map_err(|_| Error::Metadata)?).execute(&mut *c).await.map_err(db)?;
     operation_receipt(c, tenant, operation).await
 }
 pub async fn require_live(
@@ -383,6 +366,7 @@ pub struct PreparedActivation {
 pub enum Activation {
     Current,
     MigrationRequired,
+    WaitingForMaintenance,
     Prepared(Box<PreparedActivation>),
 }
 pub async fn prepare_activation(
@@ -403,7 +387,7 @@ pub async fn prepare_activation(
     let (storage, previous) = match existing {
         Some((generation, expected, mode, original, marker)) => {
             if mode != "normal" {
-                return Ok(Activation::MigrationRequired);
+                return Ok(Activation::WaitingForMaintenance);
             }
             let active = crate::generation::Generation::open(
                 protection,
@@ -437,7 +421,7 @@ pub async fn prepare_activation(
             })),
             None,
         ),
-        None => return Ok(Activation::MigrationRequired),
+        None => return Ok(Activation::WaitingForMaintenance),
     };
     let loaded = load(&mut tx, tenant, candidate_revision, protection).await?;
     tx.rollback().await.map_err(db)?;
