@@ -40,6 +40,27 @@ async fn maintain(
 }
 
 async fn active_storage(business: &mut Browser, path: &str, revision: i64) -> Result<()> {
+    // #3448 makes the directory observational. Let the running content consumer load the binding.
+    use sha2::{Digest, Sha256};
+    let base = path
+        .strip_suffix("/storage/connections")
+        .context("tenant storage path")?;
+    let payload = b"qualification binding";
+    let (status,upload)=business.call(Method::POST,&format!("{base}/agent-packages/uploads"),
+        Some(json!({"operationId":Uuid::new_v4(),"filename":"qualification-agent.exe","length":payload.len(),"sha256":Sha256::digest(payload).as_slice()})),None).await?;
+    ensure!(status == 200, "prepare content upload: {status} {upload}");
+    let href = upload["href"].as_str().context("upload href")?;
+    let wrote = business
+        .request(Method::PATCH, &format!("{href}?offset=0"))
+        .header("content-type", "application/octet-stream")
+        .body(payload.to_vec())
+        .send()
+        .await?;
+    ensure!(
+        wrote.status().is_success(),
+        "upload to active S3: {}",
+        wrote.status()
+    );
     let (status, active) = business.call(Method::GET, path, None, None).await?;
     ensure!(
         status == 200

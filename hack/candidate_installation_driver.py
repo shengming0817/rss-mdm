@@ -84,7 +84,12 @@ class Browser:
 
     def call(self, method, path, data=None, operation=None):
         body=json.dumps(data) if data is not None else None
-        status,headers,raw=self.request(method,path,body,operation,'application/json' if body is not None else None)
+        for attempt in range(4):
+            status,headers,raw=self.request(method,path,body,operation,'application/json' if body is not None else None)
+            if status!=429 or attempt==3 or (method!='GET' and operation is None):break
+            delay=headers.get('Retry-After','1')
+            if not delay.isdecimal() or int(delay)>5:break
+            time.sleep(max(1,int(delay)))
         if raw and headers.get('Content-Type','').startswith('application/json'):
             value=json.loads(raw)
         elif path=='/' and status==200:
