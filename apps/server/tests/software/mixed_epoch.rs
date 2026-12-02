@@ -341,22 +341,31 @@ async fn same_device_native_software_survives_tenant_promotion() -> Result<()> {
         wake_policy_inputs(&c, &fixture, policy, target.device).await?;
         let checkpoint:(i64,i64)=sqlx::query_as("SELECT expected_epoch,stats_revision FROM mdm_software_deployment.policy_recovery WHERE tenant_id=$1::uuid AND policy=$2").bind(c.tenant.to_string()).bind(policy).fetch_one(&c.operator).await?;
         assert_eq!(checkpoint, (2, stats));
-        // The same unresolved or verified effect still uses its original evidence.
-        let repeat = accept(&c, &fixture, policy, &target, Uuid::new_v4()).await?;
+        // A retired operation with no Execute cannot block a fresh authorized run.
+        // Sent uncertainty and verified effects retain their original meaning.
+        let retry = Uuid::new_v4();
+        let repeat = accept(&c, &fixture, policy, &target, retry).await?;
         match cut {
             NativeCut::Applied => assert!(
                 matches!(&repeat, w::PolicyEventDecision::NoChange { reason } if reason == "software_verified"),
                 "verified effect lost: {repeat:?}"
             ),
-            NativeCut::Queued | NativeCut::Sent => assert!(
+            NativeCut::Queued => assert!(accepted(&repeat), "unsent effect blocked: {repeat:?}"),
+            NativeCut::Sent => assert!(
                 matches!(&repeat, w::PolicyEventDecision::Rejected { reason } if reason == "software_not_eligible"),
                 "unconfirmed effect was replaced: {repeat:?}"
             ),
         }
-        let id = Uuid::new_v4();
-        assert!(accepted(
-            &accept(&c, &fixture, next_policy, &target, id).await?
-        ));
+        let id = if cut == NativeCut::Queued {
+            retry
+        } else {
+            Uuid::new_v4()
+        };
+        if cut != NativeCut::Queued {
+            assert!(accepted(
+                &accept(&c, &fixture, next_policy, &target, id).await?
+            ));
+        }
         assert_eq!(
             fixture
                 .software
@@ -383,12 +392,22 @@ async fn same_device_native_software_survives_tenant_promotion() -> Result<()> {
             true,
         )
         .await?;
+        if cut == NativeCut::Queued {
+            let pending = accept(&c, &fixture, policy, &target, Uuid::new_v4()).await?;
+            assert!(
+                matches!(pending, w::PolicyEventDecision::Rejected { reason } if reason == "software_not_eligible")
+            );
+        }
         super::effects::verify_native(
             &c,
             &fixture,
             id,
             target.device,
-            "{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}",
+            if cut == NativeCut::Queued {
+                "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"
+            } else {
+                "{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}"
+            },
         )
         .await?;
         let signals = owner::worker_wake::Signals::default();

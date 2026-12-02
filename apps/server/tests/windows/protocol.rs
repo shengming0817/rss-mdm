@@ -1682,3 +1682,112 @@ async fn historical_msi_readback_settles_the_original_run() -> Result<()> {
     c.close().await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "T2: an authenticated SyncML packet retains an old template reply and commits its current template result"]
+async fn old_and_current_template_replies_share_a_promoted_session() -> Result<()> {
+    use uuid::Uuid;
+    let mut c = Context::open("shared", &[]).await?;
+    let n = identity::seed(&c, "windows").await?;
+    let windows = windows(&c, &n).await?;
+    let old = fixture::native_collection(&c, &n).await?;
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query("INSERT INTO mdm_windows.capabilities(tenant_id,device,protocol_epoch,os_version,edition,session,observed_at) VALUES($1::uuid,$2,$3,'10.0.22631.0',4,17,1)")
+        .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(n.epoch).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let h = host(&c, &n, windows.clone()).await?;
+    let http = client(&n)?;
+    let limits = CodecLimits::default();
+    let command_id = |message: &s::Message| {
+        message
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                s::Command::Get { id, items, .. }
+                    if items.iter().any(|item| {
+                        item.target.as_deref() == Some("./DevDetail/Ext/Microsoft/DeviceName")
+                    }) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("missing formal template Get"))
+    };
+    send(
+        &http,
+        &h,
+        &first_package(&n, "/ManagementServer/MDM.svc", "client-secret", 17)?,
+    )
+    .await?;
+    let bytes = send(&http, &h, &s::encode(&next(&n, 2, 212, true), &limits)?).await?;
+    let old_command = command_id(&s::decode(&bytes, &limits)?)?;
+    let before: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(r) FROM mdm_access.collection_runs r WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(old)
+    .fetch_one(&c.operator)
+    .await?;
+    assert!(before["sealed_at"].is_null());
+    h.close().await?;
+    c.promote_tenant().await?;
+    let current = fixture::native_collection(&c, &n).await?;
+    let h = host(&c, &n, windows).await?;
+    let bytes = send(&http, &h, &s::encode(&next(&n, 3, 212, true), &limits)?).await?;
+    let current_command = command_id(&s::decode(&bytes, &limits)?)?;
+    let mut report = next(&n, 4, 212, true);
+    for (index, (message, command, value)) in [
+        (2, old_command, "old-name"),
+        (3, current_command, "current-name"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let uri = "./DevDetail/Ext/Microsoft/DeviceName".to_owned();
+        report.commands.push(s::Command::Status(s::Status {
+            id: 2 + index as u32 * 2,
+            message_ref: message,
+            command_ref: command,
+            command: s::CommandName::Get,
+            target_refs: vec![uri.clone()],
+            source_refs: vec![],
+            code: 200,
+            items: vec![],
+            challenge: None,
+            credential: None,
+        }));
+        report.commands.push(s::Command::Results(s::Results {
+            id: 3 + index as u32 * 2,
+            message_ref: Some(message),
+            command_ref: Some(command),
+            command: Some(s::CommandName::Get),
+            meta: None,
+            items: vec![s::Item {
+                more_data: false,
+                target: None,
+                source: Some(uri),
+                meta: None,
+                data: Some(Secret(value.into())),
+            }],
+        }));
+    }
+    send(&http, &h, &s::encode(&report, &limits)?).await?;
+    let retained: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(r) FROM mdm_access.collection_runs r WHERE tenant_id=$1::uuid AND id=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(old)
+    .fetch_one(&c.operator)
+    .await?;
+    assert_eq!(retained, before);
+    let result:(i64,String,bool)=sqlx::query_as("SELECT expected_epoch,reason,batch IS NOT NULL FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=$2")
+        .bind(c.tenant.to_string()).bind(current).fetch_one(&c.operator).await?;
+    assert_eq!(result, (2, "complete".into(), true));
+    let sent:Vec<(Uuid,i64)>=sqlx::query_as("SELECT id,request_message FROM mdm_windows.collections WHERE tenant_id=$1::uuid AND kind='template' ORDER BY request_message")
+        .bind(c.tenant.to_string()).fetch_all(&c.operator).await?;
+    assert_eq!(sent, vec![(old, 2), (current, 3)]);
+    h.close().await?;
+    c.close().await;
+    Ok(())
+}

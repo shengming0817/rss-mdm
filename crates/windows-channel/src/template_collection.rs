@@ -201,7 +201,7 @@ pub async fn receive(
     facts: &mut Vec<rss_mdm_audit_integration::Fact>,
 ) -> Result<(s::Message, Vec<Uuid>), Error> {
     let tenant = p.tenant().to_string();
-    let rows = sqlx::query("SELECT id, template_state FROM mdm_windows.collections WHERE (tenant_id = CAST($1 AS uuid) AND device = $2 AND session_id = $3 AND kind = 'template') AND collections.protocol_epoch = $4 ORDER BY first_command")
+    let rows = sqlx::query("SELECT w.id, w.template_state, r.expected_epoch<current_setting('rss.execution_epoch')::bigint AS retired FROM mdm_windows.collections w JOIN mdm_access.collection_runs r USING(tenant_id,id) WHERE w.tenant_id = CAST($1 AS uuid) AND w.device = $2 AND w.session_id = $3 AND w.kind = 'template' AND w.protocol_epoch = $4 ORDER BY w.first_command")
         .bind(&tenant).bind(p.device().into_uuid()).bind(message.header.session_id.to_string()).bind(p.epoch()).fetch_all(&mut *c).await.map_err(db)?;
     let mut consumed = std::collections::BTreeSet::new();
     let mut runs = Vec::new();
@@ -223,7 +223,10 @@ pub async fn receive(
             .cloned()
             .collect();
         consumed.extend(commands.iter().filter_map(refs));
-        if run.sealed_at.is_some() || !source.collection_eligible(c, p, id, false).await? {
+        if row.try_get::<bool, _>("retired").map_err(db)?
+            || run.sealed_at.is_some()
+            || !source.collection_eligible(c, p, id, false).await?
+        {
             continue;
         }
         runs.push(id);
