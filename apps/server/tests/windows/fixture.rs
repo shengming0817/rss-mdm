@@ -169,7 +169,14 @@ pub(super) async fn native_collection(
             scope: CollectionScope::Device,
         }],
     )?;
-    let schedule = crate::assembly::software_t2::support::schedule();
+    let policy_definition: rss_mdm_policy::Definition = serde_json::from_value(json!({
+        "scope":scope,"action":{"kind":"native_collection","resource":{"id":"windows.identity","version":"1","variant":"default","platform":"windows","architecture":"x86_64"},"runLifetimeSeconds":300}
+    }))?;
+    policy_definition.validate()?;
+    let rss_mdm_policy::Action::NativeCollection { schedule, .. } = &policy_definition.action
+    else {
+        unreachable!()
+    };
     let frozen = owner::frozen::Published::NativeCollection {
         action: Box::new(owner::frozen::FrozenNative {
             input: owner::frozen::CollectionInput {
@@ -185,10 +192,6 @@ pub(super) async fn native_collection(
         }),
         frequency: rss_mdm_policy::Frequency::EveryTrigger,
     };
-    let policy_definition: rss_mdm_policy::Definition = serde_json::from_value(json!({
-        "scope":scope,"action":{"kind":"native_collection","resource":{"id":"windows.identity","version":"1","variant":"default","platform":"windows","architecture":"x86_64"},"schedule":schedule,"frequency":"every_trigger","runLifetimeSeconds":300}
-    }))?;
-    policy_definition.validate()?;
     let (id, policy, version) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let at = time::OffsetDateTime::now_utc().unix_timestamp();
     let actor = rss_mdm_authorization_service::Actor::Account {

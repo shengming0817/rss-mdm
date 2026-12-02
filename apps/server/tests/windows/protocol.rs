@@ -1723,13 +1723,13 @@ async fn old_and_current_template_replies_share_a_promoted_session() -> Result<(
     let bytes = send(&http, &h, &s::encode(&next(&n, 2, 212, true), &limits)?).await?;
     let old_command = command_id(&s::decode(&bytes, &limits)?)?;
     let before: serde_json::Value = sqlx::query_scalar(
-        "SELECT to_jsonb(r) FROM mdm_access.collection_runs r WHERE tenant_id=$1::uuid AND id=$2",
+        "SELECT jsonb_build_object('report',to_jsonb(r),'window',to_jsonb(w)) FROM mdm_access.collection_runs r JOIN mdm_windows.collections w USING(tenant_id,id) WHERE r.tenant_id=$1::uuid AND r.id=$2 AND w.session_id='17'",
     )
     .bind(c.tenant.to_string())
     .bind(old)
     .fetch_one(&c.operator)
     .await?;
-    assert!(before["sealed_at"].is_null());
+    assert!(before["report"]["sealed_at"].is_null());
     h.close().await?;
     c.promote_tenant().await?;
     let current = fixture::native_collection(&c, &n).await?;
@@ -1774,7 +1774,7 @@ async fn old_and_current_template_replies_share_a_promoted_session() -> Result<(
     }
     send(&http, &h, &s::encode(&report, &limits)?).await?;
     let retained: serde_json::Value = sqlx::query_scalar(
-        "SELECT to_jsonb(r) FROM mdm_access.collection_runs r WHERE tenant_id=$1::uuid AND id=$2",
+        "SELECT jsonb_build_object('report',to_jsonb(r),'window',to_jsonb(w)) FROM mdm_access.collection_runs r JOIN mdm_windows.collections w USING(tenant_id,id) WHERE r.tenant_id=$1::uuid AND r.id=$2 AND w.session_id='17'",
     )
     .bind(c.tenant.to_string())
     .bind(old)
@@ -1784,8 +1784,8 @@ async fn old_and_current_template_replies_share_a_promoted_session() -> Result<(
     let result:(i64,String,bool)=sqlx::query_as("SELECT expected_epoch,reason,batch IS NOT NULL FROM mdm_access.collection_runs WHERE tenant_id=$1::uuid AND id=$2")
         .bind(c.tenant.to_string()).bind(current).fetch_one(&c.operator).await?;
     assert_eq!(result, (2, "complete".into(), true));
-    let sent:Vec<(Uuid,i64)>=sqlx::query_as("SELECT id,request_message FROM mdm_windows.collections WHERE tenant_id=$1::uuid AND kind='template' ORDER BY request_message")
-        .bind(c.tenant.to_string()).fetch_all(&c.operator).await?;
+    let sent:Vec<(Uuid,i64)>=sqlx::query_as("SELECT id,request_message FROM mdm_windows.collections WHERE tenant_id=$1::uuid AND id=ANY($2) AND kind='template' ORDER BY request_message")
+        .bind(c.tenant.to_string()).bind([old,current].as_slice()).fetch_all(&c.operator).await?;
     assert_eq!(sent, vec![(old, 2), (current, 3)]);
     h.close().await?;
     c.close().await;
