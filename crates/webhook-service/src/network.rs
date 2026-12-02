@@ -55,24 +55,49 @@ impl Policies {
             NetworkAccess::new(network.addresses.clone(), network.cidrs.clone())
                 .map_err(|_| Error::Invalid)?;
             let trust = TrustRoots::from_der(network.roots.clone()).map_err(|_| Error::Invalid)?;
-            let fingerprints: Vec<_> = network.roots.iter()
+            let fingerprints: Vec<_> = network
+                .roots
+                .iter()
                 .map(|cert| format!("{:x}", Sha256::digest(cert)))
                 .collect();
             let identity = serde_json::to_vec(&(
-                network.tenant, &network.reference, &network.hostname, network.port,
-                &network.addresses, &network.cidrs, fingerprints,
+                network.tenant,
+                &network.reference,
+                &network.hostname,
+                network.port,
+                &network.addresses,
+                &network.cidrs,
+                fingerprints,
             ))?;
             let digest = format!("{:x}", Sha256::digest(identity));
             let key = (network.tenant, network.reference.clone());
-            if networks.insert(key, Policy { network, digest, trust }).is_some() {
+            if networks
+                .insert(
+                    key,
+                    Policy {
+                        network,
+                        digest,
+                        trust,
+                    },
+                )
+                .is_some()
+            {
                 return Err(Error::Invalid);
             }
         }
         Ok(Self { networks })
     }
 
-    pub(crate) fn resolve(&self, tenant: Uuid, reference: &str, endpoint: &str) -> Result<&Policy, Error> {
-        let policy = self.networks.get(&(tenant, reference.to_owned())).ok_or(Error::Denied)?;
+    pub(crate) fn resolve(
+        &self,
+        tenant: Uuid,
+        reference: &str,
+        endpoint: &str,
+    ) -> Result<&Policy, Error> {
+        let policy = self
+            .networks
+            .get(&(tenant, reference.to_owned()))
+            .ok_or(Error::Denied)?;
         let network = &policy.network;
         let url = url::Url::parse(endpoint).map_err(|_| Error::Invalid)?;
         if url.scheme() != "https"
@@ -91,7 +116,11 @@ impl Policies {
             Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip).to_canonical()),
             _ => None,
         };
-        if literal.is_some_and(|ip| !network.addresses.contains(&SocketAddr::new(ip, network.port))) {
+        if literal.is_some_and(|ip| {
+            !network
+                .addresses
+                .contains(&SocketAddr::new(ip, network.port))
+        }) {
             return Err(Error::Denied);
         }
         Ok(policy)
@@ -105,7 +134,11 @@ impl Policies {
         now: i64,
     ) -> Result<AuthorizedTarget, webhooks::Error> {
         subscription.settings.validate()?;
-        let policy = self.resolve(t, &subscription.settings.network_reference, &subscription.settings.endpoint)?;
+        let policy = self.resolve(
+            t,
+            &subscription.settings.network_reference,
+            &subscription.settings.endpoint,
+        )?;
         let network = &policy.network;
         let material = webhooks::materials::load(
             c,

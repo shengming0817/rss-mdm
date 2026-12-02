@@ -488,18 +488,24 @@ impl Service {
         let t = Uuid::parse_str(p.tenant_id()).map_err(|_| Error::Invalid)?;
         match &mutation.change {
             storage::Change::Put(settings) => {
-                self.host.policies.check(t, settings)?;
+                self.host
+                    .policies
+                    .resolve(t, &settings.network_reference, &settings.endpoint)?;
                 authority::settings(p, settings)?;
             }
             storage::Change::Enabled(true) => {
                 let settings = storage::get(c, t, id).await?.settings;
-                self.host.policies.check(t, &settings)?;
+                let policy = self.host.policies.resolve(
+                    t,
+                    &settings.network_reference,
+                    &settings.endpoint,
+                )?;
                 authority::settings(p, &settings)?;
                 webhooks::materials::load(
                     c,
                     t,
                     &settings.key_reference,
-                    self.host.policies.digest(),
+                    policy,
                     &self.host.protection,
                 )
                 .await?;
@@ -570,7 +576,7 @@ impl Service {
         let t = Uuid::parse_str(p.tenant_id()).map_err(|_| Error::Invalid)?;
         let value = match command {
             Command::Materials => {
-                serde_json::to_value(webhooks::materials::directory(c,t).await?)?
+                serde_json::to_value(webhooks::materials::directory(c, t).await?)?
             }
             Command::MaterialOperation(id) => sqlx::query_scalar::<_, Value>(
                 "SELECT response FROM mdm_webhook.operations WHERE tenant_id=$1 AND id=$2",
@@ -587,7 +593,15 @@ impl Service {
                 if let Some(old) = storage::replay_operation(c, t, *id, &request).await? {
                     return Ok((old, true));
                 }
-                let material = webhooks::materials::prepare(c, t, *id, input, &self.host.policies, &self.host.protection).await?;
+                let material = webhooks::materials::prepare(
+                    c,
+                    t,
+                    *id,
+                    input,
+                    &self.host.policies,
+                    &self.host.protection,
+                )
+                .await?;
                 let response = serde_json::to_value(material).map_err(|_| Error::Invalid)?;
                 storage::record_operation(c, t, *id, &request, &response).await?;
                 response
@@ -603,7 +617,7 @@ impl Service {
                     t,
                     *id,
                     input,
-                    self.host.policies.digest(),
+                    &self.host.policies,
                     &self.host.protection,
                 )
                 .await?;
