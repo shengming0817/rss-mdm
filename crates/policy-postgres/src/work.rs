@@ -384,21 +384,19 @@ pub async fn finish_in(
     })
     .await
 }
-/// Check an exact task identity, optionally requiring terminal state.
-pub async fn exists_in(
+/// Read the completion flag for one job in the initiating tenant.
+pub async fn completed_in(
     profile: rss_mdm_install_support::StorageProfile,
     tx: &mut PgTransaction<'_>,
     id: Uuid,
-    completed: bool,
-) -> Result<bool, PgError> {
+) -> Result<Option<bool>, PgError> {
     let tenant = tx.tenant_id().to_string();
     tx.with_connection(move |c| {
         Box::pin(async move {
-            sqlx::query_scalar(crate::storage_profile::sql(profile).work_exists_in_1)
+            sqlx::query_scalar(crate::storage_profile::sql(profile).work_completed_in)
                 .bind(tenant)
                 .bind(id)
-                .bind(completed)
-                .fetch_one(c)
+                .fetch_optional(c)
                 .await
         })
     })

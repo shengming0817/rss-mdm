@@ -318,28 +318,50 @@ impl DurableReport {
     }
 }
 
-pub async fn agent_report_in(
+/// Read-only identity of a retained, sealed product report.
+pub struct SealedReport {
+    pub scope: Scope,
+    pub digest: String,
+    pub received_at: i64,
+}
+
+pub async fn sealed_report_in(
     profile: rss_mdm_install_support::StorageProfile,
     connection: &mut sqlx::PgConnection,
     scope: &Scope,
     id: Uuid,
-) -> Result<Option<(DurableReport, i64)>, Error> {
-    let row = sqlx::query(crate::storage_profile::sql(profile).collection_store_agent_report_in_1)
-        .bind(scope.tenant().to_string())
-        .bind(
-            rss_mdm_agent_wire::DeviceId::parse(scope.registration().as_str())
-                .map_err(|_| Error::Malformed)?
-                .into_uuid(),
+) -> Result<Option<SealedReport>, Error> {
+    let device = rss_mdm_agent_wire::DeviceId::parse(scope.registration().as_str())
+        .map_err(|_| Error::Malformed)?;
+    let row: Option<(String, String, i64)> =
+        sqlx::query_as(crate::storage_profile::sql(profile).sealed_report)
+            .bind(scope.tenant().to_string())
+            .bind(device.into_uuid())
+            .bind(scope.source().as_str())
+            .bind(scope.epoch().as_str())
+            .bind(id.to_string())
+            .fetch_optional(connection)
+            .await
+            .map_err(db)?;
+    row.map(|(raw, digest, received_at)| {
+        let sealed: Scope = serde_json::from_str(&raw).map_err(|_| corrupt())?;
+        let expected = crate::device::scope_dataset(
+            profile,
+            scope.tenant(),
+            &device,
+            scope.source().as_str(),
+            Uuid::parse_str(scope.epoch().as_str()).map_err(|_| corrupt())?,
+            sealed.dataset().as_str(),
         )
-        .bind(scope.source().as_str())
-        .bind(scope.epoch().as_str())
-        .bind(id.to_string())
-        .fetch_optional(connection)
-        .await
-        .map_err(db)?;
-    row.map(|row| {
-        let received_at = row.try_get("sealed_at").map_err(db)?;
-        Ok((durable_report(row)?, received_at))
+        .map_err(|_| corrupt())?;
+        if sealed != expected {
+            return Err(corrupt());
+        }
+        Ok(SealedReport {
+            scope: sealed,
+            digest,
+            received_at,
+        })
     })
     .transpose()
 }

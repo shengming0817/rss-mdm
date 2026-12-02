@@ -1,8 +1,5 @@
 //! The sole production Observation -> Inventory runner. No product claim or checkpoint engine.
-use crate::{
-    Error, Failure, Store,
-    collection::{DurableReport, Run},
-};
+use crate::{Error, Failure, Store, collection::DurableReport};
 use rss_observation::{
     Access, Authority, JournalReadGrant, LifecycleGrant, ObservationStore, ReadGrant, Scope,
     VerifiedBatch,
@@ -136,12 +133,12 @@ impl DeliveryStatus {
     fn from_lookup(
         lookup: rss_observation::LookupOutcome,
         projected: bool,
-        snapshot: bool,
+        id: uuid::Uuid,
     ) -> Self {
         use rss_observation::LookupOutcome;
         let (receipt, unresolved) = match lookup {
             LookupOutcome::Found(record) => {
-                let decision = record.decision();
+                let decision = record.decision;
                 let projection = if decision.outcome().is_applicable() {
                     ProjectionStatus::Pending
                 } else {
@@ -149,18 +146,15 @@ impl DeliveryStatus {
                 };
                 (
                     ReceiptStatus::Found {
-                        batch_id: record.batch().id().as_str().to_owned(),
-                        received_at: record.received_at(),
-                        decision: Box::new(decision.clone()),
+                        batch_id: id.to_string(),
+                        received_at: record.received_at,
+                        decision: Box::new(decision),
                     },
                     projection,
                 )
             }
-            LookupOutcome::Expired => (ReceiptStatus::Expired, ProjectionStatus::Unconfirmed),
-            LookupOutcome::NotFound if snapshot => {
-                (ReceiptStatus::NotFound, ProjectionStatus::PendingReceipt)
-            }
-            LookupOutcome::NotFound => (ReceiptStatus::NotFound, ProjectionStatus::NotApplicable),
+            LookupOutcome::Expired(_) => (ReceiptStatus::Expired, ProjectionStatus::Unconfirmed),
+            LookupOutcome::NotFound => (ReceiptStatus::NotFound, ProjectionStatus::PendingReceipt),
         };
         Self {
             receipt,
@@ -929,29 +923,13 @@ impl InventoryRuntime {
             page_size: AtomicU32::new(self.clock.policy.max_page.get()),
         })
     }
-    /// Called only after product permission and current scope resolution. Inspect authoritative RSS facts.
-    pub async fn inspect(
-        &self,
-        binding: rss_transactional_messaging::fence::ExecutionBinding,
-        run: &Run,
-        deadline: Deadline,
-        cancellation: rss_request_context::Cancellation<'_>,
-    ) -> Result<DeliveryStatus, Error> {
-        if run.scope.tenant() != binding.tenant() {
-            return Err(Error::Forbidden);
-        }
-        let Some(batch) = run.batch() else {
-            return Ok(DeliveryStatus::NO_BATCH);
-        };
-        self.inspect_report(binding.tenant(), &run.scope, batch, deadline, cancellation)
-            .await
-    }
-
+    /// Inspect a sealed collection reference after product authorization.
     pub async fn inspect_report(
         &self,
         tenant: rss_request_context::TenantId,
         scope: &Scope,
-        batch: &rss_observation::Batch,
+        id: uuid::Uuid,
+        digest: &str,
         deadline: Deadline,
         cancellation: rss_request_context::Cancellation<'_>,
     ) -> Result<DeliveryStatus, Error> {
@@ -964,19 +942,23 @@ impl InventoryRuntime {
                 .map_err(|_| unavailable())?;
             let receipt = self
                 .observation
-                .lookup(&grant, batch.id(), deadline)
+                .lookup(
+                    &grant,
+                    &rss_observation::Id::new(id.to_string()).map_err(|_| unavailable())?,
+                    deadline,
+                )
                 .await
                 .map_err(|_| unavailable())?;
-            if matches!(&receipt,rss_observation::LookupOutcome::Found(record) if record.scope()!=scope || record.batch()!=batch)
-            {
+            let observed = match &receipt {
+                rss_observation::LookupOutcome::Found(r) => Some(r.fingerprint),
+                rss_observation::LookupOutcome::Expired(fp) => Some(*fp),
+                rss_observation::LookupOutcome::NotFound => None,
+            };
+            if observed.is_some_and(|fp| {
+                format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(fp)) != digest
+            }) {
                 return Err(unavailable());
             }
-            let event = batch
-                .fingerprint(scope)
-                .map_err(|_| unavailable())?
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
             let control = Control::new(
                 &self.clock,
                 deadline
@@ -987,7 +969,7 @@ impl InventoryRuntime {
             let query = rss_projection::ReceiptQuery::new(
                 rss_mdm_inventory_postgres::projection_scope(tenant),
                 rss_mdm_inventory_postgres::definition(),
-                event,
+                digest.to_owned(),
             )
             .map_err(|_| unavailable())?;
             let projected = self
@@ -996,11 +978,7 @@ impl InventoryRuntime {
                 .await
                 .map_err(|_| unavailable())?
                 .is_settled();
-            Ok(DeliveryStatus::from_lookup(
-                receipt,
-                projected,
-                matches!(batch.body(), rss_observation::Body::Snapshot(_)),
-            ))
+            Ok(DeliveryStatus::from_lookup(receipt, projected, id))
         };
         tokio::select! { biased;
             () = cancellation.cancelled() => { token.cancel(); Err(unavailable()) },

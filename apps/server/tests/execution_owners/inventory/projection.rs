@@ -293,7 +293,13 @@ async fn report_page_settlement_and_cost() -> Result<()> {
         }
     }
     settlement::exercise(&h, &page, &store).await?;
-    inspect_report_identity(&h.c, &page).await?;
+    let live = inspect_report_identity(&h.c, &page, &page.reports[0]).await?;
+    assert!(matches!(live.receipt, rt::ReceiptStatus::Found { .. }));
+    let stale = inspect_report_identity(&h.c, &page, &page.reports[1]).await?;
+    assert!(
+        matches!(stale.receipt, rt::ReceiptStatus::Found { decision, .. } if *decision.outcome()==rss_observation::SyncOutcome::Stale)
+    );
+    assert_eq!(stale.projection, rt::ProjectionStatus::NotApplicable);
     timeout_reduces_page(&h, &page).await?;
     let baseline = history::exercise(&h, &page, &store).await?;
     let tenant = h.c.tenant;
@@ -334,33 +340,35 @@ async fn timeout_reduces_page(h: &Harness, page: &Page) -> Result<()> {
     Ok(())
 }
 
-async fn inspect_report_identity(c: &Context, page: &Page) -> Result<()> {
+async fn inspect_report_identity(
+    c: &Context,
+    page: &Page,
+    original: &rss_observation::Batch,
+) -> Result<rt::DeliveryStatus> {
     let (inventory, resource) = history::open_worker(c, &page.clock, &page.observation).await?;
-    let original = &page.reports[0];
-    let different = rss_observation::Batch::new(
-        original.id().clone(),
-        original.sequence(),
-        rss_contract::Timepoint::try_from(original.observed_at_seconds() + 1)?,
-        original.coverage().clone(),
-        original.body().clone(),
-    )?;
+    let id = Uuid::parse_str(original.id().as_str())?;
+    let digest = format!(
+        "{:x}",
+        sha2::digest::Output::<sha2::Sha256>::from(original.fingerprint(&page.stream.0)?)
+    );
     let budget = rss_mdm_audit_integration::budget::AuditBudget::new(Duration::from_secs(3));
     let cancel = rss_request_context::Cancellation::observe(&budget);
     let live = inventory
         .inspect_report(
             c.tenant,
             &page.stream.0,
-            original,
+            id,
+            &digest,
             budget.deadline(),
             cancel,
         )
         .await?;
-    assert!(matches!(live.receipt, rt::ReceiptStatus::Found { .. }));
     let invalid = inventory
         .inspect_report(
             c.tenant,
             &page.stream.0,
-            &different,
+            id,
+            &"0".repeat(64),
             budget.deadline(),
             cancel,
         )
@@ -370,5 +378,5 @@ async fn inspect_report_identity(c: &Context, page: &Page) -> Result<()> {
         Err(rss_mdm_inventory_service::Error::Unavailable(_))
     ));
     rss_runtime::ManagedResource::shutdown(&resource).await?;
-    Ok(())
+    Ok(live)
 }

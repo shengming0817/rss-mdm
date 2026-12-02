@@ -396,8 +396,8 @@ async fn status_inner(
         return Err(Error::Unauthorized.into());
     }
     crate::bindings::inventory_in(principal.profile(), &mut tx, &principal).await?;
-    let (report, received_at) =
-        crate::collection::store::agent_report_in(principal.profile(), &mut tx, &scope, id)
+    let report =
+        crate::collection::store::sealed_report_in(principal.profile(), &mut tx, &scope, id)
             .await?
             .ok_or(AgentError::Wire(wire::ErrorCode::ReportNotFound))?;
     tx.commit().await.map_err(db)?;
@@ -405,15 +405,16 @@ async fn status_inner(
         .inventory
         .inspect_report(
             principal.tenant(),
-            report.scope(),
-            report.batch(),
+            &report.scope,
+            id,
+            &report.digest,
             control.deadline(),
             rss_request_context::Cancellation::observe(control),
         )
         .await?;
     let (observation, projection) = projection_status(delivery)?;
     Ok(Json(wire::ReportStatus {
-        ack: ack(id, received_at),
+        ack: ack(id, report.received_at),
         observation,
         projection,
     }))

@@ -116,11 +116,10 @@ pub async fn finish_job_in(
     };
     let failure_owned = failure.map(str::to_owned);
     let target = rss_mdm_policy_postgres::work::finish_in(profile, tx, id, failure_owned).await?;
-    if target.is_none() {
-        let exists = rss_mdm_policy_postgres::work::exists_in(profile, tx, id, true).await?;
-        if !exists {
-            return Err(Error::NotFound.into());
-        }
+    if target.is_none()
+        && rss_mdm_policy_postgres::work::completed_in(profile, tx, id).await? != Some(true)
+    {
+        return Err(Error::NotFound.into());
     }
     if let Some((target, kind)) = target {
         let audit = RequestAudit::new(

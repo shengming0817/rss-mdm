@@ -40,7 +40,7 @@ impl RunEvidence {
     ) -> Result<Option<Self>> {
         let tenant = tx.tenant_id();
         let row = tx.with_connection(move |c| Box::pin(async move {
-            sqlx::query("SELECT c.device, c.source, c.sequence, c.started_at, c.sealed_at, c.result, c.reason, c.scope, c.batch, c.digest, c.progress_version, CASE WHEN v.metadata_bytes <= 67108864 THEN CAST(v.metadata AS text) END AS metadata FROM mdm_access.collection_runs AS c LEFT JOIN mdm_access.collection_versions AS v ON $4 AND (v.tenant_id, v.version) = (c.tenant_id, c.progress_version) INNER JOIN mdm_access.devices AS r ON (r.tenant_id, r.id) = (c.tenant_id, c.device) WHERE c.tenant_id = CAST($1 AS uuid) AND c.id = $2 AND r.id = $3")
+            sqlx::query("SELECT c.device, c.source, c.sequence, c.started_at, c.sealed_at, c.result, c.reason, c.scope, CASE WHEN $4 THEN c.batch END AS batch, c.digest, c.progress_version, CASE WHEN v.metadata_bytes <= 67108864 THEN CAST(v.metadata AS text) END AS metadata FROM mdm_access.collection_runs AS c LEFT JOIN mdm_access.collection_versions AS v ON $4 AND (v.tenant_id, v.version) = (c.tenant_id, c.progress_version) INNER JOIN mdm_access.devices AS r ON (r.tenant_id, r.id) = (c.tenant_id, c.device) WHERE c.tenant_id = CAST($1 AS uuid) AND c.id = $2 AND r.id = $3")
                 .bind(tenant.to_string()).bind(id).bind(device.into_uuid()).bind(fields).fetch_optional(c).await
         })).await?;
         Ok(row.map(|row| Self {
@@ -70,29 +70,28 @@ impl RunEvidence {
             rss_request_context::Cancellation<'_>,
         ),
     ) -> Result<crate::inventory_runtime::DeliveryStatus> {
-        let Some(bytes) = self.row.try_get::<Option<&[u8]>, _>("batch")? else {
+        let Some(digest) = self.row.try_get::<Option<&str>, _>("digest")? else {
             return Ok(crate::inventory_runtime::DeliveryStatus::NO_BATCH);
         };
-        let batch = stored(rss_observation::Batch::decode(bytes))?;
         let scope = self.scope()?;
         if let Some(definition) = definition {
+            let bytes: &[u8] = self.row.try_get("batch")?;
+            let batch = stored(rss_observation::Batch::decode(bytes))?;
             let reference = stored(rss_mdm_inventory::CollectionReference::from_batch(
                 definition, &batch,
             ))?;
-            if reference.digest() != self.row.try_get::<&str, _>("progress_version")? {
+            if reference.digest() != self.row.try_get::<&str, _>("progress_version")?
+                || batch.id().as_str() != self.id.to_string()
+                || u64::try_from(self.row.try_get::<i64, _>("sequence")?).ok()
+                    != Some(batch.sequence())
+                || crate::collection::store::fingerprint(&batch, &scope)? != digest
+                || batch.encode() != bytes
+            {
                 return Err(Error::Unavailable(Failure::CollectionQuery).into());
             }
         }
-        if batch.id().as_str() != self.id.to_string()
-            || u64::try_from(self.row.try_get::<i64, _>("sequence")?).ok() != Some(batch.sequence())
-            || crate::collection::store::fingerprint(&batch, &scope)?
-                != self.row.try_get::<&str, _>("digest")?
-            || batch.encode() != bytes
-        {
-            return Err(Error::Unavailable(Failure::CollectionQuery).into());
-        }
         Ok(inventory
-            .inspect_report(self.tenant, &scope, &batch, control.0, control.1)
+            .inspect_report(self.tenant, &scope, self.id, digest, control.0, control.1)
             .await?)
     }
 }

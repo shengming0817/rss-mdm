@@ -61,21 +61,53 @@ async fn release(h: &Harness, page: &Page) -> Result<()> {
         rss_observation_postgres::PgMaintenance::new(pool.clone(), page.clock.clone(), deadline)
             .await?;
     let authorized = MaintenanceGrant::verify(&claim, scope.clone(), cutoff, 2)?;
-    let outcome = maintenance
-        .reclaim(authorized, ScanWindow::new(None, 8)?, deadline)
-        .await?;
-    anyhow::ensure!(outcome.reclaimed == 3);
+    reclaim_with_reader(h, page, &maintenance, authorized, deadline).await?;
     pool.close().await;
-    expired_receipts(page, deadline).await
+    expired_receipts(h, page, deadline).await
 }
-async fn expired_receipts(page: &Page, deadline: rss_request_context::Deadline) -> Result<()> {
+async fn reclaim_with_reader(
+    h: &Harness,
+    page: &Page,
+    maintenance: &rss_observation_postgres::PgMaintenance<rt::Clock>,
+    grant: MaintenanceGrant,
+    deadline: rss_request_context::Deadline,
+) -> Result<()> {
+    // Reclaim clears the batch rows before advancing this journal floor in the same transaction.
+    let mut lock = h.c.operator.begin().await?;
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM rss_observation.journals WHERE tenant_id=$1::uuid FOR UPDATE",
+    )
+    .bind(h.c.tenant.to_string())
+    .fetch_one(&mut *lock)
+    .await?;
+    let read = async {
+        h.c.wait_blocked(pid).await?;
+        let visible = super::inspect_report_identity(&h.c, page, &page.reports[0]).await?;
+        assert!(matches!(visible.receipt, rt::ReceiptStatus::Found { .. }));
+        lock.rollback().await?;
+        anyhow::Ok(())
+    };
+    let reclaim = async {
+        let outcome = maintenance
+            .reclaim(grant, ScanWindow::new(None, 8)?, deadline)
+            .await?;
+        anyhow::ensure!(outcome.reclaimed == 3);
+        anyhow::Ok(())
+    };
+    tokio::try_join!(read, reclaim)?;
+    Ok(())
+}
+
+async fn expired_receipts(
+    h: &Harness,
+    page: &Page,
+    deadline: rss_request_context::Deadline,
+) -> Result<()> {
     let scope = &page.stream.0;
-    let read = ReadGrant::verify(&page.stream, scope.clone())?;
+    let status = super::inspect_report_identity(&h.c, page, &page.reports[0]).await?;
+    assert!(matches!(status.receipt, rt::ReceiptStatus::Expired));
     let batch = &page.reports[0];
-    assert!(matches!(
-        page.observation.lookup(&read, batch.id(), deadline).await?,
-        LookupOutcome::Expired
-    ));
+    let read = ReadGrant::verify(&page.stream, scope.clone())?;
     assert!(matches!(
         page.observation
             .lookup(&read, &rss_observation::Id::new("absent")?, deadline)
