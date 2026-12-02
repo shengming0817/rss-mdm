@@ -72,6 +72,41 @@ async fn transition(
     Ok(receipt)
 }
 
+fn revised_policy(
+    resources: &Prepared,
+    dir: &std::path::Path,
+    change: &str,
+) -> Result<rss_mdm_webhook_service::network::Policies> {
+    let mut config = resources.config.webhooks.clone();
+    let network = &mut config.networks[0];
+    match change {
+        "unrelated reference" => {
+            let mut other = network.clone();
+            other.reference = "same-tenant-other".into();
+            config.networks.push(other);
+        }
+        "equivalent sets" => {
+            network.addresses.extend_from_within(..);
+            network.cidrs.extend_from_within(..);
+            network.ca_files.extend_from_within(..);
+            config.networks.reverse();
+        }
+        "hostname" => network.hostname = "other.localhost".into(),
+        "port" => {
+            network.port = if network.port == 443 { 8443 } else { 443 };
+            for address in &mut network.addresses {
+                address.set_port(network.port);
+            }
+        }
+        "address" => network
+            .addresses
+            .push(format!("[::ffff:127.0.0.2]:{}", network.port).parse()?),
+        "CIDR" => network.cidrs.push("192.0.2.0/24".parse()?),
+        "root" => network.ca_files.push(dir.join("server.pem")),
+        _ => unreachable!(),
+    }
+    Ok(config.compile()?)
+}
 // Exercise the activation decision against independent changes, using the same confirmed
 // candidate each time. Rolling back leaves the real head available for the relay scenario.
 async fn check_policy_scope(
@@ -89,35 +124,7 @@ async fn check_policy_scope(
         ("CIDR", false),
         ("root", false),
     ] {
-        let mut config = resources.config.webhooks.clone();
-        let network = &mut config.networks[0];
-        match change {
-            "unrelated reference" => {
-                let mut other = network.clone();
-                other.reference = "same-tenant-other".into();
-                config.networks.push(other);
-            }
-            "equivalent sets" => {
-                network.addresses.extend_from_within(..);
-                network.cidrs.extend_from_within(..);
-                network.ca_files.extend_from_within(..);
-                config.networks.reverse();
-            }
-            "hostname" => network.hostname = "other.localhost".into(),
-            "port" => {
-                network.port = if network.port == 443 { 8443 } else { 443 };
-                for address in &mut network.addresses {
-                    address.set_port(network.port);
-                }
-            }
-            "address" => network
-                .addresses
-                .push(format!("[::ffff:127.0.0.2]:{}", network.port).parse()?),
-            "CIDR" => network.cidrs.push("192.0.2.0/24".parse()?),
-            "root" => network.ca_files.push(dir.join("server.pem")),
-            _ => unreachable!(),
-        }
-        let policies = config.compile()?;
+        let policies = revised_policy(resources, dir, change)?;
         let mut tx = seed_transaction(c).await?;
         let tenant = c.tenant.to_string().parse()?;
         let observed = materials::by_operation(&mut tx, tenant, operation)
