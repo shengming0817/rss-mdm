@@ -68,9 +68,9 @@ pub async fn storage_connections(input: Input) -> Result<()> {
             .map_err(|_| Error::Corrupt)?;
     // Waiting for work and contacting a provider must not hold the installation replay lock.
     drop(root);
-    let path = std::path::Path::new("/run/mdm-s3-trust/origins.json");
+    let path = input.directory.join("s3-trust/origins.json");
     let trusts: Vec<Trust> = if path.try_exists().map_err(|_| Error::Storage)? {
-        crate::config::load(path).map_err(|_| Error::Input)?
+        crate::config::load(&path).map_err(|_| Error::Input)?
     } else {
         Vec::new()
     };

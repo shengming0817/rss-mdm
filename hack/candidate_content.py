@@ -15,7 +15,7 @@ class RustFS:
         self.image = image
         self.started = False
         self.mount = owner.root / 'rustfs'
-        self.trust = inputs / 's3-trust'
+        self.trust = owner.root / 's3-trust'
         self.trust.mkdir(exist_ok=True)
         self.mount.mkdir(mode=0o755)
         for source, name in [('rustfs.crt', 'rustfs_cert.pem'), ('rustfs.key', 'rustfs_key.pem'), ('ca.crt', 'ca.crt')]:
@@ -65,13 +65,14 @@ class RustFS:
         for name, value in verifier.items():
             (self.trust/name).write_text(value)
         shutil.copy(self.inputs/'ca.crt', self.trust/'ca.crt')
-        shared = '/run/mdm-s3-trust/'
+        shared = '/var/lib/rss-mdm/installation/s3-trust/'
         trust = dict(endpoint='https://rustfs:9000',ca_file=shared+'ca.crt',boundary_verifier=dict(
             access_key_file=shared+'accessKey',secret_key_file=shared+'secretKey'))
         (self.trust/'origins.json').write_text(json.dumps([trust]))
-        # Give the actual maintenance UID sole access to its new private inputs.
-        owner.compose('run','--rm','--no-deps','-v',str(self.trust)+':/trust','--entrypoint','sh','init',
-            '-ec','chown -R 10001:10001 /trust && chmod 700 /trust && chmod 600 /trust/*')
+        # Stage new deployment trust after the shared service is running, exactly as an operator can.
+        owner.compose('run','--rm','--no-deps','-v',str(self.trust)+':/trust:ro','--entrypoint','sh','init',
+            '-ec','install -d -m 700 -o 10001 -g 10001 "$1"; for f in ca.crt accessKey secretKey origins.json; do '
+            'install -m 600 -o 10001 -g 10001 "/trust/$f" "$1/$f.new"; mv "$1/$f.new" "$1/$f"; done','sh',shared)
         target = dict(endpoint=trust['endpoint'],region='us-east-1',bucket='content',prefix='managed')
         route = business.business_path('/storage/connections')
         def submit(credentials, expected, selected=target):

@@ -80,7 +80,6 @@ services:
           /usr/local/bin/rss-mdm-installer maintain-storage-connections --config /var/lib/rss-mdm/installation-input.json || sleep 10
         done
     volumes:
-      - ${MDM_INPUT_DIRECTORY:?}/s3-trust:/run/mdm-s3-trust:ro
       - state:/var/lib/rss-mdm
       - temporary:/var/lib/rss-mdm-temporary
     restart: unless-stopped

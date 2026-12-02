@@ -216,7 +216,7 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 正式 Compose 默认没有内容存储。平台管理员可完成开通，业务管理员可登录并管理设置。内置采集制品及其策略在首次绑定后沿原初始化意图发布。若需使用持久卷，在所有 Compose 命令中叠加 `-f deployment/content-volume.compose.yaml`，供首次授权写入使用。
 
-部署维护容器从只读的 `/run/mdm-s3-trust/origins.json` 加载获准 HTTPS 源站。将此文件及引用材料放入宿主 `MDM_INPUT_DIRECTORY/s3-trust`，文件须允许容器 UID 10001 读取。目录在安装后可以更新。每条记录包含 `endpoint`、`ca_file`、`boundary_verifier`。文件路径使用容器内绝对路径。验证身份通过 `access_key_file`、`secret_key_file` 和可选 `session_token_file` 引用受限凭据，需要读取桶版本配置并读写同一共享前缀内保留的 `<prefix>/.rss-qualification/<tenant>/` 探针前缀。
+部署维护进程从安装目录的 `s3-trust/origins.json` 加载获准 HTTPS 源站。正式 Compose 中的绝对目录是 `/var/lib/rss-mdm/installation/s3-trust`。安装后按[Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)导入信任根和受限验证凭据，再原子替换 origins.json。目录权限 0700，文件权限 0600，所有者为 UID 10001。维护进程在下一轮读取，运行服务无需重启。每条记录包含 `endpoint`、`ca_file`、`boundary_verifier`。文件路径使用容器内绝对路径。验证身份通过 `access_key_file`、`secret_key_file` 和可选 `session_token_file` 引用受限凭据，需要读取桶版本配置并读写同一共享前缀内保留的 `<prefix>/.rss-qualification/<tenant>/` 探针前缀。
 
 业务管理员携带稳定的 UUID `Idempotency-Key` 提交 `POST /api/v1/tenants/{tenant}/storage/connections`。示例正文如下。
 
