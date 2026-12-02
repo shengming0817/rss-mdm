@@ -104,13 +104,7 @@ pub async fn storage_connections(input: Input) -> Result<()> {
     .await
     .map_err(|_| Error::Conflict)?;
     // Each pass is finite. Attempt times rotate slow candidates behind untouched tenants.
-    let tenants: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT v.tenant_id FROM mdm_content_connections.versions v JOIN public.mdm_tenants t USING(tenant_id)
-         WHERE NOT t.deleted AND NOT v.revoked AND (v.state='pending' OR
-           v.failure_reason IN ('activation_pending','activation_unconfirmed','activation_waiting_for_maintenance') OR
-           (v.failure_reason='migration_required' AND v.expires_at<=extract(epoch FROM clock_timestamp())))
-         ORDER BY v.attempted_at NULLS FIRST,v.tenant_id,v.revision LIMIT 8")
-        .fetch_all(&mut *c).await.map_err(|_| Error::Storage)?;
+    let tenants = pending_storage_tenants(&mut c).await?;
     let deadline =
         rss_request_context::Clock::now(&crate::lifecycle::RuntimeTimer) + TENANT_TIMEOUT * 2;
     for tenant in tenants {
@@ -147,6 +141,18 @@ pub async fn storage_connections(input: Input) -> Result<()> {
     pool.close().await;
     result
 }
+/// A history entry remains readable and can be an explicit migration target.
+/// Only the current connection head may consume the automatic maintenance page.
+pub(crate) async fn pending_storage_tenants(c: &mut PgConnection) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT v.tenant_id FROM mdm_content_connections.heads h JOIN mdm_content_connections.versions v USING(tenant_id,revision) JOIN public.mdm_tenants t USING(tenant_id)
+         WHERE NOT t.deleted AND NOT v.revoked AND (v.state='pending' OR
+           v.failure_reason IN ('activation_pending','activation_unconfirmed','activation_waiting_for_maintenance') OR
+           (v.failure_reason='migration_required' AND v.expires_at<=extract(epoch FROM clock_timestamp())))
+         ORDER BY v.attempted_at NULLS FIRST,v.tenant_id,v.revision LIMIT 8")
+        .fetch_all(c).await.map_err(|_| Error::Storage)
+}
+
 async fn storage_tenant(
     input: &Input,
     config: &crate::config::Config,

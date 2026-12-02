@@ -22,6 +22,7 @@ ALTER TABLE mdm_content_connections.versions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_content_connections.versions FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_content_connections.versions USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 -- Only the deployment login discovers cross-tenant work. Every operation runs tenant scoped.
+CREATE POLICY deployment_work ON mdm_content_connections.heads FOR SELECT TO mdm_owner USING(current_user='mdm_owner' AND session_user='mdm_owner');
 CREATE POLICY deployment_work ON mdm_content_connections.versions FOR SELECT TO mdm_owner USING(current_user='mdm_owner' AND session_user='mdm_owner');
 CREATE INDEX connection_work ON mdm_content_connections.versions(tenant_id,revision)
  WHERE NOT revoked AND (state='pending' OR failure_reason IN ('activation_pending','activation_unconfirmed','activation_waiting_for_maintenance'));
