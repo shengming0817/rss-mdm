@@ -56,26 +56,16 @@ pub async fn release_unexecuted_profile_on(
     Ok(())
 }
 
-/// Resolve the managed installation by the published operation's native identifier and channel.
-pub async fn profile_installation_on(
+/// Select the live native installation among the operations held by one Profile claim.
+pub async fn profile_to_remove_on(
     c: &mut PgConnection,
     tenant: TenantId,
     device: rss_mdm_agent_wire::DeviceId,
-    publication: uuid::Uuid,
+    operations: Vec<uuid::Uuid>,
 ) -> Result<Option<uuid::Uuid>, crate::Error> {
-    sqlx::query_scalar(
-        "SELECT installed.operation FROM mdm_apple.profiles published
-        LEFT JOIN mdm_apple.profiles installed ON
-            (installed.tenant_id,installed.device,installed.user_key,installed.identifier) =
-            (published.tenant_id,published.device,published.user_key,published.identifier)
-            AND installed.present AND installed.retired_at IS NULL
-        WHERE published.tenant_id=$1::uuid AND published.device=$2 AND published.operation=$3
-        ORDER BY installed.observed_at DESC NULLS LAST LIMIT 1",
-    )
-    .bind(tenant.to_string())
-    .bind(device.into_uuid())
-    .bind(publication)
-    .fetch_one(c)
-    .await
-    .map_err(crate::database::db)
+    sqlx::query_scalar("SELECT profile FROM mdm_apple.profiles
+        WHERE tenant_id=$1::uuid AND device=$2 AND operation=ANY($3) AND present AND retired_at IS NULL
+        ORDER BY observed_at DESC NULLS LAST LIMIT 1")
+        .bind(tenant.to_string()).bind(device.into_uuid()).bind(operations)
+        .fetch_optional(c).await.map_err(crate::database::db)
 }

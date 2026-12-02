@@ -7,6 +7,7 @@ CREATE TABLE mdm_planning.configuration_claims (
     device uuid NOT NULL,
     version uuid NOT NULL,
     operation uuid,
+    installed_profile uuid,
     user_key text NOT NULL, platform text NOT NULL, object_kind text NOT NULL, object_key text NOT NULL
 );
 

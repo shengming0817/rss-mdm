@@ -334,7 +334,11 @@ async fn replace_claims(
     tx.with_connection(move|c|Box::pin(async move {for o in objects {
         let ids=policies.iter().map(|p|p.0).collect::<Vec<_>>();
         sqlx::query("DELETE FROM mdm_planning.configuration_claims WHERE tenant_id=$1::uuid AND device=$2 AND user_key=$3 AND platform=$4 AND object_kind=$5 AND object_key=$6 AND NOT(policy=ANY($7))").bind(&tenant).bind(device.into_uuid()).bind(&o.user).bind(&o.platform).bind(&o.kind).bind(&o.key).bind(ids).execute(&mut *c).await?;
-        for &(policy,version) in &policies {sqlx::query("INSERT INTO mdm_planning.configuration_claims(tenant_id,device,user_key,platform,object_kind,object_key,policy,version,operation) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(tenant_id,policy,device,user_key,platform,object_kind,object_key) DO UPDATE SET version=excluded.version,operation=excluded.operation").bind(&tenant).bind(device.into_uuid()).bind(&o.user).bind(&o.platform).bind(&o.kind).bind(&o.key).bind(policy).bind(version).bind(operation).execute(&mut *c).await?;}
+        for &(policy,version) in &policies {sqlx::query("INSERT INTO mdm_planning.configuration_claims AS claim (tenant_id,device,user_key,platform,object_kind,object_key,policy,version,operation) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(tenant_id,policy,device,user_key,platform,object_kind,object_key) DO UPDATE SET version=excluded.version,
+            operation=CASE WHEN claim.object_kind='profile' THEN coalesce(excluded.operation,claim.operation) ELSE excluded.operation END,
+            installed_profile=CASE WHEN claim.object_kind='profile' AND claim.operation IS DISTINCT FROM excluded.operation
+                AND EXISTS(SELECT FROM rss_device_command.commands d WHERE (d.tenant_id,d.command_id)=(claim.tenant_id,claim.operation::text) AND d.status='applied')
+                THEN claim.operation ELSE claim.installed_profile END").bind(&tenant).bind(device.into_uuid()).bind(&o.user).bind(&o.platform).bind(&o.kind).bind(&o.key).bind(policy).bind(version).bind(operation).execute(&mut *c).await?;}
     }Ok(())})).await?;
     Ok(())
 }
@@ -483,7 +487,7 @@ impl Transactions {
                     }
                     Err(error) => return Err(error),
                 };
-            if let Some(diagnosis) = unavailable {
+            if let Some(diagnosis) = unavailable.or(diagnosis) {
                 save_objects(
                     tx,
                     device,
@@ -493,21 +497,9 @@ impl Transactions {
                     Some(diagnosis),
                 )
                 .await?;
-                desired_claims(tx, device, &input.objects, &inputs, &owners, state).await?;
-                continue;
-            }
-
-            if let Some(diagnosis) = diagnosis {
-                save_objects(
-                    tx,
-                    device,
-                    &input.objects,
-                    state,
-                    Some(&input.object_digests),
-                    Some(diagnosis),
-                )
-                .await?;
-                desired_claims(tx, device, &input.objects, &inputs, &owners, state).await?;
+                // A blocked Profile expectation cannot acquire another assignment's installation.
+                let assigned = state.filter(|_| probe.profile_target().is_none());
+                desired_claims(tx, device, &input.objects, &inputs, &owners, assigned).await?;
                 continue;
             }
             let first = same
@@ -714,11 +706,18 @@ impl Transactions {
             if !reuse {
                 cancel_objects(self, tx, device, &old.objects).await?;
                 if let Task::Macos {
-                    request: rss_mdm_apple_mdm::native::request::Request::RemoveProfile { uuid, .. },
+                    request:
+                        rss_mdm_apple_mdm::native::request::Request::RemoveProfile { identifier, uuid },
                 } = &mut request.task
                 {
                     let installed = self
-                        .owned_profile_in(tx, policy, &op, &previous_links)
+                        .owned_profile_in(
+                            tx,
+                            device,
+                            policy.id,
+                            request.target.user_key(),
+                            identifier,
+                        )
                         .await?;
                     let Some(installed) = installed else {
                         unassign_objects(tx, device, &old.objects, publication).await?;
@@ -753,41 +752,22 @@ impl Transactions {
     async fn owned_profile_in(
         &self,
         tx: &mut PgTransaction<'_>,
-        policy: &Policy,
-        publication: &storage::Operation,
-        claims: &ClaimLinks,
+        device: &rss_mdm_agent_wire::DeviceId,
+        policy: Uuid,
+        user: &str,
+        identifier: &str,
     ) -> Result<Option<Uuid>> {
-        if let Some((_, uuid, false)) = publication.request.profile_target() {
-            // A successor of an authorized removal keeps its bound native target.
-            return Ok(Some(uuid));
-        }
         let tenant = tx.tenant_id();
-        let (device, source) = (publication.device, publication.id);
+        let (device, user, identifier) = (*device, user.to_owned(), identifier.to_owned());
         let channels = self.channels.clone();
-        let installation = tx
-            .with_connection(move |c| {
-                Box::pin(async move {
-                    Ok(channels
-                        .profile_installation(c, tenant, device, source)
-                        .await)
-                })
-            })
-            .await??;
-        let Some(id) = installation else {
-            return Ok(None);
-        };
-        let install = match storage::load(tx, &self.protection, id).await {
-            Ok(install) => install,
-            Err(Fault::Request(Error::NotFound)) => return Ok(None), // Another product owner.
-            Err(error) => return Err(error),
-        };
-        let owned = matches!(install.authority, authority::Authority::Policy { policy: owner, remove: false, .. } if owner == policy.id)
-            || claims.contains(&(policy.id, policy.version, Some(id)));
-        Ok(install
-            .request
-            .profile_target()
-            .filter(|(_, _, present)| owned && *present)
-            .map(|(_, uuid, _)| uuid))
+        Ok(tx.with_connection(move |c| Box::pin(async move {
+            let operations: Option<Vec<Uuid>> = sqlx::query_scalar("SELECT array_remove(ARRAY[operation,installed_profile],NULL)
+                FROM mdm_planning.configuration_claims WHERE tenant_id=$1::uuid AND device=$2 AND policy=$3
+                AND user_key=$4 AND platform='macos' AND object_kind='profile' AND object_key=$5")
+                .bind(tenant.to_string()).bind(device.into_uuid()).bind(policy).bind(user).bind(identifier)
+                .fetch_optional(&mut *c).await?;
+            Ok(channels.profile_to_remove(c, tenant, device, operations.unwrap_or_default()).await)
+        })).await??)
     }
     // A native publication withdrawal settles logical ownership, while its OS effect
     // and any Legacy Profile guards remain governed by their independent evidence.

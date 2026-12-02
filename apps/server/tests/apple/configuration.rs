@@ -473,12 +473,41 @@ async fn ddm_policy_coowners_share_publication_and_only_last_exit_withdraws() ->
     Ok(())
 }
 
+async fn publish_profile(
+    c: &Context,
+    key: &rss_mdm_native_protection::Protector,
+    scope: Uuid,
+    policy: Uuid,
+    native: &rss_mdm_policy_service::configuration::Configuration,
+    exit: rss_mdm_policy::Exit,
+) -> Result<()> {
+    use rss_mdm_policy_service::configuration::{Owner, Protected, frozen::Frozen};
+    native.validate()?;
+    let version = Uuid::new_v4();
+    let frozen = Frozen::Configuration {
+        native: Protected::seal(key, c.tenant, Owner::Policy { policy, version }, native)?,
+        platform: rss_mdm_policy::Platform::Macos,
+        exit,
+        resource_digest: Sha256::digest(serde_json::to_vec(native)?).into(),
+    };
+    let definition = json!({"scope":scope,"action":{"resource":{"id":"policy-apple-test","version":"1","platform":"macos","architecture":"aarch64","variant":"default"},"kind":"configuration","exit":exit}});
+    persist_policy(
+        c,
+        policy,
+        version,
+        definition,
+        serde_json::to_value(frozen)?,
+    )
+    .await
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ProfileCut {
     Unsent,
     LostAck,
     ReplacementUnsent,
     RetainedByOtherPolicy,
+    SharedReplacementUnsent,
     Declined,
 }
 
@@ -490,6 +519,7 @@ async fn policy_profile_reservation_dispatch_and_observation() -> Result<()> {
         ProfileCut::LostAck,
         ProfileCut::ReplacementUnsent,
         ProfileCut::RetainedByOtherPolicy,
+        ProfileCut::SharedReplacementUnsent,
         ProfileCut::Declined,
     ] {
         profile_succession(cut).await?;
@@ -506,9 +536,7 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
         input::{FieldValue, Fields},
         profiles::{PayloadInput, ProfileInput},
     };
-    use rss_mdm_policy_service::configuration::{
-        Configuration, NativeTarget, Owner, Protected, Task, frozen::Frozen,
-    };
+    use rss_mdm_policy_service::configuration::{Configuration, NativeTarget, Task};
     let mut c = Context::open("shared", &[]).await?;
     seed_catalog(&c).await?;
     let n = identity::seed(&c, "apple").await?;
@@ -534,7 +562,8 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
     let installed_uuid = profile.uuid;
     let declined = cut == ProfileCut::Declined;
     let retained = cut == ProfileCut::RetainedByOtherPolicy;
-    let replacing = cut == ProfileCut::ReplacementUnsent || retained;
+    let shared = cut == ProfileCut::SharedReplacementUnsent;
+    let replacing = cut == ProfileCut::ReplacementUnsent || retained || shared;
     let exit = if declined || retained {
         rss_mdm_policy::Exit::Retain
     } else {
@@ -553,24 +582,8 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
         },
         remove,
     };
-    native.validate()?;
     let policy = published.policy;
-    let version = Uuid::new_v4();
-    let frozen = Frozen::Configuration {
-        native: Protected::seal(&key, c.tenant, Owner::Policy { policy, version }, &native)?,
-        platform: rss_mdm_policy::Platform::Macos,
-        exit,
-        resource_digest: [2; 32],
-    };
-    let definition = json!({"scope":scope,"action":{"resource":{"id":"policy-apple-test","version":"1","platform":"macos","architecture":"aarch64","variant":"default"},"kind":"configuration","exit":exit}});
-    persist_policy(
-        &c,
-        policy,
-        version,
-        definition.clone(),
-        serde_json::to_value(frozen)?,
-    )
-    .await?;
+    publish_profile(&c, &key, scope, policy, &native, exit).await?;
     let owner = planning::owner(&c, "mdm_policy_runtime").await?;
     let app = crate::assembly::policy::application(
         &crate::authority_t2_support::background()?,
@@ -624,7 +637,6 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
         reply.insert("CommandUUID".into(), packet["CommandUUID"].clone());
         plist_send(&d, &apple, &p, &c, reply).await?;
         let next_policy = Uuid::new_v4();
-        let next_version = Uuid::new_v4();
         let mut replacement = native.clone();
         let Task::Macos {
             request: rss_mdm_apple_mdm::native::request::Request::InstallProfile { profile },
@@ -634,26 +646,13 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
         };
         profile.identifier = "org.example.policy.replacement".into();
         profile.uuid = Uuid::new_v4();
-        let frozen = Frozen::Configuration {
-            native: Protected::seal(
-                &key,
-                c.tenant,
-                Owner::Policy {
-                    policy: next_policy,
-                    version: next_version,
-                },
-                &replacement,
-            )?,
-            platform: rss_mdm_policy::Platform::Macos,
-            exit: rss_mdm_policy::Exit::Retain,
-            resource_digest: [3; 32],
-        };
-        persist_policy(
+        publish_profile(
             &c,
+            &key,
+            scope,
             next_policy,
-            next_version,
-            definition.clone(),
-            serde_json::to_value(frozen)?,
+            &replacement,
+            rss_mdm_policy::Exit::Retain,
         )
         .await?;
     }
@@ -703,16 +702,29 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
         let observed: (i64,bool) = sqlx::query_as("SELECT count(*),bool_and(observed_at IS NOT NULL) FROM mdm_apple.profiles WHERE tenant_id=$1::uuid AND identifier='org.example.policy.firewall' AND present").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
         assert_eq!(observed, (1, true));
         if replacing {
-            let policy = if retained {
+            let policy = if retained || shared {
+                let next_policy = Uuid::new_v4();
+                if shared {
+                    publish_profile(
+                        &c,
+                        &key,
+                        scope,
+                        next_policy,
+                        &native,
+                        rss_mdm_policy::Exit::Remove,
+                    )
+                    .await?;
+                    reconcile(&c, &owner, cfg, &n.device, &worker).await?;
+                    let owners:i64=sqlx::query_scalar("SELECT count(DISTINCT c.policy) FROM mdm_planning.configuration_claims c JOIN mdm_apple.profiles p USING(tenant_id,device,operation) WHERE c.tenant_id=$1::uuid AND c.device=$2 AND p.profile=$3 AND p.observed_at IS NOT NULL")
+                        .bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(installed_uuid).fetch_one(&c.operator).await?;
+                    assert_eq!(owners, 2);
+                }
                 disable_policy(&c, policy).await?;
                 reconcile(&c, &owner, cfg, &n.device, &worker).await?;
-                Uuid::new_v4()
+                next_policy
             } else {
                 policy
             };
-            let mut definition = definition;
-            definition["action"]["exit"] = json!(rss_mdm_policy::Exit::Remove);
-            let next_version = Uuid::new_v4();
             let next_uuid = Uuid::new_v4();
             let mut replacement = native.clone();
             let (
@@ -728,27 +740,13 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
             };
             profile.uuid = next_uuid;
             *uuid = next_uuid;
-            replacement.validate()?;
-            let frozen = Frozen::Configuration {
-                native: Protected::seal(
-                    &key,
-                    c.tenant,
-                    Owner::Policy {
-                        policy,
-                        version: next_version,
-                    },
-                    &replacement,
-                )?,
-                platform: rss_mdm_policy::Platform::Macos,
-                exit: rss_mdm_policy::Exit::Remove,
-                resource_digest: [3; 32],
-            };
-            persist_policy(
+            publish_profile(
                 &c,
+                &key,
+                scope,
                 policy,
-                next_version,
-                definition,
-                serde_json::to_value(frozen)?,
+                &replacement,
+                rss_mdm_policy::Exit::Remove,
             )
             .await?;
             reconcile(&c, &owner, cfg, &n.device, &worker).await?;
@@ -801,11 +799,7 @@ async fn profile_succession(cut: ProfileCut) -> Result<()> {
     for (tenant, expected) in [
         (
             c.tenant.to_string(),
-            if cut == ProfileCut::ReplacementUnsent {
-                3_i64
-            } else {
-                2_i64
-            },
+            if replacing && !retained { 3_i64 } else { 2_i64 },
         ),
         (Uuid::new_v4().to_string(), 0_i64),
     ] {
