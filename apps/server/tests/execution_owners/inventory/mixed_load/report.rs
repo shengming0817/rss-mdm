@@ -4,7 +4,7 @@ pub(super) struct Report {
     pub(super) batch: String,
     pub(super) canonical: usize,
     pub(super) progress: usize,
-    pub(super) body: usize,
+    pub(super) encoded_value_bytes: usize,
     pub(super) value_bytes: usize,
 }
 fn fields() -> Result<[FieldDefinition; 2]> {
@@ -91,7 +91,7 @@ pub(super) async fn report(h: &Harness, items: usize, ready: bool) -> Result<Rep
     let task = Uuid::new_v4();
     enterprise::start_in(&mut tx, tenant, device, task, id, definition.clone(), now).await?;
     let progress = CollectionProgress::native(definition, inputs, now)?;
-    let body = progress
+    let encoded_value_bytes = progress
         .body()?
         .context("complete native snapshot")?
         .changes()
@@ -99,7 +99,10 @@ pub(super) async fn report(h: &Harness, items: usize, ready: bool) -> Result<Rep
         .filter_map(|v| v.value())
         .map(<[u8]>::len)
         .sum::<usize>();
-    ensure!(body >= items * width, "native value was rejected");
+    ensure!(
+        encoded_value_bytes >= items * width,
+        "native value was rejected"
+    );
     enterprise::accept_in(
         &mut tx,
         tenant,
@@ -135,7 +138,7 @@ pub(super) async fn report(h: &Harness, items: usize, ready: bool) -> Result<Rep
         batch,
         canonical: canonical as usize,
         progress: progress as usize,
-        body,
+        encoded_value_bytes,
         value_bytes: items * width,
     })
 }
@@ -195,13 +198,20 @@ pub(super) async fn writer_times(
 pub(super) async fn sizes(h: &Harness, r: &Report) -> Result<Value> {
     let (items,array_bytes):(i64,i64)=sqlx::query_as("SELECT count(*),sum(item_bytes)::bigint FROM mdm.inventory i JOIN mdm.array_items a ON(a.tenant_id,a.version)=(i.tenant_id,i.value_version) WHERE i.tenant_id=$1::uuid AND i.batch_id=$2").bind(h.c.tenant.to_string()).bind(&r.batch).fetch_one(&h.c.operator).await?;
     ensure!(items > 0 && array_bytes >= r.value_bytes as i64);
-    let chunks:Vec<i64>=sqlx::query_scalar("SELECT a.bind_bytes FROM public.trial_arrays a JOIN mdm.inventory i ON (i.tenant_id,i.value_version)=(a.tenant,a.version) WHERE i.tenant_id=$1::uuid AND i.batch_id=$2 ORDER BY a.bind_bytes DESC").bind(h.c.tenant.to_string()).bind(&r.batch).fetch_all(&h.c.operator).await?;
-    ensure!(chunks.len() == usize::try_from(items)?.div_ceil(128));
+    let batches: Vec<(i64,i64,i64)> = sqlx::query_as("SELECT a.first_ordinal,a.items,a.bind_bytes FROM public.trial_arrays a JOIN mdm.inventory i ON (i.tenant_id,i.value_version)=(a.tenant,a.version) WHERE i.tenant_id=$1::uuid AND i.batch_id=$2 ORDER BY a.first_ordinal").bind(h.c.tenant.to_string()).bind(&r.batch).fetch_all(&h.c.operator).await?;
+    let mut next = 0;
+    let mut chunks = Vec::new();
+    for (start, count, bytes) in batches {
+        ensure!(start == next);
+        next += count;
+        chunks.push(bytes);
+    }
+    ensure!(next == items);
     // The near-limit array occupies its own field group. Count the PG binary
     // array headers, per-value lengths and fixed bind sizes in fields.rs.
     let fields:i64=sqlx::query_scalar("SELECT (max(17*4+6*20+2*16+2*8+octet_length(journal)+octet_length(generation)+octet_length(scope)+octet_length(coverage)+octet_length(batch_id)+octet_length(source)+octet_length(epoch))*$3+sum(6*4+8+octet_length(field)+octet_length(field_scope)+octet_length(state)+coalesce(octet_length(value),0)+coalesce(octet_length(value_version),0)))::bigint FROM mdm.inventory WHERE tenant_id=$1::uuid AND batch_id=$2").bind(h.c.tenant.to_string()).bind(&r.batch).bind(if items==LARGE as i64 {2i64} else {1}).fetch_one(&h.c.operator).await?;
     Ok(
         json!({"tenant":h.c.tenant.to_string(),"batch":r.batch,"reference_bytes":r.canonical,"progress_document_bytes":r.progress,
-        "decoded_change_bytes":r.body,"input_value_bytes":r.value_bytes,"normalized_items":items,"normalized_bytes":array_bytes,"field_bind_bytes":fields,"array_bind_bytes_per_statement":chunks}),
+        "fixture_encoded_value_bytes":r.encoded_value_bytes,"input_value_bytes":r.value_bytes,"normalized_items":items,"normalized_bytes":array_bytes,"field_bind_bytes":fields,"array_bind_bytes_per_statement":chunks}),
     )
 }

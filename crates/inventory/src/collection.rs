@@ -26,17 +26,12 @@ struct Definition {
 /// Frozen source and field definitions for one published collector version.
 /// Constructing this value validates structure; the caller still owns tenant/device authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "Definition", into = "Definition")]
+#[serde(try_from = "Definition")]
 pub struct CollectionDefinition(Definition);
 impl TryFrom<Definition> for CollectionDefinition {
     type Error = Invalid;
     fn try_from(value: Definition) -> Result<Self> {
         Self::new(&value.dataset, &value.version, value.source, value.fields)
-    }
-}
-impl From<CollectionDefinition> for Definition {
-    fn from(value: CollectionDefinition) -> Self {
-        value.0
     }
 }
 impl CollectionDefinition {
@@ -87,6 +82,9 @@ impl CollectionDefinition {
     /// Complete field bindings used by projection and authorized reads.
     pub fn bindings(&self) -> &[CollectionField] {
         &self.0.fields
+    }
+    pub(crate) fn into_bindings(self) -> Vec<CollectionField> {
+        self.0.fields
     }
     /// Dataset selected by the product stream owner.
     pub fn dataset(&self) -> &str {

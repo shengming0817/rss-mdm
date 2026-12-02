@@ -114,6 +114,33 @@ fn partial_coverage_never_becomes_complete_just_because_all_named_values_are_pre
 }
 
 #[test]
+fn typed_projection_emits_explicit_fields_then_snapshot_deletions() {
+    let definition = definition();
+    let ordered: Vec<_> = definition.fields().map(|f| f.key).collect();
+    let value = CollectedValue::Value(Scalar::String("present".into()));
+    let change = rss_observation::Change::upsert(
+        rss_observation::Id::new(ordered[1].as_str()).unwrap(),
+        value.encode(definition.field(ordered[1]).unwrap()).unwrap(),
+    );
+    for (body, complete) in [
+        (Body::Snapshot(vec![change.clone()]), true),
+        (Body::Partial(vec![change]), false),
+    ] {
+        let progress = CollectionProgress::reported(definition.clone(), &body, 10).unwrap();
+        let actual: Vec<_> = progress
+            .into_projection_fields()
+            .unwrap()
+            .map(|(field, value, at)| (field.definition.key, value, at))
+            .collect();
+        let mut expected = vec![(ordered[1], value.clone(), Some(10))];
+        if complete {
+            expected.push((ordered[0], CollectedValue::Deleted, Some(10)));
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn invalid_list_items_are_recorded_without_replacing_previous_list_facts() {
     use rss_mdm_inventory::{FieldKey, Invalid, NativeValue, ValueType};
     let mut field = definition().fields().next().unwrap().clone();

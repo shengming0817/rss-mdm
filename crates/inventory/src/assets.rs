@@ -320,7 +320,7 @@ fn resolve_state(definition: &FieldDefinition, sources: &[&SourceFact]) -> Resul
         .filter_map(|s| definition.sources.get(&s.evidence.source))
         .min()
         .copied();
-    let values: Vec<_> = sources
+    let mut values: Vec<_> = sources
         .iter()
         .filter(|s| {
             matches!(
@@ -350,7 +350,7 @@ fn resolve_state(definition: &FieldDefinition, sources: &[&SourceFact]) -> Resul
             State::Unknown { reason }
         }
         Some(first) if values.iter().any(|v| v != first) => State::Conflict,
-        Some(first) => first.clone(),
+        Some(_) => values.swap_remove(0),
         None if sources.iter().any(|s| s.state == State::Deleted) => State::Deleted,
         None if sources.iter().any(|s| s.state == State::Unsupported) => State::Unsupported,
         None => State::Missing,

@@ -314,9 +314,9 @@ async fn page_writes(
     let middle = &reports[1].batch;
     let groups:Vec<i64>=sqlx::query_scalar("SELECT count(DISTINCT document->>'batch_id') FROM mdm.inventory_history WHERE tenant_id=$1::uuid AND document->>'batch_id'=ANY($2) GROUP BY xmin::text ORDER BY 1 DESC").bind(h.c.tenant.to_string()).bind(batches.as_slice()).fetch_all(&h.c.operator).await?;
     ensure!(groups == [3], "mixed report effects by writer: {groups:?}");
-    let chunks:Vec<i64>=sqlx::query_scalar("SELECT bind_bytes FROM public.trial_arrays WHERE xmin=(SELECT xmin FROM public.trial_fields WHERE batch=$1) ORDER BY bind_bytes DESC").bind(middle).fetch_all(observer).await?;
-    ensure!(chunks.len() == 4);
-    Ok((groups, chunks))
+    let chunks:Vec<(i64,i64)>=sqlx::query_as("SELECT items,bind_bytes FROM public.trial_arrays WHERE xmin=(SELECT xmin FROM public.trial_fields WHERE batch=$1) ORDER BY bind_bytes DESC").bind(middle).fetch_all(observer).await?;
+    ensure!(chunks.iter().map(|row| row.0).sum::<i64>() == LARGE as i64 + 2);
+    Ok((groups, chunks.into_iter().map(|row| row.1).collect()))
 }
 
 async fn sample_page(
@@ -384,7 +384,7 @@ async fn queued_page(h: &Harness, dir: &std::path::Path, agent: &AgentClient) ->
     observer.close().await;
     eprintln!(
         "inventory_queued_page {}",
-        json!({"reports":reports.len(),"reports_by_writer":groups,"rss":residency,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"decoded_change_bytes":reports.iter().map(|r|r.body).sum::<usize>()})
+        json!({"reports":reports.len(),"reports_by_writer":groups,"rss":residency,"pool_waits":waits,"writer":timing,"array_bind_bytes_per_statement":chunks,"reference_bytes":reports.iter().map(|r|r.canonical).sum::<usize>(),"progress_document_bytes":reports.iter().map(|r|r.progress).sum::<usize>(),"fixture_encoded_value_bytes":reports.iter().map(|r|r.encoded_value_bytes).sum::<usize>()})
     );
     hot.stop().await
 }
@@ -442,6 +442,9 @@ async fn mixed_host_capacity() -> Result<()> {
     let (_, version) = c.policy("mixed-delivery").await?;
     let group = group_scope(&c).await?;
     let observer = a.c.inputs.pool(&a.c.profile, "postgres").await?;
+    sqlx::raw_sql(include_str!("array-batches.sql"))
+        .execute(&observer)
+        .await?;
     sqlx::raw_sql(include_str!("mixed_load/observation.sql"))
         .execute(&observer)
         .await?;
