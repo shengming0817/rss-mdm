@@ -451,12 +451,11 @@ class Environment:
         marker = self.root / 'installed-database.json'
         present = self.sql("SELECT count(*) FROM pg_database WHERE datname='mdm_dev'") == '1'
         if not present:
+            marker.unlink(missing_ok=True)
             self.sql('CREATE DATABASE mdm_dev OWNER mdm_owner')
         identity = installed_database(self, 'mdm_dev', manifest, installation())
-        if present and (not marker.is_file() or json.loads(marker.read_text()) != identity):
+        if marker.is_file() and json.loads(marker.read_text()) != identity:
             raise RuntimeError('installed database identity or migration inputs changed; reset this environment')
-        if not present:
-            private(marker, identity)
         self.sql('GRANT CREATE ON DATABASE mdm_dev TO mdm_owner,da_owner,mdm_audit_owner,mdm_ledger_owner; GRANT CREATE ON SCHEMA public TO mdm_owner,da_owner','mdm_dev')
         for verb,file in [('migrate','migrate.json'),('initialize','initialize.json'),('initialize-authorization','authorization.json')]:
             if verb=='initialize' and self.sql(f"SELECT count(*) FROM public.mdm_tenants WHERE tenant_id='{TENANTS[0]}'",'mdm_dev')=='0':
@@ -467,6 +466,7 @@ class Environment:
             with self.phase(verb):
                 if mode=='container':self.compose('--profile','product','run','--rm','operator',verb,'--config','/run/mdm/'+file)
                 else:run([binaries[0],verb,'--config',operator/file],capture_output=True)
+        private(marker, identity)
         if mode=='container':
             public=self.compose('--profile','product','run','--rm','--no-deps','server','public-host-config','--config','/run/mdm/runtime.json')
         else:

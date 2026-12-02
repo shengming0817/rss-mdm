@@ -138,7 +138,7 @@ pub async fn latest_assignment_on(
         .bind(channel.as_str()).fetch_optional(c).await?
         .map(|v|crate::transaction::stored(serde_json::from_value(v))).transpose()
 }
-/// SQL counterpart of model::native_terminal_status; T2 compares their complete truth table.
+/// SQL counterpart of model::native_terminal_status.
 pub const NATIVE_STATUS_SQL: &str = "CASE WHEN report.sealed_at IS NULL THEN r.native_delivery WHEN report.reason='complete' THEN CASE WHEN report.result='failed' THEN 'failed' ELSE 'succeeded' END WHEN report.reason='timeout' THEN 'expired' ELSE 'cancelled' END";
 pub fn relation_sql() -> String {
     format!(
