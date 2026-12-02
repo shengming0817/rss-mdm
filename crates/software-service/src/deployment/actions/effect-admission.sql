@@ -38,7 +38,7 @@ SELECT coalesce(bool_or(state->>'execution' IN ('unknown','waiting_reboot')
                -- An intact retired native operation with no Execute cannot acquire
                -- another dispatch. Keep its history, but it no longer blocks admission.
                AND NOT (expected_epoch<current_setting('rss.execution_epoch')::bigint
-                    AND software_effect->>'channel'='mdm'
+                    AND software_effect->>'channel' IS NOT DISTINCT FROM 'mdm'
                     AND EXISTS(SELECT FROM mdm_software_deployment.operations o
                         JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(o.tenant_id,o.id::text)
                         WHERE d.status IN('queued','published')
