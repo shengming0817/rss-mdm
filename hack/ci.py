@@ -602,7 +602,7 @@ def main():
             return execute_ci()
         except SelectionError as error:
             OUT.mkdir(parents=True, exist_ok=True)
-            publish(OUT/'plan.json', {'selection':failure(error, 'selection')})
+            publish(OUT/'plan.json', {'selection':failure(error, 'selection'), 't2':coverage()})
             raise
     require_lease(ROOT)
     if OUT.is_symlink():raise RuntimeError('CI output directory cannot be a symlink')
@@ -612,7 +612,8 @@ def main():
     try:return execute_ci()
     except BaseException as error:
         execution = stage_result('failed', started, reason=type(error).__name__)
-        evidence = {'status':'failed','gates':{'execution':execution}}
+        evidence = {'status':'failed','gates':{'execution':execution},
+                    'verificationComplete':False, 't2':coverage()}
         if isinstance(error, SelectionError):
             evidence['selection'] = failure(error, 'selection')
             publish(OUT/'selection.json', {'selection': evidence['selection']})

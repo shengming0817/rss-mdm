@@ -353,19 +353,40 @@ class Environment:
         from candidate_fixture import installation, INSTANCE, TENANTS, ADMIN
         import secrets
         if env_file and mode!='container':raise ValueError('gateway env file requires container mode')
-        if mode=='container':
-            if not server_image or not web_image:raise ValueError('container mode requires --server-image and --web-image')
-            tls=self.gateway_settings(env_file)
+        from verification_result import publish
+        if mode == 'container':
+            if not server_image or not web_image:
+                raise ValueError('container mode requires --server-image and --web-image')
+            tls = self.gateway_settings(env_file)
+            images = {}
+            for key, value in [('MDM_SERVER_IMAGE', server_image), ('MDM_WEB_IMAGE', web_image)]:
+                images[key] = json.loads(run(['docker', 'image', 'inspect', value], capture_output=True).stdout)[0]['Id']
+            manifest = run(['docker', 'run', '--rm', '--network=none', '--read-only',
+                            images['MDM_SERVER_IMAGE'], '--describe'], capture_output=True).stdout
             self.prepare_inputs(certificates=False)
-            private(self.root/'container-gateway.json',tls)
-            ingress=Ingress(self.root,self.project,self.identity).allocate()
+            ingress = Ingress(self.root, self.project, self.identity).allocate()
+        else:
+            result=run(['cargo','build','--locked','-p','rss-mdm-app','--bin','rss-mdm','--message-format=json'],cwd=ROOT,capture_output=True)
+            binaries=[x['executable'] for line in result.stdout.splitlines() if (x:=json.loads(line)).get('reason')=='compiler-artifact' and x.get('executable') and x['target']['name']=='rss-mdm']
+            if len(binaries)!=1:raise RuntimeError('product binary unavailable')
+            manifest = run([binaries[0], '--describe'], capture_output=True).stdout
         self.up()
-        with self.phase('roles',reused=self.sql("SELECT count(*) FROM pg_roles WHERE rolname='mdm_owner'")=='1'):self.roles()
-        if mode=='container':
-            if not server_image or not web_image:raise ValueError('container mode requires --server-image and --web-image')
-            images={}
-            for key,value in [('MDM_SERVER_IMAGE',server_image),('MDM_WEB_IMAGE',web_image)]:
-                images[key]=json.loads(run(['docker','image','inspect',value],capture_output=True).stdout)[0]['Id']
+        marker = self.root / 'installed-database.json'
+        oid_query = "SELECT oid FROM pg_database WHERE datname='mdm_dev'"
+        oid = self.sql(oid_query)
+        identity = dict(system=self.sql('SELECT system_identifier FROM pg_control_system()'), oid=oid,
+                        schema=hashlib.sha256(manifest.strip().encode()).hexdigest(), installation=installation())
+        if marker.is_file() and json.loads(marker.read_text()) != identity:
+            raise RuntimeError('installed database identity or migration inputs changed; reset this environment')
+
+        receipt = self.root / (mode + '-initialized.json')
+        receipt.unlink(missing_ok=True)
+        with self.phase('roles', reused=self.sql("SELECT count(*) FROM pg_roles WHERE rolname='mdm_owner'") == '1'):
+            self.roles()
+        if not oid:
+            self.sql('CREATE DATABASE mdm_dev OWNER mdm_owner')
+            identity['oid'] = self.sql(oid_query)
+        if mode == 'container':
             private(self.root/'images.json',images)
             self.compose('--profile','product','stop','server','gateway')
             https_port=urlsplit(tls['origin']).port or 443 if tls['origin'] else self.host_ports()['https']
@@ -439,29 +460,6 @@ class Environment:
             nginx=nginx.replace('location / { return 404; }', 'location / { root "'+str(web_root)+'"; try_files $uri $uri/ /index.html; }')
         private(gateway/'nginx.conf',nginx)
         if mode=='container':self.compose('--profile','product','run','--rm','inputs')
-        else:
-            result=run(['cargo','build','--locked','-p','rss-mdm-app','--bin','rss-mdm','--message-format=json'],cwd=ROOT,capture_output=True)
-            binaries=[x['executable'] for line in result.stdout.splitlines() if (x:=json.loads(line)).get('reason')=='compiler-artifact' and x.get('executable') and x['target']['name']=='rss-mdm']
-            if len(binaries)!=1:raise RuntimeError('product binary unavailable')
-        from verification_result import publish
-        if mode == 'container':
-            manifest = self.compose('--profile', 'product', 'run', '--rm', '--no-deps', 'operator', '--describe')
-        else:
-            manifest = run([binaries[0], '--describe'], capture_output=True).stdout
-        marker = self.root / 'installed-database.json'
-        oid_query = "SELECT oid FROM pg_database WHERE datname='mdm_dev'"
-        oid = self.sql(oid_query)
-        if not oid:
-            if marker.exists():
-                raise RuntimeError('installed database is missing; reset this environment')
-            self.sql('CREATE DATABASE mdm_dev OWNER mdm_owner')
-            oid = self.sql(oid_query)
-        identity = dict(system=self.sql('SELECT system_identifier FROM pg_control_system()'),
-                        oid=oid,
-                        schema=hashlib.sha256(manifest.strip().encode()).hexdigest(),
-                        installation=installation())
-        if marker.is_file() and json.loads(marker.read_text()) != identity:
-            raise RuntimeError('installed database identity or migration inputs changed; reset this environment')
         self.sql('GRANT CREATE ON DATABASE mdm_dev TO mdm_owner,da_owner,mdm_audit_owner,mdm_ledger_owner; GRANT CREATE ON SCHEMA public TO mdm_owner,da_owner','mdm_dev')
         for verb,file in [('migrate','migrate.json'),('initialize','initialize.json'),('initialize-authorization','authorization.json')]:
             if verb=='initialize' and self.sql(f"SELECT count(*) FROM public.mdm_tenants WHERE tenant_id='{TENANTS[0]}'",'mdm_dev')=='0':
@@ -480,13 +478,19 @@ class Environment:
         public=json.loads(public)
         for name in ('ui.json','mdm.json'):private(gateway/name,public[name])
         if mode=='container':self.compose('--profile','product','run','--rm','inputs')
-        private(self.root/(mode+'-initialized.json'),dict(origin=origin,configuration=str(runtime/'runtime.json'),https_port=https_port))
+        initialized = dict(origin=origin, configuration=str(runtime/'runtime.json'), https_port=https_port)
+        if mode == 'container':
+            initialized['images'] = images
+        publish(receipt, initialized)
         return dict(origin=origin,configuration=str(runtime/'runtime.json'),gateway=str(gateway/'nginx.conf'))
 
     def start_product(self):
         if not (self.root/'container-initialized.json').exists():raise RuntimeError('run init --mode container first')
-        self.verify_ownership()
         initialized=json.loads((self.root/'container-initialized.json').read_text())
+        values = self.variables()
+        if initialized.get('images') != {key: values.get(key) for key in ('MDM_SERVER_IMAGE', 'MDM_WEB_IMAGE')}:
+            raise RuntimeError('product images changed; run init --mode container again')
+        self.verify_ownership()
         expected=initialized['origin']
         Ingress(self.root,self.project,self.identity).validate()
         running=self.compose('ps','-q','server','gateway').splitlines()

@@ -116,7 +116,7 @@ make dev ACTION=reset
 
 init 使用正式角色 SQL、产品 migrate、initialize 和 initialize-authorization。输出本机 Rust 的配置路径、HTTPS origin 和 nginx 配置路径，账号密码仅写入权限 0600 的 operator/account-password 文件。通过已有构建启动器运行 `rss-mdm serve --config <输出路径>`；`serve` 在绑定管理 listener 后向 stdout 写一行 `{"event":"listener-bound","address":"127.0.0.1:实际端口"}`；`listen` 端口为 0 时由操作系统分配，回执不代表 readiness，仍须探测 `/readyz`。本机 HTTPS 调试使用输出的 nginx 配置，设置 `MDM_WEB_ROOT` 指向已构建 UI，必要时设置 `MDM_NGINX_MIME_TYPES`。私有 CA 仅为该环境使用，不跳过 TLS 校验。
 
-完整容器联调使用已经构建的产品和 UI 镜像，init 固定其实际镜像 ID：
+完整容器联调使用已经构建的产品和 UI 镜像。init 先读取候选服务镜像的迁移清单并核对数据库指纹，通过后才切换产品输入；启动使用成功初始化时确认的服务和 UI 镜像 ID。
 
 ```sh
 make dev ACTION=init MODE=container DEV_ARGS="--server-image <产品镜像> --web-image <UI镜像>"

@@ -25,6 +25,19 @@ class Selection(unittest.TestCase):
             with patch.object(ci, 'command', side_effect=outputs), self.assertRaises(SelectionError):
                 ci.select_impact('head')
 
+    def test_failed_selection_reports_the_business_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with (patch.object(ci, 'require_lease'), patch.object(ci, 'OUT', out),
+                  patch.object(ci, 'select_impact', side_effect=SelectionError('unmapped-input', 'file')),
+                  patch.dict(ci.os.environ, {'CI_PLAN': '0', 'CI_FULL': '0', 'CI_T2': 'none'}),
+                  self.assertRaises(SelectionError)):
+                ci.main()
+            receipt = json.loads((out / 'result.json').read_text())
+            self.assertFalse(receipt['verificationComplete'])
+            self.assertEqual(receipt['selection']['error']['code'], 'unmapped-input')
+            self.assertEqual((receipt['t2']['reason'], receipt['t2']['executedCases']), ('not-built', 0))
+
     def test_package_and_tool_gates_follow_current_consumers(self):
         selection = selected(['rss-mdm-winget-source'])
         self.assertEqual(ci.gate_command('t1', ['cargo','test','--workspace','--lib'], selection),
