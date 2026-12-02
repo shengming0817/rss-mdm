@@ -20,7 +20,7 @@ SELECT
     ) changes(relation,cols) CROSS JOIN LATERAL unnest(changes.cols) col
     WHERE NOT has_column_privilege(current_user,'mdm_group.'||relation,col,'UPDATE'))
     AND has_function_privilege(current_user,'mdm_group.lock_reference_target(uuid)','EXECUTE')
-    AND has_function_privilege(current_user,'mdm_group.input_candidate_groups(uuid[])','EXECUTE')
+    AND has_function_privilege(current_user,'mdm_group.input_candidate_groups(uuid[],uuid[])','EXECUTE')
     AND has_function_privilege(current_user,'mdm_group.group_current(uuid)','EXECUTE')))
  AND (SELECT array_agg(relname::text ORDER BY relname)=ARRAY['definition_walk','graph_clock','groups','member_changes','member_pages','member_rows','member_runs','operations','rules','source_state'] FROM tables)
  AND NOT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace

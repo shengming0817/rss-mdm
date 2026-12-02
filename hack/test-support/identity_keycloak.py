@@ -55,9 +55,14 @@ def serve(directory, callback):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
         route.connect(("192.0.2.1", 9))
         address = route.getsockname()[0]
-    if not any(ipaddress.ip_address(address) in ipaddress.ip_network(cidr)
-               for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
-        raise ValueError("the native T2 host requires an RFC1918 address for the private issuer")
+    private = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+    if not any(ipaddress.ip_address(address) in network for network in private):
+        # A VPN may own the default route while the host still has a private LAN address.
+        candidates = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM)
+        address = next((host[0] for *_, host in candidates
+                        if any(ipaddress.ip_address(host[0]) in network for network in private)), None)
+        if address is None:
+            raise ValueError("the native T2 host requires an RFC1918 address for the private issuer")
     directory.mkdir(mode=0o700)
     with Relay((address, 0), Connection) as relay:
         origin = f"https://{address}:{relay.server_address[1]}"
