@@ -309,7 +309,7 @@ BEGIN
  IF NOT FOUND THEN RAISE EXCEPTION 'input checkpoint epoch rejected'; END IF;
 END;$$;
 REVOKE ALL ON FUNCTION "###, $schema, r###"accept_scope_inputs() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION "###, $schema, r###"accept_scope_inputs() TO "###, $scope_runtime, r###","###, $access, r###";
+GRANT EXECUTE ON FUNCTION "###, $schema, r###"accept_scope_inputs() TO "###, $scope_runtime, r###";
 ALTER TABLE "###, $asset_dispatch, r###" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "###, $asset_dispatch, r###" FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON "###, $asset_dispatch, r###" USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
@@ -672,7 +672,7 @@ SELECT current_setting('transaction_isolation')='read committed'
 AND (SELECT count(*) FROM owned)=9
 AND NOT EXISTS(SELECT 1 FROM reachable WHERE rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR oid IN(SELECT relowner FROM owned))
 AND NOT EXISTS(SELECT 1 FROM owned t WHERE NOT relrowsecurity OR NOT relforcerowsecurity
- OR NOT has_table_privilege(current_user,t.oid,'SELECT') OR has_table_privilege(current_user,t.oid,'INSERT')<>(t.relname NOT IN('scopes','scope_versions','scope_sources',"###, $operations_name, r###"))
+ OR NOT has_table_privilege(current_user,t.oid,'SELECT') OR has_table_privilege(current_user,t.oid,'INSERT')<>(t.relname NOT IN('scopes','scope_versions','scope_sources',"###, $asset_dispatch_name, ",", $operations_name, r###"))
  OR has_table_privilege(current_user,t.oid,'TRUNCATE') OR has_table_privilege(current_user,t.oid,'TRIGGER')
  OR has_table_privilege(current_user,t.oid,'REFERENCES')
  OR has_table_privilege(current_user,t.oid,'DELETE')
@@ -689,6 +689,7 @@ AND NOT EXISTS(SELECT 1 FROM owned t JOIN pg_attribute a ON a.attrelid=t.oid AND
  OR (t.relname="###, $asset_dispatch_name, r###" AND a.attname IN('input_failed','from_cut','to_cut','event_after','page_through','cursor','relation_consumed','relation_watermark','relation_position','relation_cursor'))))
 AND has_function_privilege(current_user,'"###, $schema, r###"scope_admission(uuid,uuid)','EXECUTE')
 AND has_function_privilege(current_user,'"###, $schema, r###"scope_state(uuid,uuid)','EXECUTE')
+AND has_function_privilege(current_user,'"###, $schema, r###"accept_scope_inputs()','EXECUTE')
 
 AND NOT EXISTS(SELECT 1 FROM owned t WHERE NOT EXISTS(
  SELECT 1 FROM pg_constraint k WHERE k.conrelid=t.oid AND k.contype='p' AND k.convalidated AND NOT k.condeferrable
@@ -701,7 +702,7 @@ AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid IN(SELECT oid FROM owned) 
 AND NOT EXISTS(SELECT 1 FROM owned t CROSS JOIN reachable r WHERE
  has_table_privilege(r.oid,t.oid,'UPDATE,TRUNCATE,REFERENCES,TRIGGER')
  OR has_table_privilege(r.oid,t.oid,'DELETE')
- OR (has_any_column_privilege(r.oid,t.oid,'INSERT') AND t.relname IN('scopes','scope_versions','scope_sources',"###, $operations_name, r###"))
+ OR (has_any_column_privilege(r.oid,t.oid,'INSERT') AND t.relname IN('scopes','scope_versions','scope_sources',"###, $asset_dispatch_name, ",", $operations_name, r###"))
  OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
   AND (has_column_privilege(r.oid,t.oid,a.attnum,'REFERENCES')
    OR (has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE') AND NOT (
@@ -771,7 +772,7 @@ AND EXISTS(SELECT FROM pg_index i WHERE i.indrelid='"###, $schema, r###"scopes':
  SELECT c.* FROM expected e JOIN pg_class c ON c.oid=to_regclass(e.name)
 )
 SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
- AND NOT EXISTS(SELECT FROM unnest(ARRAY['scope_work_scopes(uuid)','scope_work_epoch(uuid,uuid)','accept_scope_inputs()',
+ AND NOT EXISTS(SELECT FROM unnest(ARRAY['scope_work_scopes(uuid)','scope_work_epoch(uuid,uuid)',
  'scope_admission(uuid,uuid)','scope_state(uuid,uuid)','channel_admission(uuid,text,uuid)']) f
  WHERE NOT has_function_privilege(current_user,to_regprocedure('"###, $schema, r###"'||f),'EXECUTE') OR to_regprocedure('"###, $schema, r###"'||f) IS NULL)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity

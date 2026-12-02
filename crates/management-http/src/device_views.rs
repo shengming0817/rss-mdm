@@ -22,6 +22,10 @@ pub fn routes(
 ) -> Router<Arc<Associations>, impl rss_mdm_http_contract::module::Declaration + use<>> {
     register(Some((sessions, identity, platform, control)))
 }
+#[expect(
+    clippy::type_complexity,
+    reason = "the optional route assembly carries its existing authorization, platform and retirement participants"
+)]
 pub(crate) fn register(
     runtime: Option<(
         Arc<rss_mdm_authorization_service::session::SessionAuthority>,

@@ -425,7 +425,10 @@ async fn historical_software_observation_requires_original_execute() -> Result<(
             1
         );
         fixture.close().await?;
-        let a = Fixture::open(&c).await?;
+        let a = Fixture::open_with(&c, |config| {
+            config["software_distribution"]["mdm_enabled"] = true.into();
+        })
+        .await?;
         let d = delivery(&c, &a).await?;
         let mut tx = command::seed_transaction(&c).await?;
         support::applicability_evidence(&mut tx, &c, &n, &key, id, Some(false), Some("26.0"))
@@ -461,7 +464,10 @@ async fn historical_software_observation_requires_original_execute() -> Result<(
         let p = crate::device::DeviceService::new(c.database.registration(), c.audit.clone())
             .management_principal(&credential)
             .await?;
-        let a = Fixture::open(&c).await?;
+        let a = Fixture::open_with(&c, |config| {
+            config["software_distribution"]["mdm_enabled"] = true.into();
+        })
+        .await?;
         let d = delivery(&c, &a).await?;
         if sent {
             let packet =

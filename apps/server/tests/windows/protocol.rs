@@ -138,7 +138,7 @@ async fn host(
     n: &identity::Native,
     w: Arc<rss_mdm_windows_channel::Windows>,
 ) -> Result<Host> {
-    host_with_provider(c, n, w, None).await
+    host_with_configuration(c, n, w, None, false).await
 }
 #[allow(
     clippy::disallowed_methods,
@@ -150,6 +150,19 @@ async fn host_with_provider(
     w: Arc<rss_mdm_windows_channel::Windows>,
     provider: Option<(u16, reqwest::Certificate)>,
 ) -> Result<Host> {
+    host_with_configuration(c, n, w, provider, false).await
+}
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the real host monotonic clock is part of this fixture"
+)]
+async fn host_with_configuration(
+    c: &Context,
+    n: &identity::Native,
+    w: Arc<rss_mdm_windows_channel::Windows>,
+    provider: Option<(u16, reqwest::Certificate)>,
+    native_software: bool,
+) -> Result<Host> {
     let receipts = crate::owner_storage::OwnerRuntime::open(
         &c.inputs.database(&c.profile, "mdm_wns_runtime"),
         c.execution(),
@@ -159,7 +172,12 @@ async fn host_with_provider(
         |_| {},
     )
     .await?;
-    let a = Fixture::open(c).await?;
+    let configure: fn(&mut serde_json::Value) = if native_software {
+        |config| config["software_distribution"]["mdm_enabled"] = true.into()
+    } else {
+        |_| {}
+    };
+    let a = Fixture::open_with(c, configure).await?;
     let monotonic = Arc::new(crate::Monotonic(std::time::Instant::now));
     let audit = Arc::new(
         c.audit
@@ -1497,7 +1515,7 @@ async fn historical_msi_readback_settles_the_original_run() -> Result<()> {
     let mut tx = command::seed_transaction(&c).await?;
     sqlx::query("INSERT INTO mdm_windows.capabilities(tenant_id,device,protocol_epoch,os_version,edition,session,observed_at) VALUES($1::uuid,$2,$3,'10.0.22631.0',4,17,1)").bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(n.epoch).execute(&mut *tx).await?;
     tx.commit().await?;
-    let h = host(&c, &n, windows.clone()).await?;
+    let h = host_with_configuration(&c, &n, windows.clone(), None, true).await?;
     let http = client(&n)?;
     let limits = CodecLimits::default();
     send(
@@ -1555,9 +1573,12 @@ async fn historical_msi_readback_settles_the_original_run() -> Result<()> {
             _ => None,
         })
         .ok_or_else(|| anyhow::anyhow!("expected original MSI Execute"))?;
+    let old_collections: Vec<serde_json::Value> = sqlx::query_scalar("SELECT to_jsonb(r) FROM mdm_access.collection_runs r WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=1 ORDER BY id")
+        .bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_all(&c.operator).await?;
+    assert!(old_collections.iter().any(|r| r["sealed_at"].is_null()));
     h.close().await?;
     c.promote_tenant().await?;
-    let h = host(&c, &n, windows).await?;
+    let h = host_with_configuration(&c, &n, windows, None, true).await?;
     send(
         &http,
         &h,
@@ -1635,6 +1656,10 @@ async fn historical_msi_readback_settles_the_original_run() -> Result<()> {
         (1, "succeeded", "verified", 1)
     );
     assert_eq!(command::native_facts(&c, true, id).await?["source"], source);
+    let retained_collections: Vec<serde_json::Value> = sqlx::query_scalar("SELECT to_jsonb(r) FROM mdm_access.collection_runs r WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=1 ORDER BY id")
+        .bind(c.tenant.to_string()).bind(n.device.into_uuid()).fetch_all(&c.operator).await?;
+    assert_eq!(retained_collections, old_collections);
+
     let fixture = software::reopen(&c).await?;
     let repeat = sw::accept(&c, &fixture, policy, &target, Uuid::new_v4()).await?;
     assert!(

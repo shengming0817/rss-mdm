@@ -95,7 +95,7 @@ pub async fn receive(
     history: &s::Expected,
     facts: &mut Vec<rss_mdm_audit_integration::Fact>,
 ) -> Result<s::Message, Error> {
-    let rows=sqlx::query("SELECT w.id, w.channel_state, w.template_state, r.sealed_at FROM mdm_windows.collections AS w INNER JOIN mdm_access.collection_runs AS r USING (tenant_id, id) WHERE w.tenant_id = CAST($1 AS uuid) AND w.device = $2 AND w.session_id = $3 AND w.kind = 'agent' AND w.protocol_epoch = $4 ORDER BY w.first_command")
+    let rows=sqlx::query("SELECT w.id, w.channel_state, w.template_state, r.sealed_at, r.expected_epoch=current_setting('rss.execution_epoch')::bigint AS current_epoch FROM mdm_windows.collections AS w INNER JOIN mdm_access.collection_runs AS r USING (tenant_id, id) WHERE w.tenant_id = CAST($1 AS uuid) AND w.device = $2 AND w.session_id = $3 AND w.kind = 'agent' AND w.protocol_epoch = $4 ORDER BY w.first_command")
         .bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(message.header.session_id.to_string()).bind(p.epoch()).fetch_all(&mut *c).await.map_err(db)?;
     let mut consumed = std::collections::BTreeSet::new();
     for row in rows {
@@ -117,6 +117,10 @@ pub async fn receive(
             .filter(|cmd| refs(cmd).is_some_and(|(m, c)| state.owns(m, c)))
             .cloned()
             .collect();
+        if !row.try_get::<bool, _>("current_epoch").map_err(db)? {
+            consumed.extend(commands.iter().filter_map(refs));
+            continue;
+        }
         if row
             .try_get::<Option<i64>, _>("sealed_at")
             .map_err(db)?
@@ -361,7 +365,7 @@ pub async fn send(
     if response.header.message_id as usize >= limits.session_messages {
         return Ok(false);
     }
-    let old=sqlx::query("SELECT w.id, w.session_id, w.channel_state, w.template_state, r.sealed_at FROM mdm_windows.collections AS w INNER JOIN mdm_access.collection_runs AS r USING (tenant_id, id) INNER JOIN mdm_access.management_sessions AS s ON (s.tenant_id, s.device, s.session_id) = (w.tenant_id, w.device, w.session_id) AND s.protocol_epoch = w.protocol_epoch WHERE w.tenant_id = CAST($1 AS uuid) AND w.device = $2 AND w.kind = 'agent' AND (w.session_id = $3 OR (s.state = 'complete' AND r.sealed_at IS NULL AND (r.deadline IS NULL OR r.deadline > clock_timestamp()))) AND w.protocol_epoch = $4 ORDER BY w.session_id = $3 DESC, w.first_command DESC LIMIT 1").bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(response.header.session_id.to_string()).bind(p.epoch()).fetch_optional(&mut *c).await.map_err(db)?;
+    let old=sqlx::query("SELECT w.id, w.session_id, w.channel_state, w.template_state, r.sealed_at FROM mdm_windows.collections AS w INNER JOIN mdm_access.collection_runs AS r USING (tenant_id, id) INNER JOIN mdm_access.management_sessions AS s ON (s.tenant_id, s.device, s.session_id) = (w.tenant_id, w.device, w.session_id) AND s.protocol_epoch = w.protocol_epoch WHERE w.tenant_id = CAST($1 AS uuid) AND w.device = $2 AND w.kind = 'agent' AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint AND (w.session_id = $3 OR (s.state = 'complete' AND r.sealed_at IS NULL AND (r.deadline IS NULL OR r.deadline > clock_timestamp()))) AND w.protocol_epoch = $4 ORDER BY w.session_id = $3 DESC, w.first_command DESC LIMIT 1").bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(response.header.session_id.to_string()).bind(p.epoch()).fetch_optional(&mut *c).await.map_err(db)?;
     let (id, query, mut state) = if let Some(row) = old {
         if row
             .try_get::<Option<i64>, _>("sealed_at")

@@ -83,7 +83,7 @@ pub async fn send(
         edition: Some(edition.try_into().map_err(|_| corrupt())?),
         scope: rss_mdm_windows_mdm::native::Scope::Device,
     };
-    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT r.id FROM mdm_access.collection_runs AS r LEFT JOIN LATERAL (SELECT * FROM mdm_windows.collections AS w0 WHERE w0.tenant_id = r.tenant_id AND w0.id = r.id ORDER BY w0.session_id = $3 DESC, w0.first_command DESC LIMIT 1) AS w ON TRUE WHERE r.tenant_id = CAST($1 AS uuid) AND r.device = $2 AND r.source = 'mdm.windows' AND r.sealed_at IS NULL AND r.evidence ? 'nativeTemplate' AND r.deadline > clock_timestamp() AND (w.id IS NULL OR w.session_id = $3 OR EXISTS (SELECT 1 FROM mdm_access.management_sessions AS s WHERE (s.tenant_id = w.tenant_id AND s.device = w.device AND s.protocol_epoch = w.protocol_epoch AND s.session_id = w.session_id AND s.state = 'complete') AND s.protocol_epoch = $4)) ORDER BY r.sequence LIMIT 1 FOR UPDATE OF r")
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT r.id FROM mdm_access.collection_runs AS r LEFT JOIN LATERAL (SELECT * FROM mdm_windows.collections AS w0 WHERE w0.tenant_id = r.tenant_id AND w0.id = r.id ORDER BY w0.session_id = $3 DESC, w0.first_command DESC LIMIT 1) AS w ON TRUE WHERE r.tenant_id = CAST($1 AS uuid) AND r.device = $2 AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint AND r.source = 'mdm.windows' AND r.sealed_at IS NULL AND r.evidence ? 'nativeTemplate' AND r.deadline > clock_timestamp() AND (w.id IS NULL OR w.session_id = $3 OR EXISTS (SELECT 1 FROM mdm_access.management_sessions AS s WHERE (s.tenant_id = w.tenant_id AND s.device = w.device AND s.protocol_epoch = w.protocol_epoch AND s.session_id = w.session_id AND s.state = 'complete') AND s.protocol_epoch = $4)) ORDER BY r.sequence LIMIT 1 FOR UPDATE OF r")
         .bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(response.header.session_id.to_string()).bind(p.epoch()).fetch_all(&mut *c).await.map_err(db)?;
     for id in ids {
         if !source.collection_eligible(c, p, id, true).await? {
@@ -188,7 +188,7 @@ pub async fn send(
                 .await?;
         }
     }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mdm_access.collection_runs AS r INNER JOIN mdm_windows.collections AS w USING (tenant_id, id) WHERE r.tenant_id = CAST($1 AS uuid) AND r.device = $2 AND r.sealed_at IS NULL AND w.kind = 'template' AND w.session_id = $3 AND w.protocol_epoch = $4)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mdm_access.collection_runs AS r INNER JOIN mdm_windows.collections AS w USING (tenant_id, id) WHERE r.tenant_id = CAST($1 AS uuid) AND r.device = $2 AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint AND r.sealed_at IS NULL AND w.kind = 'template' AND w.session_id = $3 AND w.protocol_epoch = $4)")
         .bind(p.tenant().to_string()).bind(p.device().into_uuid()).bind(response.header.session_id.to_string()).bind(p.epoch()).fetch_one(c).await.map_err(db)
 }
 pub async fn receive(

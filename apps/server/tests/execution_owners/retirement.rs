@@ -710,6 +710,7 @@ async fn current_force_completes_a_prior_epoch_retirement() -> Result<()> {
     let mut h = Harness::open().await?;
     let id = accept(&h, &h.object).await?;
     Box::pin(step(&h, id)).await?;
+    Box::pin(step(&h, id)).await?;
     let original: Value = sqlx::query_scalar("SELECT jsonb_build_object('expected_epoch',expected_epoch,'version',version,'origin',origin) FROM mdm_devices.retirements WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(id).fetch_one(&h.c.operator).await?;
     let before: Vec<(Uuid,Vec<u8>)> = sqlx::query_as("SELECT id,dispatch_fingerprint FROM mdm_devices.unmanage_runs WHERE tenant_id=$1::uuid AND device=$2 ORDER BY id").bind(h.c.tenant.to_string()).bind(h.p.device().into_uuid()).fetch_all(&h.c.operator).await?;
     assert!(!before.is_empty());
