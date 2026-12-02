@@ -747,7 +747,7 @@ mod candidate_tests {
     use super::*;
     #[test]
     fn a_full_history_page_cannot_displace_current_work_or_bootstrap() {
-        let entry = |id, bootstrap, dispatch| {
+        let entry = |id: u128, bootstrap: bool, dispatch: bool| {
             let id = Uuid::from_u128(id);
             let request = serde_json::from_value(serde_json::json!({"kind":"sync_ml","request":{"kind":"node","node":"./Device/Vendor/MSFT/DMClient/Provider/*/FirstSyncStatus/CustomErrorText","instance":["rss-t2"],"operation":"delete","value":null}})).unwrap();
             (
