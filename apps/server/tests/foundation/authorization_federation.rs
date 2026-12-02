@@ -1,5 +1,6 @@
 //! Real signed IdP login facts enter MDM grants and durable business authority.
 use crate::authority_t2_support::{Context, identity_cutoff};
+use crate::device_oidc_test_support as keycloak;
 use anyhow::{Context as _, Result, ensure};
 use rss_identity_core::{federation::*, session::SessionSecret};
 use rss_identity_postgres::{FederatedOutcome, Federation};
@@ -7,12 +8,6 @@ use rss_mdm_authorization_service::{self as access, Change, Permission, Rule, Sc
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
-#[path = "../../../../hack/test-support/device_oidc.rs"]
-#[allow(
-    dead_code,
-    reason = "shared Keycloak fixture also owns device step-up helpers"
-)]
-mod keycloak;
 const ORIGIN: &str = "https://mdm.example.test";
 const BROWSER: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -239,6 +234,18 @@ pub(super) async fn exercise(c: &mut Context) -> Result<()> {
         idp.clear_facts().await?;
         let second = login(c, &service, &idp, provider.id).await?;
         let fresh = proof(c, &second).await?;
+        let rss_identity_postgres::VerifiedGroups::Available(groups) = fresh.session()?.groups()?
+        else {
+            anyhow::bail!("empty groups became unavailable")
+        };
+        ensure!(groups.values()?.is_empty());
+        let rss_identity_postgres::VerifiedDepartmentSnapshot::Available(department) =
+            fresh.session()?.department_snapshot()?
+        else {
+            anyhow::bail!("empty department became unavailable")
+        };
+        ensure!(department.snapshot()?.memberships().is_empty());
+
         let retained = proof(c, &first).await?;
         ensure!(fresh.user()? == retained.user()?, "relogin changed account");
         for (index, (id, permission)) in rules.iter().enumerate() {

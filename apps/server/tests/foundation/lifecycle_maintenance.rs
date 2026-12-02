@@ -323,7 +323,7 @@ pub(super) async fn exercise(
             "material configuration observed"
         );
     }
-    running = oidc::exercise(root, source, first, running).await?;
+    running = Box::pin(oidc::exercise(root, source, first, running)).await?;
     for (purpose, path) in [
         (
             protection::Purpose::Native,

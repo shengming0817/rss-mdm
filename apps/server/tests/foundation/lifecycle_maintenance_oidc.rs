@@ -54,7 +54,7 @@ pub(super) async fn exercise(
         Some(first.tenant_id),
         policy(first.tenant_id),
     );
-    let pending = configure::run(serde_json::from_value(a.clone())?).await?;
+    let pending = Box::pin(configure::run(serde_json::from_value(a.clone())?)).await?;
     ensure!(pending.deployment_required && pending.applied.is_none());
     let candidate = desired(root, first.host_id)?;
     let operation = input
@@ -66,13 +66,13 @@ pub(super) async fn exercise(
         desired_path(root, first.host_id),
         serde_json::to_vec(&original)?,
     )?;
-    configure::run(serde_json::from_value(a.clone())?).await?;
+    Box::pin(configure::run(serde_json::from_value(a.clone())?)).await?;
     ensure!(
         desired(root, first.host_id)? == candidate,
         "original baseline replay diverged"
     );
     std::fs::remove_file(operation.join("receipt.json"))?;
-    configure::run(serde_json::from_value(a.clone())?).await?;
+    Box::pin(configure::run(serde_json::from_value(a.clone())?)).await?;
     ensure!(
         desired(root, first.host_id)? == candidate,
         "same candidate replay diverged"
@@ -83,11 +83,11 @@ pub(super) async fn exercise(
         serde_json::to_vec(&original)?,
     )?;
     let b = request(source, &original, Some(other), policy(other));
-    configure::run(serde_json::from_value(b)?).await?;
+    Box::pin(configure::run(serde_json::from_value(b)?)).await?;
     let advanced = desired(root, first.host_id)?;
     ensure!(
         matches!(
-            configure::run(serde_json::from_value(a)?).await,
+            Box::pin(configure::run(serde_json::from_value(a)?)).await,
             Err(crate::installation::Error::Conflict)
         ),
         "stale cached candidate accepted"
@@ -102,7 +102,7 @@ pub(super) async fn exercise(
         Some(first.tenant_id),
         policy(first.tenant_id),
     );
-    configure::run(serde_json::from_value(a.clone())?).await?;
+    Box::pin(configure::run(serde_json::from_value(a.clone())?)).await?;
     let both = desired(root, first.host_id)?;
     for field in ["assurance_profiles", "private_providers"] {
         ensure!(
@@ -115,7 +115,7 @@ pub(super) async fn exercise(
     }
     let noop = request(source, &both, Some(other), policy(other));
     ensure!(
-        !configure::run(serde_json::from_value(noop)?)
+        !Box::pin(configure::run(serde_json::from_value(noop)?))
             .await?
             .deployment_required,
         "same tenant policy changed revision"
@@ -126,7 +126,7 @@ pub(super) async fn exercise(
         Some(first.tenant_id),
         json!({"kind":"oidc_tenant","settings":{"assurance_profiles":[],"private_providers":[]}}),
     );
-    configure::run(serde_json::from_value(clear)?).await?;
+    Box::pin(configure::run(serde_json::from_value(clear)?)).await?;
     let cleared = desired(root, first.host_id)?;
     for field in ["assurance_profiles", "private_providers"] {
         ensure!(cleared["identity"]["oidc"][field] == json!([policy(other)["settings"][field][0]]));
@@ -137,7 +137,7 @@ pub(super) async fn exercise(
         None,
         json!({"kind":"oidc_host","settings":{"return_targets":{"portal":"https://mdm.example.test/portal"}}}),
     );
-    configure::run(serde_json::from_value(host.clone())?).await?;
+    Box::pin(configure::run(serde_json::from_value(host.clone())?)).await?;
     let final_runtime = desired(root, first.host_id)?;
     ensure!(
         final_runtime["identity"]["oidc"]["private_providers"]
@@ -150,13 +150,13 @@ pub(super) async fn exercise(
     running.close().await?;
     let running = Running::open(&final_runtime).await?;
     ensure!(
-        configure::run(serde_json::from_value(host)?)
+        Box::pin(configure::run(serde_json::from_value(host)?))
             .await?
             .applied
             .is_some(),
         "current candidate did not apply"
     );
-    configure::run(serde_json::from_value(a)?).await?;
+    Box::pin(configure::run(serde_json::from_value(a)?)).await?;
     ensure!(
         desired(root, first.host_id)? == final_runtime,
         "superseded receipt overwrote current input"

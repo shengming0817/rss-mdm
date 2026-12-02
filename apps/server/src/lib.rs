@@ -221,3 +221,7 @@ mod scope_t2;
 #[cfg(test)]
 #[path = "../tests/support/provider_http.rs"]
 mod provider_http_t2_support;
+
+#[cfg(test)]
+#[path = "../../../hack/test-support/device_oidc.rs"]
+mod device_oidc_test_support;

@@ -195,6 +195,10 @@ impl Keycloak {
             std::str::from_utf8(&result.stdout)?.trim(),
         )?)
     }
+    #[allow(
+        dead_code,
+        reason = "the standalone DA fixture shares this helper but only MDM exercises changing login facts"
+    )]
     pub async fn clear_facts(&self) -> Result<()> {
         let result = Command::new("python3")
             .arg(SCRIPT)
