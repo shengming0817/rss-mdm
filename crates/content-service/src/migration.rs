@@ -204,7 +204,7 @@ pub(crate) async fn target(
 ) -> Result<Store, Error> {
     let _authority = source.scope_tx(execution).await?;
     let mut config = source.config.clone();
-    let storage = Storage::S3(Box::new(S3Storage {
+    let selected = Storage::S3(Box::new(S3Storage {
         revision: u64::try_from(operation.target_revision).map_err(|_| Error::Malformed)?,
         max_concurrent: 1,
         connect_seconds: 5,
@@ -219,7 +219,7 @@ pub(crate) async fn target(
     .await?;
     journal::commit(tx).await?;
     let backend = crate::backend::Backend::open(
-        &storage,
+        &selected,
         execution.tenant(),
         source.timer.clone(),
         source.config.transfer_seconds,
@@ -228,7 +228,7 @@ pub(crate) async fn target(
     .await?;
     let descriptor = Generation {
         id: operation.target_generation,
-        storage: storage.clone(),
+        storage: selected.clone(),
         backend_identity: backend.identity()?,
     };
     let document = descriptor.seal(&source.protection, execution.tenant())?;
@@ -269,7 +269,7 @@ pub(crate) async fn target(
             .bind(execution.tenant().to_string()).bind(descriptor.id).bind(document).bind(marker).execute(&mut *tx).await.map_err(|_| storage())?;
         journal::commit(tx).await?;
     }
-    config.storage = Some(storage);
+    config.storage = Some(selected);
     let target = Store {
         config,
         backend,

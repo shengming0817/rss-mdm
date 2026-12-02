@@ -277,7 +277,7 @@ fn error(error: crate::Error) -> software::Error {
         crate::Error::Malformed => Error::Malformed,
         crate::Error::Conflict => Error::Conflict,
         crate::Error::Configuration => Error::Unavailable(Failure::ContentConfiguration),
-        crate::Error::Storage => Error::Unavailable(Failure::ContentStorage),
+        crate::Error::Storage | crate::Error::Unbound => Error::Unavailable(Failure::ContentStorage),
         crate::Error::Invariant => Error::Unavailable(Failure::ContentInvariant),
         crate::Error::Metadata => Error::Unavailable(Failure::ContentMetadata),
         crate::Error::Deadline => Error::Unavailable(Failure::ContentDeadline),
