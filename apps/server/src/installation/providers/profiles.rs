@@ -104,39 +104,7 @@ async fn apply(request: Request) -> Result<()> {
     if matches!(integration, Integration::S3) {
         lock_migration(&mut tx, request.tenant).await?;
     }
-    match &request.change {
-        Change::ApproveS3 { profile } => approve_s3(&mut tx, request.tenant, profile).await?,
-        Change::ApproveSmtp { profile } => {
-            validate_id(&profile.id)?;
-            let endpoint = Endpoint {
-                hostname: profile.hostname.clone(),
-                address: profile.address,
-                tls: profile.tls.clone(),
-                ca_pem: ca(&profile.ca_file)?,
-            };
-            endpoint.validate().map_err(|_| Error::Input)?;
-            sqlx::query("INSERT INTO mdm_mail.profiles(tenant_id,id,endpoint) VALUES($1,$2,$3) ON CONFLICT(tenant_id,id) DO UPDATE SET endpoint=excluded.endpoint")
-                .bind(request.tenant).bind(&profile.id).bind(Json(endpoint)).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
-        }
-        Change::WithdrawS3 { id } => {
-            sqlx::query(
-                "DELETE FROM mdm_content_connections.profiles WHERE tenant_id=$1 AND id=$2",
-            )
-            .bind(request.tenant)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| Error::Storage)?;
-        }
-        Change::WithdrawSmtp { id } => {
-            sqlx::query("DELETE FROM mdm_mail.profiles WHERE tenant_id=$1 AND id=$2")
-                .bind(request.tenant)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Error::Storage)?;
-        }
-    };
+    write_profile(&mut tx, request.tenant, &request.change).await?;
     if matches!(integration, Integration::S3) {
         // A frozen migration must retain its exact target. Check the resulting approval in this transaction.
         let stranded:bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_content.settings s JOIN mdm_content.migrations m ON (m.tenant_id,m.operation_id)=(s.tenant_id,s.operation)
@@ -150,6 +118,43 @@ async fn apply(request: Request) -> Result<()> {
         }
     }
     tx.commit().await.map_err(|_| Error::Storage)
+}
+
+async fn write_profile(c: &mut sqlx::PgConnection, tenant: Uuid, change: &Change) -> Result<()> {
+    match change {
+        Change::ApproveS3 { profile } => approve_s3(c, tenant, profile).await?,
+        Change::ApproveSmtp { profile } => {
+            validate_id(&profile.id)?;
+            let endpoint = Endpoint {
+                hostname: profile.hostname.clone(),
+                address: profile.address,
+                tls: profile.tls.clone(),
+                ca_pem: ca(&profile.ca_file)?,
+            };
+            endpoint.validate().map_err(|_| Error::Input)?;
+            sqlx::query("INSERT INTO mdm_mail.profiles(tenant_id,id,endpoint) VALUES($1,$2,$3) ON CONFLICT(tenant_id,id) DO UPDATE SET endpoint=excluded.endpoint")
+                .bind(tenant).bind(&profile.id).bind(Json(endpoint)).execute(&mut *c).await.map_err(|_|Error::Storage)?;
+        }
+        Change::WithdrawS3 { id } => {
+            sqlx::query(
+                "DELETE FROM mdm_content_connections.profiles WHERE tenant_id=$1 AND id=$2",
+            )
+            .bind(tenant)
+            .bind(id)
+            .execute(&mut *c)
+            .await
+            .map_err(|_| Error::Storage)?;
+        }
+        Change::WithdrawSmtp { id } => {
+            sqlx::query("DELETE FROM mdm_mail.profiles WHERE tenant_id=$1 AND id=$2")
+                .bind(tenant)
+                .bind(id)
+                .execute(&mut *c)
+                .await
+                .map_err(|_| Error::Storage)?;
+        }
+    };
+    Ok(())
 }
 
 async fn approve_s3(

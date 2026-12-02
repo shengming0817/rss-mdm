@@ -574,21 +574,7 @@ impl Coordinates<'_> {
         .await?;
         body["expectedRevision"] = json!(4);
         submit(business, &smtp, 202, &body, Uuid::new_v4()).await?;
-        let (status, original) = business
-            .call(
-                Method::GET,
-                &format!("{smtp}/operations/{pending}"),
-                None,
-                None,
-            )
-            .await?;
-        ensure!(
-            status == 200
-                && original["state"] == "superseded"
-                && maintain(&self.installation, a, "smtp", pending).await?["state"]
-                    == original["state"],
-            "superseded SMTP: {original}"
-        );
+        self.check_superseded_smtp(business, pending).await?;
         let endpoints: Vec<String> = sqlx::query_scalar(
         "SELECT endpoint->>'address' FROM mdm_mail.versions WHERE tenant_id=$1 ORDER BY revision",
     )
@@ -604,6 +590,26 @@ impl Coordinates<'_> {
                     second.address()?.to_string(),
                     second.address()?.to_string()
                 ]
+        );
+        Ok(())
+    }
+    async fn check_superseded_smtp(&self, business: &mut Browser, pending: Uuid) -> Result<()> {
+        let a = self.a;
+        let smtp = format!("/api/v1/tenants/{a}/smtp");
+        let (status, original) = business
+            .call(
+                Method::GET,
+                &format!("{smtp}/operations/{pending}"),
+                None,
+                None,
+            )
+            .await?;
+        ensure!(
+            status == 200
+                && original["state"] == "superseded"
+                && maintain(&self.installation, a, "smtp", pending).await?["state"]
+                    == original["state"],
+            "superseded SMTP: {original}"
         );
         Ok(())
     }

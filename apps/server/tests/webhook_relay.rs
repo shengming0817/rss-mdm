@@ -125,14 +125,8 @@ async fn check_policy_scope(
             .context("original Webhook material")?
             .observe(tenant, &policies);
         assert!(observed.material.confirmed);
-        assert_eq!(
-            observed.state,
-            if accepted {
-                "confirmed"
-            } else {
-                "policy_changed"
-            }
-        );
+        assert_eq!(observed.state == "confirmed", accepted);
+        assert_eq!(observed.state == "policy_changed", !accepted);
         assert_eq!(
             observed.material.failure_reason.as_deref(),
             (!accepted).then_some("network_policy_changed")
