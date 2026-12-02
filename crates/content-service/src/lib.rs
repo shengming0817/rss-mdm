@@ -96,6 +96,11 @@ pub struct Store {
     backend: backend::Backend,
     generation: uuid::Uuid,
     storage_revision: i64,
+    observations: Arc<
+        tokio::sync::Mutex<
+            std::collections::VecDeque<(rss_transactional_messaging::fence::ExecutionBinding, i64)>,
+        >,
+    >,
     current_cache: Arc<tokio::sync::Mutex<Option<generation::CachedGeneration>>>,
     pool: sqlx::PgPool,
     cleanup_tasks: tokio_util::task::TaskTracker,
@@ -178,6 +183,7 @@ impl Store {
             timer,
             generation: uuid::Uuid::nil(),
             storage_revision: 0,
+            observations: Default::default(),
             current_cache: Arc::new(tokio::sync::Mutex::new(None)),
             pool,
             cleanup_tasks: tokio_util::task::TaskTracker::new(),
@@ -242,6 +248,7 @@ impl Store {
             timer.clone(),
             config.transfer_seconds,
             connection,
+            !existing_binding,
         )
         .await;
         let backend = match backend {

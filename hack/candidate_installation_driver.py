@@ -242,15 +242,35 @@ def qualify(owner,origin,port, *, volume=False, storage_provider=None):
     spec=importlib.util.spec_from_file_location('candidate_gateway_renderer',owner.root/'render_gateway.py')
     renderer=importlib.util.module_from_spec(spec);spec.loader.exec_module(renderer)
     Gateway('',model['services']['gateway']['ports'],renderer).publish(owner.ports_file,isolated=True,published={urlsplit(origin).port or 443:port})
-    owner.compose('up','-d')
     first=json.loads(owner.read('/var/lib/rss-mdm/installation/installation.json'))['receipt']
     check(first['stage']=='initialized','seed initialization')
     check(first['platformPrincipalId']!=first['administratorId'],'independent administrators')
     ca=owner.root/'inputs/gateway-ca.crt'
     business=Browser(origin,ca,port)
-    until(business.ready)
     password=(owner.root/'inputs/administrator-password').read_text().strip()
-    business.login(first['tenantId'],'administrator',password)
+    lock = None
+    try:
+        if volume:
+            # Pause only this baseline so GET is tested before the first authorized upload.
+            lock = subprocess.Popen([*owner.prefix,'exec','-T','postgres','psql','-XqAt','-U','postgres','-d','mdm'],
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+            tenant=str(uuid.UUID(first['tenantId']))
+            lock.stdin.write(f"SELECT pg_advisory_lock(hashtextextended('{tenant}',2863)); SELECT 'locked';\n")
+            lock.stdin.flush()
+            check(lock.stdout.readline().strip()=='' and lock.stdout.readline().strip()=='locked','baseline paused')
+        owner.compose('up','-d')
+        until(business.ready)
+        business.login(first['tenantId'],'administrator',password)
+        if volume:
+            for route in ('/settings/catalog','/storage/connections')*2:
+                check(business.call('GET',business.business_path(route))[0]==200,'pre-write volume status')
+            check(owner.compose('exec','-T','postgres','psql','-XAt','-U','postgres','-d','mdm','-c',
+                'SELECT count(*) FROM mdm_content.generations')=='0','volume reads created no generation')
+            owner.compose('exec','-T','server','test','!','-e','/var/lib/rss-mdm-content/'+tenant)
+    finally:
+        if lock:
+            lock.stdin.close()
+            lock.wait(timeout=15)
     status,public=business.call('GET','/api/v1/mdm-host/config.json')
     check(status==200 and set(public)=={'serviceId','canonicalOrigin','managementTenant'}
           and public['canonicalOrigin']==origin,'current public host contract')

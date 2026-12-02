@@ -85,6 +85,16 @@ impl crate::Store {
             .await
             .map_err(|_| crate::storage())?;
         crate::journal::commit(tx).await?;
+        if let Some(Storage::S3(s3)) = &opened.config.storage {
+            // Remember only observed revision numbers, independently of backend/credential eviction.
+            let mut observations = self.observations.lock().await;
+            observations.retain(|(b, _)| b.tenant() != binding.tenant());
+            observations.push_front((
+                binding,
+                i64::try_from(s3.revision).map_err(|_| Error::Invariant)?,
+            ));
+            observations.truncate(1024);
+        }
         *self.current_cache.lock().await = Some(CachedGeneration {
             tenant: binding.tenant(),
             id: opened.generation,
@@ -97,13 +107,16 @@ impl crate::Store {
 }
 
 impl crate::Store {
-    pub(crate) async fn observed_s3_revision(&self, tenant: TenantId) -> Option<i64> {
-        let cache = self.current_cache.lock().await;
-        let cached = cache.as_ref().filter(|c| c.tenant == tenant)?;
-        match cached.config.storage.as_ref()? {
-            Storage::S3(s3) => i64::try_from(s3.revision).ok(),
-            Storage::Volume { .. } => None,
-        }
+    pub(crate) async fn observed_s3_revision(
+        &self,
+        binding: rss_transactional_messaging::fence::ExecutionBinding,
+    ) -> Option<i64> {
+        self.observations
+            .lock()
+            .await
+            .iter()
+            .find(|(b, _)| *b == binding)
+            .map(|(_, revision)| *revision)
     }
 }
 

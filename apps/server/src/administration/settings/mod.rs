@@ -585,6 +585,21 @@ impl Directory {
                 } else if directory.active_revision.is_some() {
                     projection.status = Status::Pending;
                     projection.reason = Some("host_application_observation_required");
+                } else if let Some(latest) = directory.latest {
+                    projection.status =
+                        if latest.failure_reason.is_some() || latest.state == "rejected" {
+                            Status::Unavailable
+                        } else {
+                            Status::Pending
+                        };
+                    projection.reason = Some(match latest.failure_reason.as_deref() {
+                        Some("origin_not_admitted") => "origin_not_admitted",
+                        Some("qualification_rejected") => "qualification_rejected",
+                        Some("credentials_expired") => "credentials_expired",
+                        Some("activation_unconfirmed") => "activation_unconfirmed",
+                        Some(_) => "provider_qualification_failed",
+                        None => "awaiting_qualification",
+                    });
                 }
             }
             Err(error) => unavailable(projection, error)?,

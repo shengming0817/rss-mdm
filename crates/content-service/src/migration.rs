@@ -224,6 +224,7 @@ pub(crate) async fn target(
         source.timer.clone(),
         source.config.transfer_seconds,
         Some(std::sync::Arc::new(connection)),
+        false,
     )
     .await?;
     let descriptor = Generation {

@@ -21,6 +21,10 @@ CREATE POLICY tenant ON mdm_content_connections.heads USING(tenant_id=nullif(cur
 ALTER TABLE mdm_content_connections.versions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_content_connections.versions FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_content_connections.versions USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
+-- Only the deployment login discovers cross-tenant work. Every operation runs tenant scoped.
+CREATE POLICY deployment_work ON mdm_content_connections.versions FOR SELECT TO mdm_owner USING(current_user='mdm_owner' AND session_user='mdm_owner');
+CREATE INDEX connection_work ON mdm_content_connections.versions(tenant_id,revision)
+ WHERE NOT revoked AND (state='pending' OR failure_reason IN ('activation_pending','activation_unconfirmed'));
 REVOKE ALL ON SCHEMA mdm_content_connections FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA mdm_content_connections FROM PUBLIC;
 GRANT USAGE ON SCHEMA mdm_content_connections TO mdm_access,mdm_content_runtime;
@@ -35,6 +39,11 @@ BEGIN
  SELECT revision INTO current_revision FROM mdm_content_connections.heads WHERE tenant_id=tenant FOR UPDATE;
  IF current_revision<>p_revision THEN RAISE EXCEPTION 'connection revision conflict'; END IF;
  INSERT INTO mdm_content_connections.versions(tenant_id,revision,operation_id,target,storage_target,storage_lineage,execution_epoch,credentials,fingerprint_key,fingerprint,expires_at) VALUES(tenant,p_revision+1,p_operation,p_target,current_setting('rss.storage_target'),current_setting('rss.storage_lineage'),current_setting('rss.execution_epoch')::bigint,p_credentials,p_fingerprint_key,p_fingerprint,p_expires);
+ UPDATE mdm_content_connections.versions SET state='rejected', failure_reason='superseded'
+ WHERE tenant_id=tenant AND revision=current_revision AND state='pending';
+ UPDATE mdm_content_connections.versions SET failure_reason=NULL
+ WHERE tenant_id=tenant AND revision=current_revision AND state='qualified' AND failure_reason IN ('activation_pending','activation_unconfirmed');
+ PERFORM pg_notify('mdm_work','storage_connections');
  UPDATE mdm_content_connections.heads SET revision=p_revision+1 WHERE tenant_id=tenant;
 END $reserve$;
 ALTER FUNCTION mdm_content_connections.reserve(bigint,uuid,jsonb,bytea,text,bytea,bigint) OWNER TO mdm_owner;

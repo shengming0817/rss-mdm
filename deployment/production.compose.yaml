@@ -77,8 +77,7 @@ services:
               next_telemetry=$$((now+60))
             fi
           fi
-          /usr/local/bin/rss-mdm-installer maintain-storage-connections --config /var/lib/rss-mdm/installation-input.json || true
-          sleep 10
+          /usr/local/bin/rss-mdm-installer maintain-storage-connections --config /var/lib/rss-mdm/installation-input.json || sleep 10
         done
     volumes:
       - ${MDM_INPUT_DIRECTORY:?}/s3-trust:/run/mdm-s3-trust:ro

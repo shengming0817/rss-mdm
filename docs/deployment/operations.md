@@ -294,7 +294,7 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
 
 已预留但尚未提交管理员账户的租户仍完整归档，恢复不要求不存在的账户；管理员已提交而默认配置仍 pending/blocked 的租户仍须核验原账户。恢复后用原 provisioning 操作和原输入继续完成待办，不创建替代租户或重置密码。
 
-CA 的镜像、网络、卷、启停与恢复由原运维 Compose/Kubernetes 声明负责。产品命令只校验所提供的在线/离线材料、恢复数据和身份，不读取 Docker inspect，不重建容器。`restore-installation` 完成后，先用交付的部署 renderer 重新生成网关配置。安装工具仅恢复 `deployment.json`、TLS 材料和公开配置，不生成 Nginx 语法。按原部署环境先恢复 CA，再运行以下命令。这里使用标准安装卷路径；自定义安装须替换为原 `deployment.gateway_directory`：
+CA 的镜像、网络、卷、启停与恢复由原运维 Compose/Kubernetes 声明负责。产品命令只校验所提供的在线/离线材料、恢复数据和身份，不读取 Docker inspect，不重建容器。`restore-installation` 完成后，先用交付的部署 renderer 重新生成网关配置。安装工具仅恢复 `deployment.json`、TLS 材料和公开配置，不生成 Nginx 语法。按原部署环境先恢复 CA，再运行以下命令。这里使用标准安装卷路径。选择持久内容卷的部署须在以下每条 Compose 命令中加入 `-f deployment/content-volume.compose.yaml`；自定义安装须替换为原 `deployment.gateway_directory`。
 
 ```bash
 docker compose -f deployment/production.compose.yaml up -d --no-deps server web

@@ -131,6 +131,7 @@ impl Backend {
         timer: Arc<dyn Clock>,
         seconds: u64,
         connection: Option<Arc<crate::connections::Loaded>>,
+        create_volume: bool,
     ) -> Result<Self, Error> {
         match config {
             Storage::Volume { directory } => {
@@ -144,7 +145,9 @@ impl Backend {
                     return Err(Error::Configuration);
                 }
                 let directory = directory.join(tenant.to_string());
-                fs::create_dir_all(&directory).map_err(|_| storage())?;
+                if create_volume {
+                    fs::create_dir_all(&directory).map_err(|_| storage())?;
+                }
                 if fs::symlink_metadata(&directory)
                     .map_err(|_| storage())?
                     .file_type()

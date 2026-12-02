@@ -158,7 +158,7 @@ impl Authority {
         p.require(Permission::StorageConfigurationRead, None)?;
         p.bind_audit(audit)?;
         let applied = match &self.content {
-            Some(store) => store.observed_s3_revision(p.binding().tenant()).await,
+            Some(store) => store.observed_s3_revision(p.binding()).await,
             None => None,
         };
         let budget = AuditBudget::new(Duration::from_secs(6));

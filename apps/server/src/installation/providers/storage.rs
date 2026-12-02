@@ -163,7 +163,7 @@ pub async fn prepare(
             .map(|p| crate::config::secret(p).map_err(|_| Error::Input))
             .transpose()?,
     };
-    let foreign_namespace = format!(".rss-qualification/{tenant}");
+    let foreign_namespace = format!("{}/.rss-qualification/{tenant}", target.prefix);
     let boundary = store(target, foreign_namespace.clone(), ca, &verifier).await?;
     let body = format!("rss-mdm-storage:{tenant}:{operation}");
     let foreign = probe(&boundary, &journal, "boundary", operation, body.as_bytes()).await?;
@@ -187,6 +187,9 @@ pub async fn prepare(
             "application/octet-stream",
         )
         .await?;
+    if denied.status.is_server_error() || matches!(denied.status.as_u16(), 408 | 429) {
+        return Err(Error::Storage);
+    }
     if denied.status != reqwest::StatusCode::FORBIDDEN {
         return Err(Error::Conflict);
     }

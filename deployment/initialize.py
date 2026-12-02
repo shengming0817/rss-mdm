@@ -40,15 +40,19 @@ def run():
             shutil.copyfile(source, target)
         target.chmod(0o600)
         os.chown(target, 10001, 10001)
+    saved_input = root/'installation-input.json'
+    ca_only = os.environ.get('MDM_INITIALIZE_CA_ONLY') == '1'
     storage = os.environ.get('MDM_CONTENT_STORAGE', 'none')
+    if ca_only and saved_input.is_file():
+        storage = 'volume' if json.loads(saved_input.read_text())['deployment']['content_volume'] else 'none'
     if storage not in ('none', 'volume'):
         raise ValueError('MDM_CONTENT_STORAGE must be none or volume')
     content = Path('/var/lib/rss-mdm-content') if storage == 'volume' else None
-    if content is not None:
+    if content is not None and not ca_only:
         if content.is_symlink():
             raise ValueError('content volume must be a real directory')
         content.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for directory in [root, inputs] + ([content] if content else []):
+    for directory in [root, inputs] + ([content] if content and not ca_only else []):
         directory.chmod(0o700)
         os.chown(directory, 10001, 10001)
     config = dict(directory=str(root/'installation'),

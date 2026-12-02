@@ -350,15 +350,16 @@ pub async fn rewrap(
 }
 
 /// The head and execution binding must still belong to the original authorized operation.
-async fn lock_candidate(
+pub async fn lock_candidate(
     c: &mut PgConnection,
     tenant: TenantId,
     revision: i64,
+    state: &str,
 ) -> Result<Uuid, Error> {
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true),pg_advisory_xact_lock(hashtextextended($1,3004))")
         .bind(tenant.to_string()).execute(&mut *c).await.map_err(db)?;
-    let operation: Option<Uuid> = sqlx::query_scalar("SELECT v.operation_id FROM mdm_content_connections.heads h JOIN mdm_content_connections.versions v USING(tenant_id,revision) WHERE h.tenant_id=$1::uuid AND h.revision=$2 AND v.state='qualified' AND NOT v.revoked AND (v.expires_at IS NULL OR v.expires_at>extract(epoch FROM clock_timestamp())) AND current_user='mdm_owner' AND session_user='mdm_owner' FOR UPDATE OF h,v")
-        .bind(tenant.to_string()).bind(revision).fetch_optional(&mut *c).await.map_err(db)?;
+    let operation: Option<Uuid> = sqlx::query_scalar("SELECT v.operation_id FROM mdm_content_connections.heads h JOIN mdm_content_connections.versions v USING(tenant_id,revision) WHERE h.tenant_id=$1::uuid AND h.revision=$2 AND v.state=$3 AND NOT v.revoked AND (v.expires_at IS NULL OR v.expires_at>extract(epoch FROM clock_timestamp())) AND current_user='mdm_owner' AND session_user='mdm_owner' FOR UPDATE OF h,v")
+        .bind(tenant.to_string()).bind(revision).bind(state).fetch_optional(&mut *c).await.map_err(db)?;
     let operation = operation.ok_or(Error::Conflict)?;
     sqlx::query("SELECT set_config('rss.storage_target',storage_target,true),set_config('rss.storage_lineage',storage_lineage,true),set_config('rss.execution_epoch',execution_epoch::text,true) FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND operation_id=$2")
         .bind(tenant.to_string()).bind(operation).execute(&mut *c).await.map_err(db)?;
@@ -369,17 +370,32 @@ async fn lock_candidate(
     Ok(operation)
 }
 
-pub async fn activate(
+pub struct PreparedActivation {
+    pub operation: Uuid,
+    tenant: TenantId,
+    revision: i64,
+    generation: Uuid,
+    descriptor: serde_json::Value,
+    marker: Option<serde_json::Value>,
+    protection: String,
+    previous: Option<(i64, serde_json::Value)>,
+}
+pub enum Activation {
+    Current,
+    MigrationRequired,
+    Prepared(Box<PreparedActivation>),
+}
+pub async fn prepare_activation(
     c: &mut PgConnection,
     tenant: TenantId,
     revision: i64,
     protection: &Protector,
     timer: std::sync::Arc<dyn rss_request_context::Clock>,
     allow_first: bool,
-) -> Result<bool, Error> {
+) -> Result<Activation, Error> {
     use sqlx::Connection;
     let mut tx = c.begin().await.map_err(db)?;
-    let operation = lock_candidate(&mut tx, tenant, revision).await?;
+    let operation = lock_candidate(&mut tx, tenant, revision, "qualified").await?;
     let existing: Option<(Uuid,i64,String,serde_json::Value,serde_json::Value)> = sqlx::query_as(
         "SELECT s.active_generation,s.revision,s.maintenance,g.descriptor,g.marker FROM mdm_content.settings s JOIN mdm_content.generations g ON g.tenant_id=s.tenant_id AND g.id=s.active_generation WHERE s.tenant_id=$1::uuid")
         .bind(tenant.to_string()).fetch_optional(&mut *tx).await.map_err(db)?;
@@ -387,7 +403,7 @@ pub async fn activate(
     let (storage, previous) = match existing {
         Some((generation, expected, mode, original, marker)) => {
             if mode != "normal" {
-                return Ok(false);
+                return Ok(Activation::MigrationRequired);
             }
             let active = crate::generation::Generation::open(
                 protection,
@@ -396,10 +412,10 @@ pub async fn activate(
                 original.clone(),
             )?;
             let crate::Storage::S3(mut material) = active.storage else {
-                return Ok(false);
+                return Ok(Activation::MigrationRequired);
             };
             if material.revision == candidate_revision {
-                return Ok(true);
+                return Ok(Activation::Current);
             }
             material.revision = candidate_revision;
             (
@@ -421,7 +437,7 @@ pub async fn activate(
             })),
             None,
         ),
-        None => return Ok(false),
+        None => return Ok(Activation::MigrationRequired),
     };
     let loaded = load(&mut tx, tenant, candidate_revision, protection).await?;
     tx.rollback().await.map_err(db)?;
@@ -431,6 +447,7 @@ pub async fn activate(
         timer.clone(),
         30,
         Some(std::sync::Arc::new(loaded)),
+        false,
     )
     .await?;
     let deadline = rss_request_context::Deadline::from_timeout(
@@ -448,7 +465,7 @@ pub async fn activate(
     .seal(protection, tenant)?;
     let marker = if let Some((_, _, _, marker, original_identity)) = &previous {
         if *original_identity != identity {
-            return Ok(false);
+            return Ok(Activation::MigrationRequired);
         }
         crate::generation::read_marker(
             &backend,
@@ -466,29 +483,54 @@ pub async fn activate(
                 .await?,
         )
     };
-    let mut tx = c.begin().await.map_err(db)?;
-    lock_candidate(&mut tx, tenant, revision).await?;
-    if let Some((_, expected, original, _, _)) = previous {
-        let changed = sqlx::query("UPDATE mdm_content.settings SET revision=revision+1 WHERE tenant_id=$1::uuid AND active_generation=$2 AND revision=$3 AND maintenance='normal' AND NOT EXISTS(SELECT 1 FROM mdm_content.migrations WHERE tenant_id=$1::uuid AND phase NOT IN ('committed','cancelled'))")
-            .bind(tenant.to_string()).bind(generation).bind(expected).execute(&mut *tx).await.map_err(db)?;
-        if changed.rows_affected() != 1 {
+    Ok(Activation::Prepared(Box::new(PreparedActivation {
+        operation,
+        tenant,
+        revision,
+        generation,
+        descriptor,
+        marker,
+        protection: protection.fingerprint_id().to_owned(),
+        previous: previous.map(|(_, expected, original, _, _)| (expected, original)),
+    })))
+}
+
+impl PreparedActivation {
+    /// Called on the deployment owner's fenced Audit source transaction.
+    pub async fn publish_on(&self, c: &mut PgConnection) -> Result<(), Error> {
+        let tenant = self.tenant;
+        let revision = self.revision;
+        let generation = self.generation;
+        let descriptor = &self.descriptor;
+        let original_scope: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_content_connections.versions WHERE tenant_id=current_setting('rss.tenant_id')::uuid AND operation_id=$1 AND storage_target=current_setting('rss.storage_target') AND storage_lineage=current_setting('rss.storage_lineage') AND execution_epoch=current_setting('rss.execution_epoch')::bigint)")
+            .bind(self.operation).fetch_one(&mut *c).await.map_err(db)?;
+        if !original_scope
+            || lock_candidate(c, tenant, revision, "qualified").await? != self.operation
+        {
             return Err(Error::Conflict);
         }
-        let changed = sqlx::query("UPDATE mdm_content.generations SET descriptor=$3 WHERE tenant_id=$1::uuid AND id=$2 AND descriptor=$4")
-            .bind(tenant.to_string()).bind(generation).bind(&descriptor).bind(original).execute(&mut *tx).await.map_err(db)?;
-        if changed.rows_affected() != 1 {
-            return Err(Error::Conflict);
+        if let Some((expected, original)) = &self.previous {
+            let changed = sqlx::query("UPDATE mdm_content.settings SET revision=revision+1 WHERE tenant_id=$1::uuid AND active_generation=$2 AND revision=$3 AND maintenance='normal' AND NOT EXISTS(SELECT 1 FROM mdm_content.migrations WHERE tenant_id=$1::uuid AND phase NOT IN ('committed','cancelled'))")
+            .bind(tenant.to_string()).bind(generation).bind(expected).execute(&mut *c).await.map_err(db)?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Conflict);
+            }
+            let changed = sqlx::query("UPDATE mdm_content.generations SET descriptor=$3 WHERE tenant_id=$1::uuid AND id=$2 AND descriptor=$4")
+            .bind(tenant.to_string()).bind(generation).bind(descriptor).bind(original).execute(&mut *c).await.map_err(db)?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Conflict);
+            }
+        } else {
+            sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor,marker) VALUES($1::uuid,$2,$3,$4)")
+            .bind(tenant.to_string()).bind(generation).bind(descriptor).bind(self.marker.as_ref().ok_or(Error::Invariant)?).execute(&mut *c).await.map_err(db)?;
+            sqlx::query("INSERT INTO mdm_content.settings(tenant_id,protection,active_generation) VALUES($1::uuid,$2,$3)")
+            .bind(tenant.to_string()).bind(&self.protection).bind(generation).execute(&mut *c).await.map_err(db)?;
+            sqlx::query("SELECT pg_notify('mdm_work','baseline')")
+                .execute(&mut *c)
+                .await
+                .map_err(db)?;
         }
-    } else {
-        sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor,marker) VALUES($1::uuid,$2,$3,$4)")
-            .bind(tenant.to_string()).bind(generation).bind(descriptor).bind(marker.ok_or(Error::Invariant)?).execute(&mut *tx).await.map_err(db)?;
-        sqlx::query("INSERT INTO mdm_content.settings(tenant_id,protection,active_generation) VALUES($1::uuid,$2,$3)")
-            .bind(tenant.to_string()).bind(protection.fingerprint_id()).bind(generation).execute(&mut *tx).await.map_err(db)?;
-        sqlx::query("SELECT pg_notify('mdm_work','baseline')")
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+        sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason=NULL WHERE tenant_id=$1::uuid AND revision=$2").bind(tenant.to_string()).bind(revision).execute(c).await.map_err(db)?;
+        Ok(())
     }
-    crate::journal::commit(tx).await?;
-    Ok(true)
 }

@@ -61,7 +61,7 @@ class RustFS:
             'https://rustfs:9000/health/ready'],capture_output=True).returncode==0)
         self.admin('PUT','/content')
         self.admin('PUT','/content?versioning',b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>', 'application/xml')
-        verifier = self.identity('.rss-qualification')
+        verifier = self.identity('*/.rss-qualification')
         for name, value in verifier.items():
             (self.trust/name).write_text(value)
         shutil.copy(self.inputs/'ca.crt', self.trust/'ca.crt')
@@ -84,7 +84,7 @@ class RustFS:
         def receipt(operation):
             return business.call('GET',route+'/operations/'+operation)[1]
         # A credential that can read the independent verifier object must be rejected.
-        rejected = submit(verifier,0)
+        rejected = submit(self.identity('managed'),0)
         until(lambda: receipt(rejected)['state']=='rejected')
         check(business.call('GET',route)[1]['activeRevision'] is None,'failed proof left tenant unbound')
         submit(self.identity('managed/'+business.tenant),1)
@@ -92,6 +92,12 @@ class RustFS:
         migrations = business.business_path('/storage/migrations')
         original = business.call('GET',migrations)[1]['activeGeneration']
         check(original and peer.call('GET',peer.business_path('/storage/migrations'))[1]['activeGeneration'] is None,'tenant isolation')
+        def baseline(tenant):
+            return owner.compose('exec','-T','postgres','psql','-U','postgres','-d','mdm','-XAt','-c',
+                "SELECT phase||':'||coalesce(blocked,'') FROM mdm_initialization.baselines WHERE tenant_id='"+str(uuid.UUID(tenant))+"'")
+        until(lambda: baseline(business.tenant)=='configured:', seconds=360)
+        check(baseline(peer.tenant)=='blocked:content_unbound','B content defaults remain deferred')
+        check(business.call('GET',business.business_path('/resources'))[1]['items'],'A default resources published')
         path, expected = qualify_agent_packages(business,peer,visitor)
         submit(self.identity('managed/'+business.tenant),2)
         until(lambda: business.call('GET',route)[1]['activeRevision']==3)
@@ -111,8 +117,15 @@ class RustFS:
         owner.script("from pathlib import Path; import os; os.umask(0o077); Path("+repr(private)+").write_text("+repr(json.dumps(request))+")")
         until(lambda: json.loads(owner.product('maintain-content-storage', private))['phase']=='committed')
         check(visitor.request('GET',path)[2]==expected, 'migrated bytes')
+        uploads = business.business_path('/agent-packages/uploads')
+        import hashlib
+        body = dict(operationId=str(uuid.uuid4()),filename='outage-agent.exe',length=len(expected),sha256=list(hashlib.sha256(expected).digest()))
+        status, session = business.call('POST',uploads,body)
+        check(status==201 or status==200,'established upload before provider outage')
         subprocess.run(['docker','stop',self.name],check=True,stdout=subprocess.DEVNULL)
-        check(visitor.request('GET',path)[0]>=500,'unavailable content')
+        check(visitor.request('GET',path)[0]==503,'unavailable content')
+        status,_,_=business.request('PATCH',session['href']+'?offset=0',expected,content_type='application/octet-stream')
+        check(status==503,'provider outage rejects upload data')
         check(business.call('GET',route)[1]['activeRevision']==4,'outage preserves bound revision')
         check(peer.call('GET',peer.business_path('/settings/catalog'))[0]==200,'unaffected tenant management')
         submit(dict(accessKey='replacement',secretKey='replacement-secret'),4)

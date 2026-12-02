@@ -76,7 +76,7 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
 
 `init` 等待数据库健康后运行并退出；`server` 仅在 init 成功后启动。init 的短暂容器内 root 只将部署 secrets 复制为卷内 0600 文件，然后降为 UID10001 执行 Rust 初始化；没有宿主 root 操作或基础设施管理权限。运行后端、网关均为 UID10001，分别只读挂载自己的运行子目录；PostgreSQL 由官方镜像管理数据属主。
 
-8 核部署的 Compose 默认值为 `MDM_PLANNING_CONCURRENCY=8`、`MDM_DEVICE_CONCURRENCY=8`、`MDM_PG_MAX_CONNECTIONS=200`。PostgreSQL 按最后一个变量设置 `max_connections`。默认卷存储、租户管理和 PostgreSQL 遥测组合的各连接池上限合计 190。保留 3 个超级用户连接和 1 个维护连接时，应用可用 196 个连接。首装在保存操作身份前读实际容量；并发或容量校验失败时，可修正这三个变量后重新运行。已受理的安装重放沿用原并发输入。安装器扣除数据库保留连接与部署维护连接；应用启动按实际物理池与并发配置核对预算。同一执行预算可由一个就绪租户用满；出现竞争后，已发现且在途较少的就绪租户优先取得释放的名额。容量 1 时串行。两个 PostgreSQL 调度池的连接上限各为 2；每池对同一租户同时接纳一个数据库调度操作。一项结算等待业务行锁时，其他租户可通过该池领取并结算。连接池由进程共享，新增租户不增加池、数据库、监听器或运行配置。
+8 核部署的 Compose 默认值为 `MDM_PLANNING_CONCURRENCY=8`、`MDM_DEVICE_CONCURRENCY=8`、`MDM_PG_MAX_CONNECTIONS=200`。PostgreSQL 按最后一个变量设置 `max_connections`。显式卷存储、租户管理和 PostgreSQL 遥测组合的各连接池上限合计 190。保留 3 个超级用户连接和 1 个维护连接时，应用可用 196 个连接。首装在保存操作身份前读实际容量；并发或容量校验失败时，可修正这三个变量后重新运行。已受理的安装重放沿用原并发输入。安装器扣除数据库保留连接与部署维护连接；应用启动按实际物理池与并发配置核对预算。同一执行预算可由一个就绪租户用满；出现竞争后，已发现且在途较少的就绪租户优先取得释放的名额。容量 1 时串行。两个 PostgreSQL 调度池的连接上限各为 2；每池对同一租户同时接纳一个数据库调度操作。一项结算等待业务行锁时，其他租户可通过该池领取并结算。连接池由进程共享，新增租户不增加池、数据库、监听器或运行配置。
 
 外部调用按宿主独立配置。首装的 `MDM_APNS_CONCURRENCY`、`MDM_WNS_CONCURRENCY`、`MDM_ADE_CONCURRENCY`、`MDM_PUBLICATION_CONCURRENCY` 默认各为 8。`MDM_APNS_PER_CREDENTIAL`、`MDM_WNS_PER_CREDENTIAL`、`MDM_PUBLICATION_PER_SOURCE` 首装省略时取对应宿主总额，显式值允许从 1 到总额（含）。单租户可用满共享凭据；凭据内出现多个就绪租户或软件来源间出现竞争时，释放的名额按当前在途工作分配。后续使用 `configure-host` 提交宿主级 `change.kind=external_calls`，`settings` 为运行配置 `background.external_calls` 的完整对象。导出并部署该 revision 后生效。启用 Windows 通道时，宿主为 WNS 回执另计一个最多 2 条连接的池。安装器为 `business_databases.wns` 配置独立登录角色 `mdm_wns_runtime`，仅该角色可以把有效租约上的 406 回执结算为共享 Package SID 的退避期限。
 
@@ -130,7 +130,7 @@ docker compose --env-file /absolute/sit/compose.env up -d step-ca rustfs
 
 接线按下面顺序执行一次，保留维护输入、操作 UUID 和回执。变更通过原领域 API/维护 CLI 完成；不能修改生成的 `runtime.json` 或写 SQL 伪造就绪。
 
-首次 `init` 使用持久内容卷，供租户开通及内容服务初始化。使用 S3 时先完成租户开通，再资格验证 S3 连接并执行[内容存储迁移](operations.md#内容存储迁移)。待连接查询显示目标 revision 已应用后，再上传验收制品。
+默认首装无内容绑定，首次 S3 通过管理 HTTP 登记后自动启用。确认活动绑定后以真实上传和读回验证运行端。
 
 1. **基础初始化**：沿上节启动一次性 `init` 和管理服务，取得原安装回执及首租户身份，使用真实业务管理员登录。服务就绪后，用原安装输入执行 `observe-installation`，核对宿主已经应用的 revision，再进行存储资格验证。后续维护从原 `installation-input.json` 派生独立输入，不修改首次安装输入。
 2. **内容存储**：租户可先登录和开通，后续按下节通过管理 HTTP 登记已启用版本控制的 S3 桶。只有选用持久卷的安装才叠加 `deployment/content-volume.compose.yaml`。
@@ -216,7 +216,7 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 正式 Compose 默认没有内容存储。平台管理员可完成开通，业务管理员可登录并管理设置。内置采集制品及其策略在首次绑定后沿原初始化意图发布。若需使用持久卷，在所有 Compose 命令中叠加 `-f deployment/content-volume.compose.yaml`，供首次授权写入使用。
 
-部署维护容器从只读的 `/run/mdm-s3-trust/origins.json` 加载获准 HTTPS 源站。将此文件及引用材料放入宿主 `MDM_INPUT_DIRECTORY/s3-trust`，文件须允许容器 UID 10001 读取。目录在安装后可以更新。每条记录包含 `endpoint`、`ca_file`、`boundary_verifier`。文件路径使用容器内绝对路径。验证身份通过 `access_key_file`、`secret_key_file` 和可选 `session_token_file` 引用受限凭据，需要读取桶版本配置并读写保留的 `.rss-qualification/<tenant>/` 探针前缀。
+部署维护容器从只读的 `/run/mdm-s3-trust/origins.json` 加载获准 HTTPS 源站。将此文件及引用材料放入宿主 `MDM_INPUT_DIRECTORY/s3-trust`，文件须允许容器 UID 10001 读取。目录在安装后可以更新。每条记录包含 `endpoint`、`ca_file`、`boundary_verifier`。文件路径使用容器内绝对路径。验证身份通过 `access_key_file`、`secret_key_file` 和可选 `session_token_file` 引用受限凭据，需要读取桶版本配置并读写同一共享前缀内保留的 `<prefix>/.rss-qualification/<tenant>/` 探针前缀。
 
 业务管理员携带稳定的 UUID `Idempotency-Key` 提交 `POST /api/v1/tenants/{tenant}/storage/connections`。示例正文如下。
 
@@ -404,7 +404,7 @@ Group、Scope、查询、合规与剩余任务共享容量为 2 的调度池，G
 
 资源、Scope 与执行使用当前全新安装结构。产品配置中的 `storage_binding` 持有 target/lineage/epoch，`business_databases` 持有具名 owner 的独立数据库身份，`publication` 持有发布数据库与 sources，`command_database` 持有共享命令 runtime 数据库连接；具体字段以[配置示例](../../fixtures/mdm-config.example.json)为准。旧 `flow`、综合 `management` 和混合 `tasks` 配置不再接受。`content.storage` 默认为空，显式卷使用 `volume`；S3 由租户管理接口提交；PostgreSQL 持有内容控制状态，`content` 配置共享内容仓，任务签名由当前租户的签名 owner 读取；脚本执行要求内容与有效私钥齐备，软件入库/启用不需要任务私钥，原生协议的 `management` 公开 origin 配置保持独立。本版本按全新安装交付，安装清单只持有当前完整 schema。
 
-安装器把当前管理接口的方法、路径、正文上限与读取方式一并写入每个宿主的 `deployment.json`。配置变更后用相同候选的 renderer 重新生成网关。大正文在网关流送。Compose 的 `MDM_HTTP_REQUEST_SLOTS` 配置 MDM 在途请求数（默认 32），`MDM_HTTP_BUFFERED_BODY_BYTES` 配置缓冲正文总字节（默认 128 MiB）；受保护的管理路由先验证请求头和权限。大正文开始读取时须有两份路由上限的可用空间，读入与解码期间保留其中绝大部分，归还一份普通请求额度（16 KiB）供登录等小请求使用。普通请求按其正文上限预留，各请求处理结束时释放。解析后的业务结构和数据库驱动另占内存。监听连接和数据库物理池分别按各自预算准入。内容目录须以可写持久卷提供给服务，签名秘密仍使用独立只读挂载。
+安装器把当前管理接口的方法、路径、正文上限与读取方式一并写入每个宿主的 `deployment.json`。配置变更后用相同候选的 renderer 重新生成网关。大正文在网关流送。Compose 的 `MDM_HTTP_REQUEST_SLOTS` 配置 MDM 在途请求数（默认 32），`MDM_HTTP_BUFFERED_BODY_BYTES` 配置缓冲正文总字节（默认 128 MiB）；受保护的管理路由先验证请求头和权限。大正文开始读取时须有两份路由上限的可用空间，读入与解码期间保留其中绝大部分，归还一份普通请求额度（16 KiB）供登录等小请求使用。普通请求按其正文上限预留，各请求处理结束时释放。解析后的业务结构和数据库驱动另占内存。监听连接和数据库物理池分别按各自预算准入。选卷时须将可写持久卷提供给服务，签名秘密仍使用独立只读挂载。
 
 ## 时间线索引恢复
 
