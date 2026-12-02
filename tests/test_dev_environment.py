@@ -438,7 +438,7 @@ class ExternalGatewayTests(unittest.TestCase):
         images = {'MDM_SERVER_IMAGE':'sha256:server','MDM_WEB_IMAGE':'sha256:web'}
         (self.env.root/'images.json').write_text(json.dumps(images))
         (self.env.root/'container-initialized.json').write_text(json.dumps(dict(origin='https://mdm.example.test',https_port=443,images=images)))
-        (self.env.root/'container-gateway.json').write_text(json.dumps(dict(origin='https://mdm.example.test')))
+        (self.env.root/'container-gateway.json').write_text(json.dumps({**self.env.local_gateway(), 'origin':'https://mdm.example.test'}))
         with patch('dev_environment.Ingress.validate'),patch.object(self.env,'verify_ownership'), \
              patch.object(self.env,'compose',side_effect=lambda *args:'0.0.0.0:443' if args[0]=='port' else '') as compose, \
              patch('dev_environment.ssl.create_default_context') as context,patch.object(self.env,'probe_product') as probe:
@@ -450,6 +450,9 @@ class ExternalGatewayTests(unittest.TestCase):
         start=commands.index(('--profile','product','up','-d','--force-recreate','server','web','gateway'))
         self.assertLess(stop,copy);self.assertLess(copy,start)
         self.assertEqual(probe.call_args.args[:2],('https://mdm.example.test',443))
+        (self.env.root/'images.json').write_text(json.dumps({**images, 'MDM_SERVER_IMAGE':'sha256:rejected'}))
+        with self.assertRaisesRegex(RuntimeError, 'images changed'):
+            self.env.start_product()
 
     def test_local_probe_preserves_sni_host_and_rejects_untrusted_certificate(self):
         directory=self.certificates()
@@ -487,7 +490,7 @@ class ExternalGatewayTests(unittest.TestCase):
         images = {'MDM_SERVER_IMAGE':'sha256:server','MDM_WEB_IMAGE':'sha256:web'}
         (self.env.root/'images.json').write_text(json.dumps(images))
         (self.env.root/'container-initialized.json').write_text(json.dumps(dict(origin='https://mdm.example.test',https_port=443,images=images)))
-        (self.env.root/'container-gateway.json').write_text(json.dumps(dict(origin='https://mdm.example.test')))
+        (self.env.root/'container-gateway.json').write_text(json.dumps({**self.env.local_gateway(), 'origin':'https://mdm.example.test'}))
         error=ssl.SSLCertVerificationError('untrusted private input');error.verify_code=20
         output=io.StringIO()
         with patch('dev_environment.Ingress.validate'),patch.object(self.env,'verify_ownership'), \
