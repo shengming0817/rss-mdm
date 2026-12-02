@@ -142,6 +142,8 @@ impl Client {
             request = request.header(name, value);
         }
         let response = request.send().await.map_err(|_| Error::Storage)?;
-        Ok(Response { status: response.status() })
+        Ok(Response {
+            status: response.status(),
+        })
     }
 }

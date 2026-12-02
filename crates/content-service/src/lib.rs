@@ -209,7 +209,13 @@ impl Store {
         if active.is_none() && !allow_initial_volume {
             return Err(Error::Unbound);
         }
-        let generation = active.as_ref().map_or_else(uuid::Uuid::new_v4, |g| g.id);
+        let generation = active.as_ref().map_or_else(
+            || {
+                let digest = Sha256::digest(format!("rss-mdm:first-volume:{tenant}"));
+                uuid::Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix"))
+            },
+            |g| g.id,
+        );
         let mut effective = config.clone();
         if let Some(active) = &active {
             effective.storage = Some(active.storage.clone());
@@ -275,7 +281,15 @@ impl Store {
             if exists {
                 return Err(Error::Conflict);
             }
-            sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor) VALUES($1::uuid,$2,$3)").bind(tenant.to_string()).bind(generation).bind(descriptor.seal(&protection, tenant)?).execute(&mut *tx).await.map_err(|_| storage())?;
+            let marker = generation::prepare_marker(
+                &backend,
+                &protection,
+                tenant,
+                generation,
+                self.deadline()?,
+            )
+            .await?;
+            sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor,marker) VALUES($1::uuid,$2,$3,$4)").bind(tenant.to_string()).bind(generation).bind(descriptor.seal(&protection, tenant)?).bind(marker).execute(&mut *tx).await.map_err(|_| storage())?;
             sqlx::query("INSERT INTO mdm_content.settings(tenant_id,protection,active_generation) VALUES($1::uuid,$2,$3)").bind(tenant.to_string()).bind(protection.fingerprint_id()).bind(generation).execute(&mut *tx).await.map_err(|_| storage())?;
             journal::commit(tx).await?;
         }

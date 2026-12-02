@@ -1,0 +1,118 @@
+"""Real versioned RustFS for the opt-in production installation journey."""
+import json
+import secrets
+import shutil
+import subprocess
+import uuid
+
+from candidate_installation_driver import check, qualify_agent_packages, until
+
+
+class RustFS:
+    def __init__(self, owner, inputs, image):
+        self.name = owner.project + '-s3'
+        self.inputs = inputs
+        self.image = image
+        self.started = False
+        self.mount = owner.root / 'rustfs'
+        self.trust = inputs / 's3-trust'
+        self.trust.mkdir(exist_ok=True)
+        self.mount.mkdir(mode=0o755)
+        for source, name in [('rustfs.crt', 'rustfs_cert.pem'), ('rustfs.key', 'rustfs_key.pem'), ('ca.crt', 'ca.crt')]:
+            shutil.copy(inputs/source, self.mount/name)
+        for name in ('access-key', 'secret-key'):
+            (self.mount/name).write_text(secrets.token_hex(16))
+
+    def close(self):
+        if self.started:
+            subprocess.run(['docker','rm','-fv',self.name],check=True,stdout=subprocess.DEVNULL)
+
+    def admin(self, method, path, body=b'', mime='application/json'):
+        # Private ephemeral fixture. Pass request material through stdin.
+        result = subprocess.run(['docker','exec','-i',self.name,'sh','-ec',
+            'exec curl -sS --fail --cacert /tls/ca.crt --aws-sigv4 aws:amz:us-east-1:s3 '
+            '--user "$(cat /tls/access-key):$(cat /tls/secret-key)" -X "$1" -H "Content-Type: $3" '
+            '--data-binary @- "https://rustfs:9000$2"', 'curl', method, path, mime],
+            input=body,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=20)
+        check(result.returncode==0, 'RustFS fixture provisioning '+method+' '+path.split('?')[0])
+
+    def identity(self, prefix, bucket='content'):
+        key, secret = secrets.token_hex(10), secrets.token_hex(24)
+        policy = dict(Version='2012-10-17',Statement=[
+            dict(Effect='Allow',Action=['s3:GetBucketVersioning'], Resource=['arn:aws:s3:::'+bucket]),
+            dict(Effect='Allow',Action=['s3:PutObject','s3:GetObject','s3:GetObjectVersion','s3:DeleteObjectVersion',
+                's3:AbortMultipartUpload','s3:ListMultipartUploadParts'],Resource=['arn:aws:s3:::'+bucket+'/'+prefix+'/*'])])
+        self.admin('PUT','/rustfs/admin/v3/add-canned-policy?name='+key,json.dumps(policy).encode())
+        self.admin('PUT','/rustfs/admin/v3/add-user?accessKey='+key,json.dumps(dict(secretKey=secret,status='enabled')).encode())
+        self.admin('PUT','/rustfs/admin/v3/set-user-or-group-policy?isGroup=false&policyName='+key+'&userOrGroup='+key)
+        return dict(accessKey=key,secretKey=secret)
+
+    def verify(self, owner, business, peer, visitor):
+        # Test secrets are inside a private temporary parent with no published provider ports.
+        for path in self.mount.iterdir():
+            path.chmod(0o644)
+        subprocess.run(['docker','run','-d','--name',self.name,'--network',owner.project+'_default',
+            '--network-alias','rustfs','--user','0:0','-v',str(self.mount)+':/tls:ro',
+            '-e','RUSTFS_ACCESS_KEY_FILE=/tls/access-key','-e','RUSTFS_SECRET_KEY_FILE=/tls/secret-key',
+            '-e','RUSTFS_TLS_PATH=/tls','-e','RUSTFS_CONSOLE_ENABLE=false',self.image,'/data'],
+            check=True,stdout=subprocess.DEVNULL)
+        self.started = True
+        until(lambda: subprocess.run(['docker','exec',self.name,'curl','-fsS','--cacert','/tls/ca.crt',
+            'https://rustfs:9000/health/ready'],capture_output=True).returncode==0)
+        self.admin('PUT','/content')
+        self.admin('PUT','/content?versioning',b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>', 'application/xml')
+        verifier = self.identity('.rss-qualification')
+        for name, value in verifier.items():
+            (self.trust/name).write_text(value)
+        shutil.copy(self.inputs/'ca.crt', self.trust/'ca.crt')
+        shared = '/run/mdm-s3-trust/'
+        trust = dict(endpoint='https://rustfs:9000',ca_file=shared+'ca.crt',boundary_verifier=dict(
+            access_key_file=shared+'accessKey',secret_key_file=shared+'secretKey'))
+        (self.trust/'origins.json').write_text(json.dumps([trust]))
+        # Give the actual maintenance UID sole access to its new private inputs.
+        owner.compose('run','--rm','--no-deps','-v',str(self.trust)+':/trust','--entrypoint','sh','init',
+            '-ec','chown -R 10001:10001 /trust && chmod 700 /trust && chmod 600 /trust/*')
+        target = dict(endpoint=trust['endpoint'],region='us-east-1',bucket='content',prefix='managed')
+        route = business.business_path('/storage/connections')
+        def submit(credentials, expected, selected=target):
+            operation = str(uuid.uuid4())
+            body = dict(expectedRevision=expected,target=selected,credentials=credentials)
+            for _ in range(2):
+                status, receipt = business.call('POST',route,body,operation)
+                check(status==202 and receipt['operationId']==operation, 'original candidate replay')
+            return operation
+        def receipt(operation):
+            return business.call('GET',route+'/operations/'+operation)[1]
+        # A credential that can read the independent verifier object must be rejected.
+        rejected = submit(verifier,0)
+        until(lambda: receipt(rejected)['state']=='rejected')
+        check(business.call('GET',route)[1]['activeRevision'] is None,'failed proof left tenant unbound')
+        submit(self.identity('managed/'+business.tenant),1)
+        until(lambda: business.call('GET',route)[1]['activeRevision']==2)
+        migrations = business.business_path('/storage/migrations')
+        original = business.call('GET',migrations)[1]['activeGeneration']
+        check(original and peer.call('GET',peer.business_path('/storage/migrations'))[1]['activeGeneration'] is None,'tenant isolation')
+        path, expected = qualify_agent_packages(business,peer,visitor)
+        submit(self.identity('managed/'+business.tenant),2)
+        until(lambda: business.call('GET',route)[1]['activeRevision']==3)
+        check(business.call('GET',migrations)[1]['activeGeneration']==original,'same-marker rotation')
+        changed = submit(self.identity('new/'+business.tenant),3,dict(target,prefix='new'))
+        until(lambda: receipt(changed)['failureReason']=='migration_or_maintenance_required')
+        check(business.call('GET',route)[1]['activeRevision']==3,'different target preserves source')
+        operation = str(uuid.uuid4())
+        revision = business.call('GET',migrations)[1]['storageRevision']
+        check(business.call('POST',migrations,dict(expectedStorageRevision=revision,targetRevision=4),operation)[0]==202,'migration admission')
+        host_id = json.loads(owner.read('/var/lib/rss-mdm/installation/installation.json'))['receipt']['hostId']
+        runtime = '/var/lib/rss-mdm/installation/rss-mdm-'+uuid.UUID(host_id).hex+'/requested-runtime.json'
+        private = '/var/lib/rss-mdm/content-migration.json'
+        loaded = json.loads(owner.read(runtime))
+        db = dict(loaded['access_database'], user='mdm_owner', password_file='/var/lib/rss-mdm/installation/database-mdm_owner.password')
+        request = dict(runtime_file=runtime,tenant=business.tenant,operation_id=operation,owner_database=db)
+        owner.script("from pathlib import Path; import os; os.umask(0o077); Path("+repr(private)+").write_text("+repr(json.dumps(request))+")")
+        until(lambda: json.loads(owner.product('maintain-content-storage', private))['phase']=='committed')
+        check(visitor.request('GET',path)[2]==expected, 'migrated bytes')
+        subprocess.run(['docker','stop',self.name],check=True,stdout=subprocess.DEVNULL)
+        check(visitor.request('GET',path)[0]>=500,'unavailable content')
+        check(business.call('GET',route)[1]['activeRevision']==4,'outage preserves bound revision')
+        check(peer.call('GET',peer.business_path('/settings/catalog'))[0]==200,'unaffected tenant management')
+        submit(dict(accessKey='replacement',secretKey='replacement-secret'),4)

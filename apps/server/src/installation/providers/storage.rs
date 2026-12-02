@@ -1,10 +1,9 @@
 //! Verify tenant workload credentials against a host-trusted S3 origin.
-//! ref: rustfs/rustfs 1.0.0 rustfs/src/admin/handlers/{user,policies}.rs.
 use super::super::{Error, Result, local::Journal};
 use super::signed_http::Client;
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
 use rss_mdm_content_service::connections::{Credentials as Workload, Target};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -143,8 +142,13 @@ async fn probe(
 }
 /// Probe only the fixed workload and boundary coordinates below the approved origin.
 pub async fn prepare(
-    directory: &std::path::Path, target: &Target, verifier: &Verifier, ca: &[u8],
-    tenant: uuid::Uuid, operation: uuid::Uuid, material: &Workload,
+    directory: &std::path::Path,
+    target: &Target,
+    verifier: &Verifier,
+    ca: &[u8],
+    tenant: uuid::Uuid,
+    operation: uuid::Uuid,
+    material: &Workload,
 ) -> Result<i64> {
     let namespace = format!("{}/{tenant}", target.prefix);
     let journal = Journal::open(&directory.join(format!("storage-{tenant}-{operation}")))?;
@@ -239,4 +243,3 @@ async fn qualify_workload(
     }
     Ok(())
 }
-

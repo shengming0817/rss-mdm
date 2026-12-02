@@ -48,7 +48,7 @@ def run():
         if content.is_symlink():
             raise ValueError('content volume must be a real directory')
         content.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for directory in (root, inputs, *((content,) if content else ())):
+    for directory in [root, inputs] + ([content] if content else []):
         directory.chmod(0o700)
         os.chown(directory, 10001, 10001)
     config = dict(directory=str(root/'installation'),

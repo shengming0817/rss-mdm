@@ -18,16 +18,33 @@ pub struct Target {
 }
 impl Target {
     fn validate(&self, tenant: TenantId) -> Result<(), Error> {
-        if self.endpoint.len() > 2048 || self.prefix.split('/').any(|part|
-            part.is_empty() || part == "." || part == ".." || part.starts_with(".rss-") || Uuid::parse_str(part).is_ok())
-            || !self.prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b)) {
+        if self.endpoint.len() > 2048
+            || self.prefix.split('/').any(|part| {
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part.starts_with(".rss-")
+                    || Uuid::parse_str(part).is_ok()
+            })
+            || !self
+                .prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
+        {
             return Err(Error::Configuration);
         }
         rss_mdm_content_s3::Config {
-            endpoint: self.endpoint.clone(), region: self.region.clone(), bucket: self.bucket.clone(),
-            namespace: format!("{}/{tenant}",self.prefix), credentials_reference: "content-connection".into(),
-            private_ca_pem: None, max_concurrent: 1, connect_timeout: std::time::Duration::from_secs(5),
-        }.validate().map_err(|_| Error::Configuration)
+            endpoint: self.endpoint.clone(),
+            region: self.region.clone(),
+            bucket: self.bucket.clone(),
+            namespace: format!("{}/{tenant}", self.prefix),
+            credentials_reference: "content-connection".into(),
+            private_ca_pem: None,
+            max_concurrent: 1,
+            connect_timeout: std::time::Duration::from_secs(5),
+        }
+        .validate()
+        .map_err(|_| Error::Configuration)
     }
 }
 #[derive(schemars::JsonSchema, Serialize, Deserialize)]
@@ -77,7 +94,8 @@ fn receipt(row: &sqlx::postgres::PgRow) -> Result<Receipt, Error> {
     Ok(Receipt {
         operation_id: row.try_get("operation_id").map_err(db)?,
         revision: row.try_get("revision").map_err(db)?,
-        target: serde_json::from_value(row.try_get("target").map_err(db)?).map_err(|_| Error::Metadata)?,
+        target: serde_json::from_value(row.try_get("target").map_err(db)?)
+            .map_err(|_| Error::Metadata)?,
         state: row.try_get("state").map_err(db)?,
         failure_reason: row.try_get("failure_reason").map_err(db)?,
         revoked: row.try_get("revoked").map_err(db)?,
@@ -94,10 +112,7 @@ pub async fn prepare(
     actor: &str,
     protection: &Protector,
 ) -> Result<Receipt, Error> {
-    if operation.is_nil()
-        || input.expected_revision < 0
-        || input.expected_revision == i64::MAX
-    {
+    if operation.is_nil() || input.expected_revision < 0 || input.expected_revision == i64::MAX {
         return Err(Error::Configuration);
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,2824))")
@@ -112,10 +127,19 @@ pub async fn prepare(
     }
     input.target.validate(tenant)?;
     let credentials = &input.credentials;
-    if credentials.access_key.is_empty() || credentials.access_key.len()>128 ||
-        credentials.secret_key.is_empty() || credentials.secret_key.len()>16384 ||
-        credentials.access_key.chars().any(char::is_control) || credentials.secret_key.chars().any(char::is_control) ||
-        credentials.session_token.as_ref().is_some_and(|t| t.is_empty() || t.len()>16384 || t.chars().any(char::is_control) || credentials.expires_at.is_none()) {
+    if credentials.access_key.is_empty()
+        || credentials.access_key.len() > 128
+        || credentials.secret_key.is_empty()
+        || credentials.secret_key.len() > 16384
+        || credentials.access_key.chars().any(char::is_control)
+        || credentials.secret_key.chars().any(char::is_control)
+        || credentials.session_token.as_ref().is_some_and(|t| {
+            t.is_empty()
+                || t.len() > 16384
+                || t.chars().any(char::is_control)
+                || credentials.expires_at.is_none()
+        })
+    {
         return Err(Error::Configuration);
     }
     let now: i64 =
@@ -184,12 +208,19 @@ pub struct Metadata {
     pub private_ca: Vec<u8>,
 }
 /// Freeze the host trust used for the first external effect.
-pub async fn bind_metadata(c: &mut PgConnection, tenant: TenantId, operation: Uuid, metadata: &Metadata) -> Result<(), Error> {
+pub async fn bind_metadata(
+    c: &mut PgConnection,
+    tenant: TenantId,
+    operation: Uuid,
+    metadata: &Metadata,
+) -> Result<(), Error> {
     let bound = sqlx::query("UPDATE mdm_content_connections.versions SET private_ca=$3 WHERE tenant_id=$1::uuid AND operation_id=$2 AND target=$4 AND (private_ca IS NULL OR private_ca=$3)")
         .bind(tenant.to_string()).bind(operation).bind(&metadata.private_ca)
         .bind(serde_json::to_value(&metadata.target).map_err(|_| Error::Metadata)?)
         .execute(c).await.map_err(db)?;
-    if bound.rows_affected() != 1 { return Err(Error::Conflict); }
+    if bound.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
     Ok(())
 }
 /// Deployment-only completion; API roles cannot write qualification, selection or revocation columns.
@@ -281,7 +312,8 @@ pub async fn load(
         .map_err(|_| Error::Metadata)?;
     Ok(Loaded {
         metadata: Metadata {
-            target: serde_json::from_value(row.try_get("target").map_err(db)?).map_err(|_| Error::Metadata)?,
+            target: serde_json::from_value(row.try_get("target").map_err(db)?)
+                .map_err(|_| Error::Metadata)?,
             private_ca: row.try_get("private_ca").map_err(db)?,
         },
         credentials: serde_json::from_slice(bytes.expose()).map_err(|_| Error::Metadata)?,
@@ -317,93 +349,146 @@ pub async fn rewrap(
     Ok(rows.len() as u64)
 }
 
-/// Qualified credentials may replace the active material only after proving the same exact
-/// provider marker. A different target stays a candidate and requires explicit migration.
-pub async fn activate_rotation(
+/// The head and execution binding must still belong to the original authorized operation.
+async fn lock_candidate(
     c: &mut PgConnection,
     tenant: TenantId,
-    revision: u64,
+    revision: i64,
+) -> Result<Uuid, Error> {
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true),pg_advisory_xact_lock(hashtextextended($1,3004))")
+        .bind(tenant.to_string()).execute(&mut *c).await.map_err(db)?;
+    let operation: Option<Uuid> = sqlx::query_scalar("SELECT v.operation_id FROM mdm_content_connections.heads h JOIN mdm_content_connections.versions v USING(tenant_id,revision) WHERE h.tenant_id=$1::uuid AND h.revision=$2 AND v.state='qualified' AND NOT v.revoked AND (v.expires_at IS NULL OR v.expires_at>extract(epoch FROM clock_timestamp())) AND current_user='mdm_owner' AND session_user='mdm_owner' FOR UPDATE OF h,v")
+        .bind(tenant.to_string()).bind(revision).fetch_optional(&mut *c).await.map_err(db)?;
+    let operation = operation.ok_or(Error::Conflict)?;
+    sqlx::query("SELECT set_config('rss.storage_target',storage_target,true),set_config('rss.storage_lineage',storage_lineage,true),set_config('rss.execution_epoch',execution_epoch::text,true) FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND operation_id=$2")
+        .bind(tenant.to_string()).bind(operation).execute(&mut *c).await.map_err(db)?;
+    sqlx::query("SELECT rss_transactional_messaging.check_execution()")
+        .execute(c)
+        .await
+        .map_err(|_| Error::Conflict)?;
+    Ok(operation)
+}
+
+pub async fn activate(
+    c: &mut PgConnection,
+    tenant: TenantId,
+    revision: i64,
     protection: &Protector,
     timer: std::sync::Arc<dyn rss_request_context::Clock>,
+    allow_first: bool,
 ) -> Result<bool, Error> {
     use sqlx::Connection;
     let mut tx = c.begin().await.map_err(db)?;
-    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
-        .bind(tenant.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    let owner: bool =
-        sqlx::query_scalar("SELECT current_user='mdm_owner' AND session_user='mdm_owner'")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
-    if !owner {
-        return Err(Error::Configuration);
-    }
-    let existing:Option<(Uuid,i64,serde_json::Value,Option<serde_json::Value>)>=sqlx::query_as("SELECT s.active_generation,s.revision,g.descriptor,g.marker FROM mdm_content.settings s JOIN mdm_content.generations g ON g.tenant_id=s.tenant_id AND g.id=s.active_generation WHERE s.tenant_id=$1::uuid AND s.maintenance='normal'")
+    let operation = lock_candidate(&mut tx, tenant, revision).await?;
+    let existing: Option<(Uuid,i64,String,serde_json::Value,serde_json::Value)> = sqlx::query_as(
+        "SELECT s.active_generation,s.revision,s.maintenance,g.descriptor,g.marker FROM mdm_content.settings s JOIN mdm_content.generations g ON g.tenant_id=s.tenant_id AND g.id=s.active_generation WHERE s.tenant_id=$1::uuid")
         .bind(tenant.to_string()).fetch_optional(&mut *tx).await.map_err(db)?;
-    let Some((generation, expected, document, marker)) = existing else {
-        return Ok(false);
+    let candidate_revision = u64::try_from(revision).map_err(|_| Error::Configuration)?;
+    let (storage, previous) = match existing {
+        Some((generation, expected, mode, original, marker)) => {
+            if mode != "normal" {
+                return Ok(false);
+            }
+            let active = crate::generation::Generation::open(
+                protection,
+                tenant,
+                generation,
+                original.clone(),
+            )?;
+            let crate::Storage::S3(mut material) = active.storage else {
+                return Ok(false);
+            };
+            if material.revision == candidate_revision {
+                return Ok(true);
+            }
+            material.revision = candidate_revision;
+            (
+                crate::Storage::S3(material),
+                Some((
+                    generation,
+                    expected,
+                    original,
+                    marker,
+                    active.backend_identity,
+                )),
+            )
+        }
+        None if allow_first => (
+            crate::Storage::S3(Box::new(crate::S3Storage {
+                revision: candidate_revision,
+                max_concurrent: 1,
+                connect_seconds: 5,
+            })),
+            None,
+        ),
+        None => return Ok(false),
     };
-    let mut descriptor =
-        crate::generation::Generation::open(protection, tenant, generation, document.clone())?;
-    let crate::Storage::S3(ref mut config) = descriptor.storage else {
-        return Ok(false);
-    };
-    if config.revision == revision {
-        return Ok(true);
-    };
-    config.revision = revision;
-    let loaded = load(&mut tx, tenant, revision, protection).await?;
+    let loaded = load(&mut tx, tenant, candidate_revision, protection).await?;
     tx.rollback().await.map_err(db)?;
     let backend = crate::backend::Backend::open(
-        &descriptor.storage,
+        &storage,
         tenant,
         timer.clone(),
         30,
         Some(std::sync::Arc::new(loaded)),
     )
     .await?;
-    if backend.identity()? != descriptor.backend_identity {
-        return Ok(false);
-    };
-    let marker = marker.ok_or(Error::Invariant)?;
-    let content = crate::journal::decode(marker["value"]["content"].clone())?;
-    let marker = crate::location::Location::open(
-        protection, tenant, generation, generation, content, marker,
-    )?;
     let deadline = rss_request_context::Deadline::from_timeout(
         timer.as_ref(),
         std::time::Duration::from_secs(30),
     )
     .map_err(|_| Error::Configuration)?;
-    backend
-        .read(
-            marker.coordinate.as_ref().ok_or(Error::Invariant)?,
-            content,
-            0,
-            content.length,
+    let identity = backend.identity()?;
+    let generation = previous.as_ref().map_or(operation, |(id, ..)| *id);
+    let descriptor = crate::generation::Generation {
+        id: generation,
+        storage,
+        backend_identity: identity.clone(),
+    }
+    .seal(protection, tenant)?;
+    let marker = if let Some((_, _, _, marker, original_identity)) = &previous {
+        if *original_identity != identity {
+            return Ok(false);
+        }
+        crate::generation::read_marker(
+            &backend,
+            protection,
+            tenant,
+            generation,
+            marker.clone(),
             deadline,
-            (),
         )
         .await?;
+        None
+    } else {
+        Some(
+            crate::generation::prepare_marker(&backend, protection, tenant, generation, deadline)
+                .await?,
+        )
+    };
     let mut tx = c.begin().await.map_err(db)?;
-    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
-        .bind(tenant.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    let changed=sqlx::query("UPDATE mdm_content.settings SET revision=revision+1 WHERE tenant_id=$1::uuid AND active_generation=$2 AND revision=$3 AND maintenance='normal' AND NOT EXISTS(SELECT 1 FROM mdm_content.migrations WHERE tenant_id=$1::uuid AND phase NOT IN ('committed','cancelled'))")
-        .bind(tenant.to_string()).bind(generation).bind(expected).execute(&mut *tx).await.map_err(db)?.rows_affected();
-    if changed != 1 {
-        return Err(Error::Conflict);
-    };
-    let changed=sqlx::query("UPDATE mdm_content.generations SET descriptor=$3 WHERE tenant_id=$1::uuid AND id=$2 AND descriptor=$4")
-        .bind(tenant.to_string()).bind(generation).bind(descriptor.seal(protection,tenant)?).bind(document).execute(&mut *tx).await.map_err(db)?.rows_affected();
-    if changed != 1 {
-        return Err(Error::Conflict);
-    };
+    lock_candidate(&mut tx, tenant, revision).await?;
+    if let Some((_, expected, original, _, _)) = previous {
+        let changed = sqlx::query("UPDATE mdm_content.settings SET revision=revision+1 WHERE tenant_id=$1::uuid AND active_generation=$2 AND revision=$3 AND maintenance='normal' AND NOT EXISTS(SELECT 1 FROM mdm_content.migrations WHERE tenant_id=$1::uuid AND phase NOT IN ('committed','cancelled'))")
+            .bind(tenant.to_string()).bind(generation).bind(expected).execute(&mut *tx).await.map_err(db)?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+        let changed = sqlx::query("UPDATE mdm_content.generations SET descriptor=$3 WHERE tenant_id=$1::uuid AND id=$2 AND descriptor=$4")
+            .bind(tenant.to_string()).bind(generation).bind(&descriptor).bind(original).execute(&mut *tx).await.map_err(db)?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+    } else {
+        sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor,marker) VALUES($1::uuid,$2,$3,$4)")
+            .bind(tenant.to_string()).bind(generation).bind(descriptor).bind(marker.ok_or(Error::Invariant)?).execute(&mut *tx).await.map_err(db)?;
+        sqlx::query("INSERT INTO mdm_content.settings(tenant_id,protection,active_generation) VALUES($1::uuid,$2,$3)")
+            .bind(tenant.to_string()).bind(protection.fingerprint_id()).bind(generation).execute(&mut *tx).await.map_err(db)?;
+        sqlx::query("SELECT pg_notify('mdm_work','baseline')")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+    }
     crate::journal::commit(tx).await?;
     Ok(true)
 }

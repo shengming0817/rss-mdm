@@ -137,7 +137,9 @@ pub(crate) async fn resume(
             .map_err(|_| Error::Malformed)?;
     let mut advanced = 0;
     let tenant_id = Uuid::parse_str(&tenant).map_err(|_| Error::Malformed)?;
-    let management_ready: bool = row.try_get("management_ready").map_err(|_| Error::Malformed)?;
+    let management_ready: bool = row
+        .try_get("management_ready")
+        .map_err(|_| Error::Malformed)?;
     let mut content_available = false;
     for step in &manifest.steps {
         if completed.contains_key(&step.key) {
@@ -154,35 +156,53 @@ pub(crate) async fn resume(
         }
         if step.action.needs_content() && !content_available {
             if !management_ready {
-    let blocked = match &state.telemetry {
-        Some(telemetry) => {
-            telemetry
-                .admit_default(
-                    authority.binding()?,
-                    rss_transactional_messaging::policy::OperationDeadline::from_cutoff(
-                        cutoff,
-                        &crate::lifecycle::RuntimeTimer,
-                    ),
-                )
-                .await
-                .map_err(|error| match error {
-                    rss_mdm_telemetry_service::Error::Unknown => Error::CommitUnknown,
-                    rss_mdm_telemetry_service::Error::Denied => Error::Forbidden,
-                    _ => Error::Unavailable(crate::Failure::Database),
-                })?;
-            false
-        }
-        None => true,
-    };
+                let blocked = match &state.telemetry {
+                    Some(telemetry) => {
+                        telemetry
+                            .admit_default(
+                                authority.binding()?,
+                                rss_transactional_messaging::policy::OperationDeadline::from_cutoff(
+                                    cutoff,
+                                    &crate::lifecycle::RuntimeTimer,
+                                ),
+                            )
+                            .await
+                            .map_err(|error| match error {
+                                rss_mdm_telemetry_service::Error::Unknown => Error::CommitUnknown,
+                                rss_mdm_telemetry_service::Error::Denied => Error::Forbidden,
+                                _ => Error::Unavailable(crate::Failure::Database),
+                            })?;
+                        false
+                    }
+                    None => true,
+                };
                 sqlx::query("WITH fenced AS MATERIALIZED (SELECT rss_transactional_messaging.check_execution()) UPDATE mdm_initialization.baselines SET management_ready=$2, phase=CASE WHEN $2 THEN 'pending' ELSE 'blocked' END, blocked=CASE WHEN $2 THEN NULL ELSE 'telemetry_backend' END FROM fenced WHERE tenant_id=$1::uuid")
                     .bind(&tenant).bind(!blocked).execute(&mut *c).await.map_err(|_| Error::CommitUnknown)?;
-                if blocked { return Ok((None, advanced)); }
+                if blocked {
+                    return Ok((None, advanced));
+                }
                 // Let the provisioning owner freeze its receipt before publishing optional assets.
                 return Ok((Some(execution), advanced + 1));
             }
-            let explicit_volume = state.content_access.as_ref().and_then(|a| a.content.as_ref()).is_some_and(|store| store.config.storage.as_ref().is_some_and(|s| s.volume_directory().is_some()));
-            content_available = explicit_volume || sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM mdm_content.settings WHERE tenant_id=$1::uuid)")
-                .bind(&tenant).fetch_one(&mut *c).await.map_err(|_| Error::Unavailable(crate::Failure::Database))?;
+            let explicit_volume = state
+                .content_access
+                .as_ref()
+                .and_then(|a| a.content.as_ref())
+                .is_some_and(|store| {
+                    store
+                        .config
+                        .storage
+                        .as_ref()
+                        .is_some_and(|s| s.volume_directory().is_some())
+                });
+            content_available = explicit_volume
+                || sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM mdm_content.settings WHERE tenant_id=$1::uuid)",
+                )
+                .bind(&tenant)
+                .fetch_one(&mut *c)
+                .await
+                .map_err(|_| Error::Unavailable(crate::Failure::Database))?;
             if !content_available {
                 sqlx::query("WITH fenced AS MATERIALIZED (SELECT rss_transactional_messaging.check_execution()) UPDATE mdm_initialization.baselines SET phase='blocked',blocked='content_unbound' FROM fenced WHERE tenant_id=$1::uuid")
                     .bind(&tenant).execute(&mut *c).await.map_err(|_| Error::CommitUnknown)?;

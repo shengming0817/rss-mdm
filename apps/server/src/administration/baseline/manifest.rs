@@ -37,7 +37,10 @@ pub enum Action {
 }
 impl Action {
     pub(super) fn needs_content(&self) -> bool {
-        matches!(self, Self::Resource { .. } | Self::Upload { .. } | Self::Policy { .. })
+        matches!(
+            self,
+            Self::Resource { .. } | Self::Upload { .. } | Self::Policy { .. }
+        )
     }
 }
 #[derive(Clone, Serialize, Deserialize)]

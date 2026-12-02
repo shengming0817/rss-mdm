@@ -63,21 +63,41 @@ pub async fn run(request: Request) -> Result<()> {
 /// One fair pass from the existing installation maintenance container. No provider is needed at startup.
 pub async fn storage_connections(input: Input) -> Result<()> {
     let root = crate::installation::local::Journal::open(&input.directory)?;
-    let config: crate::config::Config = serde_json::from_value(crate::installation::runtime_files::requested(&root)?).map_err(|_| Error::Corrupt)?;
+    let config: crate::config::Config =
+        serde_json::from_value(crate::installation::runtime_files::requested(&root)?)
+            .map_err(|_| Error::Corrupt)?;
     let path = std::path::Path::new("/run/mdm-s3-trust/origins.json");
     let trusts: Vec<Trust> = if path.try_exists().map_err(|_| Error::Storage)? {
         crate::config::load(path).map_err(|_| Error::Input)?
-    } else { Vec::new() };
-    let mut c = PgConnection::connect_with(&input.database("mdm_owner")?.options().map_err(|_| Error::Input)?).await.map_err(|_| Error::Storage)?;
-    crate::migration::verify_identity(&mut c, &crate::migration::Installation {
-        instance_id: config.identity.instance_id.clone(), target: config.storage_binding.target,
-        lineage: config.storage_binding.lineage, audit_mode: config.audit.mode(),
-    }).await.map_err(|_| Error::Conflict)?;
+    } else {
+        Vec::new()
+    };
+    let mut c = PgConnection::connect_with(
+        &input
+            .database("mdm_owner")?
+            .options()
+            .map_err(|_| Error::Input)?,
+    )
+    .await
+    .map_err(|_| Error::Storage)?;
+    crate::migration::verify_identity(
+        &mut c,
+        &crate::migration::Installation {
+            instance_id: config.identity.instance_id.clone(),
+            target: config.storage_binding.target,
+            lineage: config.storage_binding.lineage,
+            audit_mode: config.audit.mode(),
+        },
+    )
+    .await
+    .map_err(|_| Error::Conflict)?;
     let mut after = Uuid::nil();
     loop {
         let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM public.mdm_tenants WHERE tenant_id>$1 AND NOT deleted AND tenant_id<>(SELECT management_tenant_id FROM public.mdm_installation) ORDER BY tenant_id LIMIT 32")
             .bind(after).fetch_all(&mut c).await.map_err(|_| Error::Storage)?;
-        let Some(last) = tenants.last().copied() else { break; };
+        let Some(last) = tenants.last().copied() else {
+            break;
+        };
         for tenant in tenants {
             if let Err(error) = storage_tenant(&input, &config, &mut c, tenant, &trusts).await {
                 eprintln!("S3 tenant maintenance failed for {tenant}: {error}");
@@ -110,7 +130,16 @@ async fn storage_tenant(
         }
     }
 
-    activate_latest(c, tenant, protection.as_ref()).await?;
+    activate_latest(
+        c,
+        tenant,
+        protection.as_ref(),
+        config
+            .content
+            .as_ref()
+            .is_some_and(|content| content.storage.is_none()),
+    )
+    .await?;
 
     Ok(())
 }
@@ -181,22 +210,37 @@ async fn storage_operation(
         .await
         .map_err(connection_error)?;
     let target = &pending.receipt.target;
-    let mut matching = trusts.iter().filter(|trust| trust.endpoint == target.endpoint);
+    let mut matching = trusts
+        .iter()
+        .filter(|trust| trust.endpoint == target.endpoint);
     let Some(trust) = matching.next() else {
         sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason='origin_not_admitted' WHERE tenant_id=$1 AND operation_id=$2 AND state='pending'").bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
         tx.commit().await.map_err(|_| Error::Storage)?;
         return Ok(());
     };
-    if matching.next().is_some() { return Err(Error::Input); }
+    if matching.next().is_some() {
+        return Err(Error::Input);
+    }
     let metadata = connections::Metadata {
         target: target.clone(),
-        private_ca: crate::config::read(&trust.ca_file, 1024 * 1024, false).map_err(|_| Error::Input)?.to_vec(),
+        private_ca: crate::config::read(&trust.ca_file, 1024 * 1024, false)
+            .map_err(|_| Error::Input)?
+            .to_vec(),
     };
     connections::bind_metadata(&mut tx, id, operation, &metadata)
         .await
         .map_err(connection_error)?;
     tx.commit().await.map_err(|_| Error::Storage)?;
-    let result = storage::prepare(&input.directory, target, &trust.boundary_verifier, &metadata.private_ca, tenant, operation, &pending.credentials).await;
+    let result = storage::prepare(
+        &input.directory,
+        target,
+        &trust.boundary_verifier,
+        &metadata.private_ca,
+        tenant,
+        operation,
+        &pending.credentials,
+    )
+    .await;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
     match result {
@@ -205,9 +249,13 @@ async fn storage_operation(
                 .await
                 .map_err(connection_error)?;
         }
+        Err(Error::Conflict) => {
+            sqlx::query("UPDATE mdm_content_connections.versions SET state='rejected',failure_reason='qualification_rejected' WHERE tenant_id=$1 AND operation_id=$2 AND state='pending'")
+                .bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
+        }
         Err(_) => {
-            // 保留原操作和原凭据，下一次从已记录的外部结果恢复。
-            sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason='provider_qualification_failed' WHERE tenant_id=$1 AND operation_id=$2 AND state='pending'").bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
+            sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason='provider_qualification_failed' WHERE tenant_id=$1 AND operation_id=$2 AND state='pending'")
+                .bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
         }
     }
     tx.commit().await.map_err(|_| Error::Storage)?;
@@ -259,22 +307,24 @@ async fn activate_latest(
     c: &mut PgConnection,
     tenant: Uuid,
     protection: &rss_mdm_native_protection::Protector,
+    allow_first: bool,
 ) -> Result<()> {
     // Qualification and activation have different external failure boundaries. Retry the
     // latest qualified material even when a previous process stopped after qualification.
     let id = TenantId::parse(&tenant.to_string()).map_err(|_| Error::Corrupt)?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    let qualified:Option<i64>=sqlx::query_scalar("SELECT v.revision FROM mdm_content_connections.versions v JOIN mdm_content_connections.heads h USING(tenant_id,revision) WHERE tenant_id=$1 AND state='qualified' AND NOT revoked AND (expires_at IS NULL OR expires_at>extract(epoch FROM clock_timestamp()))")
+    let qualified:Option<i64>=sqlx::query_scalar("SELECT v.revision FROM mdm_content_connections.versions v JOIN mdm_content_connections.heads h USING(tenant_id,revision) WHERE tenant_id=$1 AND state='qualified' AND v.failure_reason IS NOT NULL AND NOT revoked AND (expires_at IS NULL OR expires_at>extract(epoch FROM clock_timestamp()))")
         .bind(tenant).fetch_optional(&mut *tx).await.map_err(|_|Error::Storage)?;
     tx.commit().await.map_err(|_| Error::Storage)?;
     if let Some(revision) = qualified {
-        let result = connections::activate_rotation(
+        let result = connections::activate(
             c,
             id,
-            revision as u64,
+            revision,
             protection,
             std::sync::Arc::new(crate::lifecycle::RuntimeTimer),
+            allow_first,
         )
         .await;
         let reason = match result {
@@ -284,7 +334,7 @@ async fn activate_latest(
         };
         let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
         scope(&mut tx, tenant).await?;
-        sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason=$3 WHERE tenant_id=$1 AND revision=$2 AND state='qualified'")
+        sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason=$3 WHERE tenant_id=$1 AND revision=$2 AND state='qualified' AND failure_reason IS DISTINCT FROM $3")
             .bind(tenant).bind(revision).bind(reason).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
         tx.commit().await.map_err(|_| Error::Storage)?;
     }

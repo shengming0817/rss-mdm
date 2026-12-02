@@ -138,8 +138,11 @@ async fn installation(command: &str, path: &std::path::Path) -> Result<(), Proce
                 .map_err(|error| setup_failure("installation.da_access", error))
         }
         #[cfg(unix)]
-        "maintain-storage-connections" => crate::installation::providers::reconcile::storage_connections(config::load(path)?)
-            .await.map_err(|e| setup_failure("storage.connections", e)),
+        "maintain-storage-connections" => {
+            crate::installation::providers::reconcile::storage_connections(config::load(path)?)
+                .await
+                .map_err(|e| setup_failure("storage.connections", e))
+        }
         #[cfg(unix)]
         "maintain-materials" => crate::installation::providers::reconcile::run(config::load(path)?)
             .await

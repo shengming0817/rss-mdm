@@ -37,14 +37,22 @@ pub struct Config {
 }
 impl Config {
     pub(super) fn prepare_content_storage(&self) -> Result<Value> {
-        let Some(directory) = &self.content_volume else { return Ok(Value::Null); };
-        if !directory.is_absolute() { return Err(Error::Input); }
+        let Some(directory) = &self.content_volume else {
+            return Ok(Value::Null);
+        };
+        if !directory.is_absolute() {
+            return Err(Error::Input);
+        }
         std::fs::create_dir_all(directory).map_err(|_| Error::Storage)?;
         Ok(json!({"kind":"volume","directory":directory}))
     }
     pub(super) fn content_snapshot(&self, runtime: &Value) -> Result<Option<&Path>> {
-        if runtime["content"]["storage"]["kind"] == "volume" &&
-            self.content_volume.as_ref().is_none_or(|dir| runtime["content"]["storage"]["directory"] != json!(dir)) {
+        if runtime["content"]["storage"]["kind"] == "volume"
+            && self
+                .content_volume
+                .as_ref()
+                .is_none_or(|dir| runtime["content"]["storage"]["directory"] != json!(dir))
+        {
             return Err(Error::Conflict);
         }
         Ok(self.content_volume.as_deref())

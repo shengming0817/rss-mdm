@@ -77,19 +77,6 @@ END $cancel$;
 ALTER FUNCTION mdm_content.cancel_migration(uuid) OWNER TO mdm_owner;
 REVOKE ALL ON FUNCTION mdm_content.cancel_migration(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_content.cancel_migration(uuid) TO mdm_access;
-CREATE FUNCTION mdm_content.record_marker(p_generation uuid,p_marker jsonb) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $marker$
-DECLARE tenant uuid := nullif(current_setting('rss.tenant_id',true),'')::uuid; old jsonb;
-BEGIN
- IF tenant IS NULL OR pg_column_size(p_marker)>32768 THEN RAISE EXCEPTION 'invalid marker'; END IF;
- SELECT marker INTO old FROM mdm_content.generations WHERE tenant_id=tenant AND id=p_generation FOR UPDATE;
- IF NOT FOUND THEN RAISE EXCEPTION 'unknown generation'; END IF;
- IF old IS NOT NULL AND old<>p_marker THEN RAISE EXCEPTION 'marker conflict'; END IF;
- UPDATE mdm_content.generations SET marker=p_marker WHERE tenant_id=tenant AND id=p_generation AND marker IS NULL;
-END $marker$;
-ALTER FUNCTION mdm_content.record_marker(uuid,jsonb) OWNER TO mdm_owner;
-REVOKE ALL ON FUNCTION mdm_content.record_marker(uuid,jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION mdm_content.record_marker(uuid,jsonb) TO mdm_content_runtime;
 CREATE FUNCTION mdm_content.require_mutation() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $mutation$
 DECLARE tenant uuid := nullif(current_setting('rss.tenant_id',true),'')::uuid;

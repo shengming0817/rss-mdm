@@ -114,7 +114,6 @@ impl crate::Store {
         &self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
     ) -> Result<(), Error> {
-        use sha2::{Digest, Sha256};
         let mut tx = self.tx(binding).await?;
         let marker: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT marker FROM mdm_content.generations WHERE tenant_id=$1::uuid AND id=$2",
@@ -125,87 +124,95 @@ impl crate::Store {
         .await
         .map_err(|_| crate::storage())?;
         crate::journal::commit(tx).await?;
-        let bytes = Sha256::digest(format!(
-            "rss-mdm-storage-marker:{}:{}",
+        let document = marker.ok_or(Error::Invariant)?;
+        read_marker(
+            &self.backend,
+            &self.protection,
             binding.tenant(),
-            self.generation
-        ))
-        .to_vec();
-        let content = rss_mdm_content_s3::Content {
-            length: bytes.len() as u64,
-            sha256: Sha256::digest(&bytes).into(),
-        };
-        let id = self.generation;
-        let mut location = match marker {
-            Some(document) => crate::location::Location::open(
-                &self.protection,
-                binding.tenant(),
-                self.generation,
-                id,
-                content,
-                document,
-            )?,
-            None => crate::location::Location {
-                generation: self.generation,
-                piece: id,
-                content,
-                intent: self.backend.intent_in(self.generation, id, content)?,
-                coordinate: None,
-            },
-        };
-        let deadline = self.deadline()?;
-        if location.coordinate.is_none() {
-            location.coordinate = self
-                .backend
-                .recover(&location.intent, content, deadline)
-                .await?;
-            // Volume intent recovery alone cannot prove publication: read first, then complete
-            // the original create-only write while the marker has never been established.
-            let exists = if let Some(c) = &location.coordinate {
-                self.backend
-                    .read(c, content, 0, content.length, deadline, ())
-                    .await
-                    .is_ok()
-            } else {
-                false
-            };
-            if !exists {
-                location.coordinate = Some(
-                    self.backend
-                        .write(&location.intent, content, bytes, deadline, ())
-                        .await
-                        .map_err(|e| match e {
-                            crate::backend::WriteFailure::NotWritten(e)
-                            | crate::backend::WriteFailure::Unresolved(e) => e,
-                        })?,
-                );
-            }
-            let exact = location.coordinate.as_ref().ok_or(Error::CommitUnknown)?;
-            self.backend
-                .read(exact, content, 0, content.length, deadline, ())
-                .await?;
-            let mut tx = self.tx(binding).await?;
-            sqlx::query("SELECT mdm_content.record_marker($1,$2)")
-                .bind(self.generation)
-                .bind(location.seal(&self.protection, binding.tenant())?)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| crate::storage())?;
-            crate::journal::commit(tx).await?;
-        } else {
-            self.backend
-                .read(
-                    location.coordinate.as_ref().ok_or(Error::Invariant)?,
-                    content,
-                    0,
-                    content.length,
-                    deadline,
-                    (),
-                )
-                .await?;
-        }
-        Ok(())
+            self.generation,
+            document,
+            self.deadline()?,
+        )
+        .await
     }
+}
+
+fn marker_payload(tenant: TenantId, generation: Uuid) -> (Vec<u8>, rss_mdm_content_s3::Content) {
+    use sha2::{Digest, Sha256};
+    let bytes = Sha256::digest(format!("rss-mdm-storage-marker:{tenant}:{generation}")).to_vec();
+    let content = rss_mdm_content_s3::Content {
+        length: bytes.len() as u64,
+        sha256: Sha256::digest(&bytes).into(),
+    };
+    (bytes, content)
+}
+
+pub(crate) async fn read_marker(
+    backend: &crate::backend::Backend,
+    protection: &Protector,
+    tenant: TenantId,
+    generation: Uuid,
+    document: serde_json::Value,
+    deadline: rss_request_context::Deadline,
+) -> Result<(), Error> {
+    let (_, content) = marker_payload(tenant, generation);
+    let location = crate::location::Location::open(
+        protection, tenant, generation, generation, content, document,
+    )?;
+    backend
+        .read(
+            location.coordinate.as_ref().ok_or(Error::Invariant)?,
+            content,
+            0,
+            content.length,
+            deadline,
+            (),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Prepare a create-only marker at the original operation coordinate before publishing a generation.
+pub(crate) async fn prepare_marker(
+    backend: &crate::backend::Backend,
+    protection: &Protector,
+    tenant: TenantId,
+    generation: Uuid,
+    deadline: rss_request_context::Deadline,
+) -> Result<serde_json::Value, Error> {
+    let (bytes, content) = marker_payload(tenant, generation);
+    let intent = backend.intent_in(generation, generation, content)?;
+    let coordinate = match backend.recover(&intent, content, deadline).await? {
+        Some(c)
+            if backend
+                .read(&c, content, 0, content.length, deadline, ())
+                .await
+                .is_ok() =>
+        {
+            c
+        }
+        _ => {
+            let c = backend
+                .write(&intent, content, bytes, deadline, ())
+                .await
+                .map_err(|error| match error {
+                    crate::backend::WriteFailure::NotWritten(e)
+                    | crate::backend::WriteFailure::Unresolved(e) => e,
+                })?;
+            backend
+                .read(&c, content, 0, content.length, deadline, ())
+                .await?;
+            c
+        }
+    };
+    crate::location::Location {
+        generation,
+        piece: generation,
+        content,
+        intent,
+        coordinate: Some(coordinate),
+    }
+    .seal(protection, tenant)
 }
 
 pub(crate) struct CachedGeneration {

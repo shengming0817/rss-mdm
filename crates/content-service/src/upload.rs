@@ -574,7 +574,9 @@ impl Store {
         {
             return Err(Error::Malformed);
         }
-        budget.work(self.resolve(execution, true)).await?
+        budget
+            .work(self.resolve(execution, true))
+            .await?
             .begin_in(execution, id, binding, now, budget)
             .await
     }

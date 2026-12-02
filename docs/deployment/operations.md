@@ -135,7 +135,7 @@ Compose 中 PostgreSQL 启动期每秒检查，稳定运行后每十秒检查。
 
 ### 内容存储迁移
 
-当前格式支持卷（包括空卷）迁往 S3、S3 更换 endpoint/bucket/namespace；不提供历史候选数据库升级或 S3 → 卷。先通过已有存储连接接口登记候选，并运行供应方资格验证。`qualified` 仅表示候选合格，不表示已经启用；当前连接查询的 `activeRevision` 从活动存储代次派生。
+当前格式支持卷（包括空卷）迁往 S3、S3 更换 endpoint/bucket/namespace；不提供历史候选数据库升级或 S3 → 卷。先通过已有存储连接接口登记候选，并观察后台供应方资格验证结果。`qualified` 仅表示候选合格，不表示已经启用；当前连接查询的 `activeRevision` 从活动存储代次派生。
 
 管理员以 `GET /api/v1/tenants/{tenant}/storage/migrations` 读取 `storageRevision`，再以稳定 `Idempotency-Key` 向同一路径 POST `{expectedStorageRevision,targetRevision}`。该请求只登记操作，不开始维护。使用 `GET /api/v1/tenants/{tenant}/storage/migrations/operations/{id}` 查询阶段、对象/字节进度、阻塞原因和下一步；普通查询不追加管理审计。
 
@@ -155,7 +155,7 @@ docker compose --env-file /absolute/sit/compose.env run --rm --no-deps --user 10
 
 源代次、凭据引用及未决目标默认保留，普通 GC 只处理活动代次。备份枚举保留和进行中的代次及确切身份标记；恢复仍须提供原数据库、密钥及全部受保护物理版本。源保留会占用物理容量，不构成切换后回退承诺，不提供自动源清理。
 
-S3 凭据由内容连接领域加密持久化；按[安装指南](installation.md)提交新材料版本，部署侧验证真实供应方身份、权限、TLS、版本化和租户前缀后，通过活动存储绑定应用确切 revision；同目标轮换使用原代次，异目标执行上述迁移。旧版本在新候选失败时继续使用，但过期或撤销后不可用。保留历史操作与备份所需的旧材料；不能通过替换挂载文件轮换运行凭据。私有 CA 文件有界读取且不接受符号链接；不提供关闭 TLS 校验的选项。Compose 的只读 runtime 挂载用于部署输入、信任根和保护材料；S3 access/secret/session token 从持久化连接版本加载。Compose 持续挂载首装内容卷。迁往 S3 后，当前代次的对象读写使用 S3，原卷按源代次保留。
+S3 凭据由内容连接领域加密持久化；按[安装指南](installation.md)提交新材料版本，部署侧验证真实供应方身份、权限、TLS、版本化和租户前缀后，通过活动存储绑定应用确切 revision；同目标轮换使用原代次，异目标执行上述迁移。旧版本在新候选失败时继续使用，但过期或撤销后不可用。保留历史操作与备份所需的旧材料；不能通过替换挂载文件轮换运行凭据。私有 CA 文件有界读取且不接受符号链接；不提供关闭 TLS 校验的选项。Compose 的只读 runtime 挂载用于部署输入、信任根和保护材料；S3 access/secret/session token 从持久化连接版本加载。显式选卷的 Compose 安装持续挂载该卷。迁往 S3 后，当前代次的对象读写使用 S3，原卷按源代次保留。
 
 清理先在短事务内核对业务引用与读 pin，提交“删除中”屏障后，再逐个删除确切物理版本；已删除部分持久登记，下轮继续。结果未知保留原对象意图和额度，不把未知当作不存在。不能用外部 lifecycle 规则、删除 bucket 版本或直接删除卷文件代替产品清理。原生配置保护域仍为 `content.native-configuration`，诊断使用独立保护域。
 

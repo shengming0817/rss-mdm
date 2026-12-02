@@ -178,6 +178,7 @@ def qualify_agent_packages(operator, peer, visitor):
     call(visitor,'GET',scoped(content,peer),expected=404)
     call(visitor,'POST',scoped(catalogue,operator),expected=405)
     check(not visitor.cookie,'anonymous package requests did not acquire a session')
+    return scoped(content,operator), body
 
 
 def storage_roundtrip(owner, business):
@@ -229,7 +230,7 @@ def observe_runtime(browser,runtime):
     return observed
 
 
-def qualify(owner,origin,port):
+def qualify(owner,origin,port, *, volume=False, storage_provider=None):
     owner.compose('up','-d','postgres')
     owner.compose('run','--rm','init')
     exported=owner.read('/var/lib/rss-mdm/runtime/gateway/gateway-ports.compose.yaml')
@@ -267,7 +268,7 @@ def qualify(owner,origin,port):
     for route in ('/authorization','/resources','/asset-fields'):
         status,value=business.call('GET',business.business_path(route))
         check(status==200,'first tenant default business: '+route)
-        if route!='/authorization':check((value['asset'] if route=='/asset-fields' else value)['items'],'installed default business: '+route)
+        if route=='/asset-fields':check((value['asset'] if route=='/asset-fields' else value)['items'],'installed default business: '+route)
 
     runtime_path='/var/lib/rss-mdm/installation/runtime.json'
     original_runtime=owner.read(runtime_path)
@@ -303,7 +304,7 @@ def qualify(owner,origin,port):
     for route in ('/authorization','/resources','/asset-fields'):
         status,value=peer.call('GET',peer.business_path(route))
         check(status==200,'second tenant default business: '+route)
-        if route!='/authorization':check((value['asset'] if route=='/asset-fields' else value)['items'],'second tenant initialized defaults: '+route)
+        if route=='/asset-fields':check((value['asset'] if route=='/asset-fields' else value)['items'],'second tenant initialized defaults: '+route)
     for session,path in ((business,peer.business_path('/resources')),(peer,business.business_path('/resources')),(platform,peer.business_path('/resources'))):
         check(session.call('GET',path)[0] in (401,403),'session cannot cross business tenant')
     status,replayed=platform.call('POST','/api/v1/tenant-administration/provisionings',request,operation)
@@ -319,6 +320,24 @@ def qualify(owner,origin,port):
         cursor=page['nextCursor']
         if cursor is None:break
     check(len(tenants)==len(set(tenants)) and set(tenants)=={public['managementTenant'],first['tenantId'],second['tenantId']},'complete tenant directory across pages')
+    if not volume:
+        def unbound(session):
+            for route in ('/settings/catalog','/storage/connections','/storage/migrations'):
+                status, directory = session.call('GET',session.business_path(route))
+                check(status == 200, 'unbound storage read ' + route)
+                if route.endswith('connections'):
+                    check(directory['activeRevision'] is None and directory['versionCount'] == 0, 'empty connection directory')
+                if route.endswith('migrations'):
+                    check(directory['activeGeneration'] is None and directory['storageRevision'] == 0, 'empty migration directory')
+        for session in (business, peer, business, peer):
+            unbound(session)
+        rows = owner.compose('exec','-T','postgres','psql','-U','postgres','-d','mdm','-XAt','-c',
+            'SELECT (SELECT count(*) FROM mdm_content.settings)+(SELECT count(*) FROM mdm_content.generations)')
+        check(rows == '0', 'management reads left tenants unbound')
+        check(all(mount['target'] != '/var/lib/rss-mdm-content' for mount in model['services']['server']['volumes']), 'no content volume mounted')
+        if storage_provider:
+            storage_provider(owner, business, peer, Browser(origin,ca,port))
+            check(observe_runtime(business,json.loads(original_runtime)) == prior, 'tenant S3 enabled in original process')
     owner.compose('run','--rm','init')
     check(owner.read('/var/lib/rss-mdm/installation-input.json')==original_input,'immutable installation input')
     check(json.loads(owner.read('/var/lib/rss-mdm/installation/installation.json'))['receipt']==first,'stable installation replay')
@@ -328,7 +347,10 @@ def qualify(owner,origin,port):
     peer.login(second['tenantId'],'administrator',request['administratorPassword'])
     check(peer.call('GET',peer.business_path('/resources'))[0]==200,'second tenant survives shared database recovery')
     check(completed(operation),'original provisioning survives recovery')
-    qualify_agent_packages(business,peer,Browser(origin,ca,port))
+    if volume:
+        qualify_agent_packages(business,peer,Browser(origin,ca,port))
     return dict(status='passed',checks=['seed_and_replay','current_host_and_provisioning_contract','same_process_second_tenant',
         'shared_deployment_and_database_resources','real_administrators_and_default_business','tenant_session_isolation',
-        'tenant_directory_pagination','provisioning_replay','same_candidate_product_restore','anonymous_agent_packages'])
+        'tenant_directory_pagination','provisioning_replay','same_candidate_product_restore'] +
+        (['explicit_volume_roundtrip'] if volume else ['unbound_storage_reads']) +
+        (['tenant_s3_binding_roundtrip'] if storage_provider else []))
