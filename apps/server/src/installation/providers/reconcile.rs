@@ -1,5 +1,5 @@
 //! 部署进程消费领域待办；运行服务不持有供应方管理员凭据。
-use super::storage::{self, Workload};
+use super::storage::{self, Trust};
 use crate::installation::{Error, Result, install::Input};
 use rss_mdm_content_service::connections;
 use rss_request_context::TenantId;
@@ -54,18 +54,45 @@ pub async fn run(request: Request) -> Result<()> {
     if !exists {
         return Err(Error::Input);
     }
-    storage_tenant(input, &config, &mut c, request.tenant).await?;
     wns_tenant(&config, &mut c, request.tenant).await?;
     super::mail::qualify_tenant(input, &config, &mut c, request.tenant).await?;
     super::webhook::qualify_tenant(&config, &mut c, request.tenant).await?;
     c.close().await.map_err(|_| Error::Storage)
 }
 
+/// One fair pass from the existing installation maintenance container. No provider is needed at startup.
+pub async fn storage_connections(input: Input) -> Result<()> {
+    let root = crate::installation::local::Journal::open(&input.directory)?;
+    let config: crate::config::Config = serde_json::from_value(crate::installation::runtime_files::requested(&root)?).map_err(|_| Error::Corrupt)?;
+    let path = std::path::Path::new("/run/mdm-s3-trust/origins.json");
+    let trusts: Vec<Trust> = if path.try_exists().map_err(|_| Error::Storage)? {
+        crate::config::load(path).map_err(|_| Error::Input)?
+    } else { Vec::new() };
+    let mut c = PgConnection::connect_with(&input.database("mdm_owner")?.options().map_err(|_| Error::Input)?).await.map_err(|_| Error::Storage)?;
+    crate::migration::verify_identity(&mut c, &crate::migration::Installation {
+        instance_id: config.identity.instance_id.clone(), target: config.storage_binding.target,
+        lineage: config.storage_binding.lineage, audit_mode: config.audit.mode(),
+    }).await.map_err(|_| Error::Conflict)?;
+    let mut after = Uuid::nil();
+    loop {
+        let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM public.mdm_tenants WHERE tenant_id>$1 AND NOT deleted AND tenant_id<>(SELECT management_tenant_id FROM public.mdm_installation) ORDER BY tenant_id LIMIT 32")
+            .bind(after).fetch_all(&mut c).await.map_err(|_| Error::Storage)?;
+        let Some(last) = tenants.last().copied() else { break; };
+        for tenant in tenants {
+            if let Err(error) = storage_tenant(&input, &config, &mut c, tenant, &trusts).await {
+                eprintln!("S3 tenant maintenance failed for {tenant}: {error}");
+            }
+        }
+        after = last;
+    }
+    c.close().await.map_err(|_| Error::Storage)
+}
 async fn storage_tenant(
     input: &Input,
     config: &crate::config::Config,
     c: &mut PgConnection,
     tenant: Uuid,
+    trusts: &[Trust],
 ) -> Result<()> {
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
@@ -77,7 +104,7 @@ async fn storage_tenant(
             continue;
         }
         if let Err(error) =
-            storage_operation(input, c, tenant, operation, protection.as_ref()).await
+            storage_operation(input, c, tenant, operation, protection.as_ref(), trusts).await
         {
             storage_failure(c, tenant, operation, error).await?;
         }
@@ -144,6 +171,7 @@ async fn storage_operation(
     tenant: Uuid,
     operation: Uuid,
     protection: &rss_mdm_native_protection::Protector,
+    trusts: &[Trust],
 ) -> Result<()> {
     let id = TenantId::parse(&tenant.to_string()).map_err(|_| Error::Corrupt)?;
 
@@ -152,40 +180,28 @@ async fn storage_operation(
     let pending = connections::pending(&mut tx, id, operation, protection)
         .await
         .map_err(connection_error)?;
-    let Some(profile) = input
-        .storage_profiles
-        .iter()
-        .find(|p| p.id == pending.receipt.profile)
-    else {
-        sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason='profile_unavailable' WHERE tenant_id=$1 AND operation_id=$2").bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
+    let target = &pending.receipt.target;
+    let mut matching = trusts.iter().filter(|trust| trust.endpoint == target.endpoint);
+    let Some(trust) = matching.next() else {
+        sqlx::query("UPDATE mdm_content_connections.versions SET failure_reason='origin_not_admitted' WHERE tenant_id=$1 AND operation_id=$2 AND state='pending'").bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
         tx.commit().await.map_err(|_| Error::Storage)?;
         return Ok(());
     };
+    if matching.next().is_some() { return Err(Error::Input); }
     let metadata = connections::Metadata {
-        endpoint: profile.endpoint.clone(),
-        region: profile.region.clone(),
-        bucket: profile.bucket.clone(),
-        namespace: profile.namespace.clone(),
-        private_ca: crate::config::read(&profile.ca_file, 1024 * 1024, false)
-            .map_err(|_| Error::Input)?
-            .to_vec(),
+        target: target.clone(),
+        private_ca: crate::config::read(&trust.ca_file, 1024 * 1024, false).map_err(|_| Error::Input)?.to_vec(),
     };
     connections::bind_metadata(&mut tx, id, operation, &metadata)
         .await
         .map_err(connection_error)?;
     tx.commit().await.map_err(|_| Error::Storage)?;
-    let material = Workload {
-        create_identity: pending.generated,
-        access: pending.credentials.access_key,
-        secret: pending.credentials.secret_key,
-        token: pending.credentials.session_token,
-    };
-    let result = storage::prepare(&input.directory, profile, tenant, operation, &material).await;
+    let result = storage::prepare(&input.directory, target, &trust.boundary_verifier, &metadata.private_ca, tenant, operation, &pending.credentials).await;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
     match result {
-        Ok(evidence) => {
-            connections::qualify(&mut tx, id, operation, &metadata, evidence.qualified_at)
+        Ok(observed_at) => {
+            connections::qualify(&mut tx, id, operation, &metadata, observed_at)
                 .await
                 .map_err(connection_error)?;
         }

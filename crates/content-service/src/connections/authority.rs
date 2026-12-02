@@ -167,7 +167,7 @@ impl Authority {
             let directory=tx.with_connection(move|c|Box::pin(async move {
                 let (revision,desired): (i64,Option<i64>)=sqlx::query_as("SELECT h.revision,(SELECT (g.descriptor->'value'->'storage'->>'revision')::bigint FROM mdm_content.settings s JOIN mdm_content.generations g ON g.tenant_id=s.tenant_id AND g.id=s.active_generation WHERE s.tenant_id=h.tenant_id) FROM mdm_content_connections.heads h WHERE h.tenant_id=$1::uuid").bind(tenant.to_string()).fetch_optional(&mut *c).await.map_err(|_|Failure::Storage)?.unwrap_or((0,None));
                 let version_count=sqlx::query_scalar("SELECT count(*) FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid").bind(tenant.to_string()).fetch_one(&mut *c).await.map_err(|_|Failure::Storage)?;
-                let rows=sqlx::query("SELECT operation_id,revision,profile,state,failure_reason,revoked,qualified_at,expires_at FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND (revision=$2 OR revision=$3 OR revision=$4)").bind(tenant.to_string()).bind(revision).bind(desired).bind(applied).fetch_all(c).await.map_err(|_|Failure::Storage)?;
+                let rows=sqlx::query("SELECT operation_id,revision,target,state,failure_reason,revoked,qualified_at,expires_at FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND (revision=$2 OR revision=$3 OR revision=$4)").bind(tenant.to_string()).bind(revision).bind(desired).bind(applied).fetch_all(c).await.map_err(|_|Failure::Storage)?;
                 let values=rows.iter().map(receipt).collect::<Result<Vec<_>,_>>()?;
                 Ok::<_,Failure>(Directory {revision,active_revision:desired,version_count,current:values.iter().find(|v|Some(v.revision)==desired).cloned(),latest:values.iter().find(|v|v.revision==revision).cloned(),applied:values.iter().find(|v|Some(v.revision)==applied).cloned()})
 
@@ -324,7 +324,7 @@ impl Authority {
     current.require(p,Permission::StorageConfigurationRead,None).map_err(rss_mdm_authorization_service::Error::from)?;
     let binding=rss_mdm_query::cursor::fingerprint(&("storage_connection_versions",p.tenant_id(),p.instance_id(),current.query_binding(p)?)).map_err(|_|Failure::Malformed)?;
     let before:Option<i64>=q.cursor().as_ref().map(|v|codec.decode(&rss_contract::PageCursor::parse(v).map_err(|_|Failure::Malformed)?,&binding).map_err(|_|Failure::Conflict)).transpose()?;
-    let rows=sqlx::query("SELECT operation_id,revision,profile,state,failure_reason,revoked,qualified_at,expires_at FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND ($2::bigint IS NULL OR revision<$2) ORDER BY revision DESC LIMIT $3").bind(p.tenant_id()).bind(before).bind((q.limit()+1) as i64).fetch_all(c).await.map_err(|_|Failure::Storage)?;
+    let rows=sqlx::query("SELECT operation_id,revision,target,state,failure_reason,revoked,qualified_at,expires_at FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND ($2::bigint IS NULL OR revision<$2) ORDER BY revision DESC LIMIT $3").bind(p.tenant_id()).bind(before).bind((q.limit()+1) as i64).fetch_all(c).await.map_err(|_|Failure::Storage)?;
     let more=rows.len()>q.limit();let items=rows.iter().take(q.limit()).map(|r|receipt(r).map_err(Failure::from)).collect::<Result<Vec<_>,_>>()?;
     let next_cursor=if more{items.last().map(|v|codec.encode(&binding,&v.revision).map(|v|v.as_str().to_owned()).map_err(|_|Failure::Conflict)).transpose()?}else{None};
     p.check_live()?;Ok(rss_mdm_query::Page{items,next_cursor})

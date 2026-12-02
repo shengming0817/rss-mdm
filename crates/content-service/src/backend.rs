@@ -163,10 +163,10 @@ impl Backend {
                 let connection = connection.ok_or(Error::Configuration)?;
                 let metadata = &connection.metadata;
                 let config = s3::Config {
-                    endpoint: metadata.endpoint.clone(),
-                    region: metadata.region.clone(),
-                    bucket: metadata.bucket.clone(),
-                    namespace: format!("{}/{}", metadata.namespace, tenant),
+                    endpoint: metadata.target.endpoint.clone(),
+                    region: metadata.target.region.clone(),
+                    bucket: metadata.target.bucket.clone(),
+                    namespace: format!("{}/{}", metadata.target.prefix, tenant),
                     credentials_reference: "content-connection".into(),
                     private_ca_pem: Some(metadata.private_ca.clone()),
                     max_concurrent: config.max_concurrent,

@@ -97,7 +97,7 @@ impl ProvideCredentials for Provider {
     }
 }
 impl Config {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let endpoint = url::Url::parse(&self.endpoint).map_err(|_| Error::Configuration)?;
         if endpoint.scheme() != "https"
             || endpoint.host_str().is_none()

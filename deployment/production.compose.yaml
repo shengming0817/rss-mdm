@@ -63,8 +63,23 @@ services:
     depends_on:
       init: {condition: service_completed_successfully}
     entrypoint: [sh, -ec]
-    command: ['while true; do if /usr/local/bin/rss-mdm-installer maintain-default-telemetry --config /var/lib/rss-mdm/installation-input.json; then sleep 3600; else sleep 60; fi; done']
+    command:
+      - |
+        next_telemetry=0
+        while true; do
+          now=$$(date +%s)
+          if [ "$$now" -ge "$$next_telemetry" ]; then
+            if /usr/local/bin/rss-mdm-installer maintain-default-telemetry --config /var/lib/rss-mdm/installation-input.json; then
+              next_telemetry=$$((now+3600))
+            else
+              next_telemetry=$$((now+60))
+            fi
+          fi
+          /usr/local/bin/rss-mdm-installer maintain-storage-connections --config /var/lib/rss-mdm/installation-input.json || true
+          sleep 10
+        done
     volumes:
+      - ${MDM_INPUT_DIRECTORY:?}/s3-trust:/run/mdm-s3-trust:ro
       - state:/var/lib/rss-mdm
       - temporary:/var/lib/rss-mdm-temporary
     restart: unless-stopped

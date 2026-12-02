@@ -1,7 +1,5 @@
 //! Typed S3 connection lifecycle. Deployment qualifies providers; the domain owns encrypted material.
 use crate::{Error, storage};
-use base64::Engine;
-use ring::rand::SecureRandom;
 use rss_mdm_native_protection::{DerivedAad, ProtectionContext, Protector};
 use rss_request_context::TenantId;
 use serde::{Deserialize, Serialize};
@@ -10,32 +8,43 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 pub mod authority;
 pub const INSTALL_SQL: &str = include_str!("../schema/connections.sql");
-#[derive(schemars::JsonSchema, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Source {
-    Generate,
-    Import {
-        #[schemars(with = "String")]
-        access_key: Zeroizing<String>,
-        #[schemars(with = "String")]
-        secret_key: Zeroizing<String>,
-        #[schemars(with = "Option<String>")]
-        session_token: Option<Zeroizing<String>>,
-        expires_at: Option<i64>,
-    },
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Target {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+}
+impl Target {
+    fn validate(&self, tenant: TenantId) -> Result<(), Error> {
+        if self.endpoint.len() > 2048 || self.prefix.split('/').any(|part|
+            part.is_empty() || part == "." || part == ".." || part.starts_with(".rss-") || Uuid::parse_str(part).is_ok())
+            || !self.prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b)) {
+            return Err(Error::Configuration);
+        }
+        rss_mdm_content_s3::Config {
+            endpoint: self.endpoint.clone(), region: self.region.clone(), bucket: self.bucket.clone(),
+            namespace: format!("{}/{tenant}",self.prefix), credentials_reference: "content-connection".into(),
+            private_ca_pem: None, max_concurrent: 1, connect_timeout: std::time::Duration::from_secs(5),
+        }.validate().map_err(|_| Error::Configuration)
+    }
 }
 #[derive(schemars::JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
     pub expected_revision: i64,
-    pub profile: String,
-    pub source: Source,
+    pub target: Target,
+    pub credentials: Credentials,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(schemars::JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Credentials {
+    #[schemars(with = "String")]
     pub access_key: Zeroizing<String>,
+    #[schemars(with = "String")]
     pub secret_key: Zeroizing<String>,
+    #[schemars(with = "Option<String>")]
     pub session_token: Option<Zeroizing<String>>,
     pub expires_at: Option<i64>,
 }
@@ -44,7 +53,7 @@ pub struct Credentials {
 pub struct Receipt {
     pub operation_id: Uuid,
     pub revision: i64,
-    pub profile: String,
+    pub target: Target,
     pub state: String,
     pub failure_reason: Option<String>,
     pub revoked: bool,
@@ -68,7 +77,7 @@ fn receipt(row: &sqlx::postgres::PgRow) -> Result<Receipt, Error> {
     Ok(Receipt {
         operation_id: row.try_get("operation_id").map_err(db)?,
         revision: row.try_get("revision").map_err(db)?,
-        profile: row.try_get("profile").map_err(db)?,
+        target: serde_json::from_value(row.try_get("target").map_err(db)?).map_err(|_| Error::Metadata)?,
         state: row.try_get("state").map_err(db)?,
         failure_reason: row.try_get("failure_reason").map_err(db)?,
         revoked: row.try_get("revoked").map_err(db)?,
@@ -76,54 +85,6 @@ fn receipt(row: &sqlx::postgres::PgRow) -> Result<Receipt, Error> {
         expires_at: row.try_get("expires_at").map_err(db)?,
     })
 }
-fn credentials(source: &Source) -> Result<Credentials, Error> {
-    Ok(match source {
-        Source::Generate => {
-            let mut secret = Zeroizing::new(vec![0u8; 32]);
-            ring::rand::SystemRandom::new()
-                .fill(&mut secret)
-                .map_err(|_| Error::Configuration)?;
-            Credentials {
-                access_key: Zeroizing::new(format!(
-                    "rss{}",
-                    &Uuid::new_v4().simple().to_string()[..16]
-                )),
-                secret_key: Zeroizing::new(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*secret),
-                ),
-                session_token: None,
-                expires_at: None,
-            }
-        }
-        Source::Import {
-            access_key,
-            secret_key,
-            session_token,
-            expires_at,
-        } => {
-            if access_key.is_empty()
-                || access_key.len() > 128
-                || secret_key.is_empty()
-                || secret_key.len() > 16384
-                || access_key.chars().any(char::is_control)
-                || secret_key.chars().any(char::is_control)
-                || session_token
-                    .as_ref()
-                    .is_some_and(|t| t.len() > 16384 || t.is_empty())
-                || (session_token.is_some() && expires_at.is_none())
-            {
-                return Err(Error::Configuration);
-            }
-            Credentials {
-                access_key: access_key.clone(),
-                secret_key: secret_key.clone(),
-                session_token: session_token.clone(),
-                expires_at: *expires_at,
-            }
-        }
-    })
-}
-
 /// Call inside an authorized, audited transaction; credentials are persisted before provider calls.
 pub async fn prepare(
     c: &mut PgConnection,
@@ -136,12 +97,6 @@ pub async fn prepare(
     if operation.is_nil()
         || input.expected_revision < 0
         || input.expected_revision == i64::MAX
-        || input.profile.is_empty()
-        || input.profile.len() > 64
-        || !input
-            .profile
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     {
         return Err(Error::Configuration);
     }
@@ -155,7 +110,14 @@ pub async fn prepare(
         protection.verify_mac_with_key(&row.try_get::<String,_>("fingerprint_key").map_err(db)?,&request,&operation_aad(tenant,operation)?,&row.try_get::<Vec<u8>,_>("fingerprint").map_err(db)?).map_err(|_|Error::Conflict)?;
         return receipt(&row);
     }
-    let credentials = credentials(&input.source)?;
+    input.target.validate(tenant)?;
+    let credentials = &input.credentials;
+    if credentials.access_key.is_empty() || credentials.access_key.len()>128 ||
+        credentials.secret_key.is_empty() || credentials.secret_key.len()>16384 ||
+        credentials.access_key.chars().any(char::is_control) || credentials.secret_key.chars().any(char::is_control) ||
+        credentials.session_token.as_ref().is_some_and(|t| t.is_empty() || t.len()>16384 || t.chars().any(char::is_control) || credentials.expires_at.is_none()) {
+        return Err(Error::Configuration);
+    }
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
             .fetch_one(&mut *c)
@@ -172,11 +134,10 @@ pub async fn prepare(
     let fingerprint = protection
         .mac(&request, &operation_aad(tenant, operation)?)
         .map_err(|_| Error::Metadata)?;
-    sqlx::query("SELECT mdm_content_connections.reserve($1,$2,$3,$4,$5,$6,$7,$8)")
+    sqlx::query("SELECT mdm_content_connections.reserve($1,$2,$3,$4,$5,$6,$7)")
         .bind(input.expected_revision)
         .bind(operation)
-        .bind(&input.profile)
-        .bind(matches!(input.source, Source::Generate))
+        .bind(serde_json::to_value(&input.target).map_err(|_| Error::Metadata)?)
         .bind(sealed)
         .bind(protection.fingerprint_id())
         .bind(fingerprint.as_slice())
@@ -196,7 +157,6 @@ pub async fn operation_receipt(
 }
 pub struct Pending {
     pub receipt: Receipt,
-    pub generated: bool,
     pub credentials: Credentials,
 }
 pub async fn pending(
@@ -213,7 +173,6 @@ pub async fn pending(
         .map_err(|_| Error::Metadata)?;
     Ok(Pending {
         receipt: receipt(&row)?,
-        generated: row.try_get("generated").map_err(db)?,
         credentials: serde_json::from_slice(bytes.expose()).map_err(|_| Error::Metadata)?,
     })
 }
@@ -221,51 +180,16 @@ pub async fn pending(
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Metadata {
-    pub endpoint: String,
-    pub region: String,
-    pub bucket: String,
-    pub namespace: String,
+    pub target: Target,
     pub private_ca: Vec<u8>,
 }
-/// 在外部副作用前固定目标；重试必须使用同一端点、命名空间和信任材料。
-pub async fn bind_metadata(
-    c: &mut PgConnection,
-    tenant: TenantId,
-    operation: Uuid,
-    metadata: &Metadata,
-) -> Result<(), Error> {
-    let operator: bool =
-        sqlx::query_scalar("SELECT current_user='mdm_owner' AND session_user='mdm_owner'")
-            .fetch_one(&mut *c)
-            .await
-            .map_err(db)?;
-    if !operator {
-        return Err(Error::Configuration);
-    }
-    sqlx::query(
-        "SELECT revision FROM mdm_content_connections.heads WHERE tenant_id=$1::uuid FOR UPDATE",
-    )
-    .bind(tenant.to_string())
-    .fetch_one(&mut *c)
-    .await
-    .map_err(db)?;
-    let row=sqlx::query("SELECT endpoint,region,bucket,namespace,private_ca FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND operation_id=$2 FOR UPDATE").bind(tenant.to_string()).bind(operation).fetch_optional(&mut *c).await.map_err(db)?.ok_or(Error::Conflict)?;
-    if let Some(endpoint) = row.try_get::<Option<String>, _>("endpoint").map_err(db)? {
-        let original = Metadata {
-            endpoint,
-            region: row.try_get("region").map_err(db)?,
-            bucket: row.try_get("bucket").map_err(db)?,
-            namespace: row.try_get("namespace").map_err(db)?,
-            private_ca: row.try_get("private_ca").map_err(db)?,
-        };
-        return if original == *metadata {
-            Ok(())
-        } else {
-            Err(Error::Conflict)
-        };
-    }
-    sqlx::query("UPDATE mdm_content_connections.versions SET endpoint=$3,region=$4,bucket=$5,namespace=$6,private_ca=$7 WHERE tenant_id=$1::uuid AND operation_id=$2")
-        .bind(tenant.to_string()).bind(operation).bind(&metadata.endpoint).bind(&metadata.region).bind(&metadata.bucket).bind(&metadata.namespace).bind(&metadata.private_ca).execute(c).await.map_err(db)?;
+/// Freeze the host trust used for the first external effect.
+pub async fn bind_metadata(c: &mut PgConnection, tenant: TenantId, operation: Uuid, metadata: &Metadata) -> Result<(), Error> {
+    let bound = sqlx::query("UPDATE mdm_content_connections.versions SET private_ca=$3 WHERE tenant_id=$1::uuid AND operation_id=$2 AND target=$4 AND (private_ca IS NULL OR private_ca=$3)")
+        .bind(tenant.to_string()).bind(operation).bind(&metadata.private_ca)
+        .bind(serde_json::to_value(&metadata.target).map_err(|_| Error::Metadata)?)
+        .execute(c).await.map_err(db)?;
+    if bound.rows_affected() != 1 { return Err(Error::Conflict); }
     Ok(())
 }
 /// Deployment-only completion; API roles cannot write qualification, selection or revocation columns.
@@ -298,8 +222,8 @@ pub async fn qualify(
     {
         return Err(Error::Conflict);
     }
-    sqlx::query("UPDATE mdm_content_connections.versions SET endpoint=$3,region=$4,bucket=$5,namespace=$6,private_ca=$7,qualified_at=$8,state='qualified',failure_reason=NULL WHERE tenant_id=$1::uuid AND operation_id=$2 AND state='pending'")
-        .bind(tenant.to_string()).bind(operation).bind(&metadata.endpoint).bind(&metadata.region).bind(&metadata.bucket).bind(&metadata.namespace).bind(&metadata.private_ca).bind(observed_at).execute(&mut *c).await.map_err(db)?;
+    sqlx::query("UPDATE mdm_content_connections.versions SET qualified_at=$3,state='qualified',failure_reason='activation_pending' WHERE tenant_id=$1::uuid AND operation_id=$2 AND state='pending'")
+        .bind(tenant.to_string()).bind(operation).bind(observed_at).execute(&mut *c).await.map_err(db)?;
     operation_receipt(c, tenant, operation).await
 }
 pub async fn require_live(
@@ -350,17 +274,14 @@ pub async fn load(
     protection: &Protector,
 ) -> Result<Loaded, Error> {
     require_live(c, tenant, revision).await?;
-    let row=sqlx::query("SELECT endpoint,region,bucket,namespace,private_ca,credentials FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND revision=$2").bind(tenant.to_string()).bind(revision as i64).fetch_one(c).await.map_err(db)?;
+    let row=sqlx::query("SELECT target,private_ca,credentials FROM mdm_content_connections.versions WHERE tenant_id=$1::uuid AND revision=$2").bind(tenant.to_string()).bind(revision as i64).fetch_one(c).await.map_err(db)?;
     let sealed: Vec<u8> = row.try_get("credentials").map_err(db)?;
     let bytes = protection
         .open_bytes(&sealed, &aad(tenant, revision as i64)?)
         .map_err(|_| Error::Metadata)?;
     Ok(Loaded {
         metadata: Metadata {
-            endpoint: row.try_get("endpoint").map_err(db)?,
-            region: row.try_get("region").map_err(db)?,
-            bucket: row.try_get("bucket").map_err(db)?,
-            namespace: row.try_get("namespace").map_err(db)?,
+            target: serde_json::from_value(row.try_get("target").map_err(db)?).map_err(|_| Error::Metadata)?,
             private_ca: row.try_get("private_ca").map_err(db)?,
         },
         credentials: serde_json::from_slice(bytes.expose()).map_err(|_| Error::Metadata)?,
@@ -373,7 +294,7 @@ pub async fn verify_reservation(c: &mut PgConnection) -> Result<bool, Error> {
         .split("$reserve$")
         .nth(1)
         .expect("fixed reserve body");
-    sqlx::query_scalar("SELECT count(*)=1 AND coalesce(bool_and(p.prosrc=$1 AND p.proowner='mdm_owner'::regrole AND p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp'] AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 OR a.is_grantable OR pg_get_userbyid(a.grantee) NOT IN('mdm_owner','mdm_access'))),false) FROM pg_proc p WHERE p.oid='mdm_content_connections.reserve(bigint,uuid,text,boolean,bytea,text,bytea,bigint)'::regprocedure")
+    sqlx::query_scalar("SELECT count(*)=1 AND coalesce(bool_and(p.prosrc=$1 AND p.proowner='mdm_owner'::regrole AND p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp'] AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 OR a.is_grantable OR pg_get_userbyid(a.grantee) NOT IN('mdm_owner','mdm_access'))),false) FROM pg_proc p WHERE p.oid='mdm_content_connections.reserve(bigint,uuid,jsonb,bytea,text,bytea,bigint)'::regprocedure")
         .bind(body).fetch_one(c).await.map_err(db)
 }
 
