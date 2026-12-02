@@ -609,16 +609,26 @@ async fn resume(input: &Input, journal: &Journal, mut saved: Saved) -> Result<Re
         }
         ContentStorage::S3 => serde_json::Value::Null,
     };
-    let config: crate::config::Config = serde_json::from_value(runtime.clone()).map_err(invalid)?;
-    verify_database_access(&config).await?;
-    config.compile().map_err(invalid)?;
-    journal.save("runtime.json", &runtime)?;
-    super::runtime_files::prepare(&input.directory, &input.deployment, &runtime).await?;
-    publish_progress(input, &saved, true, None).await?;
+    publish_runtime(input, journal, &saved, &runtime).await?;
     saved.receipt.stage = Stage::Initialized;
     journal.save("installation.json", &saved)?;
     Ok(saved.receipt)
 }
+async fn publish_runtime(
+    input: &Input,
+    journal: &Journal,
+    saved: &Saved,
+    runtime: &serde_json::Value,
+) -> Result<()> {
+    let config: crate::config::Config = serde_json::from_value(runtime.clone()).map_err(invalid)?;
+    verify_database_access(&config).await?;
+    config.compile().map_err(invalid)?;
+    journal.save("runtime.json", runtime)?;
+    super::runtime_files::prepare(&input.directory, &input.deployment, runtime).await?;
+    publish_progress(input, saved, true, None).await?;
+    Ok(())
+}
+
 fn initial_progress(
     saved: &Saved,
     account: bool,
@@ -890,7 +900,7 @@ async fn deployment_connection(
     .map_err(deployment_error(stage))
 }
 
-async fn verify_business_access(config: &crate::config::Config) -> Result<()> {
+async fn verify_scope_writers(config: &crate::config::Config) -> Result<()> {
     use rss_mdm_install_support::StorageProfile::Mdm;
     use rss_mdm_scope_postgres::DeploymentAccess;
 
@@ -919,6 +929,11 @@ async fn verify_business_access(config: &crate::config::Config) -> Result<()> {
             .map_err(deployment_error(stage))?;
     }
 
+    Ok(())
+}
+
+async fn verify_inventory_access(config: &crate::config::Config) -> Result<()> {
+    use rss_mdm_install_support::StorageProfile::Mdm;
     let mut inventory =
         deployment_connection(&config.business_databases.inventory, "Inventory login").await?;
     rss_identity_postgres::verify_personnel_connection(&mut inventory)
@@ -946,6 +961,10 @@ async fn verify_business_access(config: &crate::config::Config) -> Result<()> {
         .await
         .map_err(deployment_error("Inventory close"))?;
 
+    Ok(())
+}
+
+async fn verify_resource_access(config: &crate::config::Config) -> Result<()> {
     let mut resource =
         deployment_connection(&config.business_databases.resource, "Resource login").await?;
     rss_mdm_inventory_postgres::verify_asset_history(&mut resource)
@@ -990,12 +1009,19 @@ pub(crate) async fn verify_database_access(config: &crate::config::Config) -> Re
 }
 
 async fn verify_connections(config: &crate::config::Config) -> Result<()> {
-    use rss_mdm_device_access_runtime::installation::{TaskAccess, verify_task_access};
-    use rss_mdm_install_support::StorageProfile;
-    verify_business_access(config).await?;
+    verify_scope_writers(config).await?;
+    verify_inventory_access(config).await?;
+    verify_resource_access(config).await?;
     if let Some(da) = &config.device_access {
         verify_da_ingress(config, da).await?;
     }
+    verify_command_access(config).await?;
+    verify_reader_access(config).await
+}
+
+async fn verify_command_access(config: &crate::config::Config) -> Result<()> {
+    use rss_mdm_device_access_runtime::installation::{TaskAccess, verify_task_access};
+    use rss_mdm_install_support::StorageProfile;
     let mut command = deployment_connection(&config.command_database, "command login").await?;
     rss_mdm_scope_postgres::verify_authority(StorageProfile::Mdm, &mut command)
         .await
@@ -1018,6 +1044,12 @@ async fn verify_connections(config: &crate::config::Config) -> Result<()> {
         .close()
         .await
         .map_err(deployment_error("command close"))?;
+    Ok(())
+}
+
+async fn verify_reader_access(config: &crate::config::Config) -> Result<()> {
+    use rss_mdm_device_access_runtime::installation::{TaskAccess, verify_task_access};
+    use rss_mdm_install_support::StorageProfile;
     let mut reader = deployment_connection(&config.access_database, "timeline login").await?;
     rss_mdm_scope_postgres::verify_deployment(
         StorageProfile::Mdm,

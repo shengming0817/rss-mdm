@@ -189,42 +189,26 @@ async fn verify_history_admission(inputs: &Inputs, operator: &sqlx::PgPool) -> R
     let pool = inputs.pool("recovery", "mdm_inventory_runtime").await?;
     let mut connection = pool.acquire().await?;
     rss_mdm_group_postgres::verify_deployment(&mut connection, true).await?;
-    sqlx::query("REVOKE UPDATE(revision) ON mdm_group.graph_clock FROM mdm_group_runtime")
-        .execute(operator)
-        .await?;
-    let missing_write = rss_mdm_group_postgres::verify_deployment(&mut connection, true).await;
-    sqlx::query("GRANT UPDATE(revision) ON mdm_group.graph_clock TO mdm_group_runtime")
-        .execute(operator)
-        .await?;
-    assert!(missing_write.is_err());
-    sqlx::query(
-        "REVOKE EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) FROM mdm_scope_runtime",
-    )
-    .execute(operator)
-    .await?;
-    assert!(
-        rss_mdm_group_postgres::verify_deployment(&mut connection, true)
-            .await
-            .is_err()
-    );
-    sqlx::query(
-        "GRANT EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) TO mdm_scope_runtime",
-    )
-    .execute(operator)
-    .await?;
-    rss_mdm_group_postgres::verify_deployment(&mut connection, true).await?;
-    sqlx::query("ALTER FUNCTION mdm_group.decision_history(uuid,uuid) STRICT")
-        .execute(operator)
-        .await?;
-    assert!(
-        rss_mdm_group_postgres::verify_deployment(&mut connection, true)
-            .await
-            .is_err()
-    );
-    sqlx::query("ALTER FUNCTION mdm_group.decision_history(uuid,uuid) CALLED ON NULL INPUT")
-        .execute(operator)
-        .await?;
-    rss_mdm_group_postgres::verify_deployment(&mut connection, true).await?;
+    for (invalidate, restore) in [
+        (
+            "REVOKE UPDATE(revision) ON mdm_group.graph_clock FROM mdm_group_runtime",
+            "GRANT UPDATE(revision) ON mdm_group.graph_clock TO mdm_group_runtime",
+        ),
+        (
+            "REVOKE EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) FROM mdm_scope_runtime",
+            "GRANT EXECUTE ON FUNCTION mdm_group.decision_history(uuid,uuid) TO mdm_scope_runtime",
+        ),
+        (
+            "ALTER FUNCTION mdm_group.decision_history(uuid,uuid) STRICT",
+            "ALTER FUNCTION mdm_group.decision_history(uuid,uuid) CALLED ON NULL INPUT",
+        ),
+    ] {
+        sqlx::query(invalidate).execute(operator).await?;
+        let rejected = rss_mdm_group_postgres::verify_deployment(&mut connection, true).await;
+        sqlx::query(restore).execute(operator).await?;
+        assert!(rejected.is_err(), "{invalidate}");
+        rss_mdm_group_postgres::verify_deployment(&mut connection, true).await?;
+    }
     drop(connection);
     pool.close().await;
     verify_range_admission(inputs, operator).await
