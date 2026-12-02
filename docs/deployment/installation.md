@@ -76,7 +76,7 @@ docker compose -p rss-mdm -f /absolute/candidate/deployment/production.compose.y
 
 `init` 等待数据库健康后运行并退出；`server` 仅在 init 成功后启动。init 的短暂容器内 root 只将部署 secrets 复制为卷内 0600 文件，然后降为 UID10001 执行 Rust 初始化；没有宿主 root 操作或基础设施管理权限。运行后端、网关均为 UID10001，分别只读挂载自己的运行子目录；PostgreSQL 由官方镜像管理数据属主。
 
-8 核部署的 Compose 默认值为 `MDM_PLANNING_CONCURRENCY=8`、`MDM_DEVICE_CONCURRENCY=8`、`MDM_PG_MAX_CONNECTIONS=200`。PostgreSQL 按最后一个变量设置 `max_connections`。默认卷存储、租户管理和 PostgreSQL 遥测组合的各连接池上限合计 190。保留 3 个超级用户连接和 1 个维护连接时，应用可用 196 个连接。首装在保存操作身份前读实际容量；并发或容量校验失败时，可修正这三个变量后重新运行。已受理的安装重放沿用原并发输入。安装器扣除数据库保留连接与部署维护连接；应用启动按实际物理池与并发配置核对预算。同一执行预算可由一个就绪租户用满；出现竞争后，已发现且在途较少的就绪租户优先取得释放的名额。容量 1 时串行。两个 PostgreSQL 调度池的连接上限各为 2；每池对同一租户同时接纳一个数据库调度操作。一项结算等待业务行锁时，其他租户可通过该池领取并结算。连接池由进程共享，新增租户不增加池、数据库、监听器或运行配置。
+8 核部署的 Compose 默认值为 `MDM_PLANNING_CONCURRENCY=8`、`MDM_DEVICE_CONCURRENCY=8`、`MDM_PG_MAX_CONNECTIONS=200`。PostgreSQL 按最后一个变量设置 `max_connections`。显式卷存储、租户管理和 PostgreSQL 遥测组合的各连接池上限合计 190。保留 3 个超级用户连接和 1 个维护连接时，应用可用 196 个连接。首装在保存操作身份前读实际容量；并发或容量校验失败时，可修正这三个变量后重新运行。已受理的安装重放沿用原并发输入。安装器扣除数据库保留连接与部署维护连接；应用启动按实际物理池与并发配置核对预算。同一执行预算可由一个就绪租户用满；出现竞争后，已发现且在途较少的就绪租户优先取得释放的名额。容量 1 时串行。两个 PostgreSQL 调度池的连接上限各为 2；每池对同一租户同时接纳一个数据库调度操作。一项结算等待业务行锁时，其他租户可通过该池领取并结算。连接池由进程共享，新增租户不增加池、数据库、监听器或运行配置。
 
 外部调用按宿主独立配置。首装的 `MDM_APNS_CONCURRENCY`、`MDM_WNS_CONCURRENCY`、`MDM_ADE_CONCURRENCY`、`MDM_PUBLICATION_CONCURRENCY` 默认各为 8。`MDM_APNS_PER_CREDENTIAL`、`MDM_WNS_PER_CREDENTIAL`、`MDM_PUBLICATION_PER_SOURCE` 首装省略时取对应宿主总额，显式值允许从 1 到总额（含）。单租户可用满共享凭据；凭据内出现多个就绪租户或软件来源间出现竞争时，释放的名额按当前在途工作分配。后续使用 `configure-host` 提交宿主级 `change.kind=external_calls`，`settings` 为运行配置 `background.external_calls` 的完整对象。导出并部署该 revision 后生效。启用 Windows 通道时，宿主为 WNS 回执另计一个最多 2 条连接的池。安装器为 `business_databases.wns` 配置独立登录角色 `mdm_wns_runtime`，仅该角色可以把有效租约上的 406 回执结算为共享 Package SID 的退避期限。
 
@@ -130,10 +130,10 @@ docker compose --env-file /absolute/sit/compose.env up -d step-ca rustfs
 
 接线按下面顺序执行一次，保留维护输入、操作 UUID 和回执。变更通过原领域 API/维护 CLI 完成；不能修改生成的 `runtime.json` 或写 SQL 伪造就绪。
 
-首次 `init` 使用持久内容卷，供租户开通及内容服务初始化。使用 S3 时先完成租户开通，再资格验证 S3 连接并执行[内容存储迁移](operations.md#内容存储迁移)。待连接查询显示目标 revision 已应用后，再上传验收制品。
+默认首装无内容绑定，首次 S3 通过管理 HTTP 登记后自动启用。确认活动绑定后以真实上传和读回验证运行端。
 
 1. **基础初始化**：沿上节启动一次性 `init` 和管理服务，取得原安装回执及首租户身份，使用真实业务管理员登录。服务就绪后，用原安装输入执行 `observe-installation`，核对宿主已经应用的 revision，再进行存储资格验证。后续维护从原 `installation-input.json` 派生独立输入，不修改首次安装输入。
-2. **内容存储**：确认实际桶存在并开启版本控制，在维护输入的 `storage_profiles` 登记真实 endpoint、region、bucket、namespace、CA 和部署管理员文件引用。业务管理员向 `POST /api/v1/tenants/{tenant}/storage/connections` 提交 `{"expectedRevision":0,"profile":"sit-rustfs","source":{"kind":"generate"}}` 及稳定 `Idempotency-Key`。初始 revision 仅适用于未创建连接的租户；已有连接先读目录。执行明确 tenant 的 `maintain-materials`，完成受限工作负载身份、真实版本化读写/删除及跨租户前缀拒绝检查。回执达到 `qualified` 后，调用原内容存储迁移入口将租户的活动代次切换到 S3，核对 `activeRevision` 和运行端 `applied`。运行端只取得加密持久化的工作负载版本。
+2. **内容存储**：租户可先登录和开通，后续按下节通过管理 HTTP 登记已启用版本控制的 S3 桶。只有选用持久卷的安装才叠加 `deployment/content-volume.compose.yaml`。
 3. **任务签名**：通过 `POST /api/v1/tenants/{tenant}/task-signing/trust` 提交 `{"action":"prepare","expectedRevision":0}` 及稳定 `Idempotency-Key`。无已注册 Agent 的首把密钥由原 owner 生成并加密保存为 active；重放原操作，不再生成另一把钥。已有权威遵循原轮换流程。通过同一租户的任务签名与通道状态核对当前 revision；无需导出启动版本或重启。
 4. **设备 CA**：只准备下方的一份 `step-ca.json`。先通过 channels 保存需要启用的通道及最终公开 origin（缺材料可为空）；随后 SIT 的独立 `ca-init` 调用统一初始化，发现真实签发者、准备所有用途、安装固定模板及回调、生成或复用凭据并导出网关。无需填写 purpose、provisioner、kid、模板、回调或每用途操作 ID。已有管理员、租户、设备、历史信任和签发材料保留。
 5. **通道**：使用原 `configure-host` 的 `channels` 变更，CA 信任和回调从统一初始化结果自动接入，不再手填 trust/provider；Agent 标准证书期限为 `{"mode":"standard"}`，Windows 为 `{"mode":"production"}`。Windows 首注 origin 必须独立于需要设备证书的入口；例如注册使用 `https://enroll.example.test`，Agent、Windows 管理和 Apple 共用 `https://mdm.example.test`。也可使用同域名不同端口；网关服务器证书覆盖全部公开名称。Windows 配置显式轮询计划，可在无 WNS 时使用轮询。Rust 仅使用隔离网络内的单个 HTTP 地址，Nginx 终止 TLS/mTLS、分流协议路径并覆盖证书证据；内部端口不公开。
@@ -210,21 +210,27 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 安装目录及数据库/材料秘密位于源码仓之外。私有目录、普通秘密文件和读取者权限按现有安装与 CA 规则设置，不使用符号链接或将整个部署根目录挂入运行容器。根私钥及离线根密码独立保管，在线 CA 只取得必要中间签发材料；初始化的 CA 管理凭据、SCEP 解密私钥不进入 MDM 运行宿主。服务 TLS 根、设备 issuer、Profile 签名身份和 APNs 身份分别校验，不能互相替代。
 
-先安装可登录的基础管理宿主，再由授权会话导入组织材料，经原领域校验和受控宿主应用启用通道。缺少 APNs 等外部材料时明确保持相应通道关闭；材料保存、CA 准备通过、当前进程已加载与设备实际生效分别记录。S3 通过受限 `storage_profiles` 和下节连接流程准备，工作负载凭据不使用 RustFS root 身份，必须验证真实版本化及跨租户前缀拒绝。
+先安装可登录的基础管理宿主，再由授权会话导入组织材料，经原领域校验和受控宿主应用启用通道。缺少 APNs 等外部材料时明确保持相应通道关闭；材料保存、CA 准备通过、当前进程已加载与设备实际生效分别记录。S3 通过部署源站信任和下节连接流程准备，工作负载凭据不使用 RustFS root 身份，必须验证真实版本化及跨租户前缀拒绝。
 
 ### 对象存储开通与凭据更新
 
-首次安装使用持久内容卷。即使卷为空，启用 S3 也须在候选连接取得资格后执行[内容存储迁移](operations.md#内容存储迁移)。更换 S3 目标沿用同一流程。
+本节为管理 HTTP 合同。正式控制台需选用已消费 `target`、`credentials` 和可空 `activeGeneration` 的前端版本；原 profile 表单不能操作该接口。前端接入见 [#3467](https://dev.azure.com/shengming0923/rss/_workitems/edit/3467)。
 
-部署输入 `storage_profiles` 列出允许使用的 HTTPS S3 端点、region、bucket、基础 namespace 和 CA 文件。`rustfs_administrator` 只供部署进程执行固定 IAM 创建动作；导入其它 S3 凭据时提供 `boundary_verifier`，用于确认租户前缀之外的实际对象确实存在。管理 HTTP 只接受 profile 名称，不能提交任意端点或部署管理员材料。
+安装器从普通 PostgreSQL 连接数中预留五条给部署操作。S3 监听和发现最多占两条，发布事务及审计读取各占一条，原部署维护保留一条。配置多个可选遥测后端时须按实际连接池总量设置 `MDM_PG_MAX_CONNECTIONS`。
 
-业务管理员调用 `POST /api/v1/tenants/{tenant}/storage/connections`，携带 UUID `Idempotency-Key`，请求包含 `expectedRevision`、`profile`、`source`。`source.kind=generate` 在领域保护侧生成 RustFS 工作负载身份；`source.kind=import` 导入 `access_key`、`secret_key`，可选 `session_token` 和 `expires_at`，临时 token 必须有有效期限。材料加密入库后返回 202，供应方准备异步执行。`GET /api/v1/tenants/{tenant}/storage/connections` 投影当前目录；`GET /api/v1/tenants/{tenant}/storage/connections/operations/{id}` 查询原操作，未知提交不得换操作 ID 重建凭据。
+正式 Compose 默认没有内容存储。平台管理员可完成开通，业务管理员可登录并管理设置。内置采集制品及其策略在首次绑定后沿原初始化意图发布。若需使用持久卷，在所有 Compose 命令中叠加 `-f deployment/content-volume.compose.yaml`，供首次授权写入使用。
 
-部署进程在首次外部调用前固定端点、桶、命名空间与信任材料。自动创建验证 IAM 用户、策略和绑定；两条路径都验证 TLS、桶版本控制、真实版本化读写、精确版本删除以及对已确认存在的外部前缀对象的拒绝。失败保持原操作和凭据，可恢复重试；运行服务无权限自行标记供应方校验成功。桶须预先存在并启用版本控制。每个租户使用 `namespace/<tenant UUID>`；更新凭据不能改绑到其它桶或前缀。
+部署维护进程从安装目录的 `s3-trust/origins.json` 加载获准 HTTPS 源站。正式 Compose 中的绝对目录是 `/var/lib/rss-mdm/installation/s3-trust`。安装后按[Compose 维护材料](operations.md#compose-维护材料与数据库-tls-续期)导入信任根和受限验证凭据，再原子替换 origins.json。目录权限 0700，文件权限 0600，所有者为 UID 10001。维护进程在下一轮读取，运行服务无需重启。每条记录包含 `endpoint`、`ca_file`、`boundary_verifier`。文件路径使用容器内绝对路径。验证身份通过 `access_key_file`、`secret_key_file` 和可选 `session_token_file` 引用受限凭据，需要读取桶版本配置并读写同一共享前缀内保留的 `<prefix>/.rss-qualification/<tenant>/` 探针前缀。
 
-数据库记录每个租户的活动存储代次。同目标凭据经原身份标记验证后切换材料引用，异目标必须执行迁移。运行配置 `content.storage` 仅承担首次初始化，运行时按已提交的活动绑定刷新；不接受运行凭据文件。候选失败保留源绑定，过期或撤销材料仍拒绝使用。资格回执是当次验证证据，不代表供应方永久健康。
+业务管理员携带稳定的 UUID `Idempotency-Key` 提交 `POST /api/v1/tenants/{tenant}/storage/connections`。示例正文如下。
 
+```json
+{"expectedRevision":0,"target":{"endpoint":"https://rustfs:9000","region":"us-east-1","bucket":"content","prefix":"managed"},"credentials":{"accessKey":"<workload-access-key>","secretKey":"<workload-secret-key>"}}
+```
 
+共享桶的供应方管理员须先按租户签发权限：对象操作仅授予 `<prefix>/<tenant UUID>/*`，桶级操作限于版本读取和该前缀所需的分段操作。租户管理员导入这一受限身份。准入会独立验证一个同级探针对象的确切版本被拒绝，并验证租户内实际 I/O。该观察不能列出 IAM 组、继承或额外前缀的有效权限；供应方负责核对并持续维持这些权限。真实候选场景使用 RustFS。完整 IAM 权限证明单独跟踪于 [#3468](https://dev.azure.com/shengming0923/rss/_workitems/edit/3468)。
+
+受限身份需要租户内版本化读写与精确版本删除权限。临时材料同时传入 `sessionToken` 和 `expiresAt`。服务加密保存材料，部署维护进程自动验证真实读写及对已确认存在的外部探针版本的访问拒绝，随后处理首绑或同目标凭据轮换。查询原操作 `GET /api/v1/tenants/{tenant}/storage/connections/operations/{id}` 可见失败原因。连接目录的 `activeRevision` 为已提交的活动绑定，`applied` 为当前进程已有的加载观察。更改已有物理目标按[内容存储迁移](operations.md#内容存储迁移)执行。
 
 MDM 宿主公开配置只提供 `serviceId`、`canonicalOrigin`、`managementTenant`，
 由当前安装材料生成并在 `/api/v1/mdm-host/config.json` 只读提供。
@@ -402,9 +408,9 @@ docker compose exec -T gateway nginx -s reload -c /run/gateway/nginx.conf
 Group、Scope、查询、合规与剩余任务共享容量为 2 的调度池，Group→Scope 和资产事实投影各使用独立的 4 连接池。每条投影通道支持最多 3 个并发队首，同租户最多 2 个，预留 1 条连接续租。App 负责关闭这些池。运行配置中的 `scope_group_database` 和 `asset_input_database` 指向同一产品库，使用首次安装指定的登录名和秘密。两条通道分别绑定自己的消息域、消费者组和接收逻辑。
 投影池的租户绑定跟随当前 host，恢复使用既有 native protector。Scope 的 `mdm.scopes` worker 独立注册、监视和关闭，复用原业务 runtime 与共享调度池，不另建数据库连接池。
 
-资源、Scope 与执行使用当前全新安装结构。产品配置中的 `storage_binding` 持有 target/lineage/epoch，`business_databases` 持有具名 owner 的独立数据库身份，`publication` 持有发布数据库与 sources，`command_database` 持有共享命令 runtime 数据库连接；具体字段以[配置示例](../../fixtures/mdm-config.example.json)为准。旧 `flow`、综合 `management` 和混合 `tasks` 配置不再接受。`content.storage` 显式选择 `volume` 或启用版本控制的 HTTPS `s3`（[S3 配置示例](../../fixtures/mdm-content-s3.example.json)）；PostgreSQL 持有内容控制状态，`content` 配置共享内容仓，任务签名由当前租户的签名 owner 读取；脚本执行要求内容与有效私钥齐备，软件入库/启用不需要任务私钥，原生协议的 `management` 公开 origin 配置保持独立。本版本按全新安装交付，安装清单只持有当前完整 schema。
+资源、Scope 与执行使用当前全新安装结构。产品配置中的 `storage_binding` 持有 target/lineage/epoch，`business_databases` 持有具名 owner 的独立数据库身份，`publication` 持有发布数据库与 sources，`command_database` 持有共享命令 runtime 数据库连接；具体字段以[配置示例](../../fixtures/mdm-config.example.json)为准。旧 `flow`、综合 `management` 和混合 `tasks` 配置不再接受。`content.storage` 默认为空，显式卷使用 `volume`；S3 由租户管理接口提交；PostgreSQL 持有内容控制状态，`content` 配置共享内容仓，任务签名由当前租户的签名 owner 读取；脚本执行要求内容与有效私钥齐备，软件入库/启用不需要任务私钥，原生协议的 `management` 公开 origin 配置保持独立。本版本按全新安装交付，安装清单只持有当前完整 schema。
 
-安装器把当前管理接口的方法、路径、正文上限与读取方式一并写入每个宿主的 `deployment.json`。配置变更后用相同候选的 renderer 重新生成网关。大正文在网关流送。Compose 的 `MDM_HTTP_REQUEST_SLOTS` 配置 MDM 在途请求数（默认 32），`MDM_HTTP_BUFFERED_BODY_BYTES` 配置缓冲正文总字节（默认 128 MiB）；受保护的管理路由先验证请求头和权限。大正文开始读取时须有两份路由上限的可用空间，读入与解码期间保留其中绝大部分，归还一份普通请求额度（16 KiB）供登录等小请求使用。普通请求按其正文上限预留，各请求处理结束时释放。解析后的业务结构和数据库驱动另占内存。监听连接和数据库物理池分别按各自预算准入。内容目录须以可写持久卷提供给服务，签名秘密仍使用独立只读挂载。
+安装器把当前管理接口的方法、路径、正文上限与读取方式一并写入每个宿主的 `deployment.json`。配置变更后用相同候选的 renderer 重新生成网关。大正文在网关流送。Compose 的 `MDM_HTTP_REQUEST_SLOTS` 配置 MDM 在途请求数（默认 32），`MDM_HTTP_BUFFERED_BODY_BYTES` 配置缓冲正文总字节（默认 128 MiB）；受保护的管理路由先验证请求头和权限。大正文开始读取时须有两份路由上限的可用空间，读入与解码期间保留其中绝大部分，归还一份普通请求额度（16 KiB）供登录等小请求使用。普通请求按其正文上限预留，各请求处理结束时释放。解析后的业务结构和数据库驱动另占内存。监听连接和数据库物理池分别按各自预算准入。选卷时须将可写持久卷提供给服务，签名秘密仍使用独立只读挂载。
 
 ## 时间线索引恢复
 
@@ -615,9 +621,9 @@ journal 必须保留：新布局使用新建实例，不能修改旧安装账本
 
 性能默认每 60 秒采样、5 分钟上传，同时投影当前值和历史；原始保留 7 天、汇总 30 天，恢复及补传窗口各 24 小时。预算为 4096 points、1 MiB、128 resources、执行 10 秒、输出 256 KiB，文件系统最多 64 项。仅发布 CPU busy%、内存 total/available、文件系统 total/free；不默认启用 boost、用户活动、SMART 或网络速率。MDM-only 通道不支持 Agent 遥测。
 
-每个宿主使用自身 `deployment.content_volume`；未显式设置时使用该宿主 `deployment.directory/content`。运行配置与冷备份、恢复校验同一内容位置；共用存储时在各宿主显式声明相同卷路径。
+显式选卷的宿主使用自身 `deployment.content_volume`。运行配置与冷备份、恢复校验同一内容位置；共用存储时在各宿主显式声明相同卷路径。
 
-标准安装自动准备独立 PostgreSQL 遥测数据库、受限 runtime 角色和持久内容卷。Compose 的 `content` 卷由初始化进程和服务共用，内容键按租户隔离；供应方管理凭据保存在安装状态卷，业务服务没有 DDL 权限。保留安装目录及其中的遥测请求、密钥和回执，恢复使用原材料，不能重新生成后冒充原安装。
+标准安装自动准备独立 PostgreSQL 遥测数据库及受限 runtime 角色。显式选用的 `content` 卷由初始化进程和服务共用，内容键按租户隔离；供应方管理凭据保存在安装状态卷，业务服务没有 DDL 权限。保留安装目录及其中的遥测请求、密钥和回执，恢复使用原材料，不能重新生成后冒充原安装。
 
 运行诊断的 `baseline` 分量区分资产待配置、遥测待配置和依赖阻塞；`configured` 只表示配置发布完成，设备是否产出数据应查看 CollectionRun、Observation、Inventory 和遥测历史。完成步骤不会因对象被编辑、禁用或删除而重建；未完成步骤若遇到 CAS 冲突，应按原对象和操作回执诊断，不能强制覆盖管理员变更。授权被撤销时恢复必须重新验证原授权依据，不能替换成服务管理员。
 

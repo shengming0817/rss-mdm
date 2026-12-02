@@ -123,8 +123,6 @@ pub struct Input {
     pub directory: PathBuf,
     pub deployment: super::runtime_files::Config,
     #[serde(default)]
-    pub storage_profiles: Vec<super::providers::storage::Profile>,
-    #[serde(default)]
     pub mail_profiles: Vec<super::providers::mail::Profile>,
     pub database: DatabaseInput,
     #[serde(default)]

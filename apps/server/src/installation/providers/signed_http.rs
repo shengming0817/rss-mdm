@@ -21,7 +21,6 @@ pub(super) struct Client {
 }
 pub(super) struct Response {
     pub status: StatusCode,
-    pub body: Zeroizing<Vec<u8>>,
 }
 impl Client {
     pub fn new(
@@ -142,21 +141,9 @@ impl Client {
         for (name, value) in instructions.headers() {
             request = request.header(name, value);
         }
-        let mut response = request.send().await.map_err(|_| Error::Storage)?;
-        if response.content_length().is_some_and(|n| n > 1024 * 1024) {
-            return Err(Error::Input);
-        }
-        let status = response.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Storage)? {
-            if chunk.len() > 1024 * 1024 - bytes.len() {
-                return Err(Error::Input);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let response = request.send().await.map_err(|_| Error::Storage)?;
         Ok(Response {
-            status,
-            body: Zeroizing::new(bytes),
+            status: response.status(),
         })
     }
 }

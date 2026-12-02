@@ -40,19 +40,25 @@ def run():
             shutil.copyfile(source, target)
         target.chmod(0o600)
         os.chown(target, 10001, 10001)
-    content = Path('/var/lib/rss-mdm-content')
-    if content.is_symlink():
-        raise ValueError('content volume must be a real directory')
-    content.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if not content.is_dir():
-        raise ValueError('content volume must be a directory')
-    for directory in (root, inputs, content):
+    saved_input = root/'installation-input.json'
+    ca_only = os.environ.get('MDM_INITIALIZE_CA_ONLY') == '1'
+    storage = os.environ.get('MDM_CONTENT_STORAGE', 'none')
+    if ca_only and saved_input.is_file():
+        storage = 'volume' if json.loads(saved_input.read_text())['deployment']['content_volume'] else 'none'
+    if storage not in ('none', 'volume'):
+        raise ValueError('MDM_CONTENT_STORAGE must be none or volume')
+    content = Path('/var/lib/rss-mdm-content') if storage == 'volume' else None
+    if content is not None and not ca_only:
+        if content.is_symlink():
+            raise ValueError('content volume must be a real directory')
+        content.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for directory in [root, inputs] + ([content] if content and not ca_only else []):
         directory.chmod(0o700)
         os.chown(directory, 10001, 10001)
     config = dict(directory=str(root/'installation'),
         deployment=dict(directory=str(root/'runtime/primary'), gateway_directory=str(root/'runtime/gateway'), probe_address=f"gateway:{origin(os.environ['MDM_PRODUCT_ORIGIN'])[1]}",
             certificate_file=str(inputs/'gateway.crt'), private_key_file=str(inputs/'gateway.key'),
-            trust_file=str(inputs/'gateway-ca.crt'), content_volume='/var/lib/rss-mdm-content'),
+            trust_file=str(inputs/'gateway-ca.crt'), content_volume=str(content) if content else None),
         database=dict(name='mdm',administrator=dict(host='postgres',port=5432,name='postgres',user='postgres',
             password_file=str(inputs/'database-password'),ca_file=str(inputs/'postgres-ca.crt')),
             **{slot: dict(user=os.environ['MDM_' + slot.upper() + '_LOGIN'])

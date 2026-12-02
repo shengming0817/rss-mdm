@@ -11,9 +11,9 @@ fn content_budget_reserves_all_three_physical_pools() {
         })
         .unwrap();
     config.content = Some(rss_mdm_content_service::Config {
-        storage: rss_mdm_content_service::Storage::Volume {
+        storage: Some(rss_mdm_content_service::Storage::Volume {
             directory: "/unused-budget-proof".into(),
-        },
+        }),
         imports: Default::default(),
         max_artifact_bytes: 1,
         max_temporary_bytes: 1,

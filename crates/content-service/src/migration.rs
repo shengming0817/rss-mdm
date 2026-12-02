@@ -204,7 +204,7 @@ pub(crate) async fn target(
 ) -> Result<Store, Error> {
     let _authority = source.scope_tx(execution).await?;
     let mut config = source.config.clone();
-    config.storage = Storage::S3(Box::new(S3Storage {
+    let selected = Storage::S3(Box::new(S3Storage {
         revision: u64::try_from(operation.target_revision).map_err(|_| Error::Malformed)?,
         max_concurrent: 1,
         connect_seconds: 5,
@@ -219,41 +219,64 @@ pub(crate) async fn target(
     .await?;
     journal::commit(tx).await?;
     let backend = crate::backend::Backend::open(
-        &config.storage,
+        &selected,
         execution.tenant(),
         source.timer.clone(),
         source.config.transfer_seconds,
         Some(std::sync::Arc::new(connection)),
+        false,
     )
     .await?;
     let descriptor = Generation {
         id: operation.target_generation,
-        storage: config.storage.clone(),
+        storage: selected.clone(),
         backend_identity: backend.identity()?,
     };
-    let mut tx = source.tx(execution).await?;
     let document = descriptor.seal(&source.protection, execution.tenant())?;
-    sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor) VALUES($1::uuid,$2,$3) ON CONFLICT DO NOTHING")
-        .bind(execution.tenant().to_string()).bind(descriptor.id).bind(&document).execute(&mut *tx).await.map_err(|_|storage())?;
-    let stored: serde_json::Value = sqlx::query_scalar(
-        "SELECT descriptor FROM mdm_content.generations WHERE tenant_id=$1::uuid AND id=$2",
+    let mut tx = source.tx(execution).await?;
+    let existing: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT descriptor,marker FROM mdm_content.generations WHERE tenant_id=$1::uuid AND id=$2",
     )
     .bind(execution.tenant().to_string())
     .bind(descriptor.id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|_| storage())?;
-    if stored != document {
-        return Err(Error::Conflict);
-    }
     journal::commit(tx).await?;
+    if let Some((stored, marker)) = existing {
+        if stored != document {
+            return Err(Error::Conflict);
+        }
+        crate::generation::read_marker(
+            &backend,
+            &source.protection,
+            execution.tenant(),
+            descriptor.id,
+            marker,
+            source.deadline()?,
+        )
+        .await?;
+    } else {
+        let marker = crate::generation::prepare_marker(
+            &backend,
+            &source.protection,
+            execution.tenant(),
+            descriptor.id,
+            source.deadline()?,
+        )
+        .await?;
+        let mut tx = source.tx(execution).await?;
+        sqlx::query("INSERT INTO mdm_content.generations(tenant_id,id,descriptor,marker) VALUES($1::uuid,$2,$3,$4)")
+            .bind(execution.tenant().to_string()).bind(descriptor.id).bind(document).bind(marker).execute(&mut *tx).await.map_err(|_| storage())?;
+        journal::commit(tx).await?;
+    }
+    config.storage = Some(selected);
     let target = Store {
         config,
         backend,
         generation: descriptor.id,
         ..source.clone()
     };
-    target.verify_marker(execution).await?;
     Ok(target)
 }
 
@@ -542,7 +565,7 @@ pub(crate) async fn cancel_on(
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
     pub storage_revision: i64,
-    pub active_generation: Uuid,
+    pub active_generation: Option<Uuid>,
     pub maintenance: String,
     pub operation: Option<Receipt>,
     pub history: Vec<Receipt>,
@@ -551,8 +574,17 @@ pub(crate) async fn directory_on(
     c: &mut PgConnection,
     tenant: TenantId,
 ) -> Result<Directory, Error> {
-    let (storage_revision,active_generation,maintenance,operation):(i64,Uuid,String,Option<Uuid>)=sqlx::query_as("SELECT revision,active_generation,maintenance,operation FROM mdm_content.settings WHERE tenant_id=$1::uuid")
-        .bind(tenant.to_string()).fetch_one(&mut *c).await.map_err(|_|storage())?;
+    let current: Option<(i64,Uuid,String,Option<Uuid>)> = sqlx::query_as("SELECT revision,active_generation,maintenance,operation FROM mdm_content.settings WHERE tenant_id=$1::uuid")
+        .bind(tenant.to_string()).fetch_optional(&mut *c).await.map_err(|_|storage())?;
+    let Some((storage_revision, active_generation, maintenance, operation)) = current else {
+        return Ok(Directory {
+            storage_revision: 0,
+            active_generation: None,
+            maintenance: "unbound".into(),
+            operation: None,
+            history: vec![],
+        });
+    };
     let operation = match operation {
         Some(id) => Some(receipt(c, tenant, id).await?),
         None => None,
@@ -572,7 +604,7 @@ pub(crate) async fn directory_on(
     }
     Ok(Directory {
         storage_revision,
-        active_generation,
+        active_generation: Some(active_generation),
         maintenance,
         operation,
         history,
@@ -764,11 +796,6 @@ pub async fn verify_contract(c: &mut PgConnection) -> Result<bool, Error> {
                 "mdm_policy_runtime",
                 "mdm_software_runtime",
             ][..],
-        ),
-        (
-            "mdm_content.record_marker(uuid,jsonb)",
-            "$marker$",
-            &["mdm_content_runtime"][..],
         ),
     ] {
         let body = crate::RELATIONS_SQL

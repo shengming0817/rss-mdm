@@ -131,6 +131,7 @@ impl Backend {
         timer: Arc<dyn Clock>,
         seconds: u64,
         connection: Option<Arc<crate::connections::Loaded>>,
+        create_volume: bool,
     ) -> Result<Self, Error> {
         match config {
             Storage::Volume { directory } => {
@@ -144,7 +145,9 @@ impl Backend {
                     return Err(Error::Configuration);
                 }
                 let directory = directory.join(tenant.to_string());
-                fs::create_dir_all(&directory).map_err(|_| storage())?;
+                if create_volume {
+                    fs::create_dir_all(&directory).map_err(|_| storage())?;
+                }
                 if fs::symlink_metadata(&directory)
                     .map_err(|_| storage())?
                     .file_type()
@@ -163,10 +166,10 @@ impl Backend {
                 let connection = connection.ok_or(Error::Configuration)?;
                 let metadata = &connection.metadata;
                 let config = s3::Config {
-                    endpoint: metadata.endpoint.clone(),
-                    region: metadata.region.clone(),
-                    bucket: metadata.bucket.clone(),
-                    namespace: format!("{}/{}", metadata.namespace, tenant),
+                    endpoint: metadata.target.endpoint.clone(),
+                    region: metadata.target.region.clone(),
+                    bucket: metadata.target.bucket.clone(),
+                    namespace: format!("{}/{}", metadata.target.prefix, tenant),
                     credentials_reference: "content-connection".into(),
                     private_ca_pem: Some(metadata.private_ca.clone()),
                     max_concurrent: config.max_concurrent,

@@ -545,11 +545,11 @@ pub(super) async fn exercise(
     browser
         .login(management, "platform", "Installation-platform-admin!42")
         .await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(database.options()?)
+        .await?;
     for (operation, _, request, body, _) in &pending {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(database.options()?)
-            .await?;
         let unchanged: Value = sqlx::query_scalar(
             "SELECT request FROM public.mdm_tenant_operations WHERE operation_id=$1",
         )
@@ -557,7 +557,6 @@ pub(super) async fn exercise(
         .fetch_one(&pool)
         .await?;
         assert_eq!(&unchanged, request);
-        pool.close().await;
         let (status, value) = browser
             .call(
                 Method::POST,
@@ -581,8 +580,9 @@ pub(super) async fn exercise(
                 "Pending-installation-admin!42",
             )
             .await?;
-        business.defaults(&tenant.to_string()).await?;
+        business.defaults(&tenant.to_string(), &pool).await?;
     }
+    pool.close().await;
     running.close().await?;
     Ok(())
 }

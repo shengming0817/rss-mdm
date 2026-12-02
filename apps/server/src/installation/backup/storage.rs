@@ -144,10 +144,10 @@ async fn load_connection(
     tx.rollback().await.map_err(|_| Error::Storage)?;
     let metadata = &loaded.metadata;
     let config = rss_mdm_content_s3::Config {
-        endpoint: metadata.endpoint.clone(),
-        region: metadata.region.clone(),
-        bucket: metadata.bucket.clone(),
-        namespace: format!("{}/{}", metadata.namespace, tenant),
+        endpoint: metadata.target.endpoint.clone(),
+        region: metadata.target.region.clone(),
+        bucket: metadata.target.bucket.clone(),
+        namespace: format!("{}/{}", metadata.target.prefix, tenant),
         credentials_reference: "content-connection".into(),
         private_ca_pem: Some(metadata.private_ca.clone()),
         max_concurrent: 1,

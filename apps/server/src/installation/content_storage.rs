@@ -57,96 +57,139 @@ pub async fn maintain(input: Input) -> Result<Receipt> {
             pool.clone(),
         )
         .map_err(|_| Error::Conflict)?;
-        let operation = migration::prepare(config.storage_binding.execution(tenant).map_err(|_|Error::Input)?, &source, input.operation_id)
-            .await
-            .map_err(|_| Error::Storage)?;
-        if !matches!(operation.phase, Phase::Ready | Phase::Committed) {
-            return Ok(operation);
-        }
-        let runtime = crate::identity::open_runtime(
-            &config.access_database,
-            &config.storage_binding.target,
-            &config.storage_binding.lineage,
-            crate::background::IDENTITY_CONNECTIONS,
+        let operation = migration::prepare(
+            config
+                .storage_binding
+                .execution(tenant)
+                .map_err(|_| Error::Input)?,
+            &source,
+            input.operation_id,
         )
         .await
         .map_err(|_| Error::Storage)?;
-        let audit_pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .acquire_timeout(Duration::from_secs(6))
-            .connect_with(config.access_options().map_err(|_| Error::Input)?)
-            .await
-            .map_err(|_| Error::Storage)?;
-        let result = async {
+        if !matches!(operation.phase, Phase::Ready | Phase::Committed) {
+            return Ok(operation);
+        }
+        publish(
+            &config,
+            &config.access_database,
+            config
+                .storage_binding
+                .execution(tenant)
+                .map_err(|_| Error::Input)?,
+            input.operation_id,
+            Publication::Migration,
+        )
+        .await?
+        .ok_or(Error::Corrupt)
+    }
+    .await;
+    pool.close().await;
+    result
+}
+// Publication runs one source transaction and admits one reader on a separate pool.
+pub(crate) const PUBLISH_POOL_LIMIT: u32 = 1;
+pub(super) enum Publication {
+    Migration,
+    Connection(Box<rss_mdm_content_service::connections::PreparedActivation>),
+}
+pub(super) async fn publish(
+    config: &crate::config::Config,
+    database: &crate::config::Database,
+    binding: rss_transactional_messaging::fence::ExecutionBinding,
+    operation: uuid::Uuid,
+    publication: Publication,
+) -> Result<Option<Receipt>> {
+    let tenant = binding.tenant();
+    let (action, key_prefix) = match &publication {
+        Publication::Migration => ("storage_migration_commit", "storage-migration-commit"),
+        Publication::Connection(_) => ("storage_binding_commit", "storage-binding-commit"),
+    };
+    let runtime = crate::identity::open_runtime(
+        database,
+        &config.storage_binding.target,
+        &config.storage_binding.lineage,
+        PUBLISH_POOL_LIMIT,
+    )
+    .await
+    .map_err(|_| Error::Storage)?;
+    let audit_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(PUBLISH_POOL_LIMIT)
+        .acquire_timeout(Duration::from_secs(6))
+        .connect_with(config.access_options().map_err(|_| Error::Input)?)
+        .await
+        .map_err(|_| Error::Storage)?;
+    let result = async {
             let budget = AuditBudget::new(Duration::from_secs(6));
             let audit_store = AuditStore::new(
                 audit_pool.clone(),
                 config.audit.integrity().map_err(|_| Error::Input)?,
                 runtime.clone(),
-                config.storage_binding.execution(tenant).map_err(|_| Error::Input)?,
+                binding,
                 &budget.control(),
             )
             .await
             .map_err(|_| Error::Storage)?;
             let audit = RequestAudit::new(rss_mdm_audit_integration::Origin::Background,
                 rss_mdm_audit_integration::StorageProfile::Mdm,
-                config.storage_binding.execution(tenant).map_err(|_|Error::Input)?,
-                "storage_migration_commit",
+                binding,
+                action,
                 AuditIntent::Management,
             );
             audit.identify_service("content-storage-maintenance");
             audit.owned_operation(rss_mdm_audit_integration::operation::OperationOwner::StorageConnection,
-                input.operation_id,
-                "storage_migration_commit",
+                operation,
+                action,
                 AuditIntent::Management,
             );
             let result = audit_store
                 .write(
             audit.binding().map_err(|_|Error::Conflict)?,
                     &budget.source_control(),
-                    (&audit_store, &audit, input.operation_id),
-                    |(store, audit, operation), tx| {
+                    (&audit_store, &audit, operation, Some(publication)),
+                    move |(store, audit, operation, publication), tx| {
                         Box::pin(async move {
                             let operation = *operation;
+                            let publication = publication.take().ok_or(rss_mdm_content_service::service::Error::Invariant)?;
                             let (receipt, replayed) = tx
                                 .with_connection(move |c| {
                                     Box::pin(async move {
-                                        migration::cutover_on(c, tenant, operation)
-                                            .await
-                                            .map_err(rss_mdm_content_service::service::Error::from)
+                                        match publication {
+                                            Publication::Migration => migration::cutover_on(c,tenant,operation).await.map(|(r,replayed)|(Some(r),replayed)),
+                                            Publication::Connection(prepared) => prepared.publish_on(c).await.map(|()|(None,false)),
+                                        }.map_err(rss_mdm_content_service::service::Error::from)
                                     })
                                 })
                                 .await?;
                             if !replayed {
                                 let fact = Fact::business(
                                     audit, rss_mdm_audit_integration::operation::OperationOwner::StorageConnection,
-                                    &format!("storage-migration-commit:{operation}"),
+                                    &format!("{key_prefix}:{operation}"),
                                     200,
                                     "success",
                                     None,
                                 )?;
                                 store.append(tx, &fact).await?;
                             }
+                            audit.mark_commit_started();
                             Ok::<_, rss_mdm_content_service::service::Error>(receipt)
                         })
                     },
                 )
                 .await;
-            result.fold(
-                Ok,
+            let settled = result.fold(
+                |receipt| { audit.mark_committed(); Ok(receipt) },
                 |_| Err(Error::Storage),
-                |_| Err(Error::Conflict),
+                |_| { audit.mark_rolled_back(); Err(Error::Conflict) },
+                |_| { audit.mark_rollback_failed(); Err(Error::Storage) },
                 |_| Err(Error::Storage),
                 |_| Err(Error::Storage),
-                |_| Err(Error::Storage),
-            )
+            );
+            audit.finalize(settled.as_ref().err().map(|_| rss_mdm_audit_integration::FailureReason::Transaction));
+            settled
         }
         .await;
-        audit_pool.close().await;
-        runtime.close().await;
-        result
-    }
-    .await;
-    pool.close().await;
+    audit_pool.close().await;
+    runtime.close().await;
     result
 }

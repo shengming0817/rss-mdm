@@ -109,7 +109,7 @@ impl Store {
         if !valid {
             return Err(Error::Conflict);
         }
-        if let Storage::S3(s3) = &self.config.storage {
+        if let Some(Storage::S3(s3)) = &self.config.storage {
             crate::connections::require_live(&mut tx, binding.tenant(), s3.revision).await?;
         }
         Ok(tx)

@@ -23,6 +23,7 @@ pub enum Failure {
     AutomationConnection,
     AutomationAdmission,
     ContentStorage,
+    ContentUnbound,
     ContentMetadata,
     ContentInvariant,
     ContentDeadline,
