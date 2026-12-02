@@ -69,7 +69,7 @@ async fn agent_claim_skips_the_prior_epoch_run() -> Result<()> {
     .await?;
     let before:Value=sqlx::query_scalar("SELECT to_jsonb(r) FROM mdm_software_deployment.action_runs r WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(old).fetch_one(&h.c.operator).await?;
     h.c.promote_tenant().await?;
-    h.p = material::reauthenticate_agent(&h.c, &device).await?;
+    h.p = material::reauthenticate_agent(&h.c, &h.peer).await?;
     let replacement = Fixture::open(&h.c).await?;
     let old_fixture = std::mem::replace(&mut h.a, replacement);
     let (audit, delivery) = super::super::delivery(&h.c, &h.a).await?;

@@ -333,10 +333,8 @@ pub async fn qualified_agent(
 /// Authenticate the same installed certificate against the current tenant execution binding.
 pub(crate) async fn reauthenticate_agent(
     c: &Context,
-    device: &rss_mdm_agent_wire::DeviceId,
+    peer: &rss_mdm_device_trust::device_identity::VerifiedDevicePeer,
 ) -> Result<rss_mdm_registration_service::DevicePrincipal> {
-    let (peer, _, _, _) =
-        qualified_peer_material(c, device, rss_mdm_agent_wire::pki::Purpose::Agent).await?;
     let mut tx = c.database.archive_pool().begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
         .bind(c.tenant.to_string())
@@ -346,7 +344,7 @@ pub(crate) async fn reauthenticate_agent(
         rss_mdm_install_support::StorageProfile::Mdm,
         &mut tx,
         c.execution(),
-        &peer,
+        peer,
     )
     .await?;
     tx.commit().await?;

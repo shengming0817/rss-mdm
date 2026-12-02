@@ -137,7 +137,7 @@ async fn authenticated_self_service_filters_typed_fields_and_business_search() -
         crate::assembly::registration_installation_t2::support::AGENT_ORIGIN.into(),
     )));
     let trust:Value=sqlx::query_scalar("SELECT body FROM mdm_task_signing.versions WHERE tenant_id=$1::uuid AND usage='agent_task' AND revision=1").bind(h.c.tenant.to_string()).fetch_one(&h.c.operator).await?;
-    let (other, _, _) = Harness::endpoint(&h.c, &serde_json::from_value(trust)?, &[]).await?;
+    let (other, _, _, _) = Harness::endpoint(&h.c, &serde_json::from_value(trust)?, &[]).await?;
     h.delivery
         .claim(&other, &announcement, &request(&h.c))
         .await?;

@@ -41,6 +41,7 @@ struct Harness {
     audit: Arc<AuditStore>,
     delivery: rss_mdm_agent_channel::delivery::Delivery,
     p: rss_mdm_registration_service::DevicePrincipal,
+    peer: rss_mdm_device_trust::device_identity::VerifiedDevicePeer,
     object: rss_mdm_inventory_service::objects::DeviceObject,
     scope: Uuid,
 }
@@ -98,7 +99,7 @@ impl Harness {
             &[rss_mdm_agent_wire::task_trust::KeyState::Active],
         )
         .await?;
-        let (p, object, scope) = Self::endpoint(&c, &trust, extra).await?;
+        let (p, object, scope, peer) = Self::endpoint(&c, &trust, extra).await?;
         let a = Fixture::open(&c).await?;
         let (audit, delivery) = delivery(&c, &a).await?;
         Ok(Self {
@@ -107,6 +108,7 @@ impl Harness {
             audit,
             delivery,
             p,
+            peer,
             object,
             scope,
         })
@@ -119,6 +121,7 @@ impl Harness {
         rss_mdm_registration_service::DevicePrincipal,
         rss_mdm_inventory_service::objects::DeviceObject,
         Uuid,
+        rss_mdm_device_trust::device_identity::VerifiedDevicePeer,
     )> {
         let (device, grant) = material::seed_registration(c).await?;
         let mut caps = vec![
@@ -130,7 +133,7 @@ impl Harness {
         ];
         caps.extend_from_slice(extra);
         caps.sort_unstable();
-        let p = material::authenticated_agent(c, grant, &device, caps.clone()).await?;
+        let (p, peer, _, _) = material::qualified_agent(c, grant, &device, caps.clone()).await?;
         material::seed_ack(c, trust, &device).await?;
         let mut tx = command::seed_transaction(c).await?;
         sqlx::query("INSERT INTO mdm_agent.bindings (tenant_id, device, wire_version, capabilities, platform, architecture, execution_context) VALUES (CAST($1 AS uuid), $2, 1, $3, 'windows', 'x86_64', $4)").bind(c.tenant.to_string()).bind(device.into_uuid()).bind(serde_json::to_string(&caps)?).bind(serde_json::to_value(context())?).execute(&mut *tx).await?;
@@ -139,7 +142,7 @@ impl Harness {
             json!({"object":{"kind":"endpoint","id":device},"associationVersion":null,"verified":true,"members":[{"device":device,"channel":"agent"}]}),
         )?;
         let scope = planning::published(c, &object).await?.scope;
-        Ok((p, object, scope))
+        Ok((p, object, scope, peer))
     }
     async fn close(self) -> Result<()> {
         drop(self.delivery);
