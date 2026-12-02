@@ -1,7 +1,7 @@
 //! Current deployment approvals. Each material owner freezes the target when reserving a candidate.
 use super::{
     mail,
-    reconcile::{Installation, scope},
+    reconcile::{Installation, Integration, scope},
     storage,
 };
 use crate::installation::{Error, Result, local::Journal};
@@ -29,11 +29,21 @@ enum Change {
 
 fn ca(path: &std::path::Path) -> Result<Vec<u8>> {
     let bytes = crate::config::read(path, 1024 * 1024, false).map_err(|_| Error::Input)?;
-    let roots = reqwest::Certificate::from_pem_bundle(&bytes).map_err(|_| Error::Input)?;
-    if roots.is_empty() || roots.len() > 16 {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+    use x509_cert::der::{Decode, EncodePem, pem::LineEnding};
+    let mut roots = String::new();
+    for (index, der) in CertificateDer::pem_slice_iter(&bytes).enumerate() {
+        if index >= 16 {
+            return Err(Error::Input);
+        }
+        let cert = x509_cert::Certificate::from_der(&der.map_err(|_| Error::Input)?)
+            .map_err(|_| Error::Input)?;
+        roots.push_str(&cert.to_pem(LineEnding::LF).map_err(|_| Error::Input)?);
+    }
+    if roots.is_empty() {
         return Err(Error::Input);
     }
-    Ok(bytes.to_vec())
+    Ok(roots.into_bytes())
 }
 
 fn validate_id(id: &str) -> Result<()> {
@@ -62,7 +72,12 @@ async fn lock_migration(c: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> 
 }
 
 pub async fn configure(request: Request) -> Result<()> {
-    let root = Journal::open(&request.installation.directory)?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), apply(request))
+        .await
+        .map_err(|_| Error::Busy)?
+}
+async fn apply(request: Request) -> Result<()> {
+    let root = Journal::open_shared(&request.installation.directory)?;
     let (_, mut c) = request
         .installation
         .connect(
@@ -73,11 +88,20 @@ pub async fn configure(request: Request) -> Result<()> {
         .await?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, request.tenant).await?;
-    // A target cannot lose approval midway through physical migration or its final cutover.
-    if matches!(
-        request.change,
-        Change::ApproveS3 { .. } | Change::WithdrawS3 { .. }
-    ) {
+    let integration = match &request.change {
+        Change::ApproveS3 { .. } | Change::WithdrawS3 { .. } => Integration::S3,
+        _ => Integration::Smtp,
+    };
+    let locked: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,3452))")
+            .bind(integration.coordinate(request.tenant)?)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?;
+    if !locked {
+        return Err(Error::Busy);
+    }
+    if matches!(integration, Integration::S3) {
         lock_migration(&mut tx, request.tenant).await?;
     }
     match &request.change {
@@ -113,6 +137,18 @@ pub async fn configure(request: Request) -> Result<()> {
                 .map_err(|_| Error::Storage)?;
         }
     };
+    if matches!(integration, Integration::S3) {
+        // A frozen migration must retain its exact target. Check the resulting approval in this transaction.
+        let stranded:bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM mdm_content.settings s JOIN mdm_content.migrations m ON (m.tenant_id,m.operation_id)=(s.tenant_id,s.operation)
+            WHERE s.tenant_id=$1 AND s.maintenance IN ('frozen','switching') AND m.phase IN ('preparing','ready')
+            AND NOT EXISTS(SELECT FROM mdm_content_connections.approved_materials a WHERE (a.tenant_id,a.revision)=(m.tenant_id,m.target_revision)))")
+            .bind(request.tenant).fetch_one(&mut *tx).await.map_err(|_|Error::Storage)?;
+        if stranded {
+            return Err(Error::ConfigurationConflict(
+                "profile_in_use_by_migration: resume or cancel the original migration before changing its target approval",
+            ));
+        }
+    }
     tx.commit().await.map_err(|_| Error::Storage)
 }
 
@@ -127,7 +163,9 @@ async fn approve_s3(
     profile.target.validate(tenant).map_err(|_| Error::Input)?;
     let roots = ca(&profile.ca_file)?;
     sqlx::query("INSERT INTO mdm_content_connections.profiles(tenant_id,id,target,verifier,private_ca) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,id) DO UPDATE SET target=excluded.target, verifier=excluded.verifier, private_ca=excluded.private_ca")
-                .bind(tenant_id).bind(&profile.id).bind(Json(&profile.target)).bind(Json(&profile.boundary_verifier)).bind(roots).execute(&mut *c).await.map_err(|_|Error::Storage)?;
+                .bind(tenant_id).bind(&profile.id).bind(Json(&profile.target)).bind(Json(&profile.boundary_verifier)).bind(roots).execute(&mut *c).await.map_err(|e| {
+                    if e.as_database_error().is_some_and(|error|error.is_unique_violation()) { Error::ConfigurationConflict("target_already_approved: update or withdraw the existing profile for this tenant and target") } else { Error::Storage }
+                })?;
     // Re-admission resumes a qualified head that could not activate while approval was absent.
     sqlx::query("UPDATE mdm_content_connections.versions v SET failure_reason='activation_pending'
           FROM mdm_content_connections.approved_materials a JOIN mdm_content_connections.heads h USING(tenant_id,revision)

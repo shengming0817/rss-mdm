@@ -15,6 +15,8 @@ pub enum Error {
     Input,
     #[error("installation journal is busy")]
     Busy,
+    #[error("configuration conflict: {0}")]
+    ConfigurationConflict(&'static str),
     #[error("installation input conflicts with the original operation")]
     Conflict,
     #[error("installation journal is incomplete or corrupt; restore its original state")]

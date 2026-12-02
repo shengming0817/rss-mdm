@@ -12,7 +12,7 @@ pub type Deliveries = rss_mdm_query::Page<rss_mdm_query::directory::Projection<D
 #[derive(schemars::JsonSchema, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MaterialOperation {
-    Material(materials::Material),
+    Material(materials::Observation),
     Receipt(materials::Receipt),
 }
 #[derive(schemars::JsonSchema, Serialize, Deserialize)]

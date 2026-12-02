@@ -30,6 +30,7 @@ struct Secret {
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Pending,
+    Superseded,
     Submitting,
     Accepted,
     Failed,
@@ -38,6 +39,7 @@ pub enum State {
 fn state(value: &str) -> Result<State> {
     match value {
         "pending" => Ok(State::Pending),
+        "superseded" => Ok(State::Superseded),
         "submitting" => Ok(State::Submitting),
         "accepted" => Ok(State::Accepted),
         "failed" => Ok(State::Failed),
@@ -197,7 +199,7 @@ pub async fn directory(c: &mut PgConnection, tenant: &str) -> Result<Directory> 
             .fetch_one(&mut *c)
             .await
             .map_err(db)?;
-    let rows=sqlx::query("SELECT operation_id,revision,profile,state,attempted_at,accepted_at,failure_reason FROM mdm_mail.versions WHERE tenant_id=$1::uuid AND (revision=$2 OR revision=$3)").bind(tenant).bind(revision).bind(selected_revision).fetch_all(c).await.map_err(db)?;
+    let rows=sqlx::query("SELECT * FROM mdm_mail.operation_receipts WHERE tenant_id=$1::uuid AND (revision=$2 OR revision=$3)").bind(tenant).bind(revision).bind(selected_revision).fetch_all(c).await.map_err(db)?;
     let values = rows.iter().map(receipt).collect::<Result<Vec<_>>>()?;
     Ok(Directory {
         revision,
@@ -211,13 +213,14 @@ pub async fn directory(c: &mut PgConnection, tenant: &str) -> Result<Directory> 
     })
 }
 pub async fn operation(c: &mut PgConnection, tenant: &str, operation: Uuid) -> Result<Receipt> {
-    let row =
-        sqlx::query("SELECT * FROM mdm_mail.versions WHERE tenant_id=$1::uuid AND operation_id=$2")
-            .bind(tenant)
-            .bind(operation)
-            .fetch_one(c)
-            .await
-            .map_err(db)?;
+    let row = sqlx::query(
+        "SELECT * FROM mdm_mail.operation_receipts WHERE tenant_id=$1::uuid AND operation_id=$2",
+    )
+    .bind(tenant)
+    .bind(operation)
+    .fetch_one(c)
+    .await
+    .map_err(db)?;
     receipt(&row)
 }
 async fn owner(c: &mut PgConnection) -> Result<()> {
@@ -275,7 +278,10 @@ pub async fn pending(
 /// DATA 前提交；调用者必须在此事务真正提交后才继续网络发送。
 pub async fn submitting(c: &mut PgConnection, tenant: &str, operation: Uuid) -> Result<()> {
     owner(c).await?;
-    let result=sqlx::query("UPDATE mdm_mail.versions v SET state='submitting',attempted_at=floor(extract(epoch FROM clock_timestamp()))::bigint,failure_reason=NULL FROM mdm_mail.heads h WHERE v.tenant_id=$1::uuid AND v.operation_id=$2 AND state IN('pending','failed') AND h.tenant_id=v.tenant_id AND h.revision=v.revision").bind(tenant).bind(operation).execute(c).await.map_err(db)?;
+    let result=sqlx::query("WITH head AS (SELECT revision FROM mdm_mail.heads WHERE tenant_id=$1::uuid FOR SHARE)
+          UPDATE mdm_mail.versions SET state='submitting',attempted_at=floor(extract(epoch FROM clock_timestamp()))::bigint,failure_reason=NULL
+          WHERE tenant_id=$1::uuid AND operation_id=$2 AND state IN('pending','failed') AND revision=(SELECT revision FROM head)")
+        .bind(tenant).bind(operation).execute(c).await.map_err(db)?;
     if result.rows_affected() != 1 {
         return Err(Error::Conflict);
     }

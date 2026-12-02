@@ -95,6 +95,12 @@ pub enum Integration {
     Webhook,
 }
 
+impl Integration {
+    pub(super) fn coordinate(self, tenant: Uuid) -> Result<String> {
+        serde_json::to_string(&(tenant, self)).map_err(|_| Error::Input)
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -145,6 +151,17 @@ pub(crate) fn execute<'a>(
     Box::pin(async move {
         let tenant = request.tenant;
         let operation = request.operation_id;
+        if matches!(request.integration, Integration::S3 | Integration::Smtp) {
+            let stable: bool =
+                sqlx::query_scalar("SELECT pg_try_advisory_lock_shared(hashtextextended($1,3452))")
+                    .bind(request.integration.coordinate(tenant)?)
+                    .fetch_one(&mut *c)
+                    .await
+                    .map_err(|_| Error::Storage)?;
+            if !stable {
+                return Err(Error::Busy);
+            }
+        }
         let coordinate = serde_json::to_string(&(tenant, request.integration, operation))
             .map_err(|_| Error::Input)?;
         // The dedicated connection owns this lock across the external call and final settlement.
@@ -171,17 +188,22 @@ pub(crate) fn execute<'a>(
             }
             Integration::Smtp => {
                 super::mail::qualify(config, c, tenant, operation).await?;
-                "SELECT v.revision,CASE WHEN v.state IN('pending','failed') AND v.revision<h.revision THEN 'superseded' ELSE v.state END,v.failure_reason
-             FROM mdm_mail.versions v JOIN mdm_mail.heads h USING(tenant_id) WHERE v.tenant_id=$1 AND v.operation_id=$2"
+                "SELECT revision,state,failure_reason FROM mdm_mail.operation_receipts WHERE tenant_id=$1 AND operation_id=$2"
             }
             Integration::Wns => {
                 wns(config, c, tenant, operation).await?;
-                "SELECT v.revision,CASE WHEN revoked THEN 'revoked' WHEN qualified_at IS NOT NULL THEN 'qualified' WHEN v.revision<h.revision THEN 'superseded' ELSE 'pending' END,failure_reason
-             FROM mdm_wns.versions v JOIN mdm_wns.heads h USING(tenant_id) WHERE v.tenant_id=$1 AND v.operation_id=$2"
+                "SELECT revision,state,failure_reason FROM mdm_wns.operation_receipts WHERE tenant_id=$1 AND operation_id=$2"
             }
             Integration::Webhook => {
-                super::webhook::qualify(config, c, tenant, operation).await?;
-                "SELECT revision,CASE WHEN revoked THEN 'revoked' WHEN confirmed THEN 'confirmed' ELSE 'pending' END,failure_reason FROM mdm_webhook.key_materials WHERE tenant_id=$1 AND operation_id=$2"
+                let observed = super::webhook::qualify(config, c, tenant, operation).await?;
+                return Ok(Receipt {
+                    tenant,
+                    integration: request.integration,
+                    operation_id: operation,
+                    revision: observed.material.revision,
+                    state: observed.state,
+                    failure_reason: observed.material.failure_reason,
+                });
             }
         };
         let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
@@ -359,12 +381,12 @@ async fn storage_material(
 ) -> Result<()> {
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    sqlx::query("UPDATE mdm_content_connections.versions v SET attempted_at=clock_timestamp(),
+    let state:Option<String> = sqlx::query_scalar("UPDATE mdm_content_connections.versions v SET attempted_at=clock_timestamp(),
         state=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'rejected' ELSE state END,
         failure_reason=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'credentials_expired' ELSE failure_reason END
         FROM mdm_content_connections.heads h WHERE h.tenant_id=v.tenant_id AND h.revision=v.revision
-        AND v.tenant_id=$1 AND v.operation_id=$2 AND v.state='qualified' AND v.failure_reason IS NOT NULL")
-        .bind(tenant).bind(operation).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
+        AND v.tenant_id=$1 AND v.operation_id=$2 AND NOT v.revoked AND (v.state='pending' OR (v.state='qualified' AND v.failure_reason IS NOT NULL)) RETURNING v.state")
+        .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_| Error::Storage)?;
     let approved: Option<(sqlx::types::Json<storage::Verifier>,Vec<u8>)>=sqlx::query_as("SELECT verifier,private_ca FROM mdm_content_connections.approved_materials WHERE tenant_id=$1 AND operation_id=$2")
     .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_| Error::Storage)?;
     let Some((sqlx::types::Json(verifier), ca)) = approved else {
@@ -377,7 +399,7 @@ async fn storage_material(
     };
     tx.commit().await.map_err(|_| Error::Storage)?;
     let protection = config.native_protector().map_err(|_| Error::Corrupt)?;
-    if storage_attempt(c, tenant, operation).await? {
+    if state.as_deref() == Some("pending") {
         let result = storage_operation(
             &installation.directory,
             c,
@@ -493,14 +515,6 @@ fn connection_error(error: rss_mdm_content_service::Error) -> Error {
         _ => Error::Storage,
     }
 }
-async fn storage_attempt(c: &mut PgConnection, tenant: Uuid, operation: Uuid) -> Result<bool> {
-    let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
-    scope(&mut tx, tenant).await?;
-    let state: Option<String> = sqlx::query_scalar("UPDATE mdm_content_connections.versions SET attempted_at=clock_timestamp(),state=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'rejected' ELSE state END,failure_reason=CASE WHEN expires_at<=extract(epoch FROM statement_timestamp()) THEN 'credentials_expired' ELSE failure_reason END WHERE tenant_id=$1 AND operation_id=$2 AND state='pending' AND NOT revoked RETURNING state")
-        .bind(tenant).bind(operation).fetch_optional(&mut *tx).await.map_err(|_| Error::Storage)?;
-    tx.commit().await.map_err(|_| Error::Storage)?;
-    Ok(state.as_deref() == Some("pending"))
-}
 async fn storage_failure(
     c: &mut PgConnection,
     tenant: Uuid,
@@ -509,7 +523,7 @@ async fn storage_failure(
 ) -> Result<()> {
     let (rejected, reason) = match error {
         Error::Storage | Error::DatabaseAccess(_) => return Err(error),
-        Error::Conflict => (true, "qualification_rejected"),
+        Error::Conflict | Error::ConfigurationConflict(_) => (true, "qualification_rejected"),
         Error::Corrupt => (false, "credential_material_unavailable"),
         Error::Input | Error::Capacity(_) | Error::MinimumCapacity { .. } => {
             (false, "provider_configuration_unavailable")

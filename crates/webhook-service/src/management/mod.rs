@@ -142,10 +142,7 @@ impl Service {
     }
     /// Whether this tenant's material can sign under the currently loaded receiver policy.
     pub fn material_qualified(&self, tenant: Uuid, material: &crate::materials::Material) -> bool {
-        self.host
-            .policies
-            .resolve(tenant, &material.network_reference, &material.endpoint)
-            .is_ok_and(|policy| material.qualified_for(policy))
+        material.state(tenant, &self.host.policies) == "confirmed"
     }
     pub async fn close_recovery(&self) {
         self.recovery.close().await;
@@ -576,7 +573,7 @@ impl Service {
             }
             Command::MaterialOperation(id) => {
                 if let Some(material) = webhooks::materials::by_operation(c, t, *id).await? {
-                    serde_json::to_value(material)?
+                    serde_json::to_value(material.observe(t, &self.host.policies))?
                 } else {
                     // Transitions have an immutable receipt; other Webhook operation kinds are private to their route.
                     sqlx::query_scalar::<_,Value>("SELECT response FROM mdm_webhook.operations WHERE tenant_id=$1 AND id=$2 AND response ? 'activeRevision'")

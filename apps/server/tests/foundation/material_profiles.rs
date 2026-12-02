@@ -159,7 +159,7 @@ pub(super) async fn exercise(
     };
     let profile = Box::pin(coordinates.storage_candidates(business, peer, operator)).await?;
     Box::pin(coordinates.peer_storage(peer, &profile)).await?;
-    Box::pin(coordinates.storage_migration(business, profile)).await?;
+    Box::pin(coordinates.storage_migration(business, profile, operator)).await?;
     Box::pin(coordinates.smtp(business, peer, operator)).await
 }
 
@@ -214,12 +214,31 @@ impl Coordinates<'_> {
             .context("provider directory")?;
         let mut profile: Value =
             serde_json::from_slice(&std::fs::read(provider_dir.join("material-profile.json"))?)?;
+        let original_ca = profile["ca_file"].clone();
+        let mut mixed = NamedTempFile::new()?;
+        mixed.write_all(&std::fs::read(original_ca.as_str().context("CA file")?)?)?;
+        mixed.write_all(b"-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----\n")?;
+        profile["ca_file"] = json!(mixed.path());
         change(
             &self.installation,
             a,
             json!({"kind":"approve_s3","profile":profile}),
         )
         .await?;
+        let mut duplicate = profile.clone();
+        duplicate["id"] = json!("other");
+        let conflict = change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_s3","profile":duplicate}),
+        )
+        .await
+        .unwrap_err();
+        ensure!(
+            conflict.to_string().contains("target_already_approved"),
+            "{conflict}"
+        );
+        profile["ca_file"] = original_ca;
         let original = self.storage_request(a, &profile, 0).await?;
         let path = format!("/api/v1/tenants/{a}/storage/connections");
         let receipt = submit(business, &path, 202, &original, old).await?;
@@ -247,6 +266,13 @@ impl Coordinates<'_> {
         ensure!(
             maintain(&self.installation, a, "s3", old).await?["failureReason"]
                 == "profile_unavailable"
+        );
+        sqlx::query("UPDATE mdm_content_connections.versions SET expires_at=extract(epoch FROM statement_timestamp())::bigint-1 WHERE tenant_id=$1 AND operation_id=$2")
+            .bind(a).bind(old).execute(operator).await?;
+        let expired = maintain(&self.installation, a, "s3", old).await?;
+        ensure!(
+            expired["state"] == "rejected" && expired["failureReason"] == "credentials_expired",
+            "{expired}"
         );
         let body = self.storage_request(a, &profile, 1).await?;
         submit(business, &path, 202, &body, current).await?;
@@ -292,7 +318,12 @@ impl Coordinates<'_> {
         );
         Ok(())
     }
-    async fn storage_migration(&self, business: &mut Browser, profile: Value) -> Result<()> {
+    async fn storage_migration(
+        &self,
+        business: &mut Browser,
+        profile: Value,
+        operator: &sqlx::PgPool,
+    ) -> Result<()> {
         let a = self.a;
         let path = format!("/api/v1/tenants/{a}/storage/connections");
         let migrations = format!("/api/v1/tenants/{a}/storage/migrations");
@@ -308,6 +339,35 @@ impl Coordinates<'_> {
                 json!({"runtime_file":self.directory.join("runtime.json"),"tenant":a,"owner_database":self.installation["owner_database"],"operation_id":op}),
             )
         };
+        let withdraw = json!({"kind":"withdraw_s3","id":"primary"});
+        change(&self.installation, a, withdraw.clone()).await?;
+        let blocked = Box::pin(crate::installation::content_storage::maintain(
+            storage_input(migration)?,
+        ))
+        .await?;
+        ensure!(blocked.blocked_reason.as_deref() == Some("profile_unavailable"));
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_s3","profile":profile}),
+        )
+        .await?;
+        let mut writer = operator.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,30041))")
+            .bind(a.to_string())
+            .execute(&mut *writer)
+            .await?;
+        let frozen = Box::pin(crate::installation::content_storage::maintain(
+            storage_input(migration)?,
+        ))
+        .await?;
+        ensure!(frozen.phase == rss_mdm_content_service::migration::Phase::Preparing);
+        let rejected = change(&self.installation, a, withdraw).await.unwrap_err();
+        ensure!(
+            rejected.to_string().contains("profile_in_use_by_migration"),
+            "{rejected}"
+        );
+        writer.rollback().await?;
         let committed = Box::pin(crate::installation::content_storage::maintain(
             storage_input(migration)?,
         ))
@@ -427,9 +487,15 @@ impl Coordinates<'_> {
             tokio::try_join!(maintain(&self.installation, a, "smtp", old), async {
                 use tokio::io::AsyncWriteExt;
                 let mut mail = first.smtp_data(old).await?;
+                change(
+                    &self.installation,
+                    b,
+                    json!({"kind":"approve_smtp","profile":profile}),
+                )
+                .await?;
                 let other = maintain(&self.installation, a, "s3", old).await?;
                 ensure!(
-                    other["failureReason"] == "superseded",
+                    other["failureReason"] == "credentials_expired",
                     "another material could not acquire the shared installation"
                 );
                 mail.write_all(b"250 accepted\r\n").await?;
@@ -500,6 +566,29 @@ impl Coordinates<'_> {
             maintain(&self.installation, a, "smtp", pending).await?["failureReason"]
                 == "profile_unavailable"
         );
+        change(
+            &self.installation,
+            a,
+            json!({"kind":"approve_smtp","profile":profile}),
+        )
+        .await?;
+        body["expectedRevision"] = json!(4);
+        submit(business, &smtp, 202, &body, Uuid::new_v4()).await?;
+        let (status, original) = business
+            .call(
+                Method::GET,
+                &format!("{smtp}/operations/{pending}"),
+                None,
+                None,
+            )
+            .await?;
+        ensure!(
+            status == 200
+                && original["state"] == "superseded"
+                && maintain(&self.installation, a, "smtp", pending).await?["state"]
+                    == original["state"],
+            "superseded SMTP: {original}"
+        );
         let endpoints: Vec<String> = sqlx::query_scalar(
         "SELECT endpoint->>'address' FROM mdm_mail.versions WHERE tenant_id=$1 ORDER BY revision",
     )
@@ -510,6 +599,7 @@ impl Coordinates<'_> {
             endpoints
                 == [
                     previous.0.to_string(),
+                    second.address()?.to_string(),
                     second.address()?.to_string(),
                     second.address()?.to_string(),
                     second.address()?.to_string()

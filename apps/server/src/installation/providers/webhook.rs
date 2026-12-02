@@ -157,7 +157,7 @@ pub(crate) async fn qualify(
     c: &mut PgConnection,
     tenant: Uuid,
     operation: Uuid,
-) -> Result<()> {
+) -> Result<materials::Observation> {
     let protection = config.native_protector().map_err(|_| Error::Corrupt)?;
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
@@ -165,13 +165,13 @@ pub(crate) async fn qualify(
         .await
         .map_err(|_| Error::Storage)?
         .ok_or(Error::Input)?;
-    if material.confirmed || material.revoked {
-        return Ok(());
-    }
     let policies = config
         .webhooks
         .compile_for(tenant, &material.network_reference)
         .map_err(|_| Error::Corrupt)?;
+    if material.confirmed || material.revoked {
+        return Ok(material.observe(tenant, &policies));
+    }
     let now = crate::clock::Clock::unix_seconds(&crate::clock::SystemClock)
         .map_err(|_| Error::Storage)?;
     let attempt = materials::begin_confirmation(
@@ -186,21 +186,25 @@ pub(crate) async fn qualify(
     .await
     .map_err(|_| Error::Storage)?;
     tx.commit().await.map_err(|_| Error::Storage)?;
-    let Some(attempt) = attempt else {
-        return Ok(());
-    };
-    let response = probe(&attempt).await;
+    if let Some(attempt) = attempt {
+        let response = probe(&attempt).await;
+        let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
+        scope(&mut tx, tenant).await?;
+        materials::finish_confirmation(
+            &mut tx,
+            &attempt,
+            response.as_ref().ok().map(Vec::as_slice),
+            &protection,
+        )
+        .await
+        .map_err(|_| Error::Conflict)?;
+        tx.commit().await.map_err(|_| Error::Storage)?;
+    }
     let mut tx = c.begin().await.map_err(|_| Error::Storage)?;
     scope(&mut tx, tenant).await?;
-    materials::finish_confirmation(
-        &mut tx,
-        &attempt,
-        response.as_ref().ok().map(Vec::as_slice),
-        &protection,
-    )
-    .await
-    .map_err(|_| Error::Conflict)?;
-    tx.commit().await.map_err(|_| Error::Storage)?;
-
-    Ok(())
+    let current = materials::by_operation(&mut tx, tenant, operation)
+        .await
+        .map_err(|_| Error::Storage)?
+        .ok_or(Error::Input)?;
+    Ok(current.observe(tenant, &policies))
 }

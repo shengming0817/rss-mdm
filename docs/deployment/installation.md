@@ -220,16 +220,18 @@ SIT 默认共用一个 step-ca/root/issuer，按用途配置独立 provisioner�
 
 正式 Compose 默认没有内容存储。平台管理员可完成开通，业务管理员可登录并管理设置。内置采集制品及其策略在首次绑定后沿原初始化意图发布。若需使用持久卷，在所有 Compose 命令中叠加 `-f deployment/content-volume.compose.yaml`，供首次授权写入使用。
 
-部署方通过 `configure-material-profile` 为业务租户批准准确的 S3 目标和 CA。使用[维护输入](operations.md#compose-维护材料与数据库-tls-续期)，将 `change` 设为 `{"kind":"approve_s3","profile":{"id":"primary","target":{"endpoint":"https://rustfs:9000","region":"us-east-1","bucket":"content","prefix":"managed"},"ca_file":"/inputs/s3-ca.pem","boundary_verifier":{"access_key_file":"/var/lib/rss-mdm/installation/s3-trust/access","secret_key_file":"/var/lib/rss-mdm/installation/s3-trust/secret"}}}`。受限验证身份须可读取桶版本配置并读写 `<prefix>/.rss-qualification/<tenant>/`。业务提交按目标匹配本租户的批准项，同时冻结实际 CA 字节。撤下或更改目标会停止该候选的外呼及迁移；已启用材料引用原版本。后台按当前租户 head 自动推进，运维也可把原操作 ID 交给 `maintain-materials`。
+部署方通过 `configure-material-profile` 为业务租户批准准确的 S3 目标和 CA。使用[维护输入](operations.md#compose-维护材料与数据库-tls-续期)，将 `change` 设为 `{"kind":"approve_s3","profile":{"id":"primary","target":{"endpoint":"https://rustfs:9000","region":"us-east-1","bucket":"content","prefix":"managed"},"ca_file":"/var/lib/rss-mdm/installation/s3-trust/11111111-1111-4111-8111-111111111111/primary-1/ca.pem","boundary_verifier":{"access_key_file":"/var/lib/rss-mdm/installation/s3-trust/11111111-1111-4111-8111-111111111111/primary-1/access","secret_key_file":"/var/lib/rss-mdm/installation/s3-trust/11111111-1111-4111-8111-111111111111/primary-1/secret"}}}`。受限验证身份须可读取桶版本配置并读写 `<prefix>/.rss-qualification/<tenant>/`。业务提交按目标匹配本租户的批准项，同时冻结实际 CA 字节。冻结迁移保留其目标批准，完成或取消后可更换。撤批停止其它待验候选的外呼；已启用材料引用原版本。后台按当前租户 head 自动推进，运维也可把原操作 ID 交给 `maintain-materials`。
 
-维护容器通过共享状态卷读取验证凭据。将仅含 `access` 和 `secret` 的运维私有目录只读挂入一次性 `init` 容器，然后批准目标；同样的路径供手动维护和后台使用。
+维护容器通过共享状态卷读取验证凭据。将含 `ca.pem`、`access` 和 `secret` 的该代运维私有目录只读挂入一次性 `init` 容器，然后批准目标；同样的路径供手动维护和后台使用。
 
 ```sh
 docker compose --env-file /absolute/deployment/compose.env run --rm --no-deps \
   -v /absolute/private/s3-verifier:/verifier:ro --entrypoint sh init -ec '
-  dest=/var/lib/rss-mdm/installation/s3-trust
+  dest=/var/lib/rss-mdm/installation/s3-trust/11111111-1111-4111-8111-111111111111/primary-1
+  install -d -m 0700 -o 10001 -g 10001 "$(dirname "$dest")"
+  mkdir -m 0700 "$dest"
   install -d -m 0700 -o 10001 -g 10001 "$dest"
-  for name in access secret; do
+  for name in ca.pem access secret; do
     install -m 0600 -o 10001 -g 10001 "/verifier/$name" "$dest/$name.new"
     mv "$dest/$name.new" "$dest/$name"
   done'

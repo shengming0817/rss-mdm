@@ -78,6 +78,7 @@ async fn check_policy_scope(
     c: &Context,
     resources: &Prepared,
     dir: &std::path::Path,
+    operation: Uuid,
 ) -> Result<()> {
     for (change, accepted) in [
         ("unrelated reference", true),
@@ -118,6 +119,24 @@ async fn check_policy_scope(
         }
         let policies = config.compile()?;
         let mut tx = seed_transaction(c).await?;
+        let tenant = c.tenant.to_string().parse()?;
+        let observed = materials::by_operation(&mut tx, tenant, operation)
+            .await?
+            .context("original Webhook material")?
+            .observe(tenant, &policies);
+        assert!(observed.material.confirmed);
+        assert_eq!(
+            observed.state,
+            if accepted {
+                "confirmed"
+            } else {
+                "policy_changed"
+            }
+        );
+        assert_eq!(
+            observed.material.failure_reason.as_deref(),
+            (!accepted).then_some("network_policy_changed")
+        );
         let result = materials::transition(
             &mut tx,
             c.tenant.to_string().parse()?,
@@ -459,7 +478,7 @@ async fn stalled_receiver_allows_other_fanout_and_http_settlement() -> Result<()
     for (index, c) in [&first, &second].into_iter().enumerate() {
         let network = &resources.config.webhooks.networks[index];
         if index == 0 {
-            check_policy_scope(c, &resources, dir).await?;
+            check_policy_scope(c, &resources, dir, first_key.operation_id).await?;
         }
         transition(
             c,

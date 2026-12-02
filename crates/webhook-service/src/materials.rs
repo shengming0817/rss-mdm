@@ -62,7 +62,34 @@ pub struct Material {
     pub confirmed_at: Option<i64>,
     pub failure_reason: Option<String>,
 }
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Observation {
+    #[serde(flatten)]
+    pub material: Material,
+    pub state: String,
+}
 impl Material {
+    pub fn state(&self, tenant: Uuid, policies: &crate::network::Policies) -> &'static str {
+        if self.revoked {
+            return "revoked";
+        }
+        match policies.resolve(tenant, &self.network_reference, &self.endpoint) {
+            Ok(policy) if self.qualified_for(policy) => "confirmed",
+            Ok(policy) if self.configuration_sha256 == policy.digest => "pending",
+            _ => "policy_changed",
+        }
+    }
+    pub fn observe(mut self, tenant: Uuid, policies: &crate::network::Policies) -> Observation {
+        let state = self.state(tenant, policies);
+        if state == "policy_changed" {
+            self.failure_reason = Some("network_policy_changed".into());
+        }
+        Observation {
+            material: self,
+            state: state.into(),
+        }
+    }
+
     pub(crate) fn qualified_for(&self, policy: &crate::network::Policy) -> bool {
         self.confirmed
             && self.confirmed_at.is_some()

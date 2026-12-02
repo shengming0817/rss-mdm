@@ -44,19 +44,20 @@ pub(super) async fn smtp_isolation(
         .bind(sqlx::types::Json(endpoint))
         .execute(&mut *tx)
         .await?;
+    let mut input = store::Request {
+        expected_revision: 0,
+        profile: "relay".into(),
+        sender: "sender@example.org".into(),
+        recipient: "receiver@example.org".into(),
+        username: "user".to_owned().into(),
+        password: "test".to_owned().into(),
+    };
     store::prepare(
         &mut tx,
         &c.tenant.to_string(),
         id,
         "fixture",
-        &store::Request {
-            expected_revision: 0,
-            profile: "relay".into(),
-            sender: "sender@example.org".into(),
-            recipient: "receiver@example.org".into(),
-            username: "user".to_owned().into(),
-            password: "test".to_owned().into(),
-        },
+        &input,
         &resources.protection,
     )
     .await?;
@@ -96,5 +97,76 @@ pub(super) async fn smtp_isolation(
         _=listener.accept() => anyhow::bail!("unknown SMTP operation opened a second connection"),
         ()=tokio::time::sleep(Duration::from_secs(10)) => anyhow::bail!("unknown SMTP replay stalled"),
     }
+    input.expected_revision = 1;
+    smtp_superseded(c, resources, input).await
+}
+
+async fn smtp_superseded(
+    c: &Context,
+    resources: &Prepared,
+    mut input: store::Request,
+) -> Result<()> {
+    let tenant = c.tenant.to_string();
+    let old = Uuid::new_v4();
+    let mut candidate = seed_transaction(c).await?;
+    store::prepare(
+        &mut candidate,
+        &tenant,
+        old,
+        "fixture",
+        &input,
+        &resources.protection,
+    )
+    .await?;
+    candidate.commit().await?;
+    input.expected_revision += 1;
+    let mut next = seed_transaction(c).await?;
+    store::prepare(
+        &mut next,
+        &tenant,
+        Uuid::new_v4(),
+        "fixture",
+        &input,
+        &resources.protection,
+    )
+    .await?;
+    let db = c.inputs.database("webhook_relay", "mdm_owner");
+    let mut owner = sqlx::PgConnection::connect_with(&db.options()?).await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut owner)
+        .await?;
+    let mut checkpoint = owner.begin().await?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+        .bind(&tenant)
+        .execute(&mut *checkpoint)
+        .await?;
+    let commit_when_blocked = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1))>0")
+                .bind(pid)
+                .fetch_one(&c.operator)
+                .await?;
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        next.commit().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(commit_when_blocked, async {
+            ensure!(
+                matches!(
+                    store::submitting(&mut checkpoint, &tenant, old).await,
+                    Err(rss_mdm_mail_service::Error::Conflict)
+                ),
+                "superseded SMTP candidate entered DATA"
+            );
+            Ok(())
+        })
+    })
+    .await??;
+    checkpoint.rollback().await?;
     Ok(())
 }

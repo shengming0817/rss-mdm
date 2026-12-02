@@ -38,4 +38,9 @@ BEGIN
  RETURN NEW;
 END $bind$;
 CREATE TRIGGER bind_profile BEFORE INSERT ON mdm_mail.versions FOR EACH ROW EXECUTE FUNCTION mdm_mail.bind_profile();
+CREATE VIEW mdm_mail.operation_receipts WITH (security_invoker=true) AS
+ SELECT v.tenant_id,v.operation_id,v.revision,v.profile,v.attempted_at,v.accepted_at,v.failure_reason,
+ CASE WHEN v.state IN ('pending','failed') AND v.revision<h.revision THEN 'superseded' ELSE v.state END AS state
+ FROM mdm_mail.versions v JOIN mdm_mail.heads h USING(tenant_id);
+GRANT SELECT ON mdm_mail.operation_receipts TO mdm_access;
 COMMIT;

@@ -161,7 +161,7 @@ async fn installation(command: &str, path: &std::path::Path) -> Result<(), Proce
             let receipt = reconcile::run(&request).await.map_err(|e|{
                 use crate::installation::Error;
                 let reason=match &e {
-                    Error::Busy=>"busy", Error::Conflict=>"conflict", Error::Corrupt=>"corrupt",
+                    Error::Busy=>"busy", Error::Conflict|Error::ConfigurationConflict(_)=>"conflict", Error::Corrupt=>"corrupt",
                     Error::Storage|Error::DatabaseAccess(_)=>"storage_unavailable",
                     Error::Input|Error::Capacity(_)|Error::MinimumCapacity{..}=>"input_rejected",
                 };
@@ -364,7 +364,7 @@ fn setup_failure(stage: &'static str, error: crate::installation::Error) -> Proc
                 issue: crate::ConfigIssue::MinimumCapacity { field, minimum },
             };
         }
-        Error::Capacity(field) => field,
+        Error::Capacity(field) | Error::ConfigurationConflict(field) => field,
         Error::DatabaseAccess(connection) => connection,
         Error::Input => "input_rejected: correct deployment inputs before retrying",
         Error::Busy => {
