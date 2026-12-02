@@ -166,22 +166,21 @@ COMMIT;
 "###),
                 authority: concat!(r###"-- Durable product authorization evidence. Authentication and authority locks remain with callers.
 BEGIN;
-CREATE FUNCTION "###, $access_schema, r###".operation_authority_valid_until(authority jsonb, product text, requested text, as_of bigint)
-RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+CREATE FUNCTION "###, $access_schema, r###".operation_authority_valid(authority jsonb, product text, requested text, as_of bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
  WITH context AS (
   SELECT authority->'actor' AS actor,authority->'basis' AS basis,authority->'scope' AS scope,
    CASE authority#>>'{actor,kind}' WHEN 'account' THEN authority#>>'{actor,user,tenantId}' ELSE authority#>>'{actor,tenant}' END AS tenant,
    CASE authority#>>'{actor,kind}' WHEN 'account' THEN authority#>>'{actor,user,instanceId}' ELSE authority#>>'{actor,instance}' END AS instance
  ), candidates AS (
-  SELECT r.document->'grants' AS grants,r.document->'subject' AS subject,b.value->>'expires_at' AS expires_at,c.*
+  SELECT r.document->'grants' AS grants,r.document->'subject' AS subject,c.*
   FROM context c CROSS JOIN LATERAL jsonb_array_elements(c.basis->'rules') b
   JOIN "###, $access_schema, r###".authorization_rules r ON r.tenant_id=c.tenant::uuid AND r.instance=c.instance::uuid
    AND r.id=(b.value->>'id')::uuid AND r.revision=(b.value->>'revision')::bigint
   WHERE c.actor->>'kind'='account' AND c.basis->>'kind'='account'
-   AND (b.value->>'expires_at' IS NULL OR (b.value->>'expires_at')::bigint>as_of)
    AND r.document IS NOT NULL
   UNION ALL
-  SELECT k.metadata->'grants',NULL::jsonb,k.expires_at::text,c.* FROM context c
+  SELECT k.metadata->'grants',NULL::jsonb,c.* FROM context c
   JOIN "###, $access_schema, r###".api_keys k ON k.tenant_id=c.tenant::uuid AND k.instance=c.instance::uuid AND k.id=(c.actor->>'id')::uuid
    AND k.authority_revision=(c.basis->>'authority_revision')::bigint
   WHERE c.actor->>'kind'='api_key' AND c.basis->>'kind'='api_key'
@@ -189,8 +188,7 @@ RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog A
    AND requested NOT IN('tenant_create','tenant_read','tenant_update','tenant_delete','tenant_administrator_create',
       'identity_accounts_manage','enterprise_applications_read','enterprise_applications_write','identity_providers_manage','authorization_read','authorization_write','user_group_read','user_group_write','department_read')
  )
- SELECT max(coalesce(c.expires_at::bigint,9223372036854775807))
-  FROM candidates c WHERE product IN('mdm','da') AND authority->>'profile'=product AND authority->>'source'='"###, $profile_name, r###"' AND authority->>'permission'=requested AND c.tenant=nullif(current_setting('rss.tenant_id',true),'')
+ SELECT EXISTS(SELECT FROM candidates c WHERE product IN('mdm','da') AND authority->>'profile'=product AND authority->>'source'='"###, $profile_name, r###"' AND authority->>'permission'=requested AND c.tenant=nullif(current_setting('rss.tenant_id',true),'')
   AND EXISTS(SELECT FROM jsonb_array_elements(c.grants) g WHERE g->>'operation'=requested AND
    CASE c.scope->>'kind'
     WHEN 'all_devices' THEN g->'scope'='{"kind":"all_devices"}'::jsonb
@@ -199,20 +197,14 @@ RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog A
     ELSE false END)
   AND (c.actor->>'kind'='api_key' OR CASE c.subject->>'kind'
    WHEN 'user' THEN c.subject->'user'=c.actor->'user'
-   WHEN 'idp_group' THEN c.expires_at IS NOT NULL
-   WHEN 'department' THEN c.expires_at IS NOT NULL
+   WHEN 'idp_group' THEN true
+   WHEN 'department' THEN true
    WHEN 'user_group' THEN EXISTS(SELECT FROM "###, $access_schema, r###".user_groups u
     WHERE u.tenant_id=c.tenant::uuid AND u.instance=c.instance::uuid AND u.id=(c.subject->>'id')::uuid
      AND (u.document->>'enabled')::boolean AND u.document->'members' @> jsonb_build_array(c.actor->'user'))
    ELSE false END)
 
-$$;
-REVOKE ALL ON FUNCTION "###, $access_schema, r###".operation_authority_valid_until(jsonb,text,text,bigint) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION "###, $access_schema, r###".operation_authority_valid_until(jsonb,text,text,bigint)
- TO "###, $access_role, ",", $inventory_runtime, ",", $scope_runtime, ",", $policy_runtime, ",", $resource_runtime, ",", $software_runtime, ",", $content_runtime, ",", $telemetry_runtime, ",", $command_runtime, ",", $software_driver, ",", $identity_runtime, r###";
-CREATE FUNCTION "###, $access_schema, r###".operation_authority_valid(authority jsonb,product text,requested text,as_of bigint)
-RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
- SELECT "###, $access_schema, r###".operation_authority_valid_until(authority,product,requested,as_of) IS NOT NULL
+)
 $$;
 REVOKE ALL ON FUNCTION "###, $access_schema, r###".operation_authority_valid(jsonb,text,text,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION "###, $access_schema, r###".operation_authority_valid(jsonb,text,text,bigint)
@@ -255,8 +247,7 @@ GRANT USAGE ON SCHEMA "###, $access_schema, " TO ", $resource_runtime, ",", $sof
 "###),
                 admission: concat!(r###"-- Only authorization/fencing kernels; bodies come directly from their owner's installation SQL.
 WITH expected(signature,language,result,definer,returns_set,volatility,names,config,body) AS (VALUES
- ('"###, $access_schema, r###".operation_authority_valid_until(jsonb,text,text,bigint)', 'sql', 'bigint', true, false, 's', ARRAY['authority','product','requested','as_of']::text[], ARRAY['search_path=pg_catalog']::text[], $1::text),
- ('"###, $access_schema, r###".operation_authority_valid(jsonb,text,text,bigint)', 'sql', 'boolean', true, false, 's', ARRAY['authority','product','requested','as_of']::text[], ARRAY['search_path=pg_catalog']::text[], $2::text)
+ ('"###, $access_schema, r###".operation_authority_valid(jsonb,text,text,bigint)', 'sql', 'boolean', true, false, 's', ARRAY['authority','product','requested','as_of']::text[], ARRAY['search_path=pg_catalog']::text[], $1::text)
 )
 SELECT e.signature FROM expected e
 LEFT JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
@@ -302,8 +293,8 @@ ORDER BY e.signature LIMIT 1
                 api_key_authenticate_key_1: concat!("SELECT instance_id::text FROM ", $installation, " WHERE singleton"),
                 api_key_authenticate_key_2: concat!("SELECT authority_revision,credential_revision,extract(epoch FROM (to_timestamp(expires_at)-clock_timestamp()))::double precision AS remaining FROM ", $access_schema, ".api_keys WHERE tenant_id=$1::uuid AND instance=$2::uuid AND id=$3 AND secret_digest=$4 AND enabled AND NOT revoked AND (expires_at IS NULL OR to_timestamp(expires_at)>clock_timestamp())"),
                 tenancy_load_1: concat!("SELECT instance_id::text,management_tenant_id::text FROM ", $installation),
-                object_manifest: concat!(r###"{"tables":[""###, $access_schema, r###".api_keys",""###, $access_schema, r###".api_network_policy",""###, $access_schema, r###".authorization_initializations",""###, $access_schema, r###".authorization_operations",""###, $access_schema, r###".authorization_rules",""###, $access_schema, r###".user_groups"],"functions":[""###, $access_schema, r###".operation_authority_valid",""###, $access_schema, r###".operation_authority_valid_until"],"views":[]}"###),
-                access_contract: concat!(r###"{"tables":[{"###, $contract_table_20, r###","delete_policy":null},{"###, $contract_table_21, r###","delete_policy":null},{"###, $contract_table_22, r###","delete_policy":null},{"###, $contract_table_23, r###","delete_policy":null},{"###, $contract_table_24, r###","delete_policy":null},{"###, $contract_table_25, r###","delete_policy":null}],"functions":[{"name":""###, $access_schema, r###".operation_authority_valid","search_path":"search_path=pg_catalog"},{"name":""###, $access_schema, r###".operation_authority_valid_until","search_path":"search_path=pg_catalog"}],"external_relations":[]}"###),
+                object_manifest: concat!(r###"{"tables":[""###, $access_schema, r###".api_keys",""###, $access_schema, r###".api_network_policy",""###, $access_schema, r###".authorization_initializations",""###, $access_schema, r###".authorization_operations",""###, $access_schema, r###".authorization_rules",""###, $access_schema, r###".user_groups"],"functions":[""###, $access_schema, r###".operation_authority_valid"],"views":[]}"###),
+                access_contract: concat!(r###"{"tables":[{"###, $contract_table_20, r###","delete_policy":null},{"###, $contract_table_21, r###","delete_policy":null},{"###, $contract_table_22, r###","delete_policy":null},{"###, $contract_table_23, r###","delete_policy":null},{"###, $contract_table_24, r###","delete_policy":null},{"###, $contract_table_25, r###","delete_policy":null}],"functions":[{"name":""###, $access_schema, r###".operation_authority_valid","search_path":"search_path=pg_catalog"}],"external_relations":[]}"###),
             };
         }
     };

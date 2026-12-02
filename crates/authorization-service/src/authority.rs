@@ -19,10 +19,10 @@ enum AuthorityBasis {
     ApiKey { authority_revision: u64 },
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Basis {
     id: uuid::Uuid,
     revision: u64,
-    expires_at: Option<i64>,
 }
 impl OperationAuthority {
     /// Stable actor identity for native ownership; this conveys no current authority.
@@ -175,9 +175,6 @@ impl OperationAuthority {
             }
             (crate::Actor::Account { user }, AuthorityBasis::Account { rules }) => {
                 for basis in rules {
-                    if basis.expires_at.is_some_and(|until| now >= until) {
-                        continue;
-                    }
                     let raw = sqlx::query_scalar::<_, Option<serde_json::Value>>(
                         crate::storage_profile::sql(self.source).authority_valid_2,
                     )
@@ -238,7 +235,6 @@ impl Snapshot {
                 .map(|g| Basis {
                     id: g.rule_id,
                     revision: g.rule_revision,
-                    expires_at: g.observation.map(|o| o.expires_at),
                 })
                 .collect()
         })

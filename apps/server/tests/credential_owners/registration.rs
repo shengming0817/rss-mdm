@@ -499,8 +499,7 @@ async fn embedded_step_up(
     Ok(())
 }
 
-#[path = "../../../../hack/test-support/device_oidc.rs"]
-mod device_oidc;
+use crate::device_oidc_test_support as device_oidc;
 use crate::identity_http;
 #[path = "../../../../hack/test-support/da_provider.rs"]
 mod provider;

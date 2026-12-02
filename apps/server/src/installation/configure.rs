@@ -7,9 +7,12 @@ use std::{collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Oidc {
-    pub group_facts_max_age_seconds: i64,
+pub struct OidcHost {
     pub return_targets: BTreeMap<String, String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcTenant {
     pub assurance_profiles: Vec<crate::identity::AssuranceProfile>,
     pub private_providers: Vec<crate::identity::PrivateProvider>,
 }
@@ -76,8 +79,11 @@ pub enum Change {
     EnrollmentEntries {
         settings: rss_mdm_registration_service::enrollment::task::Entries,
     },
-    Oidc {
-        settings: Oidc,
+    OidcHost {
+        settings: OidcHost,
+    },
+    OidcTenant {
+        settings: OidcTenant,
     },
     Recovery {
         profile: rss_mdm_install_support::StorageProfile,
@@ -141,22 +147,9 @@ fn key_id(path: &std::path::Path) -> Result<String> {
     .id()
     .to_owned())
 }
-fn oidc(journal: &Journal, runtime: &mut Value, tenant: Uuid, settings: &Oidc) -> Result<()> {
-    let tenant = tenant.to_string();
-    if settings
-        .assurance_profiles
-        .iter()
-        .any(|p| p.tenant_id != tenant)
-        || settings
-            .private_providers
-            .iter()
-            .any(|p| p.tenant_id != tenant)
-    {
-        return Err(Error::Input);
-    }
-    let original = runtime["identity"]["oidc"].clone();
-    let mut next = serde_json::to_value(settings).map_err(|_| Error::Input)?;
-    if original.is_null() {
+fn oidc_host(journal: &Journal, runtime: &mut Value, settings: &OidcHost) -> Result<()> {
+    let mut next = runtime["identity"]["oidc"].clone();
+    if next.is_null() {
         let state = oidc_secret(journal, "oidc-state.key")?;
         let credential = oidc_secret(journal, "oidc-credential.key")?;
         let id = rss_mdm_native_protection::Protector::new(
@@ -167,21 +160,44 @@ fn oidc(journal: &Journal, runtime: &mut Value, tenant: Uuid, settings: &Oidc) -
         .map_err(|_| Error::Corrupt)?
         .id()
         .to_owned();
-        next["state_key_file"] = json!(state);
-        next["active_credential_key"] = json!(id);
-        next["credential_keys"] = json!({id:credential});
-    } else {
-        for field in ["state_key_file", "active_credential_key", "credential_keys"] {
-            next[field] = original[field].clone();
-        }
+        next = json!({"state_key_file":state,"active_credential_key":id,
+            "credential_keys":{id:credential},"assurance_profiles":[],"private_providers":[]});
     }
-    // Explicit tenant policy updates preserve every other tenant's installed OIDC grants.
+    next["return_targets"] = json!(settings.return_targets);
+    install_oidc(runtime, next)
+}
+fn oidc_tenant(runtime: &mut Value, tenant: Uuid, settings: &OidcTenant) -> Result<()> {
+    let tenant = tenant.to_string();
+    if runtime["identity"]["management_tenant"] == tenant
+        || settings
+            .assurance_profiles
+            .iter()
+            .any(|p| p.tenant_id != tenant)
+        || settings
+            .private_providers
+            .iter()
+            .any(|p| p.tenant_id != tenant)
+    {
+        return Err(Error::Input);
+    }
+    let mut next = runtime["identity"]["oidc"].clone();
+    if next.is_null() {
+        return Err(Error::Input);
+    }
+    let settings = serde_json::to_value(settings).map_err(|_| Error::Input)?;
     for field in ["assurance_profiles", "private_providers"] {
-        let mut values = original[field].as_array().cloned().unwrap_or_default();
-        values.retain(|value| value["tenant_id"] != tenant);
-        values.extend(next[field].as_array().ok_or(Error::Input)?.iter().cloned());
-        next[field] = json!(values);
+        let values = next[field].as_array_mut().ok_or(Error::Corrupt)?;
+        let selected: Vec<_> = values.iter().filter(|v| v["tenant_id"] == tenant).collect();
+        let replacement = settings[field].as_array().ok_or(Error::Input)?;
+        if selected.iter().copied().eq(replacement.iter()) {
+            continue;
+        }
+        values.retain(|v| v["tenant_id"] != tenant);
+        values.extend(replacement.iter().cloned());
     }
+    install_oidc(runtime, next)
+}
+fn install_oidc(runtime: &mut Value, next: Value) -> Result<()> {
     let config: crate::identity::OidcConfig =
         serde_json::from_value(next.clone()).map_err(|_| Error::Input)?;
     config
@@ -694,6 +710,14 @@ pub async fn run(request: Request) -> Result<Receipt> {
         )?;
         runtime
     };
+    let current: Value = host.load("requested-runtime.json")?.ok_or(Error::Corrupt)?;
+    if candidate["runtime_binding"]["host_id"] != json!(host_id)
+        || current["runtime_binding"]["host_id"] != json!(host_id)
+        || (current["runtime_binding"]["revision"].as_u64() != Some(request.expected_revision)
+            && current != candidate)
+    {
+        return Err(Error::Conflict);
+    }
     let binding: super::host::Binding =
         serde_json::from_value(candidate["runtime_binding"].clone()).map_err(|_| Error::Corrupt)?;
     let mut result = Receipt {
@@ -850,7 +874,15 @@ async fn apply_change(
                 &serde_json::to_vec(&tls).map_err(|_| Error::Input)?,
             )?;
         }
-        Change::Oidc { settings } => oidc(journal, runtime, tenant.ok_or(Error::Input)?, settings)?,
+        Change::OidcHost { settings } => {
+            if tenant.is_some() {
+                return Err(Error::Input);
+            }
+            oidc_host(journal, runtime, settings)?;
+        }
+        Change::OidcTenant { settings } => {
+            oidc_tenant(runtime, tenant.ok_or(Error::Input)?, settings)?;
+        }
         Change::WebhookNetworks { networks } => {
             let target = tenant.ok_or(Error::Input)?;
             if networks.iter().any(|n| n.tenant != target) {
@@ -920,17 +952,13 @@ mod tests {
     fn oidc_keys_survive_settings_replay_and_use_identity_encoding() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().canonicalize().unwrap().join("operation");
-        let tenant = Uuid::new_v4();
         let mut runtime = json!({"product_origin":"https://mdm.example.test","identity":{"oidc":null,"runtime":crate::identity::policy::RuntimePolicy::installation()}});
-        let mut settings = Oidc {
-            group_facts_max_age_seconds: 300,
+        let mut settings = OidcHost {
             return_targets: BTreeMap::new(),
-            assurance_profiles: vec![],
-            private_providers: vec![],
         };
         {
             let journal = Journal::open(&path).unwrap();
-            oidc(&journal, &mut runtime, tenant, &settings).unwrap();
+            oidc_host(&journal, &mut runtime, &settings).unwrap();
         }
         let original = runtime["identity"]["oidc"].clone();
         let state = crate::identity::key(std::path::Path::new(
@@ -953,13 +981,63 @@ mod tests {
             .return_targets
             .insert("portal".into(), "https://mdm.example.test/".into());
         let journal = Journal::open(&path).unwrap();
-        oidc(&journal, &mut runtime, tenant, &settings).unwrap();
+        oidc_host(&journal, &mut runtime, &settings).unwrap();
         for field in ["state_key_file", "active_credential_key", "credential_keys"] {
             assert_eq!(runtime["identity"]["oidc"][field], original[field]);
         }
         // A restart after key generation but before candidate persistence uses the original bytes.
         let mut replay = json!({"product_origin":"https://mdm.example.test","identity":{"oidc":null,"runtime":crate::identity::policy::RuntimePolicy::installation()}});
-        oidc(&journal, &mut replay, tenant, &settings).unwrap();
+        oidc_host(&journal, &mut replay, &settings).unwrap();
         assert_eq!(runtime, replay);
+    }
+    #[test]
+    fn oidc_tenant_replaces_only_its_policy_and_host_reserves_apple_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            Journal::open(&directory.path().canonicalize().unwrap().join("operation")).unwrap();
+        let management = Uuid::new_v4();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut runtime = json!({"product_origin":"https://mdm.example.test","identity":{"management_tenant":management,"oidc":null,"runtime":crate::identity::policy::RuntimePolicy::installation()}});
+        let policies = |tenant: Uuid| {
+            serde_json::from_value::<OidcTenant>(json!({
+            "assurance_profiles":[{"tenant_id":tenant,"issuer":"https://idp.test","client_id":"mdm","keycloak_totp":true}],
+            "private_providers":[{"tenant_id":tenant,"issuer":"https://idp.test","client_id":"mdm","cidrs":["10.20.0.0/24"]}]
+        })).unwrap()
+        };
+        assert!(oidc_tenant(&mut runtime, a, &policies(a)).is_err());
+        let mut host = OidcHost {
+            return_targets: BTreeMap::new(),
+        };
+        oidc_host(&journal, &mut runtime, &host).unwrap();
+        let original = runtime["identity"]["oidc"].clone();
+        assert!(oidc_tenant(&mut runtime, a, &policies(b)).is_err());
+        assert!(oidc_tenant(&mut runtime, management, &policies(management)).is_err());
+        oidc_tenant(&mut runtime, a, &policies(a)).unwrap();
+        oidc_tenant(&mut runtime, b, &policies(b)).unwrap();
+        let both = runtime.clone();
+        oidc_tenant(&mut runtime, a, &policies(a)).unwrap();
+        assert_eq!(runtime, both);
+        let empty = OidcTenant {
+            assurance_profiles: vec![],
+            private_providers: vec![],
+        };
+        oidc_tenant(&mut runtime, a, &empty).unwrap();
+        for field in ["assurance_profiles", "private_providers"] {
+            let values = runtime["identity"]["oidc"][field].as_array().unwrap();
+            assert_eq!(values.len(), 1);
+            assert_eq!(values[0]["tenant_id"], json!(b));
+        }
+        host.return_targets
+            .insert("portal".into(), "https://mdm.example.test/portal".into());
+        oidc_host(&journal, &mut runtime, &host).unwrap();
+        for field in ["state_key_file", "active_credential_key", "credential_keys"] {
+            assert_eq!(runtime["identity"]["oidc"][field], original[field]);
+        }
+        host.return_targets.insert(
+            "apple-account-enrollment".into(),
+            "https://mdm.example.test/wrong".into(),
+        );
+        assert!(oidc_host(&journal, &mut runtime, &host).is_err());
     }
 }

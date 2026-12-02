@@ -215,7 +215,6 @@ pub struct ClaimMapping {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DepartmentSnapshotClaim {
     claim: String,
-    max_age_seconds: i64,
 }
 #[derive(serde::Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -246,12 +245,7 @@ impl ProviderSettings {
                 department_snapshot: self
                     .claims
                     .department_snapshot
-                    .map(|d| {
-                        rss_identity_core::department::DepartmentSnapshotClaim::new(
-                            d.claim,
-                            d.max_age_seconds,
-                        )
-                    })
+                    .map(|d| rss_identity_core::department::DepartmentSnapshotClaim::new(d.claim))
                     .transpose()?,
             },
             jit: self.jit,
@@ -273,7 +267,6 @@ impl From<&rss_identity_core::federation::ProviderSettings> for ProviderSettings
                 department_snapshot: v.claims().department_snapshot.as_ref().map(|d| {
                     DepartmentSnapshotClaim {
                         claim: d.claim().into(),
-                        max_age_seconds: d.max_age_seconds(),
                     }
                 }),
             },
@@ -454,15 +447,7 @@ mod tests {
             .unwrap();
         let wire = serde_json::to_value(ProviderSettings::from(&settings)).unwrap();
         assert!(wire["claims"].get("departmentSnapshot").unwrap().is_null());
-        for field in ["department", "department_snapshot"] {
-            let mut legacy = base.clone();
-            legacy["claims"][field] = json!(null);
-            assert!(serde_json::from_value::<ProviderSettings>(legacy).is_err());
-        }
-        for department in [
-            json!({"claim":"organization_snapshot","maxAgeSeconds":60}),
-            json!(null),
-        ] {
+        for department in [json!({"claim":"organization_snapshot"}), json!(null)] {
             let mut input = base.clone();
             input["claims"]["departmentSnapshot"] = department;
             let settings = serde_json::from_value::<ProviderSettings>(input.clone())
@@ -476,11 +461,8 @@ mod tests {
         }
         for department in [
             json!("organization_snapshot"),
-            json!({"claim":"organization_snapshot"}),
-            json!({"claim":"organization_snapshot","maxAgeSeconds":0}),
-            json!({"claim":"organization_snapshot","max_age_seconds":60}),
-            json!({"claim":"email","maxAgeSeconds":60}),
-            json!({"claim":"sid","maxAgeSeconds":60}),
+            json!({"claim":"email"}),
+            json!({"claim":"sid"}),
         ] {
             let mut input = base.clone();
             input["claims"]["departmentSnapshot"] = department;

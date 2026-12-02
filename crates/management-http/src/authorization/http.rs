@@ -278,16 +278,11 @@ async fn departments(
                 },
                 snapshot_id: view.snapshot_id(),
                 observed_at: view.observed_at(),
-                expires_at: view.expires_at(),
                 snapshot: snapshot.clone(),
             },
-            Err(rss_identity_postgres::DepartmentAccessError::SnapshotExpired) => {
-                Departments::Expired
-            }
             Err(_) => return Err(Error::Unauthorized),
         },
         Department::Unavailable(reason) => Departments::Unavailable { reason },
-        Department::Expired => Departments::Expired,
     };
     Ok(Json(value))
 }

@@ -290,10 +290,10 @@ MODULES = {
 
     'foundation.authorization': dict(
         prefix='foundation_t2::authorization::', profiles=('shared', 'transaction', 'http_scope'),
-        inputs=(*IDENTITY_HTTP, 'crates/management-http/src/identity.rs', 'crates/agent-wire/src/identity.rs', 'apps/server/src/identity.rs', 'apps/server/src/identity/*', 'apps/server/src/maintenance.rs', 'apps/server/src/authorization_bootstrap.rs', 'apps/server/src/installation/backup/accounts.rs', 'crates/audit-integration/src/*', 'crates/authorization-service/src/*', 'crates/authorization-service/schema/*',
+        inputs=(*DEVICE_OIDC, 'crates/management-http/src/identity.rs', 'crates/agent-wire/src/identity.rs', 'apps/server/src/identity.rs', 'apps/server/src/identity/*', 'apps/server/src/maintenance.rs', 'apps/server/src/authorization_bootstrap.rs', 'apps/server/src/installation/backup/accounts.rs', 'crates/audit-integration/src/*', 'crates/authorization-service/src/*', 'crates/authorization-service/schema/*',
                 'crates/management-http/src/authorization/http.rs', 'crates/device-access-http/src/browser.rs',
                 'crates/http-contract/*', 'crates/management-http/src/identity_contract.rs','crates/management-http/src/boundary.rs', 'crates/management-http/src/response.rs', 'apps/server/src/assembly/http.rs', 'apps/server/tests/support/host.rs', 'apps/server/tests/foundation/http_scope.rs', 'apps/server/src/diagnostic.rs',
-                'apps/server/src/assembly/device_access/*', 'apps/server/tests/foundation/authorization.rs', 'apps/server/tests/foundation/identity_capacity.rs', 'apps/server/src/administration/user_profiles/*')),
+                'apps/server/src/assembly/device_access/*', 'apps/server/tests/foundation/authorization*.rs', 'apps/server/tests/foundation/identity_capacity.rs', 'apps/server/src/administration/user_profiles/*')),
     'foundation.account_recovery': dict(
         prefix='installation::backup::accounts::t2::', profiles=('account_recovery',),
         inputs=('apps/server/src/installation/backup/accounts.rs', 'apps/server/src/identity/*', 'crates/authorization-service/src/*')),
@@ -321,7 +321,7 @@ MODULES = {
                 'hack/task_trust_materials.py','hack/t2_telemetry.py')),
     'foundation.lifecycle': dict(
         prefix='foundation_t2::lifecycle::', profiles=('lifecycle','installation','installation_shared','installation_partial','installation_command_split'),
-        inputs=('crates/work-page/*', 'crates/resource-postgres/src/application-admission.sql', 'crates/scope-postgres/src/storage_profile.rs', 'crates/resource-postgres/src/artifacts.rs', 'apps/server/src/lifecycle.rs', 'apps/server/src/identity.rs',
+        inputs=(*DEVICE_OIDC, 'hack/pki_fixtures.py', 'crates/work-page/*', 'crates/resource-postgres/src/application-admission.sql', 'crates/scope-postgres/src/storage_profile.rs', 'crates/resource-postgres/src/artifacts.rs', 'apps/server/src/lifecycle.rs', 'apps/server/src/identity.rs',
                 'apps/server/src/database.rs', 'apps/server/src/owner_storage.rs',
                 'apps/server/src/worker_wake.rs', 'apps/server/src/scheduler.rs',
                 'apps/server/src/runtime_diagnostics.rs', 'crates/policy-service/src/worker/health.rs',

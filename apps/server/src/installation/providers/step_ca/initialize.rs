@@ -43,64 +43,14 @@ pub async fn run(request: Request) -> Result<configure::Receipt> {
     let runtime: Value = owner
         .load("requested-runtime.json")?
         .ok_or(Error::Corrupt)?;
-    let intended: Vec<_> = [
-        Purpose::Agent,
-        Purpose::Windows,
-        Purpose::Apple,
-        Purpose::AgentBootstrap,
-    ]
-    .into_iter()
-    .filter(|purpose| channel(&runtime, *purpose).is_some())
-    .map(|purpose| device_origin(&runtime, purpose).map(|origin| (purpose, origin)))
-    .collect::<Result<_>>()?;
-    // Record no CA configuration operation until an explicit device endpoint exists.
-    if intended.is_empty() {
-        return Err(Error::Input);
-    }
     let current_profile = profile(&request.settings).await?;
     let client = client::Client::new(&current_profile, clock()?)?;
     let renewal = renewal_targets(&client, &runtime).await?;
-    // Public CRL refresh creates one new configuration; administrator renewal does not change device identity.
-    let settings = serde_json::to_vec(&request.settings).map_err(|_| Error::Input)?;
-    let crl = crate::config::read(&request.settings.root_crl_file, 16 * 1024 * 1024, false)
-        .map_err(|_| Error::Input)?;
-    let intent = serde_json::to_vec(&intended).map_err(|_| Error::Input)?;
-    let digest = rss_mdm_device_trust::digest(
-        &[settings.as_slice(), crl.as_slice(), intent.as_slice()].concat(),
-    );
-    let name = format!("step-ca-{}-{}", request.tenant.simple(), &digest[..16]);
-    let journal = Journal::open(&request.installation.directory.join(name))?;
-    journal.secret("settings.json", &settings)?;
-    let mut saved = journal.load::<Operation>("operation.json")?;
-    if let Some(previous) = &saved {
-        let completed = Journal::open(
-            &request
-                .installation
-                .directory
-                .join(format!("configuration-{}", previous.id)),
-        )?
-        .load::<configure::Receipt>("receipt.json")?
-        .is_some_and(|r| !r.deployment_required || r.applied.is_some());
-        if completed && !renewal.is_empty() && previous.renewal != renewal {
-            saved = None;
-        }
-    }
-    let saved = match saved {
-        Some(saved) => saved,
-        None => {
-            let saved = Operation {
-                id: Uuid::new_v4(),
-                revision: runtime["runtime_binding"]["revision"]
-                    .as_u64()
-                    .ok_or(Error::Corrupt)?,
-                renewal,
-            };
-            journal.save("operation.json", &saved)?;
-            saved
-        }
-    };
+    let journal = intent_journal(&root, &runtime, request.tenant, &request.settings)?;
+    let saved = operation(&root, &journal, &runtime, renewal)?;
     let operation = saved.id;
     let revision = saved.revision;
+    drop(journal);
     drop(owner);
     drop(root);
     let directory = request.installation.directory.clone();
@@ -137,6 +87,98 @@ pub async fn run(request: Request) -> Result<configure::Receipt> {
         )?;
     }
     Ok(result)
+}
+
+fn intent_journal(
+    root: &Journal,
+    runtime: &Value,
+    tenant: Uuid,
+    settings: &Settings,
+) -> Result<Journal> {
+    let intended: Vec<_> = [
+        Purpose::Agent,
+        Purpose::Windows,
+        Purpose::Apple,
+        Purpose::AgentBootstrap,
+    ]
+    .into_iter()
+    .filter(|purpose| channel(runtime, *purpose).is_some())
+    .map(|purpose| device_origin(runtime, purpose).map(|origin| (purpose, origin)))
+    .collect::<Result<_>>()?;
+    if intended.is_empty() {
+        return Err(Error::Input);
+    }
+    let crl = crate::config::read(&settings.root_crl_file, 16 * 1024 * 1024, false)
+        .map_err(|_| Error::Input)?;
+    let settings = serde_json::to_vec(settings).map_err(|_| Error::Input)?;
+    let intent = serde_json::to_vec(&intended).map_err(|_| Error::Input)?;
+    let digest = rss_mdm_device_trust::digest(
+        &[settings.as_slice(), crl.as_slice(), intent.as_slice()].concat(),
+    );
+    let journal =
+        Journal::open(&root.path(&format!("step-ca-{}-{}", tenant.simple(), &digest[..16]))?)?;
+    journal.secret("settings.json", &settings)?;
+    Ok(journal)
+}
+fn operation(
+    root: &Journal,
+    journal: &Journal,
+    runtime: &Value,
+    mut renewal: Vec<String>,
+) -> Result<Operation> {
+    let mut saved = journal.load::<Operation>("operation.json")?;
+    if let Some(previous) = &saved {
+        let receipt = Journal::open(&root.path(&format!("configuration-{}", previous.id))?)?
+            .load::<configure::Receipt>("receipt.json")?;
+        let completed = receipt
+            .as_ref()
+            .is_some_and(|r| !r.deployment_required || r.applied.is_some());
+        let unpublished = receipt.is_none()
+            && runtime["runtime_binding"]["revision"]
+                .as_u64()
+                .ok_or(Error::Corrupt)?
+                > previous.revision
+            && runtime["runtime_binding"]["operation_id"] != json!(previous.id)
+            && root
+                .load::<Option<Uuid>>("configuration-operation.json")?
+                .flatten()
+                .is_none();
+        if unpublished {
+            // A remote renewal may already have completed; retain its original material identity.
+            renewal = previous.renewal.clone();
+            saved = None;
+        } else if completed && !renewal.is_empty() && previous.renewal != renewal {
+            saved = None;
+        }
+    }
+    Ok(match saved {
+        Some(saved) => saved,
+        None => {
+            let saved = Operation {
+                id: Uuid::new_v4(),
+                revision: runtime["runtime_binding"]["revision"]
+                    .as_u64()
+                    .ok_or(Error::Corrupt)?,
+                renewal,
+            };
+            journal.save("operation.json", &saved)?;
+            saved
+        }
+    })
+}
+
+fn material_journal(intent: &Journal, configuration: &Journal) -> Result<Option<Journal>> {
+    let request: Value = configuration.load("request.json")?.ok_or(Error::Corrupt)?;
+    let operation = intent
+        .load::<Operation>("operation.json")?
+        .filter(|operation| request["operation_id"] == json!(operation.id));
+    operation
+        .map(|operation| {
+            let renewal = serde_json::to_vec(&operation.renewal).map_err(|_| Error::Corrupt)?;
+            let generation = rss_mdm_device_trust::digest(&renewal);
+            Journal::open(&intent.path(&format!("materials-{generation}"))?)
+        })
+        .transpose()
 }
 
 async fn profile(settings: &Settings) -> Result<Profile> {
@@ -188,12 +230,15 @@ async fn profile(settings: &Settings) -> Result<Profile> {
 )]
 pub(in crate::installation) async fn prepare(
     root: &Journal,
-    journal: &Journal,
+    configuration: &Journal,
     connection: &mut PgConnection,
     runtime: &mut Value,
     tenant: Uuid,
     settings: &Settings,
 ) -> Result<()> {
+    let intent = intent_journal(root, runtime, tenant, settings)?;
+    let materials = material_journal(&intent, configuration)?;
+    let journal = materials.as_ref().unwrap_or(configuration);
     let profile = profile(settings).await?;
     let client = client::Client::new(&profile, clock()?)?;
     let issuer_pem = client.intermediates().await?.remove(0);
@@ -354,8 +399,13 @@ pub(in crate::installation) async fn prepare(
             purpose,
             device_origin,
         )?;
-        // Freeze original trust bytes before exporting; CRL refresh cannot change a resumed operation.
-        let trust_file = freeze_trust(&owner, &trust)?;
+        // Trust belongs to this configuration candidate; reusable keys and signing intents do not.
+        let snapshot = materials
+            .as_ref()
+            .map(|_| Journal::open(&configuration.path(purpose_name(purpose))?))
+            .transpose()?;
+        let snapshot = snapshot.as_ref().unwrap_or(&owner);
+        let trust_file = freeze_trust(snapshot, &trust)?;
         let provider = json!({"purpose":purpose,"issuer":issuer_digest,"origin":profile.origin,"tls_root_file":root_file,
             "provisioner":name,"kid":kid,"provisioner_key_file":owner.path("provisioner.pk8")?,"scep_url":scep_name.map(|name|format!("{public}/scep/{name}"))});
         owner.secret(
@@ -373,7 +423,11 @@ pub(in crate::installation) async fn prepare(
             )?;
         }
         bind_runtime(runtime, purpose, &issuer_digest, provider, callbacks)?;
-        admitted.push(owner.load::<Trust>("trust.json")?.ok_or(Error::Corrupt)?);
+        admitted.push(
+            snapshot
+                .load::<Trust>("trust.json")?
+                .ok_or(Error::Corrupt)?,
+        );
     }
     bindings.insert(
         "_directory".into(),
@@ -1010,4 +1064,103 @@ async fn admit_trusts(runtime: &Value, tenant: Uuid, trusts: Vec<Trust>) -> Resu
     .await;
     tokio::join!(process.close(), database.close());
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unpublished_ca_rebases_materials_but_completed_renewal_gets_a_new_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Journal::open(
+            &directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("installation"),
+        )
+        .unwrap();
+        let intent = Journal::open(&root.path("ca-intent").unwrap()).unwrap();
+        let host = Uuid::new_v4();
+        let mut runtime =
+            json!({"runtime_binding":{"host_id":host,"operation_id":Uuid::new_v4(),"revision":1}});
+        let first = operation(
+            &root,
+            &intent,
+            &runtime,
+            vec!["expiring-certificate".into()],
+        )
+        .unwrap();
+        let configuration =
+            Journal::open(&root.path(&format!("configuration-{}", first.id)).unwrap()).unwrap();
+        configuration
+            .save("request.json", &json!({"operation_id":first.id}))
+            .unwrap();
+        let materials = material_journal(&intent, &configuration).unwrap().unwrap();
+        let original = materials
+            .secret("scep.pem", b"original signed identity")
+            .unwrap();
+        drop(materials);
+        drop(configuration);
+        runtime["runtime_binding"]["revision"] = json!(2);
+        runtime["runtime_binding"]["operation_id"] = json!(Uuid::new_v4());
+        root.save("configuration-operation.json", &Some(first.id))
+            .unwrap();
+        assert_eq!(
+            operation(&root, &intent, &runtime, vec![]).unwrap().id,
+            first.id
+        );
+        root.save("configuration-operation.json", &Option::<Uuid>::None)
+            .unwrap();
+        // The CA already renewed remotely, so its current renewal list can now be empty.
+        let resumed = operation(&root, &intent, &runtime, vec![]).unwrap();
+        assert_ne!(resumed.id, first.id);
+        assert_eq!(resumed.renewal, first.renewal);
+        let configuration =
+            Journal::open(&root.path(&format!("configuration-{}", resumed.id)).unwrap()).unwrap();
+        configuration
+            .save("request.json", &json!({"operation_id":resumed.id}))
+            .unwrap();
+        let materials = material_journal(&intent, &configuration).unwrap().unwrap();
+        assert_eq!(materials.path("scep.pem").unwrap(), original);
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            b"original signed identity"
+        );
+        drop(materials);
+        configuration
+            .save(
+                "receipt.json",
+                &configure::Receipt {
+                    operation_id: resumed.id,
+                    host_id: host,
+                    requested_revision: 2,
+                    deployment_required: false,
+                    applied: None,
+                },
+            )
+            .unwrap();
+        drop(configuration);
+        let renewed = operation(
+            &root,
+            &intent,
+            &runtime,
+            vec!["next-expiring-certificate".into()],
+        )
+        .unwrap();
+        assert_ne!(renewed.id, resumed.id);
+        let configuration =
+            Journal::open(&root.path(&format!("configuration-{}", renewed.id)).unwrap()).unwrap();
+        configuration
+            .save("request.json", &json!({"operation_id":renewed.id}))
+            .unwrap();
+        let materials = material_journal(&intent, &configuration).unwrap().unwrap();
+        assert_ne!(materials.path("scep.pem").unwrap(), original);
+        assert!(!materials.path("scep.pem").unwrap().exists());
+        // A direct configure-host/channel operation keeps its own existing material owner.
+        configuration
+            .save("request.json", &json!({"operation_id":Uuid::new_v4()}))
+            .unwrap();
+        assert!(material_journal(&intent, &configuration).unwrap().is_none());
+    }
 }
