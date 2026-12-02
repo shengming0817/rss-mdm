@@ -99,11 +99,16 @@ impl Worker {
         let verified = VerifiedBatch::verify(&authorized, scope.clone(), batch.clone())
             .map_err(|_| Error::Forbidden)?;
         let previous = u64::try_from(revision - 1).map_err(|_| Error::Corrupt)?;
+        let retry_seconds = 86_400;
+        let safety_seconds = 3_600;
+        let baseline_seconds = 3_600;
+        let policy = Policy::new(retry_seconds, safety_seconds, baseline_seconds)
+            .map_err(|_| Error::Configuration)?;
         self.observation
             .activate(
                 &lifecycle,
                 (previous > 0).then_some(previous),
-                &Policy::new(86400, 3600, 3600).map_err(|_| Error::Configuration)?,
+                &policy,
                 deadline,
             )
             .await
