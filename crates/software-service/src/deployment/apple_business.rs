@@ -120,7 +120,7 @@ impl SoftwareService {
         let scope = user.to_owned();
         let cursor = after;
         Ok(tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query_scalar::<_,Uuid>("SELECT o.id FROM mdm_software_deployment.operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND (o.expected_epoch=current_setting('rss.execution_epoch')::bigint OR d.status='received') AND o.gateway_accepted AND o.dispatch_failure IS NULL AND o.input_context ->> 'platform' = 'macos' AND d.status IN ('published', 'received') AND o.id > $3 AND ($4 = '' OR (o.input_context -> 'target' ->> 'kind' = 'user' AND o.input_context -> 'target' ->> 'userId' = $4)) AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) ORDER BY o.id LIMIT 64")
+        sqlx::query_scalar::<_,Uuid>("SELECT o.id FROM mdm_software_deployment.operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND (o.expected_epoch=current_setting('rss.execution_epoch')::bigint OR d.status='received' OR EXISTS(SELECT FROM mdm_apple.attempts a WHERE (a.tenant_id,a.device,a.operation)=(o.tenant_id,o.device,o.id) AND a.phase='execute' AND a.state IN('sent','acknowledged'))) AND o.gateway_accepted AND o.dispatch_failure IS NULL AND o.input_context ->> 'platform' = 'macos' AND d.status IN ('published', 'received') AND o.id > $3 AND ($4 = '' OR (o.input_context -> 'target' ->> 'kind' = 'user' AND o.input_context -> 'target' ->> 'userId' = $4)) AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) ORDER BY o.id LIMIT 64")
             .bind(tenant).bind(registration.into_uuid()).bind(cursor).bind(scope).fetch_all(c).await
   })).await?)
     }
@@ -201,6 +201,14 @@ impl SoftwareService {
             )
             .await?;
         }
+        actions::native_software::settle_operation_in(
+            service,
+            tx,
+            &op,
+            transition.command.status(),
+            audit,
+        )
+        .await?;
         let withdrawal_received = transition.command.status() == dc::Status::Received
             && matches!(&op.request.task,Task::Macos{request:rss_mdm_apple_mdm::native::request::Request::Declarations{declarations,..}} if declarations.is_empty());
         if transition.command.status().is_terminal() || withdrawal_received {

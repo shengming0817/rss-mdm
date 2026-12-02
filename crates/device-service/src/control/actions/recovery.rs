@@ -6,10 +6,7 @@ use rss_transactional_messaging_postgres::PgTransaction;
 use uuid::Uuid;
 
 pub fn policy_target(entity: &str) -> Option<(Uuid, rss_transactional_messaging::fence::Epoch)> {
-    let (id, number) = entity.strip_prefix("policy.")?.split_once(':')?;
-    let id = Uuid::parse_str(id).ok()?;
-    let epoch = rss_transactional_messaging::fence::Epoch::new(number.parse().ok()?).ok()?;
-    (entity == format!("policy.{id}:{}", epoch.get())).then_some((id, epoch))
+    rss_mdm_work_page::epoch::uuid(entity, "policy.")
 }
 pub fn policy_id(entity: &str) -> Option<Uuid> {
     policy_target(entity).map(|(id, _)| id)

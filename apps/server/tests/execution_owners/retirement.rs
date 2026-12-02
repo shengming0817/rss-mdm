@@ -703,3 +703,50 @@ pub(super) async fn native_controls_in(
     }
     Ok(native)
 }
+
+#[tokio::test]
+#[ignore = "T2: current authorized Force revokes a prior-generation retirement locally without reissuing its device action"]
+async fn current_force_completes_a_prior_epoch_retirement() -> Result<()> {
+    let mut h = Harness::open().await?;
+    let id = accept(&h, &h.object).await?;
+    Box::pin(step(&h, id)).await?;
+    let original: Value = sqlx::query_scalar("SELECT jsonb_build_object('expected_epoch',expected_epoch,'version',version,'origin',origin) FROM mdm_devices.retirements WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(id).fetch_one(&h.c.operator).await?;
+    let before: Vec<(Uuid,Vec<u8>)> = sqlx::query_as("SELECT id,dispatch_fingerprint FROM mdm_devices.unmanage_runs WHERE tenant_id=$1::uuid AND device=$2 ORDER BY id").bind(h.c.tenant.to_string()).bind(h.p.device().into_uuid()).fetch_all(&h.c.operator).await?;
+    assert!(!before.is_empty());
+    h.c.promote_tenant().await?;
+    let replacement = Fixture::open(&h.c).await?;
+    Fixture::close(std::mem::replace(&mut h.a, replacement)).await?;
+    let account =
+        h.c.account(&[
+            rss_mdm_authorization_service::Permission::InventoryRead,
+            rss_mdm_authorization_service::Permission::DeviceUnmanage,
+        ])
+        .await?;
+    let proof = h.c.authenticate(&account).await?;
+    let associations = rss_mdm_device_service::Associations::new(h.c.audit.clone(), &[7; 32])?;
+    let input = rss_mdm_device_service::lifecycle_management::ForceRevoke {
+        operation_id: Uuid::new_v4(),
+        reason: "current authority closes original retirement".into(),
+    };
+    let receipt = associations
+        .force_retirement(&proof, id, &input, &h.c.request(&proof)?, &h.a.service)
+        .await?;
+    assert_eq!(receipt.retirement_id, id);
+    let result: (String,String,String,bool) = sqlx::query_as("SELECT r.state,c.stage,c.effect,NOT EXISTS(SELECT FROM mdm_access.credentials k WHERE k.tenant_id=r.tenant_id AND k.device=r.id AND k.state='active') FROM mdm_access.devices r JOIN mdm_devices.retirement_channels c ON(c.tenant_id,c.device)=(r.tenant_id,r.id) WHERE r.tenant_id=$1::uuid AND c.operation=$2").bind(h.c.tenant.to_string()).bind(id).fetch_one(&h.c.operator).await?;
+    assert_eq!(
+        result,
+        ("revoked".into(), "complete".into(), "unknown".into(), true)
+    );
+    let after: Vec<(Uuid,Vec<u8>)> = sqlx::query_as("SELECT id,dispatch_fingerprint FROM mdm_devices.unmanage_runs WHERE tenant_id=$1::uuid AND device=$2 ORDER BY id").bind(h.c.tenant.to_string()).bind(h.p.device().into_uuid()).fetch_all(&h.c.operator).await?;
+    assert_eq!(after, before);
+    let retained: Value = sqlx::query_scalar("SELECT jsonb_build_object('expected_epoch',expected_epoch,'version',version,'origin',origin) FROM mdm_devices.retirements WHERE tenant_id=$1::uuid AND id=$2").bind(h.c.tenant.to_string()).bind(id).fetch_one(&h.c.operator).await?;
+    assert_eq!(retained, original);
+    let replay = associations
+        .force_retirement(&proof, id, &input, &h.c.request(&proof)?, &h.a.service)
+        .await?;
+    assert_eq!(
+        serde_json::to_value(replay)?,
+        serde_json::to_value(receipt)?
+    );
+    h.close().await
+}

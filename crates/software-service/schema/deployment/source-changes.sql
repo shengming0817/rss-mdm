@@ -12,21 +12,30 @@ CREATE TABLE mdm_software_deployment.device_source_dispatch (
  failure text CHECK(failure='automation_suspended'),
  failure_generation bigint NOT NULL DEFAULT 0 CHECK(failure_generation>=0)
 );
-CREATE FUNCTION mdm_software_deployment.accept_deployment_inputs() RETURNS void LANGUAGE sql VOLATILE SECURITY DEFINER
+CREATE FUNCTION mdm_software_deployment.accept_deployment_inputs() RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
- SELECT rss_transactional_messaging.check_execution();
- INSERT INTO mdm_software_deployment.device_source_dispatch(tenant_id,expected_epoch)
- VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint) ON CONFLICT DO NOTHING;
- UPDATE mdm_software_deployment.device_source_dispatch AS d SET expected_epoch=current_setting('rss.execution_epoch')::bigint,
-   to_cut=NULL,event_after=0,page_through=NULL,cursor=NULL,relation_watermark=d.relation_consumed,relation_cursor=NULL,failure=NULL
- WHERE d.tenant_id=current_setting('rss.tenant_id')::uuid AND d.expected_epoch<current_setting('rss.execution_epoch')::bigint
-$$;
+BEGIN
+ PERFORM rss_transactional_messaging.check_execution();
+ INSERT INTO mdm_software_deployment.device_source_dispatch AS d(tenant_id,expected_epoch)
+ VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint)
+ ON CONFLICT(tenant_id) DO UPDATE SET
+  expected_epoch=excluded.expected_epoch,
+  to_cut=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.to_cut END,
+  event_after=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN 0 ELSE d.event_after END,
+  page_through=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.page_through END,
+  cursor=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.cursor END,
+  relation_watermark=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN d.relation_consumed ELSE d.relation_watermark END,
+  relation_cursor=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.relation_cursor END,
+  failure=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.failure END
+ WHERE d.expected_epoch<=excluded.expected_epoch;
+ IF NOT FOUND THEN RAISE EXCEPTION 'input checkpoint epoch rejected'; END IF;
+END;$$;
 REVOKE ALL ON FUNCTION mdm_software_deployment.accept_deployment_inputs() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mdm_software_deployment.accept_deployment_inputs() TO mdm_command_runtime;
 ALTER TABLE mdm_software_deployment.device_source_dispatch ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_software_deployment.device_source_dispatch FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_software_deployment.device_source_dispatch USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
-GRANT SELECT,INSERT ON mdm_software_deployment.device_source_dispatch TO mdm_command_runtime;
+GRANT SELECT ON mdm_software_deployment.device_source_dispatch TO mdm_command_runtime;
 GRANT UPDATE(from_cut,to_cut,event_after,page_through,cursor,relation_consumed,relation_watermark,relation_cursor,failure,failure_generation) ON mdm_software_deployment.device_source_dispatch TO mdm_command_runtime;
 GRANT SELECT ON mdm.asset_changes,mdm_access.asset_authority_history TO mdm_command_runtime;
 CREATE FUNCTION mdm_software_deployment.accept_policy_work(p_policy uuid,p_invalidate boolean) RETURNS void

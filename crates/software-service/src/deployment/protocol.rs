@@ -67,7 +67,8 @@ pub async fn settle_one(
     let op = storage::load(tx, &s.transactions.protection, id).await?;
     let command = s.transactions.required_command(tx, &op).await?;
     if command.status().is_terminal() {
-        return Ok(());
+        return actions::native_software::settle_operation_in(s, tx, &op, command.status(), audit)
+            .await;
     }
     let now = storage::now(tx).await?;
     if now >= op.request.deadline
@@ -140,6 +141,7 @@ pub async fn settle_one(
         )
         .await?;
     }
+    actions::native_software::settle_operation_in(s, tx, &op, current.status(), audit).await?;
     crate::deployment::wake::wake_native_in(
         &s.transactions.reconcile_messaging,
         s.transactions.source.clone(),

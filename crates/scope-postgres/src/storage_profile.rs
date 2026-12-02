@@ -289,10 +289,32 @@ CREATE TABLE "###, $asset_dispatch, r###" (
  relation_consumed bigint NOT NULL DEFAULT 0 CHECK(relation_consumed>=0),
  relation_watermark bigint NOT NULL DEFAULT 0 CHECK(relation_watermark>=relation_consumed), relation_position bigint NOT NULL DEFAULT 0 CHECK(relation_position>=relation_consumed), relation_cursor uuid
 );
+CREATE FUNCTION "###, $schema, r###"accept_scope_inputs() RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+ PERFORM rss_transactional_messaging.check_execution();
+ INSERT INTO "###, $asset_dispatch, r###" AS d(tenant_id,expected_epoch)
+ VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint)
+ ON CONFLICT(tenant_id) DO UPDATE SET
+  expected_epoch=excluded.expected_epoch,
+  to_cut=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.to_cut END,
+  event_after=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN 0 ELSE d.event_after END,
+  page_through=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.page_through END,
+  cursor=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.cursor END,
+  input_failed=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN false ELSE d.input_failed END,
+  relation_watermark=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN d.relation_consumed ELSE d.relation_watermark END,
+  relation_position=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN d.relation_consumed ELSE d.relation_position END,
+  relation_cursor=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.relation_cursor END
+ WHERE d.expected_epoch<=excluded.expected_epoch;
+ IF NOT FOUND THEN RAISE EXCEPTION 'input checkpoint epoch rejected'; END IF;
+END;$$;
+REVOKE ALL ON FUNCTION "###, $schema, r###"accept_scope_inputs() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION "###, $schema, r###"accept_scope_inputs() TO "###, $scope_runtime, r###","###, $access, r###";
 ALTER TABLE "###, $asset_dispatch, r###" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "###, $asset_dispatch, r###" FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON "###, $asset_dispatch, r###" USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
-GRANT SELECT,INSERT ON "###, $tasks, ",", $asset_dispatch, " TO ", $scope_runtime, r###";
+GRANT SELECT,INSERT ON "###, $tasks, " TO ", $scope_runtime, r###";
+GRANT SELECT ON "###, $asset_dispatch, " TO ", $scope_runtime, r###";
 GRANT UPDATE(completed,failure,failure_detail,replacement_task) ON "###, $tasks, " TO ", $scope_runtime, r###";
 GRANT UPDATE(input_failed,from_cut,to_cut,event_after,page_through,cursor,relation_consumed,relation_watermark,relation_position,relation_cursor) ON "###, $asset_dispatch, " TO ", $scope_runtime, r###";
 CREATE POLICY work_discovery ON "###, $tasks, " FOR SELECT TO ", $owner, r###" USING(true);
@@ -749,7 +771,7 @@ AND EXISTS(SELECT FROM pg_index i WHERE i.indrelid='"###, $schema, r###"scopes':
  SELECT c.* FROM expected e JOIN pg_class c ON c.oid=to_regclass(e.name)
 )
 SELECT (SELECT count(*) FROM relations)=(SELECT count(*) FROM expected)
- AND NOT EXISTS(SELECT FROM unnest(ARRAY['scope_work_scopes(uuid)','scope_work_epoch(uuid,uuid)',
+ AND NOT EXISTS(SELECT FROM unnest(ARRAY['scope_work_scopes(uuid)','scope_work_epoch(uuid,uuid)','accept_scope_inputs()',
  'scope_admission(uuid,uuid)','scope_state(uuid,uuid)','channel_admission(uuid,text,uuid)']) f
  WHERE NOT has_function_privilege(current_user,to_regprocedure('"###, $schema, r###"'||f),'EXECUTE') OR to_regprocedure('"###, $schema, r###"'||f) IS NULL)
  AND NOT EXISTS(SELECT 1 FROM relations c WHERE c.relkind<>'r' OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
@@ -850,8 +872,8 @@ ORDER BY e.signature LIMIT 1
                 authority_verify_authority_1: concat!($scope_admission_header),
                 authority_verify_authority_2: concat!($scope_state_header),
                 authority_verify_authority_3: concat!($channel_admission_header),
-                object_manifest: concat!(r###"{"tables":[""###, $asset_dispatch, r###"",""###, $group_changes, r###"",""###, $schema, r###"scope_channel_results",""###, $schema, r###"scope_projection_runs",""###, $schema, r###"scope_results",""###, $schema, r###"scope_runs",""###, $schema, r###"scope_source_members",""###, $schema, r###"scope_sources",""###, $schema, r###"scope_versions",""###, $schema, r###"scopes",""###, $tasks, r###"",""###, $operations, "\"],\"functions\":[", "\"", $schema, "scope_work_scopes", "\"", ",", "\"", $schema, "scope_work_epoch", "\"", ",", "\"", $schema, r###"channel_admission",""###, $schema, r###"guard_scope_channel_result",""###, $schema, r###"scope_admission",""###, $schema, r###"scope_state"],"views":[]}"###),
-                access_contract: concat!("{\"tables\":[],\"functions\":[", "{\"name\":\"", $schema, "scope_work_scopes", "\",\"search_path\":\"search_path=pg_catalog, pg_temp\"}", ",", "{\"name\":\"", $schema, "scope_work_epoch", "\",\"search_path\":\"search_path=pg_catalog, pg_temp\"}", ",", "{\"name\":\"", $schema, r###"scope_admission","search_path":"search_path=pg_catalog"},{"name":""###, $schema, r###"scope_state","search_path":"search_path=pg_catalog"},{"name":""###, $schema, r###"channel_admission","search_path":"search_path=pg_catalog"}],"external_relations":["###, $access_contract_external_relations, r###"]}"###),
+                object_manifest: concat!(r###"{"tables":[""###, $asset_dispatch, r###"",""###, $group_changes, r###"",""###, $schema, r###"scope_channel_results",""###, $schema, r###"scope_projection_runs",""###, $schema, r###"scope_results",""###, $schema, r###"scope_runs",""###, $schema, r###"scope_source_members",""###, $schema, r###"scope_sources",""###, $schema, r###"scope_versions",""###, $schema, r###"scopes",""###, $tasks, r###"",""###, $operations, "\"],\"functions\":[", "\"", $schema, "scope_work_scopes", "\"", ",", "\"", $schema, "scope_work_epoch", "\"", ",", "\"", $schema, r###"accept_scope_inputs",""###, $schema, r###"channel_admission",""###, $schema, r###"guard_scope_channel_result",""###, $schema, r###"scope_admission",""###, $schema, r###"scope_state"],"views":[]}"###),
+                access_contract: concat!("{\"tables\":[],\"functions\":[", "{\"name\":\"", $schema, "scope_work_scopes", "\",\"search_path\":\"search_path=pg_catalog, pg_temp\"}", ",", "{\"name\":\"", $schema, "scope_work_epoch", "\",\"search_path\":\"search_path=pg_catalog, pg_temp\"}", ",", "{\"name\":\"", $schema, r###"accept_scope_inputs","search_path":"search_path=pg_catalog, pg_temp"},{"name":""###, $schema, r###"scope_admission","search_path":"search_path=pg_catalog"},{"name":""###, $schema, r###"scope_state","search_path":"search_path=pg_catalog"},{"name":""###, $schema, r###"channel_admission","search_path":"search_path=pg_catalog"}],"external_relations":["###, $access_contract_external_relations, r###"]}"###),
                 operation_lock: concat!("SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text,'", $operations, "',$2::text,$3::text)::text,2889))"),
                 operation_replay: concat!("SELECT fingerprint,response,instance::text FROM ", $operations, " WHERE tenant_id=$1::uuid AND actor=$2 AND id=$3"),
                 operation_receipt: concat!("INSERT INTO ", $operations, "(tenant_id,actor,id,fingerprint,response,instance) VALUES($1::uuid,$2,$3,$4,$5,$6::uuid)"),

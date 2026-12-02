@@ -45,7 +45,7 @@ async fn wake_policy_in(
     .await?;
     let target = rss_reconcile::Target::new(
         crate::deployment::recovery_scope(tx.tenant_id()),
-        format!("policy.{policy}:{}", tx.expected_epoch().get()),
+        rss_mdm_work_page::epoch::key(format_args!("policy.{policy}"), tx.expected_epoch()),
     )
     .map_err(|_| Error::Malformed)?;
     reconcile

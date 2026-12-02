@@ -25,7 +25,7 @@ pub async fn wake_execution_in(
     })).await?;
     let target = rss_reconcile::Target::new(
         crate::control::recovery_scope(tx.tenant_id()),
-        format!("policy.{policy}:{epoch}"),
+        rss_mdm_work_page::epoch::key(format_args!("policy.{policy}"), tx.expected_epoch()),
     )
     .map_err(|_| Error::Malformed)?;
     reconcile

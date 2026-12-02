@@ -15,10 +15,12 @@ pub fn target(
 ) -> rss_reconcile::Target {
     rss_reconcile::Target::new(
         recovery_scope(tenant),
-        format!(
-            "command:{:x}:{}",
-            Sha256::digest(device.to_string().as_bytes()),
-            epoch.get()
+        rss_mdm_work_page::epoch::key(
+            format_args!(
+                "command:{:x}",
+                Sha256::digest(device.to_string().as_bytes())
+            ),
+            epoch,
         ),
     )
     .expect("bounded digest")
@@ -26,14 +28,7 @@ pub fn target(
 pub(super) fn device_target(
     entity: &str,
 ) -> Option<(&str, rss_transactional_messaging::fence::Epoch)> {
-    let (digest, number) = entity.strip_prefix("command:")?.split_once(':')?;
-    let epoch = rss_transactional_messaging::fence::Epoch::new(number.parse().ok()?).ok()?;
-    (digest.len() == 64
-        && digest
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        && number == epoch.get().to_string())
-    .then_some((digest, epoch))
+    rss_mdm_work_page::epoch::digest(entity, "command:")
 }
 
 impl Service {

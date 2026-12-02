@@ -34,7 +34,7 @@ pub(super) fn finish<T>(
     );
     result
 }
-pub(super) async fn recover_run(
+pub(crate) async fn recover_run(
     c: &Context,
     a: &Fixture,
     id: Uuid,
@@ -115,7 +115,7 @@ pub(crate) fn msi_spec(
     };
     json!({"material":{"format":"msi","installer":"package"},"source":source,"package":package,"version":"1.2","artifacts":{"package":{"reference":"app-msi","length":3,"sha256":r::Digest::of(b"msi").bytes()}},"reboot":"report","downgrade":"deny","dependencies":[],"behavior":{"kind":"msi","installer":"package","scope":"system","install":invocation,"upgrade":"in_place","uninstall":null,"detect":{"kind":"msi_product","productCode":"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}","version":"1.2"},"upgradeInvocation":invocation},"signatures":signatures,"provenance":{"kind":"private"},"export":export})
 }
-pub(super) async fn software_definition(
+pub(crate) async fn software_definition(
     c: &Context,
     name: &str,
     export: r::SoftwareExport,
@@ -139,6 +139,11 @@ pub(super) async fn software_definition(
         (r::Platform::Windows, "msi")
     };
     set(&mut spec);
+    let (platform, variant) = if spec["material"]["format"] == "pkg" {
+        (r::Platform::MacOS, "pkg")
+    } else {
+        (platform, variant)
+    };
     let definition: r::SoftwareDefinition = serde_json::from_value(spec)?;
     let version = r::Version::new(
         c.tenant,
@@ -282,18 +287,22 @@ pub(super) async fn policy_with_intent(
 ) -> Result<(Uuid, Uuid)> {
     let id = Uuid::new_v4();
     let version = Uuid::new_v4();
-    let variants = BTreeMap::from([(
-        rss_mdm_policy::SoftwareTarget::WindowsX86_64,
-        "msi".to_owned(),
-    )]);
+    let selected = &resource.variants()[0];
+    let platform = match selected.platform() {
+        r::Platform::Windows => rss_mdm_policy::Platform::Windows,
+        r::Platform::MacOS => rss_mdm_policy::Platform::Macos,
+    };
+    let architecture = match selected.architecture() {
+        r::Architecture::X86_64 => rss_mdm_policy::Architecture::X86_64,
+        r::Architecture::Aarch64 => rss_mdm_policy::Architecture::Aarch64,
+    };
+    let native_target = rss_mdm_policy::SoftwareTarget::new(platform, architecture);
+    let variants = BTreeMap::from([(native_target, selected.key().as_str().to_owned())]);
     let native = if channel == rss_mdm_policy::SoftwareChannel::Mdm {
         let r::Declaration::Software { definition } = resource.variants()[0].declaration() else {
             unreachable!()
         };
-        BTreeMap::from([(
-            rss_mdm_policy::SoftwareTarget::WindowsX86_64,
-            owner::native::Package::compile(definition)?,
-        )])
+        BTreeMap::from([(native_target, owner::native::Package::compile(definition)?)])
     } else {
         BTreeMap::new()
     };
@@ -338,7 +347,7 @@ pub fn stage(scope: Uuid) -> rss_mdm_policy::SoftwareRolloutStage {
         minimum_verified_percent: None,
     }
 }
-pub(in crate::assembly) async fn accept(
+pub(crate) async fn accept(
     c: &Context,
     a: &super::Fixture,
     policy: Uuid,
@@ -574,7 +583,7 @@ fn audit_request(c: &Context) -> RequestAudit {
     audit(c)
 }
 
-pub(in crate::assembly) async fn native_observation(
+pub(crate) async fn native_observation(
     c: &Context,
     registration: rss_mdm_agent_wire::DeviceId,
     checked_identities: Vec<String>,
@@ -584,7 +593,12 @@ pub(in crate::assembly) async fn native_observation(
     let at = now();
     let report = Uuid::new_v4();
     let mut tx = command::seed_transaction(c).await?;
-    let epoch:Uuid=sqlx::query_scalar("SELECT epoch FROM mdm_access.report_sources WHERE tenant_id = CAST($1 AS uuid) AND device = $2 AND source = 'mdm.windows'").bind(tenant.to_string()).bind(registration.into_uuid()).fetch_one(&mut *tx).await?;
+    let (epoch, source_name):(Uuid,String)=sqlx::query_as("SELECT epoch,source FROM mdm_access.report_sources WHERE tenant_id=$1::uuid AND device=$2 AND source IN('mdm.windows','mdm.apple')").bind(tenant.to_string()).bind(registration.into_uuid()).fetch_one(&mut *tx).await?;
+    let (source, report_source) = match source_name.as_str() {
+        "mdm.windows" => (Source::MdmWindows, ReportSource::MdmWindows),
+        "mdm.apple" => (Source::MdmApple, ReportSource::MdmApple),
+        _ => unreachable!(),
+    };
     let field = builtin::fields()
         .into_iter()
         .find(|f| f.key == builtin::AGENT_INSTALLATION)
@@ -597,7 +611,7 @@ pub(in crate::assembly) async fn native_observation(
     let definition = CollectionDefinition::new(
         key.as_str(),
         1,
-        Source::MdmWindows,
+        source,
         vec![CollectionField {
             definition: field,
             scope: CollectionScope::Device,
@@ -608,7 +622,7 @@ pub(in crate::assembly) async fn native_observation(
         rss_mdm_install_support::StorageProfile::Mdm,
         tenant,
         &registration,
-        "mdm.windows",
+        &source_name,
         epoch,
         key.as_str(),
     )?;
@@ -627,7 +641,7 @@ pub(in crate::assembly) async fn native_observation(
         &mut tx,
         &tenant.to_string(),
         &registration,
-        ReportSource::MdmWindows,
+        report_source,
         &epoch.to_string(),
         1,
         i64::from(u32::MAX),
@@ -647,13 +661,9 @@ pub(in crate::assembly) async fn native_observation(
     )
     .await?;
     let evidence = rss_mdm_inventory::channel::AgentEvidence {
-        catalog_digest: owner::agent_install::detection_on(
-            &mut tx,
-            tenant,
-            ReportSource::MdmWindows,
-        )
-        .await?
-        .digest()?,
+        catalog_digest: owner::agent_install::detection_on(&mut tx, tenant, report_source)
+            .await?
+            .digest()?,
         provisioned: false,
         checked_identities,
         identity: "".into(),
@@ -661,9 +671,9 @@ pub(in crate::assembly) async fn native_observation(
         version: None,
         architecture: Some("x86_64".into()),
     };
-    sqlx::query("INSERT INTO mdm_access.collection_runs (tenant_id, id, device, source, epoch, scope, sequence, started_at, attempts, result, reason, batch, digest, sealed_at, delivery_pending, evidence) VALUES (CAST($1 AS uuid), $2, $3, 'mdm.windows', $4, $5, $6, $7, $8, 'snapshot', 'complete', $9, $10, $7, FALSE, $11)").bind(tenant.to_string()).bind(report).bind(registration.into_uuid()).bind(epoch).bind(scope.encode()?).bind(sequence).bind(at).bind(serde_json::to_string(&progress)?).bind(batch.encode()).bind(batch.fingerprint(&scope)?.iter().map(|b|format!("{b:02x}")).collect::<String>()).bind(serde_json::to_value(evidence)?).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm_access.collection_runs (tenant_id, id, device, source, epoch, scope, sequence, started_at, attempts, result, reason, batch, digest, sealed_at, delivery_pending, evidence) VALUES (CAST($1 AS uuid), $2, $3, $12, $4, $5, $6, $7, $8, 'snapshot', 'complete', $9, $10, $7, FALSE, $11)").bind(tenant.to_string()).bind(report).bind(registration.into_uuid()).bind(epoch).bind(scope.encode()?).bind(sequence).bind(at).bind(serde_json::to_string(&progress)?).bind(batch.encode()).bind(batch.fingerprint(&scope)?.iter().map(|b|format!("{b:02x}")).collect::<String>()).bind(serde_json::to_value(evidence)?).bind(&source_name).execute(&mut *tx).await?;
     let projection = rss_mdm_inventory_postgres::projection_scope(tenant);
-    sqlx::query("INSERT INTO mdm.inventory(tenant_id,journal,generation,scope,coverage,field,value,batch_id,observed_at,received_at,state,registration,source,epoch,collection_sequence,field_scope) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$9,'known',$10,'mdm.windows',$11,$12,$13)").bind(tenant.to_string()).bind(projection.source().source()).bind(projection.generation()).bind(scope.encode()?).bind(serde_json::to_string(&definition.coverage()?)?).bind(key.as_str()).bind(serde_json::to_string(&value)?).bind(report.to_string()).bind(at).bind(registration.into_uuid()).bind(epoch.to_string()).bind(sequence).bind(CollectionScope::Device.canonical()?).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mdm.inventory(tenant_id,journal,generation,scope,coverage,field,value,batch_id,observed_at,received_at,state,registration,source,epoch,collection_sequence,field_scope) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$9,'known',$10,$14,$11,$12,$13)").bind(tenant.to_string()).bind(projection.source().source()).bind(projection.generation()).bind(scope.encode()?).bind(serde_json::to_string(&definition.coverage()?)?).bind(key.as_str()).bind(serde_json::to_string(&value)?).bind(report.to_string()).bind(at).bind(registration.into_uuid()).bind(epoch.to_string()).bind(sequence).bind(CollectionScope::Device.canonical()?).bind(&source_name).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }

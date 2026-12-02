@@ -402,6 +402,7 @@ async fn every_receipt_reaches_its_device_even_as_new_triggers_arrive() -> Resul
             reason: "finish retirement before the queued reruns".into(),
         },
         &c.request(&proof)?,
+        &f.resources.service,
     ))
     .await?;
     crate::assembly::execution_owners_t2::retirement::device_step(

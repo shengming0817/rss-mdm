@@ -98,11 +98,21 @@ async fn deliver_input(
         ))
         .await?,
     };
+    apply_input(c, &runtime, &receiver, message).await?;
+    Ok((runtime, receiver))
+}
+
+async fn apply_input(
+    c: &Context,
+    runtime: &Arc<PgRuntime>,
+    receiver: &asset_inputs::Receiver,
+    message: &MessageEnvelope<Vec<u8>>,
+) -> Result<()> {
     runtime
         .local_tx_with_context(
             c.execution(),
             OperationDeadline::from_remaining(Duration::from_secs(6)),
-            (&receiver, message),
+            (receiver, message),
             |(r, m), tx| {
                 Box::pin(async move {
                     r.apply(
@@ -122,7 +132,7 @@ async fn deliver_input(
         )
         .await
         .fold(Ok, Err, Err, Err, Err, Err)?;
-    Ok((runtime, receiver))
+    Ok(())
 }
 
 #[tokio::test]
@@ -1996,7 +2006,7 @@ async fn publish_pair(
         .await?;
     let operation = Uuid::new_v4();
     let g = GroupChanged {
-        execution_epoch: 1,
+        execution_epoch: c.execution().epoch().get(),
         v: 1,
         kind: GroupChangeKind::Created,
         group_id: group.to_string(),
@@ -2010,7 +2020,7 @@ async fn publish_pair(
         rule_version: None,
     };
     let object = ObjectPublished {
-        execution_epoch: 1,
+        execution_epoch: c.execution().epoch().get(),
         v: 1,
         tenant: id,
         history_epoch: Uuid::new_v4(),
@@ -2825,3 +2835,155 @@ async fn runtime_claim_recovery_observes_later_publication() -> Result<()> {
 
 #[path = "compliance_pages.rs"]
 mod compliance_pages;
+
+#[tokio::test]
+#[ignore = "T2: both formal asset routes atomically adopt input checkpoints after promotion and reject future bindings"]
+async fn promoted_source_receiver_preserves_committed_checkpoints() -> Result<()> {
+    const TABLES: [&str; 6] = [
+        "mdm_assets.group_dispatch",
+        "mdm_devices.checkpoints",
+        "mdm_compliance.dispatch",
+        "mdm_scope.asset_dispatch",
+        "mdm_devices.control_source_dispatch",
+        "mdm_software_deployment.device_source_dispatch",
+    ];
+    async fn checkpoints(c: &Context) -> Result<Vec<serde_json::Value>> {
+        let mut rows = Vec::new();
+        for table in TABLES {
+            rows.push(
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT to_jsonb(d) FROM {table} d WHERE tenant_id=$1::uuid"
+                )))
+                .bind(c.tenant.to_string())
+                .fetch_one(&c.operator)
+                .await?,
+            );
+        }
+        Ok(rows)
+    }
+    for route in ["asset.changed", "object.published"] {
+        let mut c = Context::open("planning_workers", &[]).await?;
+        let original = planning::endpoint(&c).await?;
+        let (event, _) = message(&c).await?;
+        let (runtime, _) = deliver_input(&c, &event).await?;
+        runtime.close().await;
+        let committed = cut(&c).await?.to_json();
+        for table in TABLES {
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET from_cut=$2,to_cut=$2,event_after=1,page_through=2,cursor=$3 WHERE tenant_id=$1::uuid"))).bind(c.tenant.to_string()).bind(&committed).bind(original.members[0].device.into_uuid()).execute(&c.operator).await?;
+        }
+        let previous = checkpoints(&c).await?;
+        c.promote_tenant().await?;
+        if route == "asset.changed" {
+            planning::endpoint(&c).await?;
+        } else {
+            publish_pair(&c, c.tenant, Uuid::new_v4()).await?;
+        }
+        let (wire,payload):(serde_json::Value,Vec<u8>)=sqlx::query_as("SELECT envelope,payload FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND source_epoch=2 AND domain='mdm-assets' AND envelope->>'route'=$2 ORDER BY seq LIMIT 1").bind(c.tenant.to_string()).bind(route).fetch_one(&c.operator).await?;
+        let contract = if route == "asset.changed" {
+            "mdm.asset.changed"
+        } else {
+            "mdm.device.object-published"
+        };
+        let event = MessageEnvelope::new(
+            MessageId::parse(wire["id"].as_str().unwrap())?,
+            MessageMetadata::new(
+                AuthoredMessageMetadata::new(
+                    c.tenant,
+                    rss_contract::Timepoint::try_from(wire["occurred_at"].as_i64().unwrap())?,
+                    MessagingDomain::parse(asset_inputs::DOMAIN)?,
+                    MessageRoute::parse(route)?,
+                    ContractIdentity::new(
+                        rss_contract::ContractId::parse(contract)?,
+                        rss_contract::ContractVersion::from_static_major(1),
+                        rss_contract::SchemaDigest::parse(wire["schema"].as_str().unwrap())?,
+                    ),
+                ),
+                MessageMetadataExtensions::default(),
+            ),
+            payload,
+        );
+        let runtime = consumer(&c).await?;
+        let receiver = asset_inputs::Receiver {
+            messaging: rss_reconcile_postgres::PgMessagingStore::new(
+                runtime.clone(),
+                c.execution(),
+                OperationDeadline::from_remaining(Duration::from_secs(6)),
+            )
+            .await?,
+        };
+        for table in &TABLES[4..] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET expected_epoch=3 WHERE tenant_id=$1::uuid"
+            )))
+            .bind(c.tenant.to_string())
+            .execute(&c.operator)
+            .await?;
+            let poisoned = checkpoints(&c).await?;
+            assert!(apply_input(&c, &runtime, &receiver, &event).await.is_err());
+            assert_eq!(
+                checkpoints(&c).await?,
+                poisoned,
+                "partial checkpoint adoption escaped {table}"
+            );
+            let current: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_reconcile.targets WHERE tenant_id=$1::uuid AND reconciler IN('mdm.commands.v1','mdm.software.deployment.v1') AND entity='inputs:2'").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
+            assert_eq!(current, 0);
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET expected_epoch=1 WHERE tenant_id=$1::uuid"
+            )))
+            .bind(c.tenant.to_string())
+            .execute(&c.operator)
+            .await?;
+        }
+        apply_input(&c, &runtime, &receiver, &event).await?;
+        let current = checkpoints(&c).await?;
+        for (index, row) in current.iter().enumerate() {
+            if route == "object.published" && matches!(index, 1 | 2) {
+                assert_eq!(row, &previous[index]);
+                continue;
+            }
+            assert_eq!(row["expected_epoch"], 2);
+            assert_eq!(row["from_cut"], committed);
+            assert!(
+                row["to_cut"].is_null() && row["page_through"].is_null() && row["cursor"].is_null()
+            );
+            assert_eq!(row["event_after"], 0);
+            for field in [
+                "relation_revision",
+                "relation_consumed",
+                "object_revision",
+                "current_cut",
+            ] {
+                assert_eq!(row[field], previous[index][field]);
+            }
+        }
+        apply_input(&c, &runtime, &receiver, &event).await?;
+        assert_eq!(
+            checkpoints(&c).await?,
+            current,
+            "same generation reset a committed checkpoint"
+        );
+        for table in TABLES {
+            let direct: bool = sqlx::query_scalar(
+                "SELECT has_any_column_privilege('mdm_asset_ingress_consumer',$1,'INSERT')",
+            )
+            .bind(table)
+            .fetch_one(&c.operator)
+            .await?;
+            assert!(!direct, "direct consumer insertion remains for {table}");
+        }
+        for table in &TABLES[4..] {
+            let direct: bool = sqlx::query_scalar(
+                "SELECT has_any_column_privilege('mdm_command_runtime',$1,'INSERT')",
+            )
+            .bind(table)
+            .fetch_one(&c.operator)
+            .await?;
+            assert!(!direct, "direct command insertion remains for {table}");
+        }
+        let targets:i64=sqlx::query_scalar("SELECT count(*) FROM rss_reconcile.targets WHERE tenant_id=$1::uuid AND reconciler IN('mdm.commands.v1','mdm.software.deployment.v1') AND entity='inputs:2' AND next_run IS NOT NULL").bind(c.tenant.to_string()).fetch_one(&c.operator).await?;
+        assert_eq!(targets, 2);
+        runtime.close().await;
+        c.close().await;
+    }
+    Ok(())
+}

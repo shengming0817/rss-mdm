@@ -366,7 +366,7 @@ pub async fn affected_rules<C: DeserializeOwned>(
 }
 
 /// Narrow access-role work discovery exported by this owner.
-pub const WORK_ACCESS_CONTRACT: &str = r#"{"tables":[],"functions":[{"name":"mdm_compliance.compliance_work_scopes","search_path":"search_path=pg_catalog, pg_temp"},{"name":"mdm_compliance.compliance_work_epoch","search_path":"search_path=pg_catalog, pg_temp"}],"external_relations":[]}"#;
+pub const WORK_ACCESS_CONTRACT: &str = r#"{"tables":[],"functions":[{"name":"mdm_compliance.compliance_work_scopes","search_path":"search_path=pg_catalog, pg_temp"},{"name":"mdm_compliance.compliance_work_epoch","search_path":"search_path=pg_catalog, pg_temp"},{"name":"mdm_compliance.accept_compliance_inputs","search_path":"search_path=pg_catalog, pg_temp"}],"external_relations":[]}"#;
 
 use rss_reconcile::{ResourceSet, Scope, Target};
 use rss_reconcile_postgres::PgMessagingStore;
@@ -378,16 +378,15 @@ pub async fn wake_inputs_in(
     tx: &mut PgTransaction<'_>,
 ) -> std::result::Result<(), PgError> {
     let tenant = tx.tenant_id();
-    let epoch = tx.expected_epoch().get();
-    let t = tenant.to_string();
-    tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query("INSERT INTO mdm_compliance.dispatch(tenant_id,expected_epoch) VALUES($1::uuid,$2) ON CONFLICT DO NOTHING")
-            .bind(&t).bind(epoch).execute(&mut *c).await?;
-        let accepted: i64 = sqlx::query_scalar("SELECT expected_epoch FROM mdm_compliance.dispatch WHERE tenant_id=$1::uuid")
-            .bind(t).fetch_one(c).await?;
-        if accepted != epoch { return Err(sqlx::Error::Protocol("compliance input epoch mismatch".into())); }
-        Ok(())
-    })).await?;
+    tx.with_connection(|c| {
+        Box::pin(async move {
+            sqlx::query("SELECT mdm_compliance.accept_compliance_inputs()")
+                .execute(c)
+                .await?;
+            Ok(())
+        })
+    })
+    .await?;
     let target = Target::new(
         Scope::new(tenant, INPUT_DOMAIN).expect("constant scope"),
         "inputs",

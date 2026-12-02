@@ -8,7 +8,7 @@ use crate::{
     device_material_support as material, planning_t2_support as planning,
 };
 use anyhow::Result;
-pub(in crate::assembly) use fixture::Fixture;
+pub(crate) use fixture::Fixture;
 use rss_mdm_agent_wire::runtime as w;
 use rss_mdm_audit_integration::{AuditIntent, RequestAudit};
 use rss_mdm_software_service::deployment as owner;
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
-pub(super) mod support;
+pub(crate) mod support;
 use support::*;
 async fn open(c: &Context) -> Result<Fixture> {
     let protection = material::protection(c)?;
@@ -29,7 +29,7 @@ async fn open(c: &Context) -> Result<Fixture> {
     reopen(c).await
 }
 
-async fn reopen(c: &Context) -> Result<Fixture> {
+pub(crate) async fn reopen(c: &Context) -> Result<Fixture> {
     Fixture::open_with(c, |config| {
         config["software_distribution"]["mdm_enabled"] = json!(true)
     })

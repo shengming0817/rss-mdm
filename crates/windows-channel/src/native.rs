@@ -824,7 +824,10 @@ pub(crate) async fn send_on(
             .filter(|_| phase == AttemptPhase::Observe);
         if !op.dispatch {
             let verification = software_readback.or_else(|| readback.as_ref().map(|v| &v.request));
-            if !verification.is_some_and(|r| r.read_only() == Ok(true)) {
+            // MSI Observe uses Installer::observe below, which emits only Status/Version Get.
+            let msi_observation =
+                matches!(request, W::Msi { .. }) && phase == AttemptPhase::Observe;
+            if !msi_observation && !verification.is_some_and(|r| r.read_only() == Ok(true)) {
                 continue;
             }
         }

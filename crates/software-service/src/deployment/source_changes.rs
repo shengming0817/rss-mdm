@@ -198,7 +198,7 @@ pub fn target(
 ) -> rss_reconcile::Target {
     rss_reconcile::Target::new(
         crate::deployment::recovery_scope(tenant),
-        format!("inputs:{}", epoch.get()),
+        rss_mdm_work_page::epoch::key("inputs", epoch),
     )
     .expect("input target")
 }

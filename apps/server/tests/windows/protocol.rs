@@ -334,14 +334,7 @@ async fn send_at(
     path: &str,
     bytes: &[u8],
 ) -> Result<Vec<u8>> {
-    let r = client
-        .post(format!("https://{}{path}", host.address))
-        .header("host", "localhost")
-        .header("content-type", "application/vnd.syncml.dm+xml")
-        .header("connection", "close")
-        .body(bytes.to_vec())
-        .send()
-        .await?;
+    let r = response_at(client, host, path, bytes).await?;
     let status = r.status();
     let bytes = r.bytes().await?.to_vec();
     anyhow::ensure!(
@@ -350,6 +343,21 @@ async fn send_at(
         String::from_utf8_lossy(&bytes)
     );
     Ok(bytes)
+}
+async fn response_at(
+    client: &reqwest::Client,
+    host: &Host,
+    path: &str,
+    bytes: &[u8],
+) -> Result<reqwest::Response> {
+    Ok(client
+        .post(format!("https://{}{path}", host.address))
+        .header("host", "localhost")
+        .header("content-type", "application/vnd.syncml.dm+xml")
+        .header("connection", "close")
+        .body(bytes.to_vec())
+        .send()
+        .await?)
 }
 fn next(n: &identity::Native, id: u32, code: u16, final_message: bool) -> s::Message {
     s::Message {
@@ -1412,11 +1420,227 @@ async fn native_control_dispatch_and_replay_follow_the_authorized_epoch() -> Res
     h.close().await?;
     c.promote_tenant().await?;
     let h = host(&c, &n, windows).await?;
-    assert!(
-        send(&http, &h, &request).await.is_err(),
-        "old cached mutation response was replayed"
+    let refused = response_at(&http, &h, "/ManagementServer/MDM.svc", &request).await?;
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused.json::<serde_json::Value>().await?,
+        serde_json::json!({"code":"permission_denied"})
     );
     assert_eq!(command::native_facts(&c, false, current).await?, issued);
+    h.close().await?;
+    c.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "T2: real MSI Execute receipts and Status/Version Get settle the original Software Run after promotion"]
+async fn historical_msi_readback_settles_the_original_run() -> Result<()> {
+    use crate::assembly::software_t2::{self as software, support as sw};
+    use rss_mdm_agent_wire::runtime::PolicyEventDecision;
+    use rss_mdm_software_service::deployment as owner;
+    use uuid::Uuid;
+    let mut c = Context::open("shared", &[]).await?;
+    let n = identity::seed(&c, "windows").await?;
+    let windows = windows(&c, &n).await?;
+    sw::native_observation(&c, n.device, vec![]).await?;
+    let object = rss_mdm_inventory_service::objects::DeviceObject {
+        object: rss_mdm_agent_wire::ObjectRef::Endpoint(n.device),
+        association_version: None,
+        verified: true,
+        members: vec![
+            rss_mdm_registration_service::device::endpoints::PrimaryRegistration {
+                device: n.device,
+                channel: rss_mdm_inventory::Channel::Mdm,
+            },
+        ],
+    };
+    let scope = crate::planning_t2_support::published(&c, &object)
+        .await?
+        .scope;
+    let resource = sw::software(&c, "late-msi-result").await?;
+    let (policy, _) = sw::policy(
+        &c,
+        &resource,
+        scope,
+        rss_mdm_policy::SoftwareChannel::Mdm,
+        vec![],
+    )
+    .await?;
+    let target = owner::Target { device: n.device };
+    let id = Uuid::new_v4();
+    let fixture = software::reopen(&c).await?;
+    assert!(matches!(
+        sw::accept(&c, &fixture, policy, &target, id).await?,
+        PolicyEventDecision::Accepted { .. }
+    ));
+    assert_eq!(
+        fixture
+            .software
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    sw::recover_run(&c, &fixture, id, n.device).await?;
+    assert_eq!(
+        fixture
+            .software
+            .service
+            .project_batch(c.execution(), vec![()])
+            .await?
+            .completed,
+        1
+    );
+    fixture.close().await?;
+    let source = command::native_facts(&c, true, id).await?["source"].clone();
+    let mut tx = command::seed_transaction(&c).await?;
+    sqlx::query("INSERT INTO mdm_windows.capabilities(tenant_id,device,protocol_epoch,os_version,edition,session,observed_at) VALUES($1::uuid,$2,$3,'10.0.22631.0',4,17,1)").bind(c.tenant.to_string()).bind(n.device.into_uuid()).bind(n.epoch).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let h = host(&c, &n, windows.clone()).await?;
+    let http = client(&n)?;
+    let limits = CodecLimits::default();
+    send(
+        &http,
+        &h,
+        &first_package(&n, "/ManagementServer/MDM.svc", "client-secret", 17)?,
+    )
+    .await?;
+    let bytes = send(&http, &h, &s::encode(&next(&n, 2, 212, true), &limits)?).await?;
+    let prepared = s::decode(&bytes, &limits)?;
+    let (add, uri) = prepared
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            s::Command::Add { id, items, .. } => items.iter().find_map(|item| {
+                item.target
+                    .as_ref()
+                    .filter(|uri| uri.ends_with("/DownloadInstall"))
+                    .map(|uri| (*id, uri.clone()))
+            }),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("expected original MSI Prepare"))?;
+    let ack = |message, command_ref, command, target_refs| {
+        let mut request = next(&n, message, 212, true);
+        request.commands.push(s::Command::Status(s::Status {
+            id: 2,
+            message_ref: message - 1,
+            command_ref,
+            command,
+            target_refs,
+            source_refs: vec![],
+            code: 200,
+            items: vec![],
+            challenge: None,
+            credential: None,
+        }));
+        request
+    };
+    let bytes = send(
+        &http,
+        &h,
+        &s::encode(
+            &ack(3, add, s::CommandName::Add, vec![uri.clone()]),
+            &limits,
+        )?,
+    )
+    .await?;
+    let executed = s::decode(&bytes, &limits)?;
+    let exec = executed
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            s::Command::Exec { id, .. } => Some(*id),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("expected original MSI Execute"))?;
+    h.close().await?;
+    c.promote_tenant().await?;
+    let h = host(&c, &n, windows).await?;
+    send(
+        &http,
+        &h,
+        &s::encode(&ack(4, exec, s::CommandName::Exec, vec![uri]), &limits)?,
+    )
+    .await?;
+    send(
+        &http,
+        &h,
+        &first_package(&n, "/ManagementServer/MDM.svc", "client-secret", 18)?,
+    )
+    .await?;
+    let mut poll = next(&n, 2, 212, true);
+    poll.header.session_id = 18;
+    let bytes = send(&http, &h, &s::encode(&poll, &limits)?).await?;
+    let observed = s::decode(&bytes, &limits)?;
+    assert!(observed.commands.iter().all(|command| !matches!(
+        command,
+        s::Command::Add { .. }
+            | s::Command::Exec { .. }
+            | s::Command::Delete { .. }
+            | s::Command::Replace { .. }
+    )));
+    let (get, uris) = observed
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            s::Command::Get { id, items, .. }
+                if items.iter().any(|item| {
+                    item.target
+                        .as_ref()
+                        .is_some_and(|uri| uri.ends_with("/Status"))
+                }) =>
+            {
+                Some((
+                    *id,
+                    items
+                        .iter()
+                        .map(|item| item.target.clone().unwrap())
+                        .collect::<Vec<_>>(),
+                ))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("expected Status/Version Get for historical MSI"))?;
+    assert_eq!(uris.len(), 2);
+    assert!(uris.iter().any(|uri| uri.ends_with("/Version")));
+    let mut result = ack(3, get, s::CommandName::Get, uris.clone());
+    result.header.session_id = 18;
+    result.commands.push(s::Command::Results(s::Results {
+        id: 3,
+        message_ref: Some(2),
+        command_ref: Some(get),
+        command: Some(s::CommandName::Get),
+        meta: None,
+        items: uris
+            .into_iter()
+            .map(|uri| s::Item {
+                more_data: false,
+                target: None,
+                meta: None,
+                data: Some(Secret(if uri.ends_with("/Status") {
+                    "70".into()
+                } else {
+                    "1.2".into()
+                })),
+                source: Some(uri),
+            })
+            .collect(),
+    }));
+    send(&http, &h, &s::encode(&result, &limits)?).await?;
+    let (epoch, execution, effect, mutations):(i64,String,String,i64)=sqlx::query_as("SELECT r.expected_epoch,r.state->>'execution',r.result->>'effect',(SELECT count(*) FROM mdm_windows.attempts a WHERE a.tenant_id=r.tenant_id AND a.operation=r.id AND a.phase='execute') FROM mdm_software_deployment.action_runs r WHERE r.tenant_id=$1::uuid AND r.id=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+    assert_eq!(
+        (epoch, execution.as_str(), effect.as_str(), mutations),
+        (1, "succeeded", "verified", 1)
+    );
+    assert_eq!(command::native_facts(&c, true, id).await?["source"], source);
+    let fixture = software::reopen(&c).await?;
+    let repeat = sw::accept(&c, &fixture, policy, &target, Uuid::new_v4()).await?;
+    assert!(
+        matches!(repeat, PolicyEventDecision::NoChange { reason } if reason=="software_verified")
+    );
+    fixture.close().await?;
     h.close().await?;
     c.close().await;
     Ok(())

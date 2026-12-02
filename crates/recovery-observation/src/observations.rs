@@ -491,6 +491,23 @@ impl<R> Observations<R> {
             Observation::Deferred { .. } => {}
         }
     }
+    /// A confirmed retired ticket makes only its obsolete read probe irrelevant.
+    /// Business settlement uncertainty and current input health keep their own evidence.
+    pub fn retired(&mut self, target: &Target) {
+        let key = Key::Attempt(target.clone());
+        if self.failures.get(&key).is_some_and(|failure| {
+            matches!(failure.stage, Some(Stage::Observe))
+                && matches!(
+                    failure.kind,
+                    ErrorKind::Transient
+                        | ErrorKind::Fenced
+                        | ErrorKind::Deadline
+                        | ErrorKind::Cancelled
+                )
+        }) {
+            self.failures.remove(&key);
+        }
+    }
     /// Call only after the provider acknowledged this target's completion.
     pub fn settled(&mut self, target: &Target, completion: Completion) {
         if matches!(completion, Completion::Converged | Completion::Reobserve(_)) {
@@ -589,6 +606,38 @@ impl<R> Observations<R> {
 mod tests {
     use super::*;
     use rss_transactional_messaging::message::{MessageFingerprint, MessageId, MessagingDomain};
+
+    #[test]
+    fn retired_ticket_clears_only_its_obsolete_read_probe() {
+        let tenant =
+            rss_request_context::TenantId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let old = Target::new(Scope::new(tenant, "jobs").unwrap(), "inputs:1").unwrap();
+        let current = Target::new(old.scope().clone(), "inputs:2").unwrap();
+        for (stage, kind, unresolved) in [
+            (Stage::Observe, ErrorKind::Transient, 0),
+            (Stage::Observe, ErrorKind::Fenced, 0),
+            (Stage::Observe, ErrorKind::Deadline, 0),
+            (Stage::Observe, ErrorKind::Cancelled, 0),
+            (Stage::Observe, ErrorKind::CommitUnknown, 1),
+            (Stage::Observe, ErrorKind::RollbackFailed, 1),
+            (Stage::Apply, ErrorKind::Transient, 1),
+        ] {
+            let mut state: Observations = Observations::default();
+            state.inputs(&current, Err(ErrorKind::Transient), None);
+            state.observe(
+                &Observation::AttemptFailed {
+                    target: old.clone(),
+                    stage,
+                    error: rss_reconcile::Error::new(kind),
+                },
+                None,
+            );
+            state.retired(&old);
+            let snapshot = state.snapshot();
+            assert_eq!(snapshot.unresolved_attempts, unresolved);
+            assert_eq!(snapshot.inputs.unwrap().failure, Some(ErrorKind::Transient));
+        }
+    }
 
     #[test]
     fn a_failed_probe_cannot_replace_unknown_business_settlement() {

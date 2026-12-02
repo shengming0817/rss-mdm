@@ -616,13 +616,15 @@ pub async fn wake_inputs_in(
 ) -> Result<(), PgError> {
     let tenant = tx.tenant_id();
 
-    let t = tenant.to_string();
-    let epoch = tx.expected_epoch().get();
-    tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("INSERT INTO mdm_devices.checkpoints(tenant_id,expected_epoch) VALUES($1::uuid,$2) ON CONFLICT DO NOTHING").bind(&t).bind(epoch).execute(&mut *c).await?;
-        let expected:i64=sqlx::query_scalar("SELECT expected_epoch FROM mdm_devices.checkpoints WHERE tenant_id=$1::uuid").bind(t).fetch_one(c).await?;
-        if expected!=epoch{return Err(sqlx::Error::Protocol("device input epoch mismatch".into()))} Ok(())
-    })).await?;
+    tx.with_connection(|c| {
+        Box::pin(async move {
+            sqlx::query("SELECT mdm_devices.accept_device_inputs()")
+                .execute(c)
+                .await?;
+            Ok(())
+        })
+    })
+    .await?;
     let target = Target::new(
         Scope::new(tenant, "mdm.devices").expect("Device scope"),
         "inputs",

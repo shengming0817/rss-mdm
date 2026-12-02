@@ -6,24 +6,19 @@ pub(crate) fn agent_install_key(
     device: &rss_mdm_agent_wire::DeviceId,
     epoch: rss_transactional_messaging::fence::Epoch,
 ) -> String {
-    format!(
-        "agent-install:{:x}:{}",
-        Sha256::digest(device.to_string().as_bytes()),
-        epoch.get()
+    rss_mdm_work_page::epoch::key(
+        format_args!(
+            "agent-install:{:x}",
+            Sha256::digest(device.to_string().as_bytes())
+        ),
+        epoch,
     )
 }
 
 pub(crate) fn agent_install_target(
     entity: &str,
 ) -> Option<(&str, rss_transactional_messaging::fence::Epoch)> {
-    let (digest, number) = entity.strip_prefix("agent-install:")?.split_once(':')?;
-    let epoch = rss_transactional_messaging::fence::Epoch::new(number.parse().ok()?).ok()?;
-    (digest.len() == 64
-        && digest
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        && number == epoch.get().to_string())
-    .then_some((digest, epoch))
+    rss_mdm_work_page::epoch::digest(entity, "agent-install:")
 }
 
 pub async fn wake_native_in(

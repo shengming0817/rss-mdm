@@ -72,11 +72,16 @@ impl rss_reconcile::DurableStore for ObservedStore<'_> {
                 }
                 other => other,
             };
-            return self
-                .0
+            self.0
                 .reconcile
                 .finish(claim, completion, &settlement)
-                .await;
+                .await?;
+            if completion == Completion::Converged
+                && let Ok(mut observations) = self.0.readiness.observations().lock()
+            {
+                observations.retired(claim.target());
+            }
+            return Ok(());
         };
         let input = claim.target()
             == &crate::deployment::source_changes::target(execution.tenant(), execution.epoch());

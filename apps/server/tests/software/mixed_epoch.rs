@@ -343,10 +343,16 @@ async fn same_device_native_software_survives_tenant_promotion() -> Result<()> {
         assert_eq!(checkpoint, (2, stats));
         // The same unresolved or verified effect still uses its original evidence.
         let repeat = accept(&c, &fixture, policy, &target, Uuid::new_v4()).await?;
-        assert!(
-            !accepted(&repeat),
-            "same old effect was recreated at {cut:?}: {repeat:?}"
-        );
+        match cut {
+            NativeCut::Applied => assert!(
+                matches!(&repeat, w::PolicyEventDecision::NoChange { reason } if reason == "software_verified"),
+                "verified effect lost: {repeat:?}"
+            ),
+            NativeCut::Queued | NativeCut::Sent => assert!(
+                matches!(&repeat, w::PolicyEventDecision::Rejected { reason } if reason == "software_not_eligible"),
+                "unconfirmed effect was replaced: {repeat:?}"
+            ),
+        }
         let id = Uuid::new_v4();
         assert!(accepted(
             &accept(&c, &fixture, next_policy, &target, id).await?
