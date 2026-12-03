@@ -64,6 +64,10 @@
     {
       "name": "mdm_devices.control_work_relay_scopes",
       "search_path": "search_path=pg_catalog, pg_temp"
+    },
+    {
+      "name": "mdm_devices.accept_control_inputs",
+      "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],
   "external_relations": []

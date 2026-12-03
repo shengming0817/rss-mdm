@@ -57,18 +57,38 @@ CREATE TABLE mdm_devices.checkpoints (
  event_after bigint NOT NULL DEFAULT 0 CHECK(event_after>=0),page_through bigint CHECK(page_through>event_after),cursor uuid,rebuild_after uuid,rebuilding boolean NOT NULL DEFAULT true,object_revision bigint NOT NULL DEFAULT 0 CHECK(object_revision>=0),current_cut uuid,
  relation_revision bigint NOT NULL DEFAULT 0 CHECK(relation_revision>=0)
 );
+CREATE FUNCTION mdm_devices.accept_device_inputs() RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+ PERFORM rss_transactional_messaging.check_execution();
+ -- An already accepted generation needs no checkpoint write or row lock.
+ IF EXISTS(SELECT FROM mdm_devices.checkpoints WHERE tenant_id=current_setting('rss.tenant_id')::uuid
+  AND expected_epoch=current_setting('rss.execution_epoch')::bigint) THEN RETURN; END IF;
+ INSERT INTO mdm_devices.checkpoints AS d(tenant_id,expected_epoch)
+ VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint)
+ ON CONFLICT(tenant_id) DO UPDATE SET
+  expected_epoch=excluded.expected_epoch,
+  to_cut=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.to_cut END,
+  event_after=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN 0 ELSE d.event_after END,
+  page_through=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.page_through END,
+  cursor=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.cursor END,
+  rebuild_after=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.rebuild_after END
+ WHERE d.expected_epoch<=excluded.expected_epoch;
+ IF NOT FOUND THEN RAISE EXCEPTION 'input checkpoint epoch rejected'; END IF;
+END;$$;
+REVOKE ALL ON FUNCTION mdm_devices.accept_device_inputs() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mdm_devices.accept_device_inputs() TO mdm_access;
 ALTER TABLE mdm_devices.checkpoints ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_devices.checkpoints FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_devices.checkpoints USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 REVOKE ALL ON mdm_devices.checkpoints FROM PUBLIC;
-GRANT SELECT,INSERT ON mdm_devices.checkpoints TO mdm_access;
+GRANT SELECT ON mdm_devices.checkpoints TO mdm_access;
 GRANT USAGE ON SCHEMA mdm TO mdm_access;
 GRANT SELECT ON mdm.inventory_history,mdm.manual_history,mdm.field_versions,mdm.collection_definitions TO mdm_access;
 CREATE FUNCTION mdm_devices.advance_relation_revision() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 BEGIN
- INSERT INTO mdm_devices.checkpoints(tenant_id,relation_revision,expected_epoch) VALUES(NEW.tenant_id,1,current_setting('rss.execution_epoch')::bigint)
- ON CONFLICT(tenant_id) DO UPDATE SET relation_revision=mdm_devices.checkpoints.relation_revision+1 WHERE mdm_devices.checkpoints.expected_epoch=EXCLUDED.expected_epoch;
- IF NOT FOUND THEN RAISE EXCEPTION 'device relation epoch mismatch'; END IF;
+ PERFORM mdm_devices.accept_device_inputs();
+ UPDATE mdm_devices.checkpoints SET relation_revision=relation_revision+1 WHERE tenant_id=NEW.tenant_id;
  RETURN NEW;
 END $$;
 REVOKE ALL ON FUNCTION mdm_devices.advance_relation_revision() FROM PUBLIC;

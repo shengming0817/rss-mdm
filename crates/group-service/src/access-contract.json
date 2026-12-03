@@ -12,6 +12,10 @@
     {
       "name": "mdm_assets.group_work_epoch",
       "search_path": "search_path=pg_catalog, pg_temp"
+    },
+    {
+      "name": "mdm_assets.accept_group_inputs",
+      "search_path": "search_path=pg_catalog, pg_temp"
     }
   ],
   "external_relations": [

@@ -82,11 +82,32 @@ CREATE TABLE mdm_compliance.dispatch (
  event_after bigint NOT NULL DEFAULT 0 CHECK(event_after>=0),
  page_through bigint CHECK(page_through>event_after),cursor uuid
 );
+CREATE FUNCTION mdm_compliance.accept_compliance_inputs() RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+ PERFORM rss_transactional_messaging.check_execution();
+ -- An already accepted generation needs no checkpoint write or row lock.
+ IF EXISTS(SELECT FROM mdm_compliance.dispatch WHERE tenant_id=current_setting('rss.tenant_id')::uuid
+  AND expected_epoch=current_setting('rss.execution_epoch')::bigint) THEN RETURN; END IF;
+ INSERT INTO mdm_compliance.dispatch AS d(tenant_id,expected_epoch)
+ VALUES(current_setting('rss.tenant_id')::uuid,current_setting('rss.execution_epoch')::bigint)
+ ON CONFLICT(tenant_id) DO UPDATE SET
+  expected_epoch=excluded.expected_epoch,
+  to_cut=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.to_cut END,
+  event_after=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN 0 ELSE d.event_after END,
+  page_through=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.page_through END,
+  cursor=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN NULL ELSE d.cursor END,
+  input_failed=CASE WHEN d.expected_epoch<excluded.expected_epoch THEN false ELSE d.input_failed END
+ WHERE d.expected_epoch<=excluded.expected_epoch;
+ IF NOT FOUND THEN RAISE EXCEPTION 'input checkpoint epoch rejected'; END IF;
+END;$$;
+REVOKE ALL ON FUNCTION mdm_compliance.accept_compliance_inputs() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mdm_compliance.accept_compliance_inputs() TO mdm_inventory_runtime;
 ALTER TABLE mdm_compliance.dispatch ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mdm_compliance.dispatch FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON mdm_compliance.dispatch USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 REVOKE ALL ON mdm_compliance.dispatch FROM PUBLIC;
-GRANT SELECT,INSERT ON mdm_compliance.dispatch TO mdm_inventory_runtime;
+GRANT SELECT ON mdm_compliance.dispatch TO mdm_inventory_runtime;
 GRANT UPDATE(input_failed,from_cut,to_cut,event_after,page_through,cursor) ON mdm_compliance.dispatch TO mdm_inventory_runtime;
 
 GRANT USAGE ON SCHEMA mdm_compliance TO mdm_command_runtime;

@@ -131,7 +131,8 @@ impl Service {
             transactions.clone(),
             storage,
         )
-        .await?;
+        .await?
+        .with_original_binding();
         Ok(Self {
             read_pool: dependencies.read_pool,
             storage,

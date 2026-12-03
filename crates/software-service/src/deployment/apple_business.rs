@@ -7,6 +7,7 @@ pub struct AppleAdmission {
     pub target: apple_facts::AppleRegistration,
     pub eligible: bool,
     pub dispatch: bool,
+    pub observe_only: bool,
 }
 async fn eligible(
     service: &crate::deployment::transactions::Transactions,
@@ -87,6 +88,7 @@ impl SoftwareService {
         let inventory = self.transactions.inventory.clone();
         let lifecycle = self.transactions.lifecycle.clone();
         let mdm_software_enabled = self.transactions.inputs.software_distribution().mdm_enabled;
+        let historical = op.expected_epoch != tx.expected_epoch().get();
         let dispatch = tx
             .with_connection(move |c| {
                 Box::pin(async move {
@@ -102,7 +104,7 @@ impl SoftwareService {
                 })
             })
             .await??;
-        admission(op, accepted, dispatch)
+        admission(op, accepted, dispatch || historical, historical)
     }
     pub async fn apple_candidates_in(
         &self,
@@ -118,7 +120,7 @@ impl SoftwareService {
         let scope = user.to_owned();
         let cursor = after;
         Ok(tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query_scalar::<_,Uuid>("SELECT o.id FROM mdm_software_deployment.operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.gateway_accepted AND o.dispatch_failure IS NULL AND o.input_context ->> 'platform' = 'macos' AND d.status IN ('published', 'received') AND o.id > $3 AND ($4 = '' OR (o.input_context -> 'target' ->> 'kind' = 'user' AND o.input_context -> 'target' ->> 'userId' = $4)) AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) ORDER BY o.id LIMIT 64")
+        sqlx::query_scalar::<_,Uuid>("SELECT o.id FROM mdm_software_deployment.operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND (o.expected_epoch=current_setting('rss.execution_epoch')::bigint OR d.status='received' OR EXISTS(SELECT FROM mdm_apple.attempts a WHERE (a.tenant_id,a.device,a.operation)=(o.tenant_id,o.device,o.id) AND a.phase='execute' AND a.state IN('sent','acknowledged'))) AND o.gateway_accepted AND o.dispatch_failure IS NULL AND o.input_context ->> 'platform' = 'macos' AND d.status IN ('published', 'received') AND o.id > $3 AND ($4 = '' OR (o.input_context -> 'target' ->> 'kind' = 'user' AND o.input_context -> 'target' ->> 'userId' = $4)) AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) ORDER BY o.id LIMIT 64")
             .bind(tenant).bind(registration.into_uuid()).bind(cursor).bind(scope).fetch_all(c).await
   })).await?)
     }
@@ -199,6 +201,14 @@ impl SoftwareService {
             )
             .await?;
         }
+        actions::native_software::settle_operation_in(
+            service,
+            tx,
+            &op,
+            transition.command.status(),
+            audit,
+        )
+        .await?;
         let withdrawal_received = transition.command.status() == dc::Status::Received
             && matches!(&op.request.task,Task::Macos{request:rss_mdm_apple_mdm::native::request::Request::Declarations{declarations,..}} if declarations.is_empty());
         if transition.command.status().is_terminal() || withdrawal_received {
@@ -258,7 +268,7 @@ impl SoftwareService {
         let tenant = tx.tenant_id().to_string();
         let registration = p.device().to_owned();
 
-        tx.with_connection(move|c|Box::pin(async move{sqlx::query("UPDATE mdm_software_deployment.operations SET dispatch_failure = $3, revision = revision + 1 WHERE tenant_id = CAST($1 AS uuid) AND id = $2 AND device = $4 AND dispatch_failure IS NULL").bind(tenant).bind(id).bind(sqlx::types::Json(crate::deployment::DispatchFailure::Macos{reason})).bind(registration.into_uuid()).execute(c).await?;Ok(())})).await?;
+        tx.with_connection(move|c|Box::pin(async move{sqlx::query("UPDATE mdm_software_deployment.operations SET dispatch_failure = $3, revision = revision + 1 WHERE tenant_id = CAST($1 AS uuid) AND id = $2 AND device = $4 AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND dispatch_failure IS NULL").bind(tenant).bind(id).bind(sqlx::types::Json(crate::deployment::DispatchFailure::Macos{reason})).bind(registration.into_uuid()).execute(c).await?;Ok(())})).await?;
         Ok(())
     }
     pub async fn apple_declarations_in(
@@ -289,19 +299,26 @@ impl SoftwareService {
                 .await?
                 .is_authorized()
             {
-                output.push(admission(op, true, false)?);
+                let historical = op.expected_epoch != tx.expected_epoch().get();
+                output.push(admission(op, true, false, historical)?);
             }
         }
         Ok(output)
     }
 }
-fn admission(op: storage::Operation, eligible: bool, dispatch: bool) -> Result<AppleAdmission> {
+fn admission(
+    op: storage::Operation,
+    eligible: bool,
+    dispatch: bool,
+    observe_only: bool,
+) -> Result<AppleAdmission> {
     let Task::Macos { request } = &op.request.task else {
         return Err(Error::Malformed.into());
     };
     Ok(AppleAdmission {
         eligible,
         dispatch,
+        observe_only,
         target: apple_facts::AppleRegistration {
             tenant: op.scope.tenant().to_string(),
             device: op.device,
@@ -411,7 +428,7 @@ impl SoftwareService {
         self.transactions.runtime.validate_transaction(tx)?;
         let tenant = tx.tenant_id().to_string();
         let ids:Vec<Uuid>=tx.with_connection(move|c|Box::pin(async move {
-   sqlx::query_scalar("SELECT o.id FROM mdm_software_deployment.operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.gateway_accepted AND d.status IN ('published', 'received') AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) AND o.input_context ->> 'platform' = 'macos' AND o.dispatch_failure IS NULL AND o.id > $3 ORDER BY o.id LIMIT 64")
+   sqlx::query_scalar("SELECT o.id FROM mdm_software_deployment.operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.expected_epoch=current_setting('rss.execution_epoch')::bigint AND o.gateway_accepted AND d.status IN ('published', 'received') AND CAST(o.input_context ->> 'deadline' AS bigint) > EXTRACT(EPOCH FROM clock_timestamp()) AND o.input_context ->> 'platform' = 'macos' AND o.dispatch_failure IS NULL AND o.id > $3 ORDER BY o.id LIMIT 64")
     .bind(tenant).bind(registration.into_uuid()).bind(after).fetch_all(c).await
   })).await?;
         let next = if ids.len() == 64 {

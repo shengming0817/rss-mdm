@@ -468,6 +468,19 @@ impl<R> Observations<R> {
                 stage,
                 error,
             } => {
+                if self
+                    .failures
+                    .get(&Key::Attempt(target.clone()))
+                    .is_some_and(|prior| {
+                        matches!(
+                            prior.kind,
+                            ErrorKind::CommitUnknown | ErrorKind::RollbackFailed
+                        )
+                    })
+                {
+                    // A later failed probe cannot settle an earlier unobserved transaction.
+                    return;
+                }
                 self.record(
                     Key::Attempt(target.clone()),
                     Err(error.kind()),
@@ -476,6 +489,23 @@ impl<R> Observations<R> {
                 );
             }
             Observation::Deferred { .. } => {}
+        }
+    }
+    /// A confirmed retired ticket makes only its obsolete read probe irrelevant.
+    /// Business settlement uncertainty and current input health keep their own evidence.
+    pub fn retired(&mut self, target: &Target) {
+        let key = Key::Attempt(target.clone());
+        if self.failures.get(&key).is_some_and(|failure| {
+            matches!(failure.stage, Some(Stage::Observe))
+                && matches!(
+                    failure.kind,
+                    ErrorKind::Transient
+                        | ErrorKind::Fenced
+                        | ErrorKind::Deadline
+                        | ErrorKind::Cancelled
+                )
+        }) {
+            self.failures.remove(&key);
         }
     }
     /// Call only after the provider acknowledged this target's completion.
@@ -577,6 +607,60 @@ mod tests {
     use super::*;
     use rss_transactional_messaging::message::{MessageFingerprint, MessageId, MessagingDomain};
 
+    #[test]
+    fn retired_ticket_clears_only_its_obsolete_read_probe() {
+        let tenant =
+            rss_request_context::TenantId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let old = Target::new(Scope::new(tenant, "jobs").unwrap(), "inputs:1").unwrap();
+        let current = Target::new(old.scope().clone(), "inputs:2").unwrap();
+        for (stage, kind, unresolved) in [
+            (Stage::Observe, ErrorKind::Transient, 0),
+            (Stage::Observe, ErrorKind::Fenced, 0),
+            (Stage::Observe, ErrorKind::Deadline, 0),
+            (Stage::Observe, ErrorKind::Cancelled, 0),
+            (Stage::Observe, ErrorKind::CommitUnknown, 1),
+            (Stage::Observe, ErrorKind::RollbackFailed, 1),
+            (Stage::Apply, ErrorKind::Transient, 1),
+        ] {
+            let mut state: Observations = Observations::default();
+            state.inputs(&current, Err(ErrorKind::Transient), None);
+            state.observe(
+                &Observation::AttemptFailed {
+                    target: old.clone(),
+                    stage,
+                    error: rss_reconcile::Error::new(kind),
+                },
+                None,
+            );
+            state.retired(&old);
+            let snapshot = state.snapshot();
+            assert_eq!(snapshot.unresolved_attempts, unresolved);
+            assert_eq!(snapshot.inputs.unwrap().failure, Some(ErrorKind::Transient));
+        }
+    }
+
+    #[test]
+    fn a_failed_probe_cannot_replace_unknown_business_settlement() {
+        let tenant =
+            rss_request_context::TenantId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let target = Target::new(Scope::new(tenant, "jobs").unwrap(), "original").unwrap();
+        for unknown in [ErrorKind::CommitUnknown, ErrorKind::RollbackFailed] {
+            let mut state: Observations = Observations::default();
+            for kind in [unknown, ErrorKind::Transient, ErrorKind::Fenced] {
+                state.observe(
+                    &Observation::AttemptFailed {
+                        target: target.clone(),
+                        stage: Stage::Apply,
+                        error: rss_reconcile::Error::new(kind),
+                    },
+                    None,
+                );
+            }
+            assert_eq!(state.snapshot().latest_failure.unwrap().failure, unknown);
+            state.settled(&target, Completion::Converged);
+            assert_eq!(state.snapshot().unresolved_attempts, 0);
+        }
+    }
     #[test]
     fn projection_isolation_preserves_original_certainty_and_matches_its_source() {
         use rss_transactional_messaging::{

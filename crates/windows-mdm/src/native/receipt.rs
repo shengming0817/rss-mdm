@@ -7,6 +7,8 @@ use crate::syncml::{rejected_status, successful_status, terminal_status};
 pub enum ReceiptRole {
     /// Prerequisite evidence before native execution.
     Prepare,
+    /// Creation of the exact MSI DownloadInstall node, whose existence permits Exec.
+    MsiPrepare,
     /// Receipt of the requested native operation.
     Execute,
     /// Independent readback of the requested native effect.
@@ -139,12 +141,16 @@ impl ItemEvidence {
                 || !matches!(self.status, Some(200 | 214))
                 || (self.has_value && self.result_accepted))
     }
-    /// An accepted success must include any expected query value.
+    /// An accepted success must include any expected query value. An MSI node
+    /// already present satisfies preparation only; it is not execution evidence.
     pub fn successful(&self) -> bool {
         self.receipt_accepted
-            && self
-                .status
-                .is_some_and(|code| successful_status(self.kind.as_str(), code))
+            && self.status.is_some_and(|code| {
+                successful_status(self.kind.as_str(), code)
+                    || (self.phase == ReceiptRole::MsiPrepare
+                        && self.kind == CommandKind::Add
+                        && code == 418)
+            })
             && (self.kind != CommandKind::Get
                 || self.status == Some(204)
                 || (self.has_value && self.result_accepted))
@@ -178,6 +184,7 @@ pub fn settle(items: &[ItemEvidence], package_complete: bool) -> Settlement {
         i.phase != ReceiptRole::Observe
             && i.receipt_accepted
             && i.status.is_some_and(rejected_status)
+            && !i.successful()
     }) {
         return Settlement::Reject;
     }
@@ -258,6 +265,57 @@ mod tests {
         let mut item = get();
         item.status = Some(500);
         assert_eq!(settle(&[item], false), Settlement::Reject);
+    }
+    #[test]
+    fn existing_msi_node_only_satisfies_an_admitted_preparation() {
+        for (phase, kind, accepted, ready, settlement) in [
+            (
+                ReceiptRole::MsiPrepare,
+                CommandKind::Add,
+                true,
+                true,
+                Settlement::Wait,
+            ),
+            (
+                ReceiptRole::MsiPrepare,
+                CommandKind::Add,
+                false,
+                false,
+                Settlement::Wait,
+            ),
+            (
+                ReceiptRole::Prepare,
+                CommandKind::Add,
+                true,
+                false,
+                Settlement::Reject,
+            ),
+            (
+                ReceiptRole::Execute,
+                CommandKind::Add,
+                true,
+                false,
+                Settlement::Reject,
+            ),
+            (
+                ReceiptRole::MsiPrepare,
+                CommandKind::Exec,
+                true,
+                false,
+                Settlement::Reject,
+            ),
+        ] {
+            let item = ItemEvidence {
+                phase,
+                kind,
+                status: Some(418),
+                receipt_accepted: accepted,
+                has_value: false,
+                result_accepted: false,
+            };
+            assert_eq!(item.successful(), ready);
+            assert_eq!(settle(&[item], true), settlement);
+        }
     }
     #[test]
     fn effect_observation_does_not_block_or_reject_an_execution_receipt() {

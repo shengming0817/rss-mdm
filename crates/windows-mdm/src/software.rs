@@ -193,6 +193,17 @@ fn canonical_uuid(value: &str) -> Result<String> {
         Ok(id.to_string())
     }
 }
+/// Recognize only the canonical DownloadInstall target emitted by MSI preparation.
+pub fn is_preparation_target(uri: &str) -> bool {
+    [Scope::Device, Scope::User].into_iter().any(|scope| {
+        uri.strip_prefix(root(scope))
+            .and_then(|tail| tail.strip_prefix("%7B"))
+            .and_then(|tail| tail.strip_suffix("%7D/DownloadInstall"))
+            .is_some_and(|product| {
+                property(scope, product, "DownloadInstall").is_ok_and(|target| target == uri)
+            })
+    })
+}
 /// Build a native MSI property identity only if it exists in the fixed DDF schema.
 pub fn property(scope: Scope, product: &str, property: &str) -> Result<String> {
     let template = format!("{}*/{property}", root(scope));

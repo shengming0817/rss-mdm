@@ -149,6 +149,17 @@ impl Owner for transactions::Transactions {
 }
 
 impl Service {
+    pub async fn retired_relay_binding(&self, binding: ExecutionBinding) -> bool {
+        // Skipping retired work is not a successful claim or an original-message receipt.
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                rss_mdm_work_page::epoch::successor(&self.read_pool, binding)
+            )
+            .await,
+            Ok(Ok(Some(_)))
+        )
+    }
     pub async fn project_batch<S: Send>(
         &self,
         binding: ExecutionBinding,

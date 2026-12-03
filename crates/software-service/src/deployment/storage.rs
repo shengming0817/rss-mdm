@@ -19,6 +19,7 @@ pub async fn bind_command_in(
 }
 
 pub struct Operation {
+    pub(super) expected_epoch: i64,
     pub id: Uuid,
     pub device: rss_mdm_agent_wire::DeviceId,
     pub request: Create,
@@ -52,7 +53,7 @@ pub async fn load_on(
     protection: &rss_mdm_native_protection::Protector,
     id: Uuid,
 ) -> Result<Operation> {
-    let row={ let c = &mut *c; sqlx::query("SELECT o.device, o.dispatch_failure, o.request, o.input_context, CAST(o.authority AS text), o.revision, o.generation, o.epoch, o.gateway_accepted, CAST(d.command_device AS text) FROM mdm_software_deployment.operations AS o INNER JOIN mdm_access.command_authorities AS d USING (tenant_id, device) WHERE o.tenant_id = CAST($1 AS uuid) AND o.id = CAST($2 AS uuid)").bind(tenant.to_string()).bind(id.to_string()).fetch_optional(c).await }?.ok_or(Error::Execution(crate::deployment::missing::ExecutionError::MissingOperation))?;
+    let row={ let c = &mut *c; sqlx::query("SELECT o.device, o.dispatch_failure, o.request, o.input_context, CAST(o.authority AS text), o.revision, o.expected_epoch, o.generation, o.epoch, o.gateway_accepted, CAST(d.command_device AS text) FROM mdm_software_deployment.operations AS o INNER JOIN mdm_access.command_authorities AS d USING (tenant_id, device) WHERE o.tenant_id = CAST($1 AS uuid) AND o.id = CAST($2 AS uuid)").bind(tenant.to_string()).bind(id.to_string()).fetch_optional(c).await }?.ok_or(Error::Execution(crate::deployment::missing::ExecutionError::MissingOperation))?;
     decode_operation(protection, tenant, id, &row)
 }
 fn decode_operation(
@@ -62,6 +63,7 @@ fn decode_operation(
     row: &sqlx::postgres::PgRow,
 ) -> Result<Operation> {
     Ok(Operation {
+        expected_epoch: row.try_get("expected_epoch")?,
         id,
         device: row.try_get::<uuid::Uuid, _>("device").and_then(|id| {
             rss_mdm_agent_wire::DeviceId::try_from(id).map_err(|e| sqlx::Error::Decode(Box::new(e)))
@@ -106,7 +108,7 @@ pub(crate) async fn load_many_on(
     let count = ids.len();
     let rows = {
         let c = &mut *c;
-        sqlx::query("WITH selected AS MATERIALIZED (SELECT o.id, o.device, o.dispatch_failure, o.request, o.input_context, CAST(o.authority AS text), o.revision, o.generation, o.epoch, o.gateway_accepted, CAST(d.command_device AS text) FROM mdm_software_deployment.operations AS o INNER JOIN mdm_access.command_authorities AS d USING (tenant_id, device) WHERE o.tenant_id = CAST($1 AS uuid) AND o.id = ANY($2)), budget AS (SELECT CAST(COALESCE(sum(octet_length(request) + octet_length(authority) + octet_length(CAST(input_context AS text)) + COALESCE(octet_length(CAST(dispatch_failure AS text)), 0) + 1024), 0) AS bigint) AS bytes FROM selected) SELECT selected.*, budget.bytes AS input_bytes FROM budget LEFT JOIN selected ON budget.bytes <= 16777216")
+        sqlx::query("WITH selected AS MATERIALIZED (SELECT o.id, o.device, o.dispatch_failure, o.request, o.input_context, CAST(o.authority AS text), o.revision, o.expected_epoch, o.generation, o.epoch, o.gateway_accepted, CAST(d.command_device AS text) FROM mdm_software_deployment.operations AS o INNER JOIN mdm_access.command_authorities AS d USING (tenant_id, device) WHERE o.tenant_id = CAST($1 AS uuid) AND o.id = ANY($2)), budget AS (SELECT CAST(COALESCE(sum(octet_length(request) + octet_length(authority) + octet_length(CAST(input_context AS text)) + COALESCE(octet_length(CAST(dispatch_failure AS text)), 0) + 1024), 0) AS bigint) AS bytes FROM selected) SELECT selected.*, budget.bytes AS input_bytes FROM budget LEFT JOIN selected ON budget.bytes <= 16777216")
   .bind(tenant.to_string()).bind(ids).fetch_all(c).await
     }?;
     rss_mdm_query_postgres::observe_rows("execution.inputs", &rows)?;

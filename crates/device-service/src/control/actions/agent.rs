@@ -90,6 +90,9 @@ impl Service {
         let mut offer_activity = None;
         let mut run = db::load_run(tx, id).await?;
         belongs(&run, p)?;
+        if run.expected_epoch != tx.expected_epoch().get() {
+            return Ok(None);
+        }
         let plan = db::load_source(&service.transactions.policy_reader, tx, run.source).await?;
         let previous = run.state.clone();
         run.state.expire(now);
@@ -166,6 +169,9 @@ impl Service {
     ) -> Result<()> {
         let run = db::load_run(tx, signed.payload.task_id()).await?;
         belongs(&run, p)?;
+        if run.expected_epoch != tx.expected_epoch().get() {
+            return Err(Error::Conflict.into());
+        }
         run.source.audit(audit);
         audit.target(&run.id.to_string());
         let plan = db::load_source(&self.transactions.policy_reader, tx, run.source).await?;
@@ -196,6 +202,11 @@ impl Service {
     ) -> Result<()> {
         let run = db::load_run(tx, id).await?;
         belongs(&run, p)?;
+        if matches!(input.event(), wire::TaskEvent::Start)
+            && run.expected_epoch != tx.expected_epoch().get()
+        {
+            return Err(Error::Forbidden.into());
+        }
         run.source.audit(audit);
         audit.target(&id.to_string());
         let plan = db::load_source(&self.transactions.policy_reader, tx, run.source).await?;
@@ -236,6 +247,11 @@ impl Service {
         let service = self;
         let mut run = db::load_run(tx, id).await?;
         belongs(&run, p)?;
+        if matches!(input.event(), wire::TaskEvent::Start)
+            && run.expected_epoch != tx.expected_epoch().get()
+        {
+            return Err(Error::Forbidden.into());
+        }
         service
             .transactions
             .audit_store

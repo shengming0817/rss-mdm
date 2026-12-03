@@ -96,7 +96,7 @@ fn admission(
     Ok(Admission {
         eligible: a.eligible,
         dispatch: a.dispatch,
-        observe_only: false,
+        observe_only: a.observe_only,
         command: command(a.command)?,
         target: AppleRegistration {
             tenant: a.target.tenant,
@@ -803,7 +803,7 @@ fn software_admission(
     Ok(Admission {
         eligible: a.eligible,
         dispatch: a.dispatch,
-        observe_only: false,
+        observe_only: a.observe_only,
         command: software_command(a.command)?,
         target: AppleRegistration {
             tenant: a.target.tenant,

@@ -34,7 +34,21 @@ WITH wanted AS (
 SELECT coalesce(bool_or(state->>'execution' IN ('unknown','waiting_reboot')
            OR ((state->>'execution'='running'
                 OR (state->>'execution'='not_started' AND (result->'evidenceRun') IS NULL AND deadline>$5))
-               AND state->>'cancellation'<>'confirmed')),false) AS pending,
+               AND state->>'cancellation'<>'confirmed'
+               -- An intact retired native operation with no Execute cannot acquire
+               -- another dispatch. Keep its history, but it no longer blocks admission.
+               AND NOT (expected_epoch<current_setting('rss.execution_epoch')::bigint
+                    AND software_effect->>'channel' IS NOT DISTINCT FROM 'mdm'
+                    AND EXISTS(SELECT FROM mdm_software_deployment.operations o
+                        JOIN rss_device_command.commands d ON(d.tenant_id,d.command_id)=(o.tenant_id,o.id::text)
+                        WHERE d.status IN('queued','published')
+                          AND (o.tenant_id,o.id,o.device,o.expected_epoch)=
+                              (effects.tenant_id,effects.id,effects.device,effects.expected_epoch))
+                    AND NOT EXISTS(SELECT FROM mdm_windows.attempts a
+                        WHERE a.tenant_id=effects.tenant_id AND a.operation=effects.id AND a.phase='execute')
+                    AND NOT EXISTS(SELECT FROM mdm_apple.attempts a
+                        WHERE a.tenant_id=effects.tenant_id AND a.operation=effects.id
+                          AND a.phase='execute' AND a.state<>'pending')))),false) AS pending,
        max(created_at) FILTER(WHERE software_effect=$2 AND policy_version=$4 AND occurrence LIKE $6) AS last,
        (SELECT id FROM evidence WHERE verified AND covers AND NOT coalesce(superseded,false)
         ORDER BY observed DESC,received DESC NULLS LAST,created_at DESC,id DESC LIMIT 1) AS satisfied,

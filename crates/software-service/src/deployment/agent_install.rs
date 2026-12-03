@@ -253,5 +253,5 @@ pub(crate) async fn inputs_pending(
 ) -> crate::deployment::Result<bool> {
     let tenant = tx.tenant_id().to_string();
     let device = device.to_owned();
-    Ok(tx.with_connection(move|c|Box::pin(async move{sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_software_deployment.agent_install_inputs WHERE tenant_id=$1::uuid AND device=$2 AND input_revision>observed_revision)").bind(tenant).bind(device.into_uuid()).fetch_one(c).await})).await?)
+    Ok(tx.with_connection(move|c|Box::pin(async move{sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mdm_software_deployment.agent_install_inputs WHERE tenant_id=$1::uuid AND device=$2 AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND input_revision>observed_revision)").bind(tenant).bind(device.into_uuid()).fetch_one(c).await})).await?)
 }

@@ -57,6 +57,10 @@ impl SoftwareService {
         Ok(())
     }
 }
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one borrowed transaction settles the original native receipt, timeline and Run"
+)]
 pub async fn settle_one(
     s: &SoftwareService,
     tx: &mut PgTransaction<'_>,
@@ -67,7 +71,8 @@ pub async fn settle_one(
     let op = storage::load(tx, &s.transactions.protection, id).await?;
     let command = s.transactions.required_command(tx, &op).await?;
     if command.status().is_terminal() {
-        return Ok(());
+        return actions::native_software::settle_operation_in(s, tx, &op, command.status(), audit)
+            .await;
     }
     let now = storage::now(tx).await?;
     if now >= op.request.deadline
@@ -140,6 +145,7 @@ pub async fn settle_one(
         )
         .await?;
     }
+    actions::native_software::settle_operation_in(s, tx, &op, current.status(), audit).await?;
     crate::deployment::wake::wake_native_in(
         &s.transactions.reconcile_messaging,
         s.transactions.source.clone(),
@@ -291,7 +297,7 @@ pub(super) async fn settle_dispatch_failures(
     let registration = principal.device().to_owned();
 
     let ids = tx.with_connection(move |c| Box::pin(async move {
-        sqlx::query_scalar::<_, Uuid>("SELECT o.id FROM mdm_software_deployment.operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.dispatch_failure IS NOT NULL AND d.terminal_at IS NULL ORDER BY o.id LIMIT 64")
+        sqlx::query_scalar::<_, Uuid>("SELECT o.id FROM mdm_software_deployment.operations AS o INNER JOIN rss_device_command.commands AS d ON d.tenant_id = o.tenant_id AND d.command_id = CAST(o.id AS text) WHERE o.tenant_id = CAST($1 AS uuid) AND o.device = $2 AND o.expected_epoch=current_setting('rss.execution_epoch')::bigint AND o.dispatch_failure IS NOT NULL AND d.terminal_at IS NULL ORDER BY o.id LIMIT 64")
             .bind(tenant).bind(registration.into_uuid()).fetch_all(c).await
     })).await?;
     for id in ids {

@@ -721,7 +721,10 @@ impl PolicyWork {
             .map_err(|_| reconcile_error(Error::Malformed))?;
         let original = ExecutionBinding::new(self.storage, scope.tenant(), epoch);
         if let Some(current) = control
-            .run(super::epoch::successor(&self.read_pool, original))
+            .run(rss_mdm_work_page::epoch::successor(
+                &self.read_pool,
+                original,
+            ))
             .await?
         {
             crate::transaction::inspect_budget(
@@ -772,7 +775,10 @@ impl PolicyWork {
         let original = ExecutionBinding::new(self.storage, tenant, epoch);
         Ok(
             match control
-                .run(super::epoch::successor(&self.read_pool, original))
+                .run(rss_mdm_work_page::epoch::successor(
+                    &self.read_pool,
+                    original,
+                ))
                 .await?
             {
                 // The existing device job preserves its deadline and revalidates the policy,
@@ -892,7 +898,7 @@ impl PolicyWork {
         if matches!(
             tokio::time::timeout(
                 Duration::from_secs(5),
-                super::epoch::successor(&self.read_pool, binding)
+                rss_mdm_work_page::epoch::successor(&self.read_pool, binding)
             )
             .await,
             Ok(Ok(Some(_)))

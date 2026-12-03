@@ -27,6 +27,7 @@ impl Source {
     }
 }
 pub struct Run {
+    pub(super) expected_epoch: i64,
     pub origin: rss_mdm_audit_integration::activity::ActivityOrigin,
     pub retirement: Option<Uuid>,
     pub id: Uuid,
@@ -55,8 +56,9 @@ pub async fn read_run(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<Run> {
 }
 async fn run_in(tx: &mut PgTransaction<'_>, id: Uuid, locked: bool) -> Result<Run> {
     let tenant = tx.tenant_id().to_string();
-    let row=tx.with_connection(move|c|Box::pin(async move{if locked {sqlx::query("SELECT id FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2 FOR UPDATE").bind(&tenant).bind(id).fetch_optional(&mut *c).await?;}sqlx::query("SELECT a.retirement, a.origin, a.source_kind, a.policy_version, a.device, a.available_at, a.deadline, a.state, a.result, a.software_effect->'plan' AS frozen_plan, a.invocation, a.source_objects FROM mdm_software_deployment.action_runs AS a WHERE a.tenant_id = CAST($1 AS uuid) AND a.id = CAST($2 AS uuid)").bind(tenant).bind(id.to_string()).fetch_optional(c).await})).await?.ok_or(Error::Execution(crate::deployment::missing::ExecutionError::MissingTask))?;
+    let row=tx.with_connection(move|c|Box::pin(async move{if locked {sqlx::query("SELECT id FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2 FOR UPDATE").bind(&tenant).bind(id).fetch_optional(&mut *c).await?;}sqlx::query("SELECT a.retirement, a.origin, a.expected_epoch, a.source_kind, a.policy_version, a.device, a.available_at, a.deadline, a.state, a.result, a.software_effect->'plan' AS frozen_plan, a.invocation, a.source_objects FROM mdm_software_deployment.action_runs AS a WHERE a.tenant_id = CAST($1 AS uuid) AND a.id = CAST($2 AS uuid)").bind(tenant).bind(id.to_string()).fetch_optional(c).await})).await?.ok_or(Error::Execution(crate::deployment::missing::ExecutionError::MissingTask))?;
     Ok(Run {
+        expected_epoch: row.try_get("expected_epoch")?,
         origin: stored(serde_json::from_value(row.try_get("origin")?))?,
         retirement: row.try_get("retirement")?,
         id,
@@ -102,6 +104,35 @@ pub async fn save_run(
     tx: &mut PgTransaction<'_>,
     run: &Run,
 ) -> Result<()> {
+    if run.expected_epoch != tx.expected_epoch().get() {
+        return Err(Error::Conflict.into());
+    }
+    save_state(reader, reconcile, tx, run).await
+}
+
+pub(super) async fn save_native_observation(
+    reader: &rss_mdm_policy_postgres::PolicyReader,
+    reconcile: &rss_reconcile_postgres::PgMessagingStore,
+    tx: &mut PgTransaction<'_>,
+    run: &Run,
+) -> Result<()> {
+    if run.expected_epoch > tx.expected_epoch().get()
+        || !matches!(
+            run.result,
+            Some(super::result::RunResult::NativeSoftware(_))
+        )
+    {
+        return Err(Error::Conflict.into());
+    }
+    save_state(reader, reconcile, tx, run).await
+}
+
+async fn save_state(
+    reader: &rss_mdm_policy_postgres::PolicyReader,
+    reconcile: &rss_reconcile_postgres::PgMessagingStore,
+    tx: &mut PgTransaction<'_>,
+    run: &Run,
+) -> Result<()> {
     let tenant = tx.tenant_id().to_string();
     let id = run.id.to_string();
     let state = checked_input(serde_json::to_value(&run.state))?;
@@ -111,12 +142,13 @@ pub async fn save_run(
         .map(|v| stored(serde_json::to_value(v)))
         .transpose()?;
     let epoch = tx.expected_epoch();
+    let original_epoch = run.expected_epoch;
     let previous = tx.with_connection({
         let tenant = tenant.clone();
         let id = id.clone();
         move |c| Box::pin(async move {
             sqlx::query_scalar::<_, Value>("SELECT state FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2::uuid AND expected_epoch=$3 FOR UPDATE")
-                .bind(tenant).bind(id).bind(epoch.get()).fetch_optional(c).await
+                .bind(tenant).bind(id).bind(original_epoch).fetch_optional(c).await
         })
     }).await?.ok_or(Error::Conflict)?;
     let changed = tx.with_connection(move|c|Box::pin(async move{sqlx::query("UPDATE mdm_software_deployment.action_runs SET state=$3,result=$4 WHERE tenant_id=$1::uuid AND id=$2::uuid AND (state IS DISTINCT FROM $3 OR result IS DISTINCT FROM $4)").bind(tenant).bind(id).bind(state).bind(result).execute(c).await})).await?;

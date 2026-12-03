@@ -78,9 +78,20 @@ impl Results {
                     id,
                     Installation {
                         channel_state: row.try_get("channel_state")?,
-                        delivery: match row.try_get::<Option<i32>, _>("delivery_status")? {
+                        delivery: match row.try_get::<Option<i32>, _>("status")? {
                             Some(200 | 202) => InstallationDelivery::Acknowledged,
-                            Some(n) if n >= 400 => InstallationDelivery::Rejected,
+                            Some(n) if n >= 400 => {
+                                let item = native::item_evidence(
+                                    &row,
+                                    AttemptPhase::parse(&row.try_get::<String, _>("phase")?)?
+                                        .receipt_role(),
+                                )?;
+                                if item.successful() {
+                                    InstallationDelivery::Unknown
+                                } else {
+                                    InstallationDelivery::Rejected
+                                }
+                            }
                             _ => InstallationDelivery::Unknown,
                         },
                     },
@@ -135,7 +146,7 @@ impl Results {
         id: Uuid,
         complete: bool,
     ) -> Result<rss_mdm_windows_mdm::native::receipt::Settlement> {
-        let rows=sqlx::query("SELECT a.phase,i.kind,i.status,i.value IS NOT NULL AS has_value,i.receipt_accepted,i.result_accepted FROM mdm_windows.attempts a JOIN mdm_windows.attempt_items i ON(i.tenant_id,i.attempt)=(a.tenant_id,a.id) WHERE a.tenant_id=$1::uuid AND a.operation=$2 AND a.ordinal=(SELECT max(last.ordinal) FROM mdm_windows.attempts last WHERE last.tenant_id=a.tenant_id AND last.operation=a.operation AND last.phase=a.phase) ORDER BY i.command,i.item_ordinal").bind(tenant.to_string()).bind(id).fetch_all(c).await.map_err(crate::database::db)?;
+        let rows=sqlx::query("SELECT a.phase,i.kind,i.uri,i.status,i.value IS NOT NULL AS has_value,i.receipt_accepted,i.result_accepted FROM mdm_windows.attempts a JOIN mdm_windows.attempt_items i ON(i.tenant_id,i.attempt)=(a.tenant_id,a.id) WHERE a.tenant_id=$1::uuid AND a.operation=$2 AND a.ordinal=(SELECT max(last.ordinal) FROM mdm_windows.attempts last WHERE last.tenant_id=a.tenant_id AND last.operation=a.operation AND last.phase=a.phase) ORDER BY i.command,i.item_ordinal").bind(tenant.to_string()).bind(id).fetch_all(c).await.map_err(crate::database::db)?;
         let evidence = rows
             .iter()
             .map(|row| {
@@ -395,7 +406,7 @@ const WINDOWS_PLATFORMS: &str = "SELECT DISTINCT ON(operation) operation,platfor
 const WINDOWS_ENDPOINTS: &str = "SELECT DISTINCT ON (a.operation) a.operation, a.protocol_epoch, m.response, a.credential, a.session, a.message FROM mdm_windows.attempts AS a INNER JOIN mdm_access.management_messages AS m ON (m.tenant_id, m.device, m.session_id, m.message_id) = (a.tenant_id, a.device, CAST(a.session AS text), a.message) AND m.protocol_epoch=a.protocol_epoch INNER JOIN mdm_access.management_sessions AS s ON (s.tenant_id, s.device, s.session_id) = (m.tenant_id, m.device, m.session_id) AND s.protocol_epoch = m.protocol_epoch WHERE a.tenant_id = CAST($1 AS uuid) AND a.operation = ANY($2) AND a.phase = 'observe' AND (a.protocol_epoch,a.session) <> (SELECT protocol_epoch,session FROM mdm_windows.attempts WHERE tenant_id = CAST($1 AS uuid) AND operation = a.operation AND phase = 'execute' ORDER BY ordinal DESC LIMIT 1) ORDER BY a.operation, a.ordinal DESC";
 
 // The channel owns receipt precedence and post-dispatch collection correlation.
-const INSTALLATIONS: &str = "WITH selected AS MATERIALIZED (SELECT x.operation, (SELECT q.channel_state FROM mdm_windows.collections AS q INNER JOIN mdm_windows.attempts AS a ON a.tenant_id = q.tenant_id AND a.operation = x.operation AND a.phase = 'execute' INNER JOIN mdm_windows.attempt_items AS i ON (i.tenant_id, i.attempt) = (a.tenant_id, a.id) WHERE q.tenant_id = CAST($1 AS uuid) AND q.id = x.snapshot AND q.device = x.device AND q.protocol_epoch=a.protocol_epoch AND a.device = x.device AND q.first_command > i.command ORDER BY q.first_command DESC LIMIT 1) AS channel_state, (SELECT i.status FROM mdm_windows.attempts AS a INNER JOIN mdm_windows.attempt_items AS i ON (i.tenant_id, i.attempt) = (a.tenant_id, a.id) WHERE a.tenant_id = CAST($1 AS uuid) AND a.operation = x.operation AND a.device = x.device AND (a.phase = 'execute' OR (a.phase = 'prepare' AND i.status >= 400)) AND i.receipt_accepted ORDER BY a.ordinal DESC, i.command DESC LIMIT 1) AS delivery_status FROM jsonb_to_recordset(CAST($2 AS jsonb)) AS x(operation uuid, device uuid, snapshot uuid)), budget AS (SELECT COALESCE(sum(pg_column_size(selected)), 0) <= 16777216 AS ok FROM selected) SELECT selected.*, budget.ok AS within_budget FROM budget LEFT JOIN selected ON budget.ok";
+const INSTALLATIONS: &str = "WITH selected AS MATERIALIZED (SELECT x.operation, (SELECT q.channel_state FROM mdm_windows.collections AS q INNER JOIN mdm_windows.attempts AS a ON a.tenant_id = q.tenant_id AND a.operation = x.operation AND a.phase = 'execute' INNER JOIN mdm_windows.attempt_items AS i ON (i.tenant_id, i.attempt) = (a.tenant_id, a.id) WHERE q.tenant_id = CAST($1 AS uuid) AND q.id = x.snapshot AND q.device = x.device AND q.protocol_epoch=a.protocol_epoch AND a.device = x.device AND q.first_command > i.command ORDER BY q.first_command DESC LIMIT 1) AS channel_state, delivery.* FROM jsonb_to_recordset(CAST($2 AS jsonb)) AS x(operation uuid, device uuid, snapshot uuid) LEFT JOIN LATERAL (SELECT a.phase,i.kind,i.uri,i.status,i.receipt_accepted,i.value IS NOT NULL AS has_value,i.result_accepted FROM mdm_windows.attempts AS a INNER JOIN mdm_windows.attempt_items AS i ON (i.tenant_id, i.attempt) = (a.tenant_id, a.id) WHERE a.tenant_id = CAST($1 AS uuid) AND a.operation = x.operation AND a.device = x.device AND (a.phase = 'execute' OR (a.phase = 'prepare' AND i.status >= 400)) AND i.receipt_accepted ORDER BY a.ordinal DESC, i.command DESC LIMIT 1) AS delivery ON true), budget AS (SELECT COALESCE(sum(pg_column_size(selected)), 0) <= 16777216 AS ok FROM selected) SELECT selected.*, budget.ok AS within_budget FROM budget LEFT JOIN selected ON budget.ok";
 
 impl Results {
     /// Operations with durable execute delivery evidence; a terminal timeout is not a stop acknowledgement.

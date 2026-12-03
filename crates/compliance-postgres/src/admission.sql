@@ -1,7 +1,7 @@
 WITH tables AS (SELECT c.* FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='mdm_compliance' AND c.relkind='r')
 SELECT (SELECT count(*)=10 FROM tables)
 AND NOT EXISTS(SELECT 1 FROM tables t WHERE NOT t.relrowsecurity OR NOT t.relforcerowsecurity OR pg_has_role(current_user,t.relowner,'MEMBER'))
-AND NOT EXISTS(SELECT 1 FROM tables t WHERE (NOT has_table_privilege(current_user,t.oid,'SELECT') OR NOT has_table_privilege(current_user,t.oid,'INSERT')) OR has_table_privilege(current_user,t.oid,'TRUNCATE,REFERENCES,TRIGGER'))
+AND NOT EXISTS(SELECT 1 FROM tables t WHERE (NOT has_table_privilege(current_user,t.oid,'SELECT') OR has_table_privilege(current_user,t.oid,'INSERT')<>(t.relname<>'dispatch')) OR has_table_privilege(current_user,t.oid,'TRUNCATE,REFERENCES,TRIGGER'))
 AND NOT EXISTS(SELECT 1 FROM tables t WHERE has_table_privilege(current_user,t.oid,'UPDATE') OR has_table_privilege(current_user,t.oid,'DELETE')<>(t.relname IN('fields','groups','evaluations','evaluation_arrays')))
 AND NOT EXISTS(SELECT 1 FROM tables t CROSS JOIN LATERAL aclexplode(coalesce(t.relacl,acldefault('r',t.relowner))) a WHERE a.grantee=0)
 AND NOT EXISTS(SELECT 1 FROM tables t WHERE (SELECT count(*) FROM pg_policy p WHERE p.polrelid=t.oid AND polroles && (ARRAY[0::oid] || ARRAY(SELECT oid FROM pg_roles WHERE rolname=current_user OR pg_has_role(current_user,oid,'MEMBER'))))<>1 OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=t.oid AND p.polname='tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid] AND pg_get_expr(p.polqual,p.polrelid) = '(tenant_id = (NULLIF(current_setting(''rss.tenant_id''::text, true), ''''::text))::uuid)' AND pg_get_expr(p.polwithcheck,p.polrelid)=pg_get_expr(p.polqual,p.polrelid)))
