@@ -351,3 +351,168 @@ async fn ddm_sync_returns_only_committed_current_user_and_publication() -> Resul
 }
 
 mod configuration;
+
+#[tokio::test]
+#[ignore = "T2: historical sent Software is discoverable, accepts its original receipt and cannot resend or invent PKG installation evidence"]
+async fn historical_software_receipt_requires_original_execute() -> Result<()> {
+    use crate::assembly::software_t2::{self as software, support as sw};
+    use rss_mdm_agent_wire::runtime::PolicyEventDecision;
+    use rss_mdm_software_service::deployment as owner;
+    for sent in [false, true] {
+        let mut c = Context::open("shared", &[]).await?;
+        let n = identity::seed(&c, "apple").await?;
+        let key = crate::device_material_support::protection(&c)?;
+        let (apple, p) = support::apple(&c, &n, key.clone(), &[]).await?;
+        sw::native_observation(&c, n.device, vec![]).await?;
+        let object = rss_mdm_inventory_service::objects::DeviceObject {
+            object: rss_mdm_agent_wire::ObjectRef::Endpoint(n.device),
+            association_version: None,
+            verified: true,
+            members: vec![
+                rss_mdm_registration_service::device::endpoints::PrimaryRegistration {
+                    device: n.device,
+                    channel: rss_mdm_inventory::Channel::Mdm,
+                },
+            ],
+        };
+        let scope = crate::planning_t2_support::published(&c, &object)
+            .await?
+            .scope;
+        let resource = sw::software_definition(&c, "native-epoch-pkg", rss_mdm_resource::SoftwareExport::Disabled, "com.example.epoch", |spec| {
+            spec["material"]["format"] = serde_json::json!("pkg");
+            spec["behavior"]["kind"] = serde_json::json!("pkg");
+            spec["behavior"]["detect"] = serde_json::json!({"kind":"pkg_receipt","receipt":"com.example.epoch","version":"1.2"});
+            spec["signatures"][0]["mechanism"] = serde_json::json!("apple_developer_id");
+        }).await?;
+        let (policy, _) = sw::policy(
+            &c,
+            &resource,
+            scope,
+            rss_mdm_policy::SoftwareChannel::Mdm,
+            vec![],
+        )
+        .await?;
+        let id = Uuid::new_v4();
+        let fixture = software::reopen(&c).await?;
+        assert!(matches!(
+            sw::accept(
+                &c,
+                &fixture,
+                policy,
+                &owner::Target { device: n.device },
+                id
+            )
+            .await?,
+            PolicyEventDecision::Accepted { .. }
+        ));
+        assert_eq!(
+            fixture
+                .software
+                .service
+                .project_batch(c.execution(), vec![()])
+                .await?
+                .completed,
+            1
+        );
+        sw::recover_run(&c, &fixture, id, n.device).await?;
+        assert_eq!(
+            fixture
+                .software
+                .service
+                .project_batch(c.execution(), vec![()])
+                .await?
+                .completed,
+            1
+        );
+        fixture.close().await?;
+        let a = Fixture::open_with(&c, |config| {
+            config["software_distribution"]["mdm_enabled"] = true.into();
+        })
+        .await?;
+        let d = delivery(&c, &a).await?;
+        let mut tx = command::seed_transaction(&c).await?;
+        support::applicability_evidence(&mut tx, &c, &n, &key, id, Some(false), Some("26.0"))
+            .await?;
+        tx.commit().await?;
+        if sent {
+            configuration::next_command(&d, &apple, &p, &c, "InstallEnterpriseApplication").await?;
+        }
+        let before: (String,i64) = sqlx::query_as("SELECT d.status,(SELECT count(*) FROM mdm_apple.attempts a WHERE a.tenant_id=d.tenant_id AND a.operation=$2 AND a.phase='execute' AND a.state='sent' AND NOT a.accepted) FROM rss_device_command.commands d WHERE d.tenant_id=$1::uuid AND d.command_id=$2::uuid::text").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+        assert_eq!(before, ("published".into(), i64::from(sent)));
+        drop(d);
+        a.close().await?;
+        c.promote_tenant().await?;
+        let trust = rss_mdm_device_trust::apple::AppleDeviceTrust::from_trust(
+            rss_mdm_device_trust::DeviceTrust::new(
+                n.trust.clone(),
+                rss_mdm_agent_wire::pki::Purpose::Apple,
+                sw::now(),
+            )?,
+        )?;
+        let checked = trust.verify(
+            &[tokio_rustls::rustls::pki_types::CertificateDer::from(
+                n.certificate.clone(),
+            )],
+            sw::now(),
+        )?;
+        let credential = rss_mdm_registration_service::device::ChannelMount::new(
+            rss_mdm_install_support::StorageProfile::Mdm,
+            rss_mdm_inventory::ReportSource::MdmApple,
+            rss_mdm_registration_service::Purpose::Primary,
+        )
+        .credential(c.execution(), checked.fingerprint())?;
+        let p = crate::device::DeviceService::new(c.database.registration(), c.audit.clone())
+            .management_principal(&credential)
+            .await?;
+        let a = Fixture::open_with(&c, |config| {
+            config["software_distribution"]["mdm_enabled"] = true.into();
+        })
+        .await?;
+        let d = delivery(&c, &a).await?;
+        let candidates = owner::Transaction::inspect(
+            &a.resources.storage.runtime,
+            c.execution(),
+            (&a.software.service, &p),
+            |args, tx| {
+                Box::pin(async move {
+                    args.0
+                        .apple_candidates_in(tx, args.1, "", Uuid::nil())
+                        .await
+                })
+            },
+        )
+        .await?;
+        assert_eq!(candidates.contains(&id), sent);
+        let udid: String = sqlx::query_scalar(
+            "SELECT udid FROM mdm_apple.devices WHERE tenant_id=$1::uuid AND device=$2",
+        )
+        .bind(c.tenant.to_string())
+        .bind(n.device.into_uuid())
+        .fetch_one(&c.operator)
+        .await?;
+        let idle = rss_mdm_apple_mdm::protocol::xml(rss_mdm_apple_mdm::protocol::dictionary([
+            ("UDID", udid.as_str().into()),
+            ("Status", "Idle".into()),
+        ]))?;
+        manage(&d, &apple, &p, &c, idle).await?;
+        if sent {
+            let execute: Uuid = sqlx::query_scalar(
+                "SELECT id FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2 AND phase='execute'",
+            ).bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+            manage(&d, &apple, &p, &c, receipt(&udid, execute, None)?).await?;
+            let result: (i64,String,String) = sqlx::query_as(
+                "SELECT expected_epoch,state->>'execution',result->>'effect' FROM mdm_software_deployment.action_runs WHERE tenant_id=$1::uuid AND id=$2",
+            ).bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+            assert_eq!(result, (1, "unknown".into(), "unknown".into()));
+        }
+        let (execute, observe):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE phase='execute'),count(*) FILTER(WHERE phase='observe') FROM mdm_apple.attempts WHERE tenant_id=$1::uuid AND operation=$2").bind(c.tenant.to_string()).bind(id).fetch_one(&c.operator).await?;
+        assert_eq!(execute, i64::from(sent));
+        // A PKG receipt identifier is not an application bundle identity. The existing
+        // native owner cannot invent an InstalledApplicationList query for this package.
+        assert_eq!(observe, 0);
+        drop(d);
+        a.close().await?;
+        c.close().await;
+    }
+    Ok(())
+}

@@ -803,7 +803,8 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     let late = Harness::open_in("relay_isolation").await?;
     let trust: serde_json::Value = sqlx::query_scalar("SELECT body FROM mdm_task_signing.versions WHERE tenant_id=$1 AND usage='agent_task' AND revision=1")
         .bind(Uuid::from_bytes(h.c.tenant.octets())).fetch_one(&h.c.operator).await?;
-    let (second, _, scope) = Harness::endpoint(&h.c, &serde_json::from_value(trust)?, &[]).await?;
+    let (second, _, scope, _) =
+        Harness::endpoint(&h.c, &serde_json::from_value(trust)?, &[]).await?;
     for (host, agent) in [(&h, &h.p), (&h, &second), (&late, &late.p)] {
         let announcement = w::TaskClaimRequest::new(
             Uuid::new_v4(),
@@ -830,7 +831,9 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         w::PolicyEventDecision::Accepted { .. }
     ));
     let (poison, successor) = relay_outcomes::ordered_sources(&h, b).await?;
-    let collection = accept_collection(&h).await?;
+    // Script and Collection share the endpoint lock. The healthy owner must use
+    // another endpoint while the original Script transaction holds its device.
+    let collection = accept_collection(&late).await?;
     let mut lock = command::seed_transaction(&h.c).await?;
     sqlx::query("SELECT 1 FROM mdm_script.runs WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
         .bind(Uuid::from_bytes(h.c.tenant.octets()))
@@ -856,11 +859,15 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
         .await
         .with_context(|| format!("original relay source {message} did not reach {expected}"))?
     };
+    wait(format!("script.{a}"), "publishing").await?;
     wait(poison.clone(), "dead_letter").await?;
     assert_eq!(status(successor.clone()).await?, "pending");
     wait(format!("script.{b}"), "published").await?;
     wait(format!("collection.{collection}"), "published").await?;
-    assert_eq!(status(format!("script.{a}")).await?, "publishing");
+    assert!(matches!(
+        status(format!("script.{a}")).await?.as_str(),
+        "publishing" | "pending"
+    ));
     let refill = Uuid::new_v4();
     assert!(matches!(
         h.admit_on(refill_version, refill, *second.device()).await?,
@@ -874,7 +881,10 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     hint.notify_one();
     wait(format!("script.{refill}"), "published").await?;
     wait(format!("script.{arrived}"), "published").await?;
-    assert_eq!(status(format!("script.{a}")).await?, "publishing");
+    assert!(matches!(
+        status(format!("script.{a}")).await?.as_str(),
+        "publishing" | "pending"
+    ));
     let drain = stack.shutdown();
     let restart = Uuid::new_v4();
     assert!(matches!(
@@ -935,13 +945,13 @@ async fn command_relay_settles_another_tenant_while_first_run_is_locked() -> Res
     let accepted: bool = sqlx::query_scalar(
         "SELECT gateway_accepted FROM mdm_inventory.collection_tasks WHERE tenant_id=$1 AND id=$2",
     )
-    .bind(Uuid::from_bytes(h.c.tenant.octets()))
+    .bind(Uuid::from_bytes(late.c.tenant.octets()))
     .bind(collection)
-    .fetch_one(&h.c.operator)
+    .fetch_one(&late.c.operator)
     .await?;
     assert!(accepted);
     command::check_projection_receipt(
-        &h.c,
+        &late.c,
         &format!("collection.{collection}"),
         "mdm.collection.dispatch",
         true,

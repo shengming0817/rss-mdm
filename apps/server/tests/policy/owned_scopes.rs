@@ -460,7 +460,7 @@ async fn changes_wake_published_owners_through_disable_and_replay() -> Result<()
     ));
     assert_eq!(wake_revisions().await?, (1, 0, 0));
     let second = put(1, enrollment(c.tenant.to_string()))?;
-    // Unmanage is woken after Enrollment in this transaction. Its persisted fence
+    // Unmanage is woken after Enrollment in this transaction. Its input revision overflow
     // rejects this attempt after the new version, Policy work and Enrollment wake.
     let prior = || async {
         sqlx::query_as::<_,(i64,i64,i64,i64)>("SELECT revision,
@@ -472,13 +472,13 @@ async fn changes_wake_published_owners_through_disable_and_replay() -> Result<()
     };
     let before = prior().await?;
     assert_eq!(before, (1, 1, 1, 0));
-    sqlx::query("UPDATE mdm_devices.unmanage_policy_recovery SET expected_epoch=expected_epoch+1 WHERE tenant_id=$1::uuid AND policy=$2")
+    sqlx::query("UPDATE mdm_devices.unmanage_policy_recovery SET input_revision=9223372036854775807 WHERE tenant_id=$1::uuid AND policy=$2")
         .bind(c.tenant.to_string()).bind(id).execute(&c.operator).await?;
     let failed = fixture
         .policies
         .change(&p, id, &second, &c.request(&p)?)
         .await;
-    sqlx::query("UPDATE mdm_devices.unmanage_policy_recovery SET expected_epoch=expected_epoch-1 WHERE tenant_id=$1::uuid AND policy=$2")
+    sqlx::query("UPDATE mdm_devices.unmanage_policy_recovery SET input_revision=1 WHERE tenant_id=$1::uuid AND policy=$2")
         .bind(c.tenant.to_string()).bind(id).execute(&c.operator).await?;
     assert!(failed.is_err());
     assert_eq!(prior().await?, before);

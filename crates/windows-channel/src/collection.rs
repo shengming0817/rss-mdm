@@ -19,7 +19,7 @@ pub async fn terminate_session(
     session: &str,
     reason: &str,
 ) -> Result<(), Error> {
-    let ids: Vec<String> = sqlx::query_scalar("SELECT CAST(id AS text) FROM mdm_windows.collections WHERE (tenant_id = CAST($1 AS uuid) AND device = $2 AND session_id = $3) AND collections.protocol_epoch = $4 ORDER BY first_command, id")
+    let ids: Vec<String> = sqlx::query_scalar("SELECT CAST(w.id AS text) FROM mdm_windows.collections w JOIN mdm_access.collection_runs r USING(tenant_id,id) WHERE w.tenant_id = CAST($1 AS uuid) AND w.device = $2 AND w.session_id = $3 AND w.protocol_epoch = $4 AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint ORDER BY w.first_command,w.id")
         .bind(tenant).bind(registration.into_uuid()).bind(session).bind(protocol_epoch).fetch_all(&mut *tx).await.map_err(db)?;
     for id in ids {
         // An expired historical binding cannot terminate a run now owned by a newer session.

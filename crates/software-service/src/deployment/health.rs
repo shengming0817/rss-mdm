@@ -62,17 +62,33 @@ impl rss_reconcile::DurableStore for ObservedStore<'_> {
     ) -> Result<(), rss_reconcile::Error> {
         use rss_reconcile::Completion;
         let settlement = control.child(std::time::Duration::from_secs(6));
+        let Some(execution) = self.0.binding_for(claim, &settlement).await? else {
+            // Scheduler retirement does not confirm the original business effect.
+            // Keep its unresolved observations; only the original claim releases resources.
+            let completion = match completion {
+                Completion::Converged | Completion::Reobserve(_) => Completion::Converged,
+                Completion::Retry { .. } | Completion::Suspended { .. } => {
+                    Completion::Reobserve(std::time::Duration::from_secs(5))
+                }
+                other => other,
+            };
+            self.0
+                .reconcile
+                .finish(claim, completion, &settlement)
+                .await?;
+            if completion == Completion::Converged
+                && let Ok(mut observations) = self.0.readiness.observations().lock()
+            {
+                observations.retired(claim.target());
+            }
+            return Ok(());
+        };
         let input = claim.target()
-            == &crate::deployment::source_changes::target(claim.target().scope().tenant());
+            == &crate::deployment::source_changes::target(execution.tenant(), execution.epoch());
         if input
             && matches!(
                 self.0
-                    .settle_inputs(
-                        self.0.binding_for(claim, &settlement).await?,
-                        claim,
-                        completion,
-                        &settlement
-                    )
+                    .settle_inputs(execution, claim, completion, &settlement)
                     .await?,
                 rss_reconcile::ReconcileStep::Deferred(_)
             )
@@ -85,7 +101,7 @@ impl rss_reconcile::DurableStore for ObservedStore<'_> {
             if matches!(completion, Completion::Converged | Completion::Reobserve(_)) {
                 let delay = crate::deployment::Transaction::inspect(
                     &self.0.transactions.runtime,
-                    self.0.binding_for(claim, &settlement).await?,
+                    execution,
                     (self.0, work),
                     |(service, work), tx| {
                         Box::pin(async move {
@@ -105,7 +121,7 @@ impl rss_reconcile::DurableStore for ObservedStore<'_> {
         {
             let waiting = crate::deployment::Transaction::inspect(
                 &self.0.transactions.runtime,
-                self.0.binding_for(claim, &settlement).await?,
+                execution,
                 work,
                 |work, tx| {
                     Box::pin(async move {
@@ -126,7 +142,7 @@ impl rss_reconcile::DurableStore for ObservedStore<'_> {
         {
             let pending = crate::deployment::Transaction::inspect(
                 &self.0.transactions.runtime,
-                self.0.binding_for(claim, &settlement).await?,
+                execution,
                 policy,
                 |policy, tx| {
                     Box::pin(async move {
@@ -146,7 +162,7 @@ impl rss_reconcile::DurableStore for ObservedStore<'_> {
                 (false, Completion::Reobserve(_)) => {
                     let pending = crate::deployment::Transaction::inspect(
                         &self.0.transactions.runtime,
-                        self.0.binding_for(claim, &settlement).await?,
+                        execution,
                         claim.target().entity(),
                         |entity, tx| {
                             Box::pin(async move {

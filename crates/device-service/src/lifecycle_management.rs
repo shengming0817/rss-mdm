@@ -36,6 +36,8 @@ enum Change<'a> {
     Force {
         retirement: Uuid,
         input: &'a ForceRevoke,
+        #[serde(skip)]
+        participant: &'a dyn rss_mdm_registration_service::Retirement,
     },
 }
 impl Change<'_> {
@@ -170,6 +172,7 @@ impl Associations {
         id: Uuid,
         input: &ForceRevoke,
         audit: &RequestAudit,
+        control: &crate::control::Service,
     ) -> Result<ForceReceipt> {
         if id.is_nil() || input.reason.is_empty() || input.reason.len() > 2048 {
             return Err(Error::Malformed);
@@ -179,6 +182,7 @@ impl Associations {
             Change::Force {
                 retirement: id,
                 input,
+                participant: control.transactions.retirement.as_ref(),
             },
             audit,
         )
@@ -207,7 +211,7 @@ impl Associations {
         let attempt=self.audit.write(
             p.binding(),&budget.source_control(),(self,p,&change,audit,&digest),|(s,p,change,audit,digest),tx|Box::pin(async move{
     let s=*s;let p=*p;let change=*change;let audit=*audit;let digest=*digest;
-    let (result,replay)=tx.with_connection_context(&mut (p,change,digest),|(p,change,digest),c|Box::pin(async move{
+    let (result,replay,retirement_facts)=tx.with_connection_context(&mut (p,change,digest),|(p,change,digest),c|Box::pin(async move{
       let auth=read::authorization(c,p).await?;
       let devices=match change {
         Change::Asset{target,..}=>asset_devices(c,p.tenant_id(),target).await?,
@@ -222,14 +226,19 @@ impl Associations {
         .bind(p.tenant_id()).bind(change.operation()).fetch_optional(&mut *c).await?;
       if let Some(old)=old {
         if old.try_get::<String,_>("actor")?!=p.principal_id()||old.try_get::<String,_>("instance")?!=p.instance_id()||old.try_get::<Vec<u8>,_>("digest")?!=**digest{return Err(Error::Conflict);}
-        return Ok((old.try_get("result")?,true));
+        return Ok((old.try_get("result")?,true,Vec::new()));
       }
+      let mut retirement_facts=Vec::new();
       let result=match change {
-        Change::Force{retirement,input}=>{
+        Change::Force{retirement,input,participant}=>{
           sqlx::query("UPDATE mdm_devices.retirements SET forced_at=floor(extract(epoch FROM clock_timestamp()))::bigint,forced_by=$3 WHERE tenant_id=$1::uuid AND id=$2 AND forced_at IS NULL")
             .bind(p.tenant_id()).bind(*retirement).bind(json!({"actor":p.actor(),"reason":input.reason})).execute(&mut *c).await?;
           sqlx::query("UPDATE mdm_devices.retirement_channels SET stage='revoke',effect=CASE WHEN effect='confirmed' THEN effect ELSE 'unknown' END,reason=CASE WHEN effect='confirmed' THEN reason ELSE 'forced_revoke_cleanup_unconfirmed' END WHERE tenant_id=$1::uuid AND operation=$2 AND stage<>'complete'")
             .bind(p.tenant_id()).bind(*retirement).execute(&mut *c).await?;
+          // Explicit current authorization can complete local revocation without reviving old device work.
+          for _ in &devices {
+            retirement_facts.extend(lifecycle::settle_retirement_in(p.binding(),c,p.binding().tenant(),*retirement,*participant).await?);
+          }
           json!({"operationId":input.operation_id,"retirementId":retirement,"revocation":"pending"})
         }
         Change::Asset{input,..}=>{
@@ -252,8 +261,9 @@ impl Associations {
       };
       sqlx::query("INSERT INTO mdm_devices.operations(tenant_id,operation_id,actor,instance,digest,result) VALUES($1::uuid,$2,$3,$4,$5,$6)")
         .bind(p.tenant_id()).bind(change.operation()).bind(p.principal_id()).bind(p.instance_id()).bind(*digest).bind(result.clone()).execute(c).await?;
-      Ok::<_,Error>((result,false))
+      Ok::<_,Error>((result,false,retirement_facts))
     })).await?;
+    for fact in retirement_facts { s.audit.append(tx,&fact).await?; }
     let fact=Fact::business(audit, rss_mdm_audit_integration::operation::OperationOwner::DeviceManagement, &format!("device-lifecycle:{}",change.operation()), 200, "success", None)?.with_details(result.clone())?;
     (if replay { Ok(()) } else { s.audit.append(tx, &fact).await })?;p.check_live()?;audit.mark_commit_started();Ok(result)
   })).await;

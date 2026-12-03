@@ -147,49 +147,14 @@ async fn windows_readback_satisfies_only_the_original_verified_pair() -> Result<
             .completed
             > 0
     );
-    let mut tx = command::seed_transaction(&c).await?;
-    // Start at the Windows channel's authenticated receipt boundary and exercise the real effect reader.
-    let received = sqlx::query(
-        "UPDATE rss_device_command.commands
-         SET status='received',received_at=dispatched_at,version=version+1
-         WHERE tenant_id=$1::uuid AND command_id=$2 AND status='published' AND version=2",
+    verify_native(
+        &c,
+        &a,
+        id,
+        native.device,
+        "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
     )
-    .bind(c.tenant.to_string())
-    .bind(id.to_string())
-    .execute(&mut *tx)
     .await?;
-    assert_eq!(received.rows_affected(), 1);
-    let device = native.device;
-    let credential: Uuid = sqlx::query_scalar(
-        "SELECT id FROM mdm_access.credentials WHERE tenant_id=$1::uuid AND device=$2",
-    )
-    .bind(c.tenant.to_string())
-    .bind(device.into_uuid())
-    .fetch_one(&mut *tx)
-    .await?;
-    let epoch:Uuid=sqlx::query_scalar("SELECT epoch FROM mdm_access.report_sources WHERE tenant_id=$1::uuid AND device=$2 AND source='mdm.windows'")
-        .bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&mut *tx).await?;
-    let attempt = Uuid::new_v4();
-    sqlx::query("INSERT INTO mdm_windows.attempts(tenant_id,id,operation,device,ordinal,credential,session,message,phase,request,protocol_epoch) VALUES($1::uuid,$2,$3,$4,1,$5,1,1,'observe',$6,$7)")
-        .bind(c.tenant.to_string()).bind(attempt).bind(id).bind(device.into_uuid()).bind(credential).bind(vec![0u8;68]).bind(epoch).execute(&mut *tx).await?;
-    for (cmd, field, value) in [(2048i64, "Status", "70"), (2049, "Version", "1.2")] {
-        let key = rss_mdm_native_protection::ProtectionContext::new(
-            c.tenant,
-            &serde_json::to_string(&(device, epoch, attempt, cmd, 0))?,
-            "windows.attempt.result",
-            1,
-        )?
-        .derive();
-        let uri = format!(
-            "./Device/Vendor/MSFT/EnterpriseDesktopAppManagement/MSI/{{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}}/{field}"
-        );
-        sqlx::query("INSERT INTO mdm_windows.attempt_items(tenant_id,attempt,command,item_ordinal,kind,uri,status,value,receipt_accepted,result_accepted) VALUES($1::uuid,$2,$3,0,'get',$4,200,$5,true,true)")
-            .bind(c.tenant.to_string()).bind(attempt).bind(cmd).bind(uri).bind(a.resources.protection.seal_bytes(value.as_bytes(),&key)?).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    recover_run(&c, &a, id, native.device)
-        .await
-        .context("read back authenticated Windows MSI status and version")?;
     assert_verified(&c, &a, ap, &agent).await?;
     assert_verified(&c, &a, mp, &native).await?;
     reduce(&c, &a, ap, version).await?;
@@ -493,5 +458,57 @@ async fn later_confirmation_does_not_rebind_a_verified_run() -> Result<()> {
     assert_eq!(count(&c).await?, 2);
     a.close().await?;
     c.close().await;
+    Ok(())
+}
+
+/// Durable native receipt input shared with the generation succession cases.
+pub(super) async fn verify_native(
+    c: &Context,
+    a: &Fixture,
+    id: Uuid,
+    device: rss_mdm_agent_wire::DeviceId,
+    product: &str,
+) -> Result<()> {
+    let mut tx = command::seed_transaction(c).await?;
+    // Start at the Windows channel's authenticated receipt boundary and exercise the real effect reader.
+    let received = sqlx::query(
+        "UPDATE rss_device_command.commands
+         SET status='received',received_at=dispatched_at,version=version+1
+         WHERE tenant_id=$1::uuid AND command_id=$2 AND status='published' AND version=2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(received.rows_affected(), 1);
+    let credential: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mdm_access.credentials WHERE tenant_id=$1::uuid AND device=$2",
+    )
+    .bind(c.tenant.to_string())
+    .bind(device.into_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    let epoch:Uuid=sqlx::query_scalar("SELECT epoch FROM mdm_access.report_sources WHERE tenant_id=$1::uuid AND device=$2 AND source='mdm.windows'")
+        .bind(c.tenant.to_string()).bind(device.into_uuid()).fetch_one(&mut *tx).await?;
+    let attempt = Uuid::new_v4();
+    sqlx::query("INSERT INTO mdm_windows.attempts(tenant_id,id,operation,device,ordinal,credential,session,message,phase,request,protocol_epoch) VALUES($1::uuid,$2,$3,$4,1,$5,1,1,'observe',$6,$7)")
+        .bind(c.tenant.to_string()).bind(attempt).bind(id).bind(device.into_uuid()).bind(credential).bind(vec![0u8;68]).bind(epoch).execute(&mut *tx).await?;
+    for (cmd, field, value) in [(2048i64, "Status", "70"), (2049, "Version", "1.2")] {
+        let key = rss_mdm_native_protection::ProtectionContext::new(
+            c.tenant,
+            &serde_json::to_string(&(device, epoch, attempt, cmd, 0))?,
+            "windows.attempt.result",
+            1,
+        )?
+        .derive();
+        let uri =
+            format!("./Device/Vendor/MSFT/EnterpriseDesktopAppManagement/MSI/{product}/{field}");
+        sqlx::query("INSERT INTO mdm_windows.attempt_items(tenant_id,attempt,command,item_ordinal,kind,uri,status,value,receipt_accepted,result_accepted) VALUES($1::uuid,$2,$3,0,'get',$4,200,$5,true,true)")
+            .bind(c.tenant.to_string()).bind(attempt).bind(cmd).bind(uri).bind(a.resources.protection.seal_bytes(value.as_bytes(),&key)?).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    recover_run(c, a, id, device)
+        .await
+        .context("read back authenticated Windows MSI status and version")?;
     Ok(())
 }

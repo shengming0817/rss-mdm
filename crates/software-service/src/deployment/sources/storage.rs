@@ -16,25 +16,36 @@ pub async fn wake_execution_in(
     tx: &mut PgTransaction<'_>,
     policy: Uuid,
 ) -> Result<()> {
-    let epoch = tx.expected_epoch().get();
-
-    let tenant = tx.tenant_id().to_string();
-    tx.with_connection(move |c|Box::pin(async move {
-        let updated=sqlx::query("INSERT INTO mdm_software_deployment.policy_recovery(tenant_id,policy,expected_epoch) VALUES($1::uuid,$2,$3) ON CONFLICT(tenant_id,policy) DO UPDATE SET input_revision=mdm_software_deployment.policy_recovery.input_revision+1 WHERE mdm_software_deployment.policy_recovery.expected_epoch=excluded.expected_epoch").bind(tenant).bind(policy).bind(epoch).execute(c).await?;
-            if updated.rows_affected()!=1{return Err(sqlx::Error::Protocol("original work epoch mismatch".into()))}
-            Ok(())
-    })).await?;
-    wake_dispatch_in(reconcile, tx, policy).await
+    wake_policy_in(reconcile, tx, policy, true).await
 }
-/// The caller has already advanced the gate dispatch revision in this transaction.
+/// An assignment or gate transition resumes the existing policy dispatcher.
 pub(crate) async fn wake_dispatch_in(
     reconcile: &rss_reconcile_postgres::PgMessagingStore,
     tx: &mut PgTransaction<'_>,
     policy: Uuid,
 ) -> Result<()> {
+    wake_policy_in(reconcile, tx, policy, false).await
+}
+async fn wake_policy_in(
+    reconcile: &rss_reconcile_postgres::PgMessagingStore,
+    tx: &mut PgTransaction<'_>,
+    policy: Uuid,
+    invalidate: bool,
+) -> Result<()> {
+    tx.with_connection(move |c| {
+        Box::pin(async move {
+            sqlx::query("SELECT mdm_software_deployment.accept_policy_work($1,$2)")
+                .bind(policy)
+                .bind(invalidate)
+                .execute(c)
+                .await?;
+            Ok(())
+        })
+    })
+    .await?;
     let target = rss_reconcile::Target::new(
         crate::deployment::recovery_scope(tx.tenant_id()),
-        format!("policy.{policy}"),
+        rss_mdm_work_page::epoch::key(format_args!("policy.{policy}"), tx.expected_epoch()),
     )
     .map_err(|_| Error::Malformed)?;
     reconcile

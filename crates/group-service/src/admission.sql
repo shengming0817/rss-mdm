@@ -16,7 +16,7 @@ WITH expected(name,updates,deletable,keys) AS (VALUES
 SELECT (SELECT count(*)=8 FROM owned)
  AND NOT EXISTS(SELECT FROM pg_roles WHERE oid IN(SELECT oid FROM reachable) AND (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))
  AND NOT EXISTS(SELECT FROM owned o WHERE NOT o.relrowsecurity OR NOT o.relforcerowsecurity OR o.relowner IN(SELECT oid FROM reachable)
-  OR NOT has_table_privilege(current_user,o.oid,'SELECT') OR NOT has_table_privilege(current_user,o.oid,'INSERT')
+  OR NOT has_table_privilege(current_user,o.oid,'SELECT') OR has_table_privilege(current_user,o.oid,'INSERT')<>(o.name<>'group_dispatch')
   OR has_table_privilege(current_user,o.oid,'UPDATE,TRUNCATE,REFERENCES,TRIGGER')
   OR has_table_privilege(current_user,o.oid,'DELETE')<>o.deletable
   OR EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=o.oid AND a.attnum>0 AND NOT a.attisdropped

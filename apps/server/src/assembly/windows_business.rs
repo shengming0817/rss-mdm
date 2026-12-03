@@ -71,7 +71,7 @@ fn operation(v: rss_mdm_device_service::control::windows_business::WindowsOperat
         receipt: v.receipt,
         observe: v.observe,
         replay: v.replay,
-        historical_observation: false,
+        historical_observation: v.historical_observation,
         software: false,
         agent_minimum_os: None,
         minimum_os: None,
@@ -280,8 +280,7 @@ impl Business for WindowsBusiness {
                     .into_iter()
                     .map(|v| (!v.bootstrap, v.id, registration_operation(v))),
             );
-            candidates.sort_by_key(|v| (v.0, v.1));
-            candidates.truncate(64);
+            limit_candidates(&mut candidates);
             for (_, id, _) in &candidates {
                 native_ownership::on(c, p.tenant(), *id)
                     .await
@@ -672,7 +671,7 @@ fn software_operation(
         receipt: v.receipt,
         observe: v.observe,
         replay: v.replay,
-        historical_observation: false,
+        historical_observation: v.historical_observation,
         software: v.software,
         agent_minimum_os: v.agent_minimum_os,
         minimum_os: v.minimum_os,
@@ -734,5 +733,51 @@ fn registration_operation(
         agent_minimum_os: v.agent_minimum_os,
         minimum_os: v.minimum_os,
         observation: v.observation,
+    }
+}
+
+// Keep current effects ahead of historical readback when combining bounded owner pages.
+fn limit_candidates(candidates: &mut Vec<(bool, Uuid, Operation)>) {
+    candidates.sort_by_key(|v| (v.0, !v.2.dispatch, v.1));
+    candidates.truncate(64);
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+    #[test]
+    fn a_full_history_page_cannot_displace_current_work_or_bootstrap() {
+        let entry = |id: u128, bootstrap: bool, dispatch: bool| {
+            let id = Uuid::from_u128(id);
+            let request = serde_json::from_value(serde_json::json!({"kind":"sync_ml","request":{"kind":"node","node":"./Device/Vendor/MSFT/DMClient/Provider/*/FirstSyncStatus/CustomErrorText","instance":["rss-t2"],"operation":"delete","value":null}})).unwrap();
+            (
+                !bootstrap,
+                id,
+                Operation {
+                    id,
+                    request,
+                    user: false,
+                    matches: true,
+                    dispatch,
+                    receipt: true,
+                    observe: true,
+                    replay: dispatch,
+                    historical_observation: !dispatch,
+                    software: false,
+                    agent_minimum_os: None,
+                    minimum_os: None,
+                    observation: None,
+                },
+            )
+        };
+        let mut rows = (1..=64)
+            .map(|id| entry(id, false, false))
+            .collect::<Vec<_>>();
+        rows.push(entry(1000, false, true));
+        rows.push(entry(2000, true, true));
+        limit_candidates(&mut rows);
+        assert_eq!(rows.len(), 64);
+        assert_eq!(rows[0].1, Uuid::from_u128(2000));
+        assert_eq!(rows[1].1, Uuid::from_u128(1000));
     }
 }

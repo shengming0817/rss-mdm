@@ -18,14 +18,20 @@ pub fn routes(
     sessions: Arc<rss_mdm_authorization_service::session::SessionAuthority>,
     identity: rss_identity_postgres::Authority,
     platform: Option<rss_mdm_device_access::deployment::PlatformConfiguration>,
+    control: Arc<rss_mdm_device_service::control::Service>,
 ) -> Router<Arc<Associations>, impl rss_mdm_http_contract::module::Declaration + use<>> {
-    register(Some((sessions, identity, platform)))
+    register(Some((sessions, identity, platform, control)))
 }
+#[expect(
+    clippy::type_complexity,
+    reason = "the optional route assembly carries its existing authorization, platform and retirement participants"
+)]
 pub(crate) fn register(
     runtime: Option<(
         Arc<rss_mdm_authorization_service::session::SessionAuthority>,
         rss_identity_postgres::Authority,
         Option<rss_mdm_device_access::deployment::PlatformConfiguration>,
+        Arc<rss_mdm_device_service::control::Service>,
     )>,
 ) -> Router<Arc<Associations>, impl rss_mdm_http_contract::module::Declaration + use<>> {
     let router = {
@@ -131,7 +137,8 @@ pub(crate) fn register(
         .assemble()
     };
     match runtime {
-        Some((sessions, identity, platform)) => router
+        Some((sessions, identity, platform, control)) => router
+            .layer(Extension(control))
             .layer(Extension(sessions))
             .layer(Extension(identity))
             .layer(Extension(platform)),
@@ -412,6 +419,7 @@ async fn retirement(
 }
 async fn force_retirement(
     State(s): State<Arc<Associations>>,
+    Extension(control): Extension<Arc<rss_mdm_device_service::control::Service>>,
     Extension(a): Extension<RequestAuth>,
     Extension(audit): Extension<RequestAudit>,
     Path((_tenant, id)): Path<(uuid::Uuid, Uuid)>,
@@ -421,8 +429,14 @@ async fn force_retirement(
     >,
 ) -> Result<Json<rss_mdm_device_service::lifecycle_management::ForceReceipt>, Error> {
     Ok(Json(
-        s.force_retirement(&a.proof, id, &body.map_err(Error::from)?.0, &audit)
-            .await?,
+        s.force_retirement(
+            &a.proof,
+            id,
+            &body.map_err(Error::from)?.0,
+            &audit,
+            &control,
+        )
+        .await?,
     ))
 }
 async fn asset_state(

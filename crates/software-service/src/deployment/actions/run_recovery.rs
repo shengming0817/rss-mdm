@@ -62,18 +62,6 @@ pub(crate) async fn active(tx: &mut PgTransaction<'_>, work: Work) -> Result<boo
         }
     })).await?)
 }
-/// A dispatched read waiting for its device has no mutation to perform. Recheck
-/// current withdrawal/expiry without taking the exclusive endpoint execution slot.
-pub(crate) async fn needs_step(
-    _service: &SoftwareService,
-    tx: &mut PgTransaction<'_>,
-    work: Work,
-) -> Result<bool> {
-    if !active(tx, work).await? {
-        return Ok(false);
-    }
-    Ok(true)
-}
 /// Foreground protocol requests keep their existing bounded device/channel wait.
 pub(crate) async fn lock_device(
     tx: &mut PgTransaction<'_>,
@@ -129,7 +117,6 @@ pub(crate) async fn step(
     service: &SoftwareService,
     tx: &mut PgTransaction<'_>,
     work: Work,
-    _run_id: Uuid,
 ) -> Result<bool> {
     match work {
         Work::Run(id) => {

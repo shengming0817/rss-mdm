@@ -287,6 +287,7 @@ fn assemble<D: rss_mdm_http_contract::module::Declaration>(
                     ),
                     s.identity.authority.clone(),
                     s.platform_configuration.clone(),
+                    s.device_control.clone(),
                 )
             }))
             .bind_with(context, |(s, _)| s.associations.clone()),

@@ -21,7 +21,7 @@ pub(super) async fn due(
     if catalog.bundles.is_empty() {
         return Ok(false);
     }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mdm_apple.devices WHERE tenant_id = CAST($1 AS uuid) AND device = $2 AND state = 'active' AND access_rights & 272 = 272) AND COALESCE((SELECT CASE WHEN r.sealed_at IS NOT NULL THEN r.sealed_at <= CAST(floor(EXTRACT(EPOCH FROM clock_timestamp())) AS bigint) - 300 ELSE a.deadline <= clock_timestamp() END FROM mdm_apple.attempts AS a INNER JOIN mdm_access.collection_runs AS r ON (r.tenant_id, r.id) = (a.tenant_id, a.collection) WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 AND a.phase = 'collect_agent_platform' ORDER BY a.collection_sequence DESC LIMIT 1), TRUE)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mdm_apple.devices WHERE tenant_id = CAST($1 AS uuid) AND device = $2 AND state = 'active' AND access_rights & 272 = 272) AND COALESCE((SELECT CASE WHEN r.sealed_at IS NOT NULL THEN r.sealed_at <= CAST(floor(EXTRACT(EPOCH FROM clock_timestamp())) AS bigint) - 300 ELSE a.deadline <= clock_timestamp() END FROM mdm_apple.attempts AS a INNER JOIN mdm_access.collection_runs AS r ON (r.tenant_id, r.id) = (a.tenant_id, a.collection) WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint AND a.phase = 'collect_agent_platform' ORDER BY a.collection_sequence DESC LIMIT 1), TRUE)")
         .bind(tenant).bind(device.into_uuid()).fetch_one(c).await.map_err(db)
 }
 #[allow(
@@ -38,7 +38,7 @@ pub async fn receive(
     d: &plist::Dictionary,
     bytes: &[u8],
 ) -> Result<Option<AppleReception>, Error> {
-    let row=sqlx::query("SELECT collection, phase, request, deadline <= clock_timestamp() AS expired FROM mdm_apple.attempts WHERE tenant_id = CAST($1 AS uuid) AND id = $2 AND device = $3 AND phase IN ('collect_agent_platform', 'collect_agent')")
+    let row=sqlx::query("SELECT a.collection, a.phase, a.request, a.deadline <= clock_timestamp() AS expired, r.expected_epoch<current_setting('rss.execution_epoch')::bigint AS retired FROM mdm_apple.attempts a JOIN mdm_access.collection_runs r ON(r.tenant_id,r.id)=(a.tenant_id,a.collection) WHERE a.tenant_id = CAST($1 AS uuid) AND a.id = $2 AND a.device = $3 AND a.phase IN ('collect_agent_platform', 'collect_agent')")
         .bind(p.tenant().to_string()).bind(id).bind(p.device().into_uuid()).fetch_optional(&mut *c).await.map_err(db)?;
     let Some(row) = row else {
         return Ok(None);
@@ -64,6 +64,9 @@ pub async fn receive(
         }
     }
     let mut facts = vec![];
+    if row.try_get::<bool, _>("retired").map_err(db)? {
+        return Ok(Some(AppleReception::Collection { facts, run: None }));
+    }
     if row.try_get::<bool, _>("expired").map_err(db)? {
         facts.extend(
             channel::abandon_in(
@@ -223,7 +226,7 @@ pub async fn send(
     if !allowed {
         return Ok((vec![], vec![]));
     }
-    let previous=sqlx::query("SELECT a.collection, a.deadline <= clock_timestamp() AS expired, r.sealed_at FROM mdm_apple.attempts AS a INNER JOIN mdm_access.collection_runs AS r ON (r.tenant_id, r.id) = (a.tenant_id, a.collection) WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 AND a.phase = 'collect_agent_platform' ORDER BY a.collection_sequence DESC LIMIT 1 FOR UPDATE OF a")
+    let previous=sqlx::query("SELECT a.collection, a.deadline <= clock_timestamp() AS expired, r.sealed_at FROM mdm_apple.attempts AS a INNER JOIN mdm_access.collection_runs AS r ON (r.tenant_id, r.id) = (a.tenant_id, a.collection) WHERE a.tenant_id = CAST($1 AS uuid) AND a.device = $2 AND r.expected_epoch=current_setting('rss.execution_epoch')::bigint AND a.phase = 'collect_agent_platform' ORDER BY a.collection_sequence DESC LIMIT 1 FOR UPDATE OF a")
         .bind(&tenant).bind(p.device().into_uuid()).fetch_optional(&mut *c).await.map_err(db)?;
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")

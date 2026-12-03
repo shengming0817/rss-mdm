@@ -115,7 +115,7 @@ ALTER TABLE ONLY mdm_devices.unmanage_runs FORCE ROW LEVEL SECURITY;
 CREATE TABLE mdm_devices.control_recovery (
  expected_epoch bigint NOT NULL CHECK(expected_epoch>0),
  tenant_id uuid NOT NULL,device uuid NOT NULL,authority_epoch bigint NOT NULL CHECK(authority_epoch>0),recovery_after text,
- PRIMARY KEY(tenant_id,device)
+ PRIMARY KEY(tenant_id,device,expected_epoch)
 );
 
 ALTER TABLE mdm_devices.control_recovery ENABLE ROW LEVEL SECURITY;
@@ -215,7 +215,7 @@ ALTER TABLE ONLY mdm_devices.control_operations
     ADD CONSTRAINT control_operations_pkey PRIMARY KEY (tenant_id, id);
 
 ALTER TABLE ONLY mdm_devices.unmanage_policy_recovery
-    ADD CONSTRAINT unmanage_policy_recovery_pkey PRIMARY KEY (tenant_id, policy);
+    ADD CONSTRAINT unmanage_policy_recovery_pkey PRIMARY KEY (tenant_id, policy, expected_epoch);
 
 ALTER TABLE ONLY mdm_devices.control_requests
     ADD CONSTRAINT control_requests_pkey PRIMARY KEY (tenant_id, actor, id);
@@ -265,6 +265,7 @@ CREATE FUNCTION mdm_devices.windows_pending_operations(p_device uuid, p_after uu
  JOIN mdm_access.devices r ON(r.tenant_id,r.id)=(o.tenant_id,o.device)
  WHERE o.tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid
   AND o.device=p_device AND o.id>p_after
+  AND (o.expected_epoch=current_setting('rss.execution_epoch')::bigint OR d.status='received')
   AND r.state='active' AND o.gateway_accepted AND o.dispatch_failure IS NULL
   AND o.input_context->>'platform'='windows' AND d.status IN ('published','received')
   AND (o.input_context->>'deadline')::bigint>extract(epoch FROM clock_timestamp())
@@ -311,4 +312,4 @@ REVOKE ALL ON FUNCTION mdm_devices.recovery_key(uuid) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION mdm_devices.recovery_key(uuid) TO mdm_command_runtime,mdm_policy_runtime;
 
-CREATE INDEX command_device_recovery ON mdm_devices.control_recovery(tenant_id,mdm_devices.recovery_key(device));
+CREATE INDEX command_device_recovery ON mdm_devices.control_recovery(tenant_id,mdm_devices.recovery_key(device),expected_epoch);

@@ -13,7 +13,13 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) async fn open(c: &Context) -> Result<Self> {
-        let resources = Prepared::open(c, |_| {}).await?;
+        Self::open_with(c, |_| {}).await
+    }
+    pub(super) async fn open_with(
+        c: &Context,
+        configure: fn(&mut serde_json::Value),
+    ) -> Result<Self> {
+        let resources = Prepared::open(c, configure).await?;
         let result: Result<_> = async {
             let config = &resources.config;
             let storage = &resources.storage;

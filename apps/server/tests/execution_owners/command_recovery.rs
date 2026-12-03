@@ -2,6 +2,7 @@
 mod faults;
 mod owners;
 mod sql;
+mod succession;
 use super::*;
 use futures::FutureExt;
 use rss_mdm_device_service::control::recovery::Timer;
@@ -73,10 +74,16 @@ async fn claim_device(
     control: &rss_reconcile::Control<'_, rss_mdm_device_service::control::recovery::Timer>,
 ) -> Result<rss_reconcile_postgres::PgClaim> {
     let store = &h.a.resources.storage.reconcile;
-    let target = rss_reconcile::Target::new(
-        scope,
-        format!("{:x}", Sha256::digest(device.to_string().as_bytes())),
-    )?;
+    let digest = format!("{:x}", Sha256::digest(device.to_string().as_bytes()));
+    let entity = if matches!(
+        scope.reconciler(),
+        "mdm.commands.v1" | "mdm.software.deployment.v1"
+    ) {
+        format!("command:{digest}:{}", h.c.execution().epoch().get())
+    } else {
+        digest
+    };
+    let target = rss_reconcile::Target::new(scope, entity)?;
     store
         .wake(
             &target,

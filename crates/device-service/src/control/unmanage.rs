@@ -93,6 +93,17 @@ pub async fn wake_in(
     tx: &mut PgTransaction<'_>,
     operation: Uuid,
 ) -> Result<()> {
+    let tenant = tx.tenant_id().to_string();
+    let original: i64 = tx.with_connection(move |c| Box::pin(async move {
+        sqlx::query_scalar("SELECT expected_epoch FROM mdm_devices.retirements WHERE tenant_id=$1::uuid AND id=$2")
+            .bind(tenant).bind(operation).fetch_one(c).await
+    })).await?;
+    if original < tx.expected_epoch().get() {
+        return Ok(());
+    }
+    if original != tx.expected_epoch().get() {
+        return Err(Error::Conflict.into());
+    }
     let target = rss_reconcile::Target::new(
         crate::control::recovery_scope(tx.tenant_id()),
         format!("retirement:{operation}"),

@@ -169,18 +169,21 @@ pub async fn wake_inputs_in(
     tx: &mut PgTransaction<'_>,
 ) -> std::result::Result<(), rss_transactional_messaging_postgres::PgError> {
     let tenant = tx.tenant_id();
-    let epoch = tx.expected_epoch().get();
-    let t = tenant.to_string();
-    tx.with_connection(move |c| Box::pin(async move {
-        let (insert, read) = match profile {
-            rss_mdm_install_support::StorageProfile::Mdm => ("INSERT INTO mdm_scope.asset_dispatch(tenant_id,expected_epoch) VALUES($1::uuid,$2) ON CONFLICT DO NOTHING", "SELECT expected_epoch FROM mdm_scope.asset_dispatch WHERE tenant_id=$1::uuid"),
-            rss_mdm_install_support::StorageProfile::Da => ("INSERT INTO rss_da.scope_asset_dispatch(tenant_id,expected_epoch) VALUES($1::uuid,$2) ON CONFLICT DO NOTHING", "SELECT expected_epoch FROM rss_da.scope_asset_dispatch WHERE tenant_id=$1::uuid"),
-        };
-        sqlx::query(insert).bind(&t).bind(epoch).execute(&mut *c).await?;
-        let accepted: i64 = sqlx::query_scalar(read).bind(t).fetch_one(c).await?;
-        if accepted != epoch { return Err(sqlx::Error::Protocol("scope input epoch mismatch".into())); }
-        Ok(())
-    })).await?;
+    tx.with_connection(move |c| {
+        Box::pin(async move {
+            let sql = match profile {
+                rss_mdm_install_support::StorageProfile::Mdm => {
+                    "SELECT mdm_scope.accept_scope_inputs()"
+                }
+                rss_mdm_install_support::StorageProfile::Da => {
+                    "SELECT rss_da.accept_scope_inputs()"
+                }
+            };
+            sqlx::query(sql).execute(c).await?;
+            Ok(())
+        })
+    })
+    .await?;
     let target = Target::new(
         Scope::new(tenant, domain(profile)).expect("constant scope"),
         "inputs",

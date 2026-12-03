@@ -183,7 +183,12 @@ macro_rules! owner {
         }
     };
 }
-owner!(device, rss_mdm_device_service::control::Service);
+owner!(
+    device,
+    rss_mdm_device_service::control::Service,
+    |_| "device",
+    retired_relay_binding
+);
 owner!(
     policy,
     rss_mdm_policy_service::worker::PolicyWork,
@@ -197,7 +202,9 @@ owner!(
 );
 owner!(
     software,
-    rss_mdm_software_service::deployment::SoftwareService
+    rss_mdm_software_service::deployment::SoftwareService,
+    |_| "software",
+    retired_relay_binding
 );
 owner!(
     installation,

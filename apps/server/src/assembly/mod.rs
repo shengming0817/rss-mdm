@@ -580,7 +580,7 @@ mod registration_directory_t2;
 mod registration_installation_t2;
 #[cfg(test)]
 #[path = "../../tests/software/mod.rs"]
-mod software_t2;
+pub(crate) mod software_t2;
 #[cfg(test)]
 pub(crate) use software_t2::support::msi_spec;
 

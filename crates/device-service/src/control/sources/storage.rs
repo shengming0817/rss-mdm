@@ -20,13 +20,12 @@ pub async fn wake_execution_in(
 
     let tenant = tx.tenant_id().to_string();
     tx.with_connection(move |c|Box::pin(async move {
-        let updated=sqlx::query("INSERT INTO mdm_devices.unmanage_policy_recovery(tenant_id,policy,expected_epoch) VALUES($1::uuid,$2,$3) ON CONFLICT(tenant_id,policy) DO UPDATE SET input_revision=mdm_devices.unmanage_policy_recovery.input_revision+1 WHERE mdm_devices.unmanage_policy_recovery.expected_epoch=excluded.expected_epoch").bind(tenant).bind(policy).bind(epoch).execute(c).await?;
-            if updated.rows_affected()!=1{return Err(sqlx::Error::Protocol("original work epoch mismatch".into()))}
+        sqlx::query("INSERT INTO mdm_devices.unmanage_policy_recovery(tenant_id,policy,expected_epoch) VALUES($1::uuid,$2,$3) ON CONFLICT(tenant_id,policy,expected_epoch) DO UPDATE SET input_revision=mdm_devices.unmanage_policy_recovery.input_revision+1").bind(tenant).bind(policy).bind(epoch).execute(c).await?;
             Ok(())
     })).await?;
     let target = rss_reconcile::Target::new(
         crate::control::recovery_scope(tx.tenant_id()),
-        format!("policy.{policy}"),
+        rss_mdm_work_page::epoch::key(format_args!("policy.{policy}"), tx.expected_epoch()),
     )
     .map_err(|_| Error::Malformed)?;
     reconcile

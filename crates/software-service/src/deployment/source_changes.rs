@@ -15,7 +15,7 @@ pub async fn pending_in(
         .await??;
     let tenant = tx.tenant_id().to_string();
     Ok(tx.with_connection(move |c|Box::pin(async move {
-        sqlx::query_scalar("WITH input_cut AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context((SELECT from_cut FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid))) SELECT EXISTS(SELECT FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,source_epoch,writer_xid) FROM input_cut),false)) OR $2>coalesce((SELECT relation_consumed FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid),0)").bind(tenant).bind(revision).fetch_one(c).await
+        sqlx::query_scalar("WITH input_cut AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context((SELECT from_cut FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint))) SELECT EXISTS(SELECT FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,source_epoch,writer_xid) FROM input_cut),false)) OR $2>coalesce((SELECT relation_consumed FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint),0)").bind(tenant).bind(revision).fetch_one(c).await
     })).await?)
 }
 pub async fn advance_in(
@@ -27,7 +27,7 @@ pub async fn advance_in(
     tx.with_connection(|c| Box::pin(verify_storage(c))).await?;
     let tenant = tx.tenant_id().to_string();
     let row=tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("SELECT from_cut,to_cut,event_after,page_through,cursor FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid FOR UPDATE").bind(tenant).fetch_one(c).await
+        sqlx::query("SELECT from_cut,to_cut,event_after,page_through,cursor FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint FOR UPDATE").bind(tenant).fetch_one(c).await
     })).await?;
     let from: Option<serde_json::Value> = row.try_get("from_cut")?;
     let to: serde_json::Value = row
@@ -50,14 +50,14 @@ pub async fn advance_in(
     let Some(through) = through else {
         let tenant = tx.tenant_id().to_string();
         tx.with_connection(move|c|Box::pin(async move {
-            sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET from_cut=$2,to_cut=NULL,event_after=0,page_through=NULL,cursor=NULL WHERE tenant_id=$1::uuid").bind(tenant).bind(to).execute(c).await?;Ok(())
+            sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET from_cut=$2,to_cut=NULL,event_after=0,page_through=NULL,cursor=NULL WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(tenant).bind(to).execute(c).await?;Ok(())
         })).await?;
         return relation_page_in(tx, messaging, source).await;
     };
     let tenant = tx.tenant_id().to_string();
     let frozen = to.clone();
     tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET to_cut=$2,page_through=$3 WHERE tenant_id=$1::uuid").bind(tenant).bind(frozen).bind(through).execute(c).await?;Ok(())
+        sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET to_cut=$2,page_through=$3 WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(tenant).bind(frozen).bind(through).execute(c).await?;Ok(())
     })).await?;
     let tenant = tx.tenant_id().to_string();
     let devices=tx.with_connection(move|c|Box::pin(async move {
@@ -79,7 +79,7 @@ pub async fn advance_in(
     let next = more.then(|| devices[31]);
     let tenant = tx.tenant_id().to_string();
     tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET event_after=$2,page_through=$3,cursor=$4 WHERE tenant_id=$1::uuid")
+        sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET event_after=$2,page_through=$3,cursor=$4 WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint")
             .bind(tenant).bind(if more {after}else{through}).bind(more.then_some(through)).bind(next.map(|id| id.into_uuid())).execute(c).await?;Ok(())
     })).await?;
     relation_page_in(tx, messaging, source).await
@@ -87,7 +87,7 @@ pub async fn advance_in(
 pub async fn health_in(tx: &mut PgTransaction<'_>) -> Result<(u64, bool, bool)> {
     let tenant = tx.tenant_id().to_string();
     let row=tx.with_connection(move |c|Box::pin(async move {
-        sqlx::query_as::<_,(i64,bool,Option<String>)>("SELECT event_after,to_cut IS NOT NULL,failure FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid").bind(tenant).fetch_optional(c).await
+        sqlx::query_as::<_,(i64,bool,Option<String>)>("SELECT event_after,to_cut IS NOT NULL,failure FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(tenant).fetch_optional(c).await
     })).await?;
     Ok(row.map_or((0, false, false), |(position, open, f)| {
         (position as u64, open, f.is_some())
@@ -95,7 +95,7 @@ pub async fn health_in(tx: &mut PgTransaction<'_>) -> Result<(u64, bool, bool)> 
 }
 pub async fn clear_failure_in(tx: &mut PgTransaction<'_>) -> Result<()> {
     let tenant = tx.tenant_id().to_string();
-    tx.with_connection(move |c|Box::pin(async move {sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET failure=NULL WHERE tenant_id=$1::uuid AND failure IS NOT NULL").bind(tenant).execute(c).await?;Ok(())})).await?;
+    tx.with_connection(move |c|Box::pin(async move {sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET failure=NULL WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND failure IS NOT NULL").bind(tenant).execute(c).await?;Ok(())})).await?;
     Ok(())
 }
 pub async fn fail_in(
@@ -105,7 +105,7 @@ pub async fn fail_in(
 ) -> Result<()> {
     let tenant = tx.tenant_id().to_string();
     let generation=tx.with_connection(move |c|Box::pin(async move {
-        sqlx::query_scalar::<_,i64>("UPDATE mdm_software_deployment.device_source_dispatch SET failure='automation_suspended',failure_generation=failure_generation+1 WHERE tenant_id=$1::uuid AND failure IS NULL RETURNING failure_generation").bind(tenant).fetch_optional(c).await
+        sqlx::query_scalar::<_,i64>("UPDATE mdm_software_deployment.device_source_dispatch SET failure='automation_suspended',failure_generation=failure_generation+1 WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint AND failure IS NULL RETURNING failure_generation").bind(tenant).fetch_optional(c).await
     })).await?;
     if let Some(generation) = generation {
         let audit = rss_mdm_audit_integration::RequestAudit::new(
@@ -150,7 +150,7 @@ async fn relation_page_in(
     let tenant = tx.tenant_id();
     let t = tenant.to_string();
     let (consumed,mut watermark,mut cursor):(i64,i64,Option<i64>)=tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query_as("SELECT relation_consumed,relation_watermark,relation_cursor FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid FOR UPDATE").bind(t).fetch_one(c).await
+        sqlx::query_as("SELECT relation_consumed,relation_watermark,relation_cursor FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint FOR UPDATE").bind(t).fetch_one(c).await
     })).await?;
     if consumed == watermark {
         let reader = source.clone();
@@ -186,15 +186,21 @@ async fn relation_page_in(
     crate::deployment::wake::wake_native_batch_in(messaging, source, tx, &devices).await?;
     let t = tenant.to_string();
     tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET relation_consumed=$2,relation_watermark=$3,relation_cursor=$4 WHERE tenant_id=$1::uuid").bind(t).bind(if finished{watermark}else{consumed}).bind(watermark).bind((!finished).then_some(position)).execute(c).await?;Ok(())
+        sqlx::query("UPDATE mdm_software_deployment.device_source_dispatch SET relation_consumed=$2,relation_watermark=$3,relation_cursor=$4 WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint").bind(t).bind(if finished{watermark}else{consumed}).bind(watermark).bind((!finished).then_some(position)).execute(c).await?;Ok(())
     })).await?;
     Ok(())
 }
 
 /// The Software input target shares the existing owner runner and store.
-pub fn target(tenant: rss_request_context::TenantId) -> rss_reconcile::Target {
-    rss_reconcile::Target::new(crate::deployment::recovery_scope(tenant), "inputs")
-        .expect("input target")
+pub fn target(
+    tenant: rss_request_context::TenantId,
+    epoch: rss_transactional_messaging::fence::Epoch,
+) -> rss_reconcile::Target {
+    rss_reconcile::Target::new(
+        crate::deployment::recovery_scope(tenant),
+        rss_mdm_work_page::epoch::key("inputs", epoch),
+    )
+    .expect("input target")
 }
 
 /// Committed input progress; an absent row is initial progress, not a storage failure.
@@ -250,7 +256,7 @@ impl crate::deployment::SoftwareService {
         self.transactions.runtime.local_tx(execution, health_deadline(cutoff), |tx| Box::pin(async move {
             let tenant=tx.tenant_id().to_string();
             tx.with_connection(move |c| Box::pin(async move {
-                sqlx::query_scalar::<_, i64>("WITH input_cut AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context((SELECT from_cut FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid))) SELECT count(*) FROM (SELECT 1 FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,source_epoch,writer_xid) FROM input_cut),false) LIMIT 1001) q").bind(tenant).fetch_one(c).await
+                sqlx::query_scalar::<_, i64>("WITH input_cut AS MATERIALIZED (SELECT * FROM mdm.asset_cut_context((SELECT from_cut FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid AND expected_epoch=current_setting('rss.execution_epoch')::bigint))) SELECT count(*) FROM (SELECT 1 FROM mdm.asset_changes WHERE tenant_id=$1::uuid AND NOT coalesce((SELECT mdm.asset_context_contains(epoch,visibility,ancestors,source_epoch,writer_xid) FROM input_cut),false) LIMIT 1001) q").bind(tenant).fetch_one(c).await
             })).await
         })).await.fold(|v|Ok(v as u64), |_| Err(crate::deployment::Error::Unavailable(crate::deployment::Failure::CommandStorage)), |_| Err(crate::deployment::Error::Unavailable(crate::deployment::Failure::CommandStorage)), |_| Err(crate::deployment::Error::RollbackFailed), |_| Err(crate::deployment::Error::CommitUnknown), |_| Err(crate::deployment::Error::Conflict))
     }
@@ -260,7 +266,7 @@ impl crate::deployment::SoftwareService {
         claim: &rss_reconcile_postgres::PgClaim,
         control: &rss_reconcile::Control<'_, T>,
     ) -> std::result::Result<rss_reconcile::ReconcileStep<()>, rss_reconcile::Error> {
-        if claim.target() != &target(execution.tenant()) {
+        if claim.target() != &target(execution.tenant(), execution.epoch()) {
             return Err(rss_reconcile::Error::new(
                 rss_reconcile::ErrorKind::Invariant,
             ));
@@ -435,20 +441,20 @@ pub async fn wake_in(
     store: &rss_reconcile_postgres::PgMessagingStore,
     tx: &mut PgTransaction<'_>,
 ) -> std::result::Result<(), rss_transactional_messaging_postgres::PgError> {
-    let epoch = tx.expected_epoch().get();
-
-    let tenant = tx.tenant_id().to_string();
-    tx.with_connection(move|c|Box::pin(async move {
-        sqlx::query("INSERT INTO mdm_software_deployment.device_source_dispatch(tenant_id,expected_epoch) VALUES($1::uuid,$2) ON CONFLICT DO NOTHING").bind(&tenant).bind(epoch).execute(&mut *c).await?;
-        let expected:i64=sqlx::query_scalar("SELECT expected_epoch FROM mdm_software_deployment.device_source_dispatch WHERE tenant_id=$1::uuid").bind(tenant).fetch_one(c).await?;
-        if expected!=epoch{return Err(sqlx::Error::Protocol("source input epoch mismatch".into()))}
-        Ok(())
-    })).await?;
+    tx.with_connection(|c| {
+        Box::pin(async move {
+            sqlx::query("SELECT mdm_software_deployment.accept_deployment_inputs()")
+                .execute(c)
+                .await?;
+            Ok(())
+        })
+    })
+    .await?;
 
     store
         .wake_in(
             tx,
-            &target(tx.tenant_id()),
+            &target(tx.tenant_id(), tx.expected_epoch()),
             &rss_reconcile::ResourceSet::empty(tx.tenant_id()),
             (),
             |_, tx| {

@@ -2,22 +2,22 @@
 use crate::{assembly, authority_t2_support::Context, command_runtime_t2_support::Prepared};
 use anyhow::Result;
 use std::sync::Arc;
-pub(in crate::assembly) struct Fixture {
-    pub(in crate::assembly) resources: Prepared,
-    pub(in crate::assembly) installation: Arc<rss_mdm_registration_service::installation::Service>,
-    pub(in crate::assembly) software: crate::assembly::software::Assembly,
+pub(crate) struct Fixture {
+    pub(crate) resources: Prepared,
+    pub(crate) installation: Arc<rss_mdm_registration_service::installation::Service>,
+    pub(crate) software: crate::assembly::software::Assembly,
 }
 impl Fixture {
-    pub(in crate::assembly) async fn open(c: &Context) -> Result<Self> {
+    pub(crate) async fn open(c: &Context) -> Result<Self> {
         Self::open_with(c, |_| {}).await
     }
-    pub(in crate::assembly) async fn open_with(
+    pub(crate) async fn open_with(
         c: &Context,
         configure: fn(&mut serde_json::Value),
     ) -> Result<Self> {
         Self::with_endpoints(c, Prepared::open(c, configure).await?, None).await
     }
-    pub(in crate::assembly) async fn with_endpoints(
+    pub(crate) async fn with_endpoints(
         c: &Context,
         resources: Prepared,
         endpoints: Option<std::collections::BTreeMap<String, String>>,
@@ -89,7 +89,7 @@ impl Fixture {
             software,
         })
     }
-    pub(in crate::assembly) async fn close(self) -> Result<()> {
+    pub(crate) async fn close(self) -> Result<()> {
         self.resources.close().await
     }
 }
