@@ -10,7 +10,6 @@ use x509_cert::{Certificate, der::Decode};
 pub struct Push {
     clock: std::sync::Arc<dyn rss_mdm_inventory_service::clock::Clock>,
     client: reqwest::Client,
-    origin: String,
     topic: String,
     pub expires: u64,
 }
@@ -37,11 +36,6 @@ impl Push {
             reqwest::Client::builder(),
             None,
         )
-    }
-    #[cfg(feature = "integration")]
-    pub(crate) fn at_loopback(mut self, port: u16) -> Self {
-        self.origin = format!("https://localhost:{port}");
-        self
     }
     pub(crate) fn with_client(
         topic: String,
@@ -128,10 +122,8 @@ impl Push {
             .timeout(Duration::from_secs(6))
             .build()
             .map_err(|_| Error::Configuration(ConfigIssue::AppleApns))?;
-        let origin = "https://api.push.apple.com".to_owned();
         Ok(Self {
             client,
-            origin,
             topic: configured_topic,
             clock,
             expires,
@@ -156,7 +148,7 @@ impl Push {
             .collect::<String>();
         let mut response = self
             .client
-            .post(format!("{}/3/device/{token}", self.origin))
+            .post(format!("https://api.push.apple.com/3/device/{token}"))
             .header("apns-topic", &self.topic)
             .header("apns-id", id.to_string())
             .header("apns-expiration", "0")

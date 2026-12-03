@@ -41,9 +41,10 @@ impl Token {
         .map_err(|_| Error::Malformed)
     }
 }
+const ORIGIN: &str = "https://mdmenrollment.apple.com";
+
 pub(super) struct Client {
     http: reqwest::Client,
-    origin: String,
     token: Token,
     session: Zeroizing<String>,
 }
@@ -61,8 +62,8 @@ pub(super) enum RemoteError {
     Unknown,
 }
 impl Client {
-    pub fn new(token: Token, builder: reqwest::ClientBuilder) -> Result<Self, Error> {
-        let http = builder
+    pub fn new(token: Token) -> Result<Self, Error> {
+        let http = reqwest::Client::builder()
             .user_agent("RSS-MDM-ADE/1")
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
@@ -71,16 +72,9 @@ impl Client {
             .map_err(|_| Error::Conflict)?;
         Ok(Self {
             http,
-            origin: "https://mdmenrollment.apple.com".into(),
             token,
             session: Zeroizing::new(String::new()),
         })
-    }
-
-    #[cfg(feature = "integration")]
-    pub(super) fn at_loopback(mut self, port: u16) -> Self {
-        self.origin = format!("https://localhost:{port}");
-        self
     }
 
     async fn session(&mut self) -> Result<(), RemoteError> {
@@ -88,7 +82,7 @@ impl Client {
         if self.token.expires().map_err(|_| RemoteError::Invalid)? <= now {
             return Err(RemoteError::Unauthorized);
         }
-        let url = format!("{}/session", self.origin);
+        let url = format!("{ORIGIN}/session");
         let mut pairs = vec![
             ("oauth_consumer_key", self.token.consumer_key.to_string()),
             ("oauth_nonce", uuid::Uuid::new_v4().simple().to_string()),
@@ -163,7 +157,7 @@ impl Client {
         for round in 0..2 {
             let mut request = self
                 .http
-                .request(method.clone(), format!("{}{path}", self.origin))
+                .request(method.clone(), format!("{ORIGIN}{path}"))
                 .header("X-ADM-Auth-Session", self.session.as_str())
                 .header("X-Server-Protocol-Version", "10");
             if let Some(body) = body {

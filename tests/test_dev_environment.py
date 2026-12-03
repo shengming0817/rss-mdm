@@ -371,13 +371,55 @@ class ExternalGatewayTests(unittest.TestCase):
         tls=self.env.gateway_settings()
         generated={'ui.json':dict(canonicalOrigin='https://mdm.example.test',oidcEnabled=False),
                    'mdm.json':dict(serviceId='33333333-3333-4333-8333-333333333333',canonicalOrigin='https://mdm.example.test',tenant='11111111-1111-4111-8111-111111111111',managementTenant='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')}
+        product_calls = []
+        candidate_manifest = 'A'
+        def candidate_run(args, **kwargs):
+            if args[-1] == '--describe':
+                return SimpleNamespace(stdout=candidate_manifest)
+            return SimpleNamespace(stdout=json.dumps([{'Id':'sha256:'+args[-1]}]))
         def compose(*args):
+            product_calls.append(args)
             if 'public-host-config' in args:return json.dumps(generated)
             return '0.0.0.0:443' if args[0]=='port' else ''
-        with patch('dev_environment.Ingress.allocate',return_value={'MDM_INGRESS_SUBNET':'172.29.0.0/24','MDM_GATEWAY_ADDRESS':'172.29.0.2','MDM_BACKEND_ADDRESS':'172.29.0.3'}),patch.object(self.env,'gateway_settings',return_value=tls),patch.object(self.env,'up'),patch.object(self.env,'roles'),patch.object(self.env,'sql',return_value='1'), \
+        database_present = False
+        def sql(statement, *args):
+            nonlocal database_present
+            if statement.startswith('SELECT oid FROM pg_database'):
+                return '42' if database_present else ''
+            if statement.startswith('CREATE DATABASE'):
+                database_present = True
+            return '1'
+        with patch('dev_environment.Ingress.allocate',return_value={'MDM_INGRESS_SUBNET':'172.29.0.0/24','MDM_GATEWAY_ADDRESS':'172.29.0.2','MDM_BACKEND_ADDRESS':'172.29.0.3'}),patch.object(self.env,'gateway_settings',return_value=tls),patch.object(self.env,'up'),patch.object(self.env,'roles'),patch.object(self.env,'sql',side_effect=sql), \
              patch.object(self.env,'compose',side_effect=compose), \
-             patch('dev_environment.run',return_value=SimpleNamespace(stdout='[{"Id":"sha256:reviewed"}]')):
+             patch('dev_environment.run',side_effect=candidate_run):
             self.env.initialize('container','server','web')
+            marker = self.env.root / 'installed-database.json'
+            self.assertEqual(json.loads(marker.read_text())['oid'], '42')
+            saved_inputs = {name:(self.env.root/name).read_bytes() for name in
+                            ('images.json', 'container-initialized.json', 'container-gateway.json', 'container/runtime/runtime.json')}
+            product_calls.clear()
+            with (patch.object(self.env, 'roles', side_effect=RuntimeError('roles temporarily unavailable')),
+                  self.assertRaisesRegex(RuntimeError, 'roles temporarily unavailable')):
+                self.env.initialize('container','server','web')
+            self.assertFalse(product_calls)
+            for name, data in saved_inputs.items():
+                self.assertEqual((self.env.root/name).read_bytes(), data)
+            candidate_manifest = 'B'
+            product_calls.clear()
+            with self.assertRaisesRegex(RuntimeError, 'reset'):
+                self.env.initialize('container','rejected','web')
+            self.assertFalse(product_calls)
+            for name, data in saved_inputs.items():
+                self.assertEqual((self.env.root/name).read_bytes(), data)
+            with (patch('dev_environment.Ingress.validate'), patch.object(self.env, 'verify_ownership'),
+                  patch.object(self.env, 'probe_product', return_value=True)):
+                self.env.start_product()
+            self.assertEqual(self.env.variables()['MDM_SERVER_IMAGE'], 'sha256:server')
+            database_present = False
+            with self.assertRaisesRegex(RuntimeError, 'reset'):
+                self.env.initialize('container','server','web')
+            self.assertFalse(database_present)
+            self.assertTrue(marker.is_file())
         container=self.env.root/'container'
         origin='https://mdm.example.test'
         self.assertEqual(json.loads((container/'runtime/runtime.json').read_text())['product_origin'],origin)
@@ -400,8 +442,10 @@ class ExternalGatewayTests(unittest.TestCase):
 
     def test_restart_refreshes_inputs_and_uses_system_trust(self):
         self.env.root.mkdir(parents=True)
-        (self.env.root/'container-initialized.json').write_text(json.dumps(dict(origin='https://mdm.example.test',https_port=443)))
-        (self.env.root/'container-gateway.json').write_text(json.dumps(dict(origin='https://mdm.example.test')))
+        images = {'MDM_SERVER_IMAGE':'sha256:server','MDM_WEB_IMAGE':'sha256:web'}
+        (self.env.root/'images.json').write_text(json.dumps(images))
+        (self.env.root/'container-initialized.json').write_text(json.dumps(dict(origin='https://mdm.example.test',https_port=443,images=images)))
+        (self.env.root/'container-gateway.json').write_text(json.dumps({**self.env.local_gateway(), 'origin':'https://mdm.example.test'}))
         with patch('dev_environment.Ingress.validate'),patch.object(self.env,'verify_ownership'), \
              patch.object(self.env,'compose',side_effect=lambda *args:'0.0.0.0:443' if args[0]=='port' else '') as compose, \
              patch('dev_environment.ssl.create_default_context') as context,patch.object(self.env,'probe_product') as probe:
@@ -413,6 +457,9 @@ class ExternalGatewayTests(unittest.TestCase):
         start=commands.index(('--profile','product','up','-d','--force-recreate','server','web','gateway'))
         self.assertLess(stop,copy);self.assertLess(copy,start)
         self.assertEqual(probe.call_args.args[:2],('https://mdm.example.test',443))
+        (self.env.root/'images.json').write_text(json.dumps({**images, 'MDM_SERVER_IMAGE':'sha256:rejected'}))
+        with self.assertRaisesRegex(RuntimeError, 'images changed'):
+            self.env.start_product()
 
     def test_local_probe_preserves_sni_host_and_rejects_untrusted_certificate(self):
         directory=self.certificates()
@@ -447,8 +494,10 @@ class ExternalGatewayTests(unittest.TestCase):
     def test_tls_failure_reports_safe_category_and_failed_phase(self):
         import io,contextlib
         self.env.root.mkdir(parents=True)
-        (self.env.root/'container-initialized.json').write_text(json.dumps(dict(origin='https://mdm.example.test',https_port=443)))
-        (self.env.root/'container-gateway.json').write_text(json.dumps(dict(origin='https://mdm.example.test')))
+        images = {'MDM_SERVER_IMAGE':'sha256:server','MDM_WEB_IMAGE':'sha256:web'}
+        (self.env.root/'images.json').write_text(json.dumps(images))
+        (self.env.root/'container-initialized.json').write_text(json.dumps(dict(origin='https://mdm.example.test',https_port=443,images=images)))
+        (self.env.root/'container-gateway.json').write_text(json.dumps({**self.env.local_gateway(), 'origin':'https://mdm.example.test'}))
         error=ssl.SSLCertVerificationError('untrusted private input');error.verify_code=20
         output=io.StringIO()
         with patch('dev_environment.Ingress.validate'),patch.object(self.env,'verify_ownership'), \

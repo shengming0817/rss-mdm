@@ -90,7 +90,7 @@ pub fn registration(
         }
     })
 }
-/// One bounded page/effect per invocation. Used by the real worker and protocol T2.
+/// One bounded page/effect per invocation.
 async fn cycle(
     execution: rss_transactional_messaging::fence::ExecutionBinding,
     app: &HttpState,
@@ -189,7 +189,7 @@ async fn cycle(
             Duration::from_millis(100)
         });
     };
-    let mut client = management::remote_client(app, token)?;
+    let mut client = client::Client::new(token)?;
     let response = perform(app, &tenant, &work, &mut client).await;
     finish(execution, app, &tenant, &work, response).await?;
     Ok(Duration::ZERO)

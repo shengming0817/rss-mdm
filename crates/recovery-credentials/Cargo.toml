@@ -54,8 +54,6 @@ sha2.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync"] }
 
-[features]
-integration = ["rss-mdm-command-projection/integration"]
 
 [lints]
 workspace = true

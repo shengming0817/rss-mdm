@@ -18,7 +18,6 @@ pub struct Store {
 }
 impl Store {
     /// Validate TLS/access and enabled versioning under the caller's connection budget.
-    /// Conditional/multipart provider semantics are verified by the real-provider T2 target.
     pub async fn connect(
         config: Config,
         secrets: Arc<dyn Secrets>,

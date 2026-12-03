@@ -91,8 +91,6 @@ pub(crate) struct Delivery<H, V> {
     scopes: &'static str,
     projection: PgLocalProjection<H, rss_mdm_native_protection::Protector>,
     validator: V,
-    #[cfg(test)]
-    claim_fault: std::sync::Mutex<Option<rss_transactional_messaging_postgres::PgTransactionFault>>,
 }
 fn deadline() -> OperationDeadline {
     OperationDeadline::from_remaining(Duration::from_secs(6))
@@ -199,8 +197,6 @@ where
                 .map_err(|e| startup_error("projection", e))?;
                 Ok(Arc::new(Self {
                     name: lane.name,
-                    #[cfg(test)]
-                    claim_fault: std::sync::Mutex::new(None),
                     health,
                     runtime: runtime.clone(),
                     storage: binding.storage(),
@@ -218,33 +214,6 @@ where
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn inject_claim_fault(
-        &self,
-        fault: rss_transactional_messaging_postgres::PgTransactionFault,
-    ) {
-        *self.claim_fault.lock().expect("claim fault") = Some(fault);
-    }
-    #[cfg(test)]
-    pub(crate) fn recovery_failed(&self) -> bool {
-        self.health.failed()
-    }
-    #[cfg(test)]
-    pub(crate) fn inject_projection_fault(
-        &self,
-        fault: rss_transactional_messaging_postgres::PgTransactionFault,
-        before: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Result<(), PgError> {
-        self.projection.inject_next_projection_fault(fault, before)
-    }
-    #[cfg(test)]
-    pub(crate) fn unresolved_transactions(&self) -> Vec<&'static str> {
-        self.health
-            .observations
-            .lock()
-            .expect("projection observations")
-            .statuses()
-    }
     async fn poll(
         &self,
         binding: ExecutionBinding,
@@ -264,10 +233,6 @@ where
         }
         if cancel.is_cancelled() {
             return Ok(0);
-        }
-        #[cfg(test)]
-        if let Some(fault) = self.claim_fault.lock().expect("claim fault").take() {
-            self.runtime.inject_next_transaction_fault(fault);
         }
         let batch = self
             .projection

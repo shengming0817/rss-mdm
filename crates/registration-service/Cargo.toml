@@ -63,9 +63,6 @@ zeroize.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
-[features]
-integration = ["rss-mdm-command-projection/integration"]
-default = []
 
 [lints]
 workspace = true

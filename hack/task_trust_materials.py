@@ -1,18 +1,13 @@
-"""Minimal purpose-bound endpoint certificates for Task Trust and DA admission proofs."""
+"""CA and DA endpoint certificate for browser fixtures."""
 import base64
 from datetime import datetime, timezone
 import json
-import subprocess
-import sys
-from pathlib import Path
 from uuid import UUID, uuid4
 
-
-def run(*args):
-    return subprocess.run(['openssl', *map(str, args)], check=True, capture_output=True, timeout=30).stdout
+from t2_environment import run
 
 
-def prepare(directory, *, ca_days=365):
+def prepare(directory):
     root = directory / 'task-trust-ca'
     if root.exists():
         run('x509', '-in', root / 'ca.pem', '-checkend', '86400', '-noout')
@@ -21,7 +16,7 @@ def prepare(directory, *, ca_days=365):
         validity = {key: datetime.strptime(value, '%b %d %H:%M:%S %Y %Z').replace(tzinfo=timezone.utc)
                     for key, value in (line.split('=', 1) for line in dates)}
         if not validity['lastUpdate'] <= datetime.now(timezone.utc) < validity['nextUpdate']:
-            raise RuntimeError('Task Trust CA CRL is not current; reset the local T2 environment')
+            raise RuntimeError('Task Trust CA CRL is not current; reset the browser fixture')
         return root
     root.mkdir(mode=0o700)
     (root / 'index').write_text('')
@@ -32,7 +27,7 @@ distinguished_name=dn
 x509_extensions=ca
 prompt=no
 [dn]
-CN=Task Trust T2 CA
+CN=Browser Fixture CA
 [ca]
 basicConstraints=critical,CA:true
 keyUsage=critical,keyCertSign,cRLSign
@@ -48,29 +43,25 @@ private_key={root}/ca.key
 default_md=sha256
 default_crl_days=30
 ''')
-    run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', str(ca_days), '-config', root/'ca.conf', '-keyout', root/'ca.key', '-out', root/'ca.pem')
+    run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365', '-config', root/'ca.conf', '-keyout', root/'ca.key', '-out', root/'ca.pem')
     (root/'ca.key').chmod(0o600)
     run('ca', '-name', 'issuer', '-config', root/'ca.conf', '-gencrl', '-out', root/'ca.crl')
     return root
 
 
-def leaf(directory, tenant, device, purpose, service=None):
-    root=directory/'task-trust-ca'
-    issuance=uuid4()
-    destination=directory/('task-trust-'+purpose+'-'+str(issuance))
+def leaf(directory, tenant, device, purpose, service):
+    if purpose != 'da_device':
+        raise ValueError('expected a DA device certificate')
+    service_id = UUID(service)
+    if service_id.int == 0:
+        raise ValueError('DA certificate requires a non-nil installation instance')
+    root = directory / 'task-trust-ca'
+    issuance = uuid4()
+    destination = directory / ('task-trust-da_device-' + str(issuance))
     destination.mkdir(mode=0o700)
-    assert purpose in ('agent', 'da_device')
-    prefix = 'urn:rss-mdm:agent:v1:' if purpose == 'agent' else 'urn:rss:da:device:v1:'
-    authority = tenant
-    subject = 'rss-mdm-agent'
-    if purpose == 'da_device':
-        service_id = UUID(service)
-        if service_id.int == 0:
-            raise ValueError('DA certificate requires a non-nil installation instance')
-        authority = str(service_id)+':'+tenant
-        subject = 'rss-da-device'
-    identity=prefix+authority+':'+base64.urlsafe_b64encode(device.encode()).decode().rstrip('=')
-    provisioner = b'rss-agent' if purpose == 'agent' else b'rss-da-device'
+    subject = 'rss-da-device'
+    identity = 'urn:rss:da:device:v1:' + str(service_id) + ':' + tenant + ':' + base64.urlsafe_b64encode(device.encode()).decode().rstrip('=')
+    provisioner = b'rss-da-device'
     marker=bytes.fromhex('020101')+bytes([4,len(provisioner)])+provisioner+bytes([4,10])+b'task-trust'
     marker=bytes([0x30,len(marker)])+marker
     ext=destination/'leaf.conf'
@@ -79,6 +70,3 @@ def leaf(directory, tenant, device, purpose, service=None):
     (destination/'leaf.key').chmod(0o600)
     run('x509','-req','-in',destination/'leaf.csr','-CA',root/'ca.pem','-CAkey',root/'ca.key','-set_serial',str(issuance.int),'-days','1','-sha256','-extfile',ext,'-out',destination/'leaf.pem')
     print(json.dumps(dict(leaf=str(destination/'leaf.pem'),root=str(root/'ca.pem'),crl=str(root/'ca.crl'),identity=identity)))
-
-if __name__ == '__main__':
-    leaf(Path(sys.argv[1]),sys.argv[2],sys.argv[3],sys.argv[4] if len(sys.argv)>4 else 'agent',sys.argv[5] if len(sys.argv)>5 else None)

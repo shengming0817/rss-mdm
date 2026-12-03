@@ -277,7 +277,7 @@ pub async fn operation(
         )?;
         let token = client::Token::parse(&plain, now(&app)?)?;
         let expires = token.expires()?;
-        let mut client = remote_client(&app, token)?;
+        let mut client = client::Client::new(token)?;
         let account = client
             .request(reqwest::Method::GET, "/account", None)
             .await
@@ -381,26 +381,6 @@ pub async fn operation(
     crate::operations::settle(result, &audit)
         .and_then(crate::management_query::decode)
         .map(Json)
-}
-pub(super) fn remote_client(
-    app: &HttpState,
-    token: client::Token,
-) -> Result<client::Client, Error> {
-    let builder = reqwest::Client::builder();
-    #[cfg(feature = "integration")]
-    if let Some((port, root)) = app
-        .apple
-        .as_ref()
-        .and_then(|runtime| runtime.fixture.as_ref())
-    {
-        return Ok(client::Client::new(
-            token,
-            builder.no_proxy().add_root_certificate(root.clone()),
-        )?
-        .at_loopback(*port));
-    }
-    let _ = app;
-    client::Client::new(token, builder)
 }
 pub(super) fn remote(error: client::RemoteError) -> Error {
     match error {

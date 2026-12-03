@@ -50,8 +50,6 @@ sqlx.workspace = true
 [dev-dependencies]
 jsonschema.workspace = true
 
-[features]
-integration = ["rss-mdm-command-projection/integration"]
 
 [lints]
 workspace = true

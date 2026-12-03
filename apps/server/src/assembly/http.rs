@@ -654,7 +654,7 @@ async fn ready(
 
 #[cfg(test)]
 #[path = "../../tests/api/mod.rs"]
-pub(crate) mod t2;
+mod contract_tests;
 
 /// Compose the Apple business owner's settlement class with the common HTTP boundary.
 pub(crate) async fn apple_management_settlement(
